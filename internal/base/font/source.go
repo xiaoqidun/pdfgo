@@ -1,0 +1,691 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package font
+
+import (
+	"encoding/binary"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// Query 描述字体查找条件
+type Query struct {
+	Name   string
+	Bold   bool
+	Italic bool
+}
+
+// LookupFunc 允许调用方按查询条件返回外部字体字节及TTC集合索引
+type LookupFunc func(Query) (data []byte, faceIndex int, err error)
+
+// Options 配置三级外部与系统字体查找策略
+type Options struct {
+	Dirs          []string
+	FS            []fs.FS
+	Lookup        LookupFunc
+	DisableSystem bool
+}
+
+// candidateEntry 保存单个可寻址字体面的元数据、规范化名称及物理来源
+type candidateEntry struct {
+	path      string
+	fsys      fs.FS
+	fsIndex   int
+	faceIndex int
+	info      FaceInfo
+	baseLower string
+	normNames []string
+	baseNames []string
+}
+
+// matchRule 描述字体族名称与多平台文件别名映射
+type matchRule struct {
+	keys  []string
+	names []string
+	files []string
+}
+
+// Resolver 提供并发安全的外部目录、fs.FS、回调与系统字体三级查找及缓存
+type Resolver struct {
+	opts       Options
+	extOnce    sync.Once
+	extEntries []candidateEntry
+	mu         sync.RWMutex
+	faceCache  map[string]*Face
+	queryCache map[Query]*Face
+	fallback   *Face
+	fbChecked  bool
+}
+
+// NewResolver 构造字体解析器
+// 入参: opts 查找选项
+// 返回: *Resolver 字体解析器
+func NewResolver(opts Options) *Resolver {
+	return &Resolver{
+		opts:       opts,
+		faceCache:  make(map[string]*Face),
+		queryCache: make(map[Query]*Face),
+	}
+}
+
+// StripSubsetPrefix 剥离PDF标准6位大写子集前缀（如ABCDEF+SimSun）
+// 入参: name PDF字体名
+// 返回: string 去除子集前缀后的字体名
+func StripSubsetPrefix(name string) string {
+	if len(name) > 7 && name[6] == '+' {
+		valid := true
+		for i := 0; i < 6; i++ {
+			if name[i] < 'A' || name[i] > 'Z' {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return name[7:]
+		}
+	}
+	return name
+}
+
+// ParseStyleFromName 从PDF字体名中推断粗体与斜体标志
+// 入参: name 字体名称
+// 返回: bold 是否粗体, italic 是否斜体
+func ParseStyleFromName(name string) (bold, italic bool) {
+	lower := strings.ToLower(StripSubsetPrefix(name))
+	if strings.Contains(lower, "bold") || strings.Contains(lower, "black") || strings.Contains(lower, "heavy") || strings.Contains(lower, "semibold") || strings.Contains(lower, "demibold") {
+		bold = true
+	}
+	if strings.Contains(lower, "italic") || strings.Contains(lower, "oblique") || strings.Contains(lower, "slanted") {
+		italic = true
+	}
+	return bold, italic
+}
+
+// Resolve 按外部回调 -> 外部目录/fs.FS -> 系统字体顺序解析字体面
+// 入参: q 字体查询条件
+// 返回: *Face 匹配到的字体面，未找到返回nil
+func (r *Resolver) Resolve(q Query) *Face {
+	if r == nil {
+		return nil
+	}
+	q.Name = StripSubsetPrefix(strings.TrimSpace(q.Name))
+	if !q.Bold && !q.Italic {
+		q.Bold, q.Italic = ParseStyleFromName(q.Name)
+	}
+	r.mu.RLock()
+	if face, ok := r.queryCache[q]; ok {
+		r.mu.RUnlock()
+		return face
+	}
+	r.mu.RUnlock()
+	var face *Face
+	if r.opts.Lookup != nil {
+		if data, idx, err := r.opts.Lookup(q); err == nil && len(data) > 0 {
+			if parsed, perr := Parse(data, idx); perr == nil {
+				face = parsed
+			}
+		}
+	}
+	if face == nil {
+		r.extOnce.Do(r.buildExternalIndex)
+		if entry, ok := matchBestCandidate(r.extEntries, q); ok {
+			face = r.loadCandidate(entry)
+		}
+	}
+	if face == nil && !r.opts.DisableSystem && CanLoadSystemFonts() {
+		if entry, ok := matchBestCandidate(getSystemEntries(), q); ok {
+			face = r.loadCandidate(entry)
+		}
+	}
+	r.mu.Lock()
+	r.queryCache[q] = face
+	r.mu.Unlock()
+	return face
+}
+
+// Fallback 返回当前可用来源中的通用兜底字体面（优先外部再系统）
+// 返回: *Face 兜底字体面，无可用字体时返回nil
+func (r *Resolver) Fallback() *Face {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	if r.fbChecked {
+		f := r.fallback
+		r.mu.RUnlock()
+		return f
+	}
+	r.mu.RUnlock()
+	var picked *Face
+	for _, name := range []string{"SimSun", "Microsoft YaHei", "Noto Sans CJK SC", "PingFang SC", "Arial", "Helvetica", "DejaVu Sans", "Liberation Sans"} {
+		if f := r.Resolve(Query{Name: name}); f != nil {
+			picked = f
+			break
+		}
+	}
+	if picked == nil {
+		r.extOnce.Do(r.buildExternalIndex)
+		if len(r.extEntries) > 0 {
+			picked = r.loadCandidate(r.extEntries[0])
+		}
+	}
+	if picked == nil && !r.opts.DisableSystem && CanLoadSystemFonts() {
+		if entries := getSystemEntries(); len(entries) > 0 {
+			picked = r.loadCandidate(entries[0])
+		}
+	}
+	r.mu.Lock()
+	r.fallback = picked
+	r.fbChecked = true
+	r.mu.Unlock()
+	return picked
+}
+
+// buildExternalIndex 扫描用户配置的外部字体目录与fs.FS建立轻量元数据索引
+func (r *Resolver) buildExternalIndex() {
+	seen := make(map[string]bool)
+	for _, dir := range r.opts.Dirs {
+		if dir == "" {
+			continue
+		}
+		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !isFontFileName(p) || seen[p] {
+				return nil
+			}
+			seen[p] = true
+			r.extEntries = append(r.extEntries, indexFilePath(p)...)
+			return nil
+		})
+	}
+	for idx, fsys := range r.opts.FS {
+		if fsys == nil {
+			continue
+		}
+		_ = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !isFontFileName(p) {
+				return nil
+			}
+			r.extEntries = append(r.extEntries, indexFSFile(fsys, idx, p)...)
+			return nil
+		})
+	}
+}
+
+// loadCandidate 加载并缓存命中候选对应的完整字体面
+// 入参: entry 候选条目
+// 返回: *Face 字体面
+func (r *Resolver) loadCandidate(entry candidateEntry) *Face {
+	cacheKey := entry.path + "#" + strconv.Itoa(entry.faceIndex)
+	if entry.fsys != nil {
+		cacheKey = "fs:" + strconv.Itoa(entry.fsIndex) + ":" + cacheKey
+	}
+	r.mu.RLock()
+	if face, ok := r.faceCache[cacheKey]; ok {
+		r.mu.RUnlock()
+		return face
+	}
+	r.mu.RUnlock()
+	var data []byte
+	var err error
+	if entry.fsys != nil {
+		data, err = fs.ReadFile(entry.fsys, entry.path)
+	} else {
+		data, err = os.ReadFile(entry.path)
+	}
+	if err != nil {
+		return nil
+	}
+	face, err := Parse(data, entry.faceIndex)
+	if err != nil {
+		return nil
+	}
+	r.mu.Lock()
+	r.faceCache[cacheKey] = face
+	r.mu.Unlock()
+	return face
+}
+
+// getSystemEntries 按需惰性构建全局只读系统字体元数据索引
+var getSystemEntries = sync.OnceValue(func() []candidateEntry {
+	if !CanLoadSystemFonts() {
+		return nil
+	}
+	var entries []candidateEntry
+	seen := make(map[string]bool)
+	for _, dir := range systemFontDirs() {
+		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !isFontFileName(p) || seen[p] {
+				return nil
+			}
+			seen[p] = true
+			entries = append(entries, indexFilePath(p)...)
+			return nil
+		})
+	}
+	return entries
+})
+
+// systemFontDirs 返回当前操作系统的标准系统字体目录列表
+// 返回: []string 目录路径列表
+func systemFontDirs() []string {
+	home, _ := os.UserHomeDir()
+	switch runtime.GOOS {
+	case "windows":
+		win := os.Getenv("WINDIR")
+		if win == "" {
+			win = `C:\Windows`
+		}
+		dirs := []string{filepath.Join(win, "Fonts")}
+		if local := os.Getenv("LOCALAPPDATA"); local != "" {
+			dirs = append(dirs, filepath.Join(local, "Microsoft", "Windows", "Fonts"))
+		}
+		return dirs
+	case "darwin":
+		return []string{"/System/Library/Fonts", "/Library/Fonts", filepath.Join(home, "Library", "Fonts")}
+	case "android":
+		return []string{"/product/fonts", "/system/fonts"}
+	case "linux":
+		dirs := []string{"/usr/share/fonts", "/usr/local/share/fonts", filepath.Join(home, ".fonts")}
+		data := os.Getenv("XDG_DATA_HOME")
+		if data == "" {
+			data = filepath.Join(home, ".local", "share")
+		}
+		dirs = append(dirs, filepath.Join(data, "fonts"))
+		for _, dir := range filepath.SplitList(os.Getenv("XDG_DATA_DIRS")) {
+			if dir != "" {
+				dirs = append(dirs, filepath.Join(dir, "fonts"))
+			}
+		}
+		return dirs
+	}
+	return nil
+}
+
+// isFontFileName 按扩展名判断文件是否为支持的矢量字体
+// 入参: p 文件路径
+// 返回: bool 是否字体文件
+func isFontFileName(p string) bool {
+	switch strings.ToLower(filepath.Ext(p)) {
+	case ".ttf", ".otf", ".ttc", ".otc", ".pfb", ".pfa":
+		return true
+	}
+	return false
+}
+
+// indexFilePath 通过随机读取头与元数据表为本地字体文件建立轻量索引
+// 入参: p 文件路径
+// 返回: []candidateEntry 候选面列表
+func indexFilePath(p string) []candidateEntry {
+	f, err := os.Open(p)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() < 12 {
+		return nil
+	}
+	faces, err := readFacesFromReaderAt(f, fi.Size())
+	if err != nil || len(faces) == 0 {
+		return []candidateEntry{makeCandidate(p, nil, FaceInfo{Index: 0, Family: strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))})}
+	}
+	out := make([]candidateEntry, 0, len(faces))
+	for _, info := range faces {
+		out = append(out, makeCandidate(p, nil, info))
+	}
+	return out
+}
+
+// indexFSFile 为fs.FS中的字体文件建立轻量索引
+// 入参: fsys 文件系统, fsIndex 文件系统序号, p 相对路径
+// 返回: []candidateEntry 候选面列表
+func indexFSFile(fsys fs.FS, fsIndex int, p string) []candidateEntry {
+	f, err := fsys.Open(p)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	if ra, ok := f.(io.ReaderAt); ok {
+		if st, serr := f.Stat(); serr == nil && st.Size() >= 12 {
+			if faces, ferr := readFacesFromReaderAt(ra, st.Size()); ferr == nil && len(faces) > 0 {
+				out := make([]candidateEntry, 0, len(faces))
+				for _, info := range faces {
+					c := makeCandidate(p, fsys, info)
+					c.fsIndex = fsIndex
+					out = append(out, c)
+				}
+				return out
+			}
+		}
+	}
+	data, err := io.ReadAll(f)
+	if err != nil || len(data) < 12 {
+		return nil
+	}
+	faces, err := ReadFaces(data)
+	if err != nil || len(faces) == 0 {
+		c := makeCandidate(p, fsys, FaceInfo{Index: 0, Family: strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))})
+		c.fsIndex = fsIndex
+		return []candidateEntry{c}
+	}
+	out := make([]candidateEntry, 0, len(faces))
+	for _, info := range faces {
+		c := makeCandidate(p, fsys, info)
+		c.fsIndex = fsIndex
+		out = append(out, c)
+	}
+	return out
+}
+
+// readFacesFromReaderAt 仅读取SFNT/TTC头部与name/head/OS2三个小表提取元数据
+// 入参: ra 随机读取器, size 文件字节数
+// 返回: []FaceInfo 字体面元数据列表, error 读取错误
+func readFacesFromReaderAt(ra io.ReaderAt, size int64) ([]FaceInfo, error) {
+	var hdr [12]byte
+	if _, err := ra.ReadAt(hdr[:], 0); err != nil {
+		return nil, err
+	}
+	var offsets []int64
+	switch string(hdr[:4]) {
+	case "\x00\x01\x00\x00", "OTTO", "true":
+		offsets = []int64{0}
+	case "ttcf":
+		count := int(binary.BigEndian.Uint32(hdr[8:12]))
+		if count <= 0 || count > 256 || int64(12+count*4) > size {
+			return nil, io.ErrUnexpectedEOF
+		}
+		buf := make([]byte, count*4)
+		if _, err := ra.ReadAt(buf, 12); err != nil {
+			return nil, err
+		}
+		offsets = make([]int64, count)
+		for i := 0; i < count; i++ {
+			offsets[i] = int64(binary.BigEndian.Uint32(buf[i*4:]))
+		}
+	default:
+		return nil, io.ErrUnexpectedEOF
+	}
+	out := make([]FaceInfo, 0, len(offsets))
+	for idx, off := range offsets {
+		if off < 0 || off+12 > size {
+			continue
+		}
+		var sfHdr [12]byte
+		if _, err := ra.ReadAt(sfHdr[:], off); err != nil {
+			continue
+		}
+		numTables := int(binary.BigEndian.Uint16(sfHdr[4:6]))
+		if numTables <= 0 || numTables > 512 || off+12+int64(numTables*16) > size {
+			continue
+		}
+		dir := make([]byte, numTables*16)
+		if _, err := ra.ReadAt(dir, off+12); err != nil {
+			continue
+		}
+		tables := make(map[string][]byte, 3)
+		for i := 0; i < numTables; i++ {
+			rec := i * 16
+			tag := string(dir[rec : rec+4])
+			if tag != "name" && tag != "head" && tag != "OS/2" {
+				continue
+			}
+			tOff := int64(binary.BigEndian.Uint32(dir[rec+8:]))
+			tLen := int64(binary.BigEndian.Uint32(dir[rec+12:]))
+			if tOff < 0 || tLen <= 0 || tLen > 2<<20 || tOff+tLen > size {
+				continue
+			}
+			buf := make([]byte, tLen)
+			if _, err := ra.ReadAt(buf, tOff); err == nil {
+				tables[tag] = buf
+			}
+		}
+		out = append(out, extractFaceInfo(tables, idx))
+	}
+	return out, nil
+}
+
+// makeCandidate 构造带规范化名称与去样式族名缓存的字体候选条目
+// 入参: p 路径, fsys 可选文件系统, info 字体面元数据
+// 返回: candidateEntry 候选条目
+func makeCandidate(p string, fsys fs.FS, info FaceInfo) candidateEntry {
+	base := strings.ToLower(filepath.Base(p))
+	seenNorm := make(map[string]bool)
+	seenBase := make(map[string]bool)
+	var norms, bases []string
+	add := func(s string) {
+		n := normalizeFontName(s)
+		if n != "" && !seenNorm[n] {
+			seenNorm[n] = true
+			norms = append(norms, n)
+			bn := stripStyleSuffixes(n)
+			if bn != "" && !seenBase[bn] {
+				seenBase[bn] = true
+				bases = append(bases, bn)
+			}
+		}
+	}
+	add(info.FullName)
+	add(info.Family)
+	add(info.PostScriptName)
+	for _, n := range info.Names {
+		add(n)
+	}
+	add(strings.TrimSuffix(base, filepath.Ext(base)))
+	return candidateEntry{
+		path:      p,
+		fsys:      fsys,
+		faceIndex: info.Index,
+		info:      info,
+		baseLower: base,
+		normNames: norms,
+		baseNames: bases,
+	}
+}
+
+// nameReplacer 移除字体名称匹配时忽略的分隔符与括号
+var nameReplacer = strings.NewReplacer(" ", "", "-", "", "_", "", ",", "", "(", "", ")", "", "（", "", "）", "", ".", "")
+
+// normalizeFontName 将字体名规范化为小写无分隔符字符串
+// 入参: name 原始名称
+// 返回: string 规范化名称
+func normalizeFontName(name string) string {
+	return strings.ToLower(nameReplacer.Replace(strings.TrimSpace(name)))
+}
+
+// stripStyleSuffixes 剥离常见粗斜体后缀以便按族名匹配
+// 入参: norm 已规范化字体名
+// 返回: string 去除样式后缀后的族名
+func stripStyleSuffixes(norm string) string {
+	for _, suf := range []string{"bolditalic", "boldoblique", "semibolditalic", "regular", "normal", "roman", "medium", "book", "light", "semibold", "demibold", "extrabold", "bold", "italic", "oblique", "mt", "psmt", "std", "pro", "lt"} {
+		if strings.HasSuffix(norm, suf) && len(norm) > len(suf)+1 {
+			norm = strings.TrimSuffix(norm, suf)
+		}
+	}
+	return norm
+}
+
+// matchBestCandidate 按精确名称、规则别名与样式得分从候选中挑选最佳字体面
+// 入参: entries 候选列表, q 查询条件
+// 返回: candidateEntry 最佳候选, bool 是否命中
+func matchBestCandidate(entries []candidateEntry, q Query) (candidateEntry, bool) {
+	if len(entries) == 0 || q.Name == "" {
+		return candidateEntry{}, false
+	}
+	norm := normalizeFontName(q.Name)
+	baseNorm := stripStyleSuffixes(norm)
+	aliases, aliasFiles := expandAliases(norm, baseNorm)
+	type scored struct {
+		entry candidateEntry
+		score int
+	}
+	var best scored
+	for _, e := range entries {
+		sc := 0
+		for _, n := range e.normNames {
+			if n == norm {
+				sc = 100
+				break
+			}
+			if n == baseNorm {
+				sc = max(sc, 90)
+			} else if aliases[n] {
+				sc = max(sc, 80)
+			}
+		}
+		if sc < 75 {
+			for _, bn := range e.baseNames {
+				if bn == baseNorm && baseNorm != "" {
+					sc = max(sc, 75)
+				} else if aliases[bn] {
+					sc = max(sc, 70)
+				}
+			}
+		}
+		if sc == 0 && len(aliasFiles) > 0 {
+			for _, f := range aliasFiles {
+				if e.baseLower == f || (strings.HasSuffix(f, "*") && strings.HasPrefix(e.baseLower, strings.TrimSuffix(f, "*"))) {
+					sc = 65
+					break
+				}
+			}
+		}
+		if sc == 0 {
+			continue
+		}
+		if e.info.Bold == q.Bold {
+			sc += 8
+		}
+		if e.info.Italic == q.Italic {
+			sc += 6
+		}
+		if sc > best.score {
+			best = scored{entry: e, score: sc}
+		}
+	}
+	if best.score == 0 {
+		return candidateEntry{}, false
+	}
+	return best.entry, true
+}
+
+// expandAliases 根据内置PDF Core 14及常见CJK规则扩展字体匹配别名
+// 入参: norm 规范化全名, baseNorm 去样式族名
+// 返回: map[string]bool 规范化别名集, []string 小写文件名模式
+func expandAliases(norm, baseNorm string) (map[string]bool, []string) {
+	names := make(map[string]bool)
+	var files []string
+	for _, rule := range builtinRules {
+		matched := false
+		for _, k := range rule.keys {
+			if norm == k || baseNorm == k || strings.HasPrefix(norm, k) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		for _, n := range rule.names {
+			names[normalizeFontName(n)] = true
+		}
+		files = append(files, rule.files...)
+	}
+	return names, files
+}
+
+// builtinRules 保存PDF Core 14、常见西文及中文公文字体跨平台映射规则
+var builtinRules = []matchRule{
+	{
+		keys:  []string{"helvetica", "arial", "arialmt", "helveticaneue"},
+		names: []string{"Helvetica", "Arial", "Liberation Sans", "Nimbus Sans", "DejaVu Sans", "Noto Sans"},
+		files: []string{"arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf", "liberationsans*", "nimbussans*", "dejavusans*"},
+	},
+	{
+		keys:  []string{"times", "timesroman", "timesnewroman", "timesnewromanps", "timesnewromanpsmt"},
+		names: []string{"Times New Roman", "Times", "Liberation Serif", "Nimbus Roman", "DejaVu Serif", "Noto Serif"},
+		files: []string{"times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf", "liberationserif*", "nimbusroman*", "dejavuserif*"},
+	},
+	{
+		keys:  []string{"courier", "couriernew", "couriernewps"},
+		names: []string{"Courier New", "Courier", "Liberation Mono", "Nimbus Mono PS", "DejaVu Sans Mono", "Consolas"},
+		files: []string{"cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf", "liberationmono*", "dejavusansmono*"},
+	},
+	{
+		keys:  []string{"symbol"},
+		names: []string{"Symbol", "Segoe UI Symbol", "Apple Symbols", "Standard Symbols PS", "DejaVu Sans"},
+		files: []string{"symbol.ttf", "seguisym.ttf", "standardsymbolsps*"},
+	},
+	{
+		keys:  []string{"zapfdingbats", "dingbats"},
+		names: []string{"Zapf Dingbats", "Segoe UI Symbol", "Wingdings", "D050000L", "DejaVu Sans"},
+		files: []string{"seguisym.ttf", "wingding.ttf", "d050000l*"},
+	},
+	{
+		keys:  []string{"simsun", "nsimsun", "宋体", "新宋体", "stsong", "stsonglight", "adobesongstd", "songti", "fzss", "方正书宋", "书宋", "song"},
+		names: []string{"SimSun", "NSimSun", "宋体", "新宋体", "STSong", "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", "AR PL UMing CN"},
+		files: []string{"simsun.ttc", "simsun.ttf", "stsong.ttf", "notoserifcjk*"},
+	},
+	{
+		keys:  []string{"simhei", "黑体", "stheiti", "heiti", "adobeheitistd", "fzht", "方正黑体"},
+		names: []string{"SimHei", "黑体", "STHeiti", "Heiti SC", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "WenQuanYi Zen Hei"},
+		files: []string{"simhei.ttf", "stxihei.ttf", "msyh.ttc", "notosanscjk*"},
+	},
+	{
+		keys:  []string{"kaiti", "simkai", "楷体", "stkaiti", "adobekaitistd", "fzkt", "方正楷体"},
+		names: []string{"KaiTi", "SimKai", "楷体", "STKaiti", "Kaiti SC", "AR PL UKai CN"},
+		files: []string{"simkai.ttf", "kaiti.ttf", "stkaiti.ttf"},
+	},
+	{
+		keys:  []string{"fangsong", "simfang", "仿宋", "stfangsong", "adobefangsongstd", "fzfs", "方正仿宋"},
+		names: []string{"FangSong", "SimFang", "仿宋", "STFangsong", "FangSong_GB2312"},
+		files: []string{"simfang.ttf", "fangsong.ttf", "stfangso.ttf"},
+	},
+	{
+		keys:  []string{"microsoftyahei", "微软雅黑", "yahei", "msyh"},
+		names: []string{"Microsoft YaHei", "微软雅黑", "PingFang SC", "Noto Sans CJK SC", "SimHei"},
+		files: []string{"msyh.ttc", "msyhbd.ttc", "msyh.ttf"},
+	},
+	{
+		keys:  []string{"小标宋", "方正小标宋", "xiaobiaosong", "fzxiaobiaosong", "fzxbs"},
+		names: []string{"FZXiaoBiaoSong-B05S", "FZXiaoBiaoSong-B05", "方正小标宋简体", "小标宋体", "SimSun", "STSong"},
+		files: []string{"fzxbsjw.ttf", "fzxbs*", "simsun.ttc"},
+	},
+	{
+		keys:  []string{"dengxian", "等线"},
+		names: []string{"DengXian", "等线", "Microsoft YaHei", "SimHei"},
+		files: []string{"deng.ttf", "dengb.ttf", "dengl.ttf"},
+	},
+	{
+		keys:  []string{"calibri"},
+		names: []string{"Calibri", "Carlito", "Arial", "Liberation Sans"},
+		files: []string{"calibri.ttf", "calibrib.ttf", "carlito*"},
+	},
+	{
+		keys:  []string{"cambria"},
+		names: []string{"Cambria", "Caladea", "Times New Roman", "Liberation Serif"},
+		files: []string{"cambria.ttc", "cambriab.ttf", "caladea*"},
+	},
+	{
+		keys:  []string{"msung", "msunglight", "mingliu", "pmingliu", "细明体", "新细明体"},
+		names: []string{"MingLiU", "PMingLiU", "SimSun", "Noto Serif CJK TC"},
+		files: []string{"mingliu.ttc", "simsun.ttc"},
+	},
+}

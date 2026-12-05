@@ -310,3 +310,360 @@ func (p *pageInterpreter) tilingPattern(name Name) (*TilingPattern, error) {
 	}
 	return pattern, nil
 }
+
+// patternColorSpace 保存无色图案的底层分量数和颜色变换
+type patternColorSpace struct {
+	components int
+	convert    func([]float64, Name) (Paint, error)
+	invisible  bool
+	blending   *ColorSpace
+	separation *separationSpace
+	deviceN    *deviceNSpace
+	palette    *imagePalette
+}
+
+// readPatternBaseContext 在取消上下文内读取无色图案的设备、校准、索引或专色空间
+// 入参: ctx 取消上下文, object 底层颜色空间
+// 返回: *patternColorSpace 颜色变换, error 解析或取消错误
+func (r *Reader) readPatternBaseContext(ctx context.Context, object Object) (*patternColorSpace, error) {
+	return r.readPatternColorSpaceContext(ctx, object, false)
+}
+
+// readPatternColorSpaceContext 在取消上下文内读取原始或已按资源校验的图案基础空间
+// 入参: ctx 取消上下文, object 基础空间, effective 是否已按资源校验并替换
+// 返回: *patternColorSpace 分量数及颜色变换, error 颜色空间或取消错误
+func (r *Reader) readPatternColorSpaceContext(ctx context.Context, object Object, effective bool) (*patternColorSpace, error) {
+	ctx, _, err := consumeColorParseNode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	object, err = r.resolveColorSpace(object)
+	if err != nil {
+		return nil, err
+	}
+	if array, ok := object.(Array); ok && len(array) > 0 {
+		switch array[0] {
+		case Name("Separation"):
+			space, err := r.readSeparationSpaceContext(ctx, array, effective, r.colorProfileDepth)
+			if err != nil {
+				return nil, err
+			}
+			return &patternColorSpace{
+				components: 1,
+				convert: func(values []float64, intent Name) (Paint, error) {
+					paint, err := space.paint(values[0], intent)
+					paint.Alpha = 1
+					return paint, err
+				},
+				invisible:  space.name == "None" || space.none,
+				separation: space,
+			}, nil
+		case Name("DeviceN"):
+			space, err := r.readDeviceNSpaceContext(ctx, array, effective, r.colorProfileDepth)
+			if err != nil {
+				return nil, err
+			}
+			return &patternColorSpace{
+				components: space.components,
+				convert: func(values []float64, intent Name) (Paint, error) {
+					paint, err := space.paint(values, intent)
+					paint.Alpha = 1
+					return paint, err
+				},
+				invisible: space.none,
+				deviceN:   space,
+			}, nil
+		case Name("Lab"):
+			lab, err := r.readLab(array)
+			if err != nil {
+				return nil, err
+			}
+			space := &graphicsColorSpace{lab: lab, displaySpace: ColorSpace{Model: "DeviceRGB", mapped: true}}
+			return &patternColorSpace{
+				components: 3,
+				convert: func(values []float64, _ Name) (Paint, error) {
+					paint, err := space.paint(values)
+					paint.Alpha = 1
+					return paint, err
+				},
+			}, nil
+		case Name("Indexed"):
+			image := &Image{reader: r, ColorSpace: array, Stream: &Stream{Dictionary: Dictionary{}}, Warning: r.warning, effectiveColorSpace: effective}
+			palette, err := image.paletteContext(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return &patternColorSpace{
+				components: 1,
+				convert: func(values []float64, intent Name) (Paint, error) {
+					index := int(math.Round(math.Max(0, math.Min(float64(len(palette.colors)-1), values[0]))))
+					color := palette.colors[index]
+					paint := Paint{SourceSpace: "Indexed", RGB: [3]float64{float64(color.R) / 65535, float64(color.G) / 65535, float64(color.B) / 65535}, Alpha: float64(color.A) / 65535, None: color.A == 0, Space: palette.space, Values: palette.values[index], Process: palette.process}
+					if palette.colorants != nil {
+						paint.Colorant = newColorantPaint(palette.colorants, palette.tints[index])
+					}
+					if palette.space != nil {
+						if palette.space.Model == "DeviceCMYK" && palette.space.profile == nil {
+							cmyk := paint.Values
+							paint.CMYK = &cmyk
+						}
+						var err error
+						paint.RGB, err = palette.space.SRGB(paint.Values[:palette.space.Components()], intent)
+						return paint, err
+					}
+					return paint, nil
+				},
+				invisible: palette.colors[0].A == 0,
+				palette:   palette,
+			}, nil
+		}
+	}
+	space, err := r.readEffectiveColorSpaceContext(ctx, object, effective)
+	if err != nil {
+		return nil, err
+	}
+	source := space.Model
+	if array, ok := object.(Array); ok && len(array) != 0 {
+		source, _ = array[0].(Name)
+	}
+	return &patternColorSpace{
+		components: space.Components(),
+		convert: func(values []float64, intent Name) (Paint, error) {
+			if space.profile != nil && space.profile.alternate != nil {
+				paint, err := space.profile.paint(values, intent)
+				paint.Alpha = 1
+				return paint, err
+			}
+			paint := Paint{SourceSpace: source, Space: space, Alpha: 1}
+			if space.profile != nil {
+				paint.Values = space.profile.normalize(values)
+			} else {
+				for i, value := range values {
+					paint.Values[i] = math.Max(0, math.Min(1, value))
+				}
+			}
+			var err error
+			paint.RGB, err = space.SRGB(paint.Values[:space.Components()], intent)
+			if space.Model == "DeviceCMYK" && !space.Calibrated() {
+				values := paint.Values
+				paint.CMYK = &values
+			}
+			return paint, err
+		},
+		invisible: space.profile != nil && space.profile.alternate != nil && space.profile.alternate.invisible,
+		blending:  space,
+	}, nil
+}
+
+// SoftMask 保存透明度或亮度蒙版及其传递函数
+type SoftMask struct {
+	Subtype     Name
+	ColorSpace  *ColorSpace
+	Backdrop    []float64
+	transfer    *gradientFunction
+	interpreter pageInterpreter
+	stream      *Stream
+}
+
+// Transfer 将蒙版透明度或亮度映射到最终不透明度
+// 入参: value 蒙版采样值
+// 返回: float64 限定在零至一之间的不透明度, error 传递函数错误
+func (m *SoftMask) Transfer(value float64) (float64, error) {
+	if m == nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, fmt.Errorf("invalid mask transfer input")
+	}
+	value = math.Max(0, math.Min(1, value))
+	if m.transfer == nil {
+		return value, nil
+	}
+	values, err := m.transfer.evaluate(value)
+	if err != nil {
+		return 0, err
+	}
+	value = values[0]
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, fmt.Errorf("invalid mask transfer result")
+	}
+	return math.Max(0, math.Min(1, value)), nil
+}
+
+// Walk 使用取消上下文访问蒙版图元，坐标与引用蒙版的页面一致，不修改原始解析状态
+// 入参: ctx 取消上下文, visitor 蒙版图元访问器
+// 返回: error 解析、访问或取消错误
+func (m *SoftMask) Walk(ctx context.Context, visitor Visitor) error {
+	if ctx == nil {
+		return fmt.Errorf("invalid soft mask context")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m == nil || m.stream == nil || m.interpreter.reader == nil {
+		return fmt.Errorf("invalid soft mask group")
+	}
+	if m.interpreter.reader.isClosed() {
+		return os.ErrClosed
+	}
+	p := m.interpreter
+	p.ctx = ctx
+	if visitor.MarkedContent == nil {
+		visitor.MarkedContent = p.visitor.MarkedContent
+	}
+	if visitor.OptionalContent == nil {
+		visitor.OptionalContent = p.visitor.OptionalContent
+	}
+	if visitor.Reference == nil {
+		visitor.Reference = p.visitor.Reference
+	}
+	if visitor.ColorantDevice == nil {
+		visitor.ColorantDevice = p.visitor.ColorantDevice
+	}
+	if visitor.Halftones == nil {
+		visitor.Halftones = p.visitor.Halftones
+	}
+	if visitor.PostScript == nil {
+		visitor.PostScript = p.visitor.PostScript
+	}
+	if visitor.Warning == nil {
+		visitor.Warning = p.visitor.Warning
+	}
+	p.visitor = visitor
+	p.maskGroup = m.stream
+	if err := p.initFormDefaultColors(m.stream); err != nil {
+		return err
+	}
+	return p.form(m.stream)
+}
+
+// readSoftMask 读取蒙版颜色空间、背景及图形，不执行页面合成
+// 入参: value 蒙版字典
+// 返回: *SoftMask 蒙版信息, error 错误信息
+func (p *pageInterpreter) readSoftMask(value Object) (*SoftMask, error) {
+	dict, ok := value.(Dictionary)
+	if !ok {
+		return nil, &UnsupportedError{Feature: "soft mask subtype"}
+	}
+	v, err := p.reader.Resolve(dict["S"])
+	if err != nil {
+		return nil, err
+	}
+	subtype, ok := v.(Name)
+	if !ok || subtype != Name("Luminosity") && subtype != Name("Alpha") {
+		return nil, &UnsupportedError{Feature: "soft mask subtype"}
+	}
+	v, err = p.reader.Resolve(dict["G"])
+	if err != nil {
+		return nil, err
+	}
+	stream, ok := v.(*Stream)
+	if !ok || stream == nil {
+		return nil, fmt.Errorf("invalid soft mask group")
+	}
+	v, err = p.reader.Resolve(stream.Dictionary["Subtype"])
+	if err != nil {
+		return nil, err
+	}
+	if v != Name("Form") {
+		return nil, fmt.Errorf("invalid soft mask group")
+	}
+	v, err = p.reader.Resolve(stream.Dictionary["Group"])
+	if err != nil {
+		return nil, err
+	}
+	group, ok := v.(Dictionary)
+	if !ok {
+		return nil, fmt.Errorf("invalid soft mask transparency group")
+	}
+	v, err = p.reader.Resolve(group["S"])
+	if err != nil {
+		return nil, err
+	}
+	if v != Name("Transparency") {
+		return nil, fmt.Errorf("invalid soft mask transparency group")
+	}
+	m := &SoftMask{Subtype: subtype, interpreter: *p, stream: stream}
+	m.interpreter.resetTransient()
+	m.interpreter.state = graphicsState{
+		matrix:      p.state.matrix,
+		hscale:      1,
+		fillSpace:   "DeviceGray",
+		strokeSpace: "DeviceGray",
+		style: Style{
+			Fill:       Paint{SourceSpace: "DeviceGray", Space: &ColorSpace{Model: "DeviceGray"}, Alpha: 1},
+			Stroke:     Paint{SourceSpace: "DeviceGray", Space: &ColorSpace{Model: "DeviceGray"}, Alpha: 1},
+			LineWidth:  1,
+			MiterLimit: 10,
+			BlendMode:  "Normal",
+		},
+	}
+	v, err = p.reader.Resolve(group["CS"])
+	if err != nil {
+		return nil, err
+	}
+	if v != nil {
+		resources := p.pageResources
+		object, err := p.reader.Resolve(stream.Dictionary["Resources"])
+		if err != nil {
+			return nil, err
+		}
+		if object != nil {
+			var ok bool
+			resources, ok = object.(Dictionary)
+			if !ok {
+				return nil, fmt.Errorf("invalid soft mask resources")
+			}
+		}
+		m.ColorSpace, err = p.reader.resourceBlendingSpaceContext(p.ctx, v, resources)
+		if err != nil {
+			return nil, err
+		}
+	} else if m.Subtype == "Luminosity" {
+		return nil, fmt.Errorf("missing luminosity mask color space")
+	}
+	if m.ColorSpace != nil {
+		m.Backdrop = make([]float64, m.ColorSpace.Components())
+		if m.ColorSpace.Model == "DeviceCMYK" {
+			m.Backdrop[3] = 1
+		}
+		if profile := m.ColorSpace.profile; profile != nil {
+			values := profile.normalize(m.Backdrop)
+			copy(m.Backdrop, values[:])
+		}
+	}
+	if m.Subtype == "Luminosity" {
+		v, err := p.reader.Resolve(dict["BC"])
+		if err != nil {
+			return nil, err
+		}
+		if v != nil {
+			n, err := p.reader.numberArray(v, m.ColorSpace.Components())
+			if err != nil {
+				return nil, err
+			}
+			if profile := m.ColorSpace.profile; profile != nil {
+				ranges := profile.sourceRanges()
+				for i, value := range n {
+					if math.IsNaN(value) || math.IsInf(value, 0) || value < ranges[2*i] || value > ranges[2*i+1] {
+						return nil, fmt.Errorf("invalid soft mask backdrop")
+					}
+				}
+				values := profile.normalize(n)
+				copy(n, values[:])
+			}
+			if m.ColorSpace.validate(n) != nil {
+				return nil, fmt.Errorf("invalid soft mask backdrop")
+			}
+			m.Backdrop = n
+		}
+	}
+	transfer, err := p.reader.Resolve(dict["TR"])
+	if err != nil {
+		return nil, err
+	}
+	if transfer != nil && transfer != Name("Identity") {
+		m.transfer, err = p.reader.readGradientFunctionContext(p.ctx, transfer, 1, 0)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return m, nil
+}

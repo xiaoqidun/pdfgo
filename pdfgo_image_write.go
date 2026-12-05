@@ -27,6 +27,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"sync"
 )
 
 // ImageWriteOptions 保存图像创建与替换参数
@@ -1023,4 +1024,25 @@ func (r *Reader) prepareImageReplacements(ctx context.Context, images map[Refere
 		lazy[ref] = &lazyReplacementImage{image: source, baseDict: dict, interpolate: original.Interpolate, options: settings}
 	}
 	return lazy, nil
+}
+
+// imageCompressionWriters 复用默认级别的图像压缩缓冲，不保留图像或输出流
+var imageCompressionWriters sync.Pool
+
+// imageCompressor 取得独立的图像压缩器，每次使用后须归还
+// 入参: writer 压缩数据输出
+// 返回: *zlib.Writer 默认级别压缩器
+func imageCompressor(writer io.Writer) *zlib.Writer {
+	if cached, ok := imageCompressionWriters.Get().(*zlib.Writer); ok {
+		cached.Reset(writer)
+		return cached
+	}
+	return zlib.NewWriter(writer)
+}
+
+// releaseImageCompressor 解除输出引用并归还压缩缓冲，允许编码错误后复用
+// 入参: writer 本次独占的压缩器
+func releaseImageCompressor(writer *zlib.Writer) {
+	writer.Reset(io.Discard)
+	imageCompressionWriters.Put(writer)
 }

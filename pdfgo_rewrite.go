@@ -15,16 +15,21 @@
 package pdfgo
 
 import (
+	"bytes"
 	"compress/zlib"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"image"
 	"io"
 	"iter"
 	"maps"
 	"math"
+	"mime"
 	"os"
+	"reflect"
 	"slices"
+	"strings"
 )
 
 // RewriteOptions 批量修改文档信息、图像、文字、链接、大纲、附件及动作，保留原加密配置；图像与页面引用须指向原间接对象，空配置原样写出
@@ -677,4 +682,816 @@ func (r LinkRegion) quadPoints(ctx context.Context) (Array, error) {
 		}
 	}
 	return result, nil
+}
+
+// EmbeddedFile 保存待写入附件，名称及说明使用UTF-8，MediaType为空时不写媒体类型
+// Data为原始文件字节，调用期间须保持不变；压缩不改变内容，不自动添加时间等元数据
+type EmbeddedFile struct {
+	Name        string
+	Description string
+	MediaType   string
+	Data        []byte
+}
+
+// AttachmentAction 按名称树原始键打开输出文档中的附件，不执行文件
+// NewWindow为空时沿用阅读器偏好，PDF标准仅对PDF附件定义窗口行为
+type AttachmentAction struct {
+	Key       string
+	NewWindow *bool
+}
+
+// appendRewriteObject 分配未被源文件及其他替换占用的对象编号
+// 入参: objects 输出对象, number 已分配最大编号, value 新对象
+// 返回: Reference 对象引用, error 编号越界错误
+func appendRewriteObject(objects map[Reference]Object, number *int64, value Object) (Reference, error) {
+	if *number >= math.MaxInt32-1024 {
+		return Reference{}, fmt.Errorf("PDF object number exceeds output limit")
+	}
+	*number++
+	ref := Reference{Number: *number}
+	objects[ref] = value
+	return ref, nil
+}
+
+// rewriteNameTree 按原始字节顺序构建名称树，每个节点最多保存64项
+// 入参: ctx 取消上下文, keys 有序键, values 名称映射, objects 输出对象, number 最大对象编号
+// 返回: Dictionary 名称树根节点, error 分配或取消错误
+func rewriteNameTree(ctx context.Context, keys []string, values map[string]Object, objects map[Reference]Object, number *int64) (Dictionary, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(keys) <= 64 {
+		pairs := make(Array, 0, len(keys)*2)
+		for _, key := range keys {
+			pairs = append(pairs, String(key), values[key])
+		}
+		return Dictionary{"Names": pairs}, nil
+	}
+	nodes := make([]Dictionary, 0, (len(keys)-1)/64+1)
+	for start := 0; start < len(keys); start += 64 {
+		end := min(start+64, len(keys))
+		child, err := rewriteNameTree(ctx, keys[start:end], values, objects, number)
+		if err != nil {
+			return nil, err
+		}
+		child["Limits"] = Array{String(keys[start]), String(keys[end-1])}
+		nodes = append(nodes, child)
+	}
+	for len(nodes) > 1 {
+		parents := make([]Dictionary, 0, (len(nodes)-1)/64+1)
+		for start := 0; start < len(nodes); start += 64 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			end := min(start+64, len(nodes))
+			kids := make(Array, 0, end-start)
+			for _, child := range nodes[start:end] {
+				ref, err := appendRewriteObject(objects, number, child)
+				if err != nil {
+					return nil, err
+				}
+				kids = append(kids, ref)
+			}
+			limits := Array{nodes[start]["Limits"].(Array)[0], nodes[end-1]["Limits"].(Array)[1]}
+			parents = append(parents, Dictionary{"Kids": kids, "Limits": limits})
+		}
+		nodes = parents
+	}
+	delete(nodes[0], "Limits")
+	return nodes[0], nil
+}
+
+// attachmentReplacements 更新附件名称树，保留其他名称树及未修改的文件引用
+// 入参: ctx 取消上下文, options 替换配置, result 已有替换对象
+// 返回: map[string]Object 动作使用的附件引用, error 名称树、附件或取消错误
+func (r *Reader) attachmentReplacements(ctx context.Context, options RewriteOptions, result map[Reference]Object) (map[string]Object, error) {
+	targets := make(map[string]bool)
+	for actions := range options.actionSequences() {
+		for _, action := range actions {
+			if action.Attachment != nil {
+				targets[action.Attachment.Key] = true
+			}
+		}
+	}
+	if len(options.Attachments) == 0 && len(targets) == 0 {
+		return nil, nil
+	}
+	catalog, err := r.catalogDictionary()
+	if err != nil {
+		return nil, err
+	}
+	value, err := r.Resolve(catalog["Names"])
+	if err != nil {
+		return nil, err
+	}
+	names := Dictionary{}
+	if value != nil {
+		original, ok := value.(Dictionary)
+		if !ok {
+			return nil, fmt.Errorf("invalid PDF names dictionary")
+		}
+		names = maps.Clone(original)
+	}
+	files := make(map[string]Object)
+	if err := r.WalkNameTree(ctx, names["EmbeddedFiles"], func(key string, value Object) error {
+		files[key] = value
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	for key := range targets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if _, changed := options.Attachments[key]; changed {
+			continue
+		}
+		object, exists := files[key]
+		if !exists {
+			return nil, fmt.Errorf("PDF attachment target not found")
+		}
+		file, err := r.ReadFileSpecification(object)
+		if err != nil {
+			return nil, err
+		}
+		if file.Embedded == nil {
+			return nil, fmt.Errorf("PDF attachment target has no embedded data")
+		}
+	}
+	if len(options.Attachments) == 0 {
+		return files, nil
+	}
+	root, ok := r.Trailer["Root"].(Reference)
+	if !ok || result[root] != nil {
+		return nil, fmt.Errorf("invalid or conflicting PDF catalog replacement")
+	}
+	number, err := r.maxRewriteObjectID(ctx, result)
+	if err != nil {
+		return nil, err
+	}
+	changed := false
+	for _, key := range slices.Sorted(maps.Keys(options.Attachments)) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		file := options.Attachments[key]
+		if file == nil {
+			_, exists := files[key]
+			changed = changed || exists
+			delete(files, key)
+			continue
+		}
+		spec, err := externalFileSpecification(FileSpecification{Name: file.Name, Description: file.Description})
+		if err != nil {
+			return nil, err
+		}
+		dict := Dictionary{"Type": Name("EmbeddedFile"), "Params": Dictionary{"Size": Integer(len(file.Data))}}
+		if file.MediaType != "" {
+			mediaType, parameters, err := mime.ParseMediaType(file.MediaType)
+			if err != nil || len(parameters) != 0 || !strings.Contains(mediaType, "/") {
+				return nil, fmt.Errorf("invalid embedded file media type")
+			}
+			dict["Subtype"] = Name(mediaType)
+		}
+		stream, err := appendRewriteObject(result, &number, &Stream{Dictionary: dict, Data: file.Data})
+		if err != nil {
+			return nil, err
+		}
+		spec["EF"] = Dictionary{"F": stream, "UF": stream}
+		ref, err := appendRewriteObject(result, &number, spec)
+		if err != nil {
+			return nil, err
+		}
+		files[key] = ref
+		changed = true
+	}
+	if !changed {
+		return files, nil
+	}
+	if len(files) == 0 {
+		delete(names, "EmbeddedFiles")
+	} else {
+		tree, err := rewriteNameTree(ctx, slices.Sorted(maps.Keys(files)), files, result, &number)
+		if err != nil {
+			return nil, err
+		}
+		original, err := r.Resolve(names["EmbeddedFiles"])
+		if err != nil {
+			return nil, err
+		}
+		if dict, ok := original.(Dictionary); ok {
+			updated := maps.Clone(dict)
+			delete(updated, "Names")
+			delete(updated, "Kids")
+			delete(updated, "Limits")
+			maps.Copy(updated, tree)
+			tree = updated
+		}
+		names["EmbeddedFiles"] = tree
+	}
+	updated := maps.Clone(catalog)
+	if len(names) == 0 {
+		delete(updated, "Names")
+	} else {
+		updated["Names"] = names
+	}
+	result[root] = updated
+	return files, nil
+}
+
+// rewriteFile 写出结构化文件说明及可选内嵌内容，不访问外部文件或添加时间信息
+// 入参: ctx 取消上下文, r 当前阅读器, file 文件说明, result 输出对象, number 最大对象编号
+// 返回: Reference 文件说明引用, error 参数、资源复制或取消错误
+func rewriteFile(ctx context.Context, r *Reader, file FileSpecification, result map[Reference]Object, number *int64) (Reference, error) {
+	embedded := file.Embedded
+	file.Embedded = nil
+	spec, err := externalFileSpecification(file)
+	if err != nil {
+		return Reference{}, err
+	}
+	if embedded != nil {
+		source := r
+		if !r.ownsObject(embedded.reader, embedded.cache) {
+			source = embedded.reader
+		}
+		if source != nil && source.isClosed() {
+			return Reference{}, os.ErrClosed
+		}
+		copier := rewriteObjectCopy{ctx: ctx, source: source, objects: result, number: number, copied: make(map[rewriteObjectIdentity]Reference)}
+		value, err := copier.copy(embedded, 0)
+		if err != nil {
+			return Reference{}, err
+		}
+		ref := value.(Reference)
+		result[ref].(*Stream).Dictionary["Type"] = Name("EmbeddedFile")
+		spec["EF"] = Dictionary{"F": ref, "UF": ref}
+	}
+	if err := ctx.Err(); err != nil {
+		return Reference{}, err
+	}
+	return appendRewriteObject(result, number, spec)
+}
+
+// rewriteObjectIdentity 区分共享字典、数组和流，避免展开重复对象
+type rewriteObjectIdentity struct {
+	kind    byte
+	pointer uintptr
+	length  int
+}
+
+// rewriteRefIdentity 区分源阅读器与间接对象引用，避免共享或循环大流重复展开
+type rewriteRefIdentity struct {
+	source *Reader
+	ref    Reference
+}
+
+// rewriteObjectCopy 将资源参数复制到独立输出对象，不保留源文件引用
+type rewriteObjectCopy struct {
+	ctx       context.Context
+	source    *Reader
+	objects   map[Reference]Object
+	number    *int64
+	copied    map[rewriteObjectIdentity]Reference
+	refCopied map[rewriteRefIdentity]Reference
+	pinned    map[rewriteObjectIdentity]Object
+}
+
+// ensureMaps 惰性初始化引用与内联容器去重映射，保证值拷贝共享底层表
+func (c *rewriteObjectCopy) ensureMaps() {
+	if c.copied == nil {
+		c.copied = make(map[rewriteObjectIdentity]Reference)
+	}
+	if c.refCopied == nil {
+		c.refCopied = make(map[rewriteRefIdentity]Reference)
+	}
+	if c.pinned == nil {
+		c.pinned = make(map[rewriteObjectIdentity]Object)
+	}
+}
+
+// copy 保留资源图中的共享、循环及流编码，移除源文件的加密过滤器
+// 入参: value 源对象, depth 直接嵌套深度
+// 返回: Object 独立对象或输出引用, error 引用、类型、过滤器或取消错误
+func (c *rewriteObjectCopy) copy(value Object, depth int) (Object, error) {
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if depth > 256 {
+		return nil, fmt.Errorf("excessive PDF resource nesting")
+	}
+	c.ensureMaps()
+	sourceKey := c.source
+	if sourceKey != nil && sourceKey.owner != nil {
+		sourceKey = sourceKey.owner
+	}
+	var sourceRefs []Reference
+	if ref, ok := value.(Reference); ok {
+		if c.source == nil {
+			return nil, fmt.Errorf("PDF resource reference has no source reader")
+		}
+		cur := ref
+		var seen map[Reference]bool
+		for {
+			if err := c.ctx.Err(); err != nil {
+				return nil, err
+			}
+			if outRef, exists := c.refCopied[rewriteRefIdentity{source: sourceKey, ref: cur}]; exists {
+				for _, prev := range sourceRefs {
+					c.refCopied[rewriteRefIdentity{source: sourceKey, ref: prev}] = outRef
+				}
+				return outRef, nil
+			}
+			if seen[cur] {
+				return nil, fmt.Errorf("cyclic indirect reference %d %d", cur.Number, cur.Generation)
+			}
+			if seen == nil {
+				seen = make(map[Reference]bool)
+			}
+			seen[cur] = true
+			sourceRefs = append(sourceRefs, cur)
+			resolved, err := c.source.Object(cur)
+			if err != nil {
+				return nil, err
+			}
+			next, isNextRef := resolved.(Reference)
+			if !isNextRef {
+				value = resolved
+				break
+			}
+			cur = next
+		}
+	}
+	var id rewriteObjectIdentity
+	switch v := value.(type) {
+	case nil, Boolean, Integer:
+		return value, nil
+	case Name:
+		if !validPDFName(v) {
+			return nil, fmt.Errorf("null byte in PDF name")
+		}
+		return v, nil
+	case Real:
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return nil, fmt.Errorf("invalid PDF resource number")
+		}
+		return v, nil
+	case String:
+		return String(bytes.Clone(v)), nil
+	case Dictionary:
+		id = rewriteObjectIdentity{kind: 'd', pointer: reflect.ValueOf(v).Pointer()}
+	case Array:
+		id = rewriteObjectIdentity{kind: 'a', pointer: reflect.ValueOf(v).Pointer(), length: len(v)}
+	case *Stream:
+		if v == nil {
+			return nil, fmt.Errorf("missing PDF resource stream")
+		}
+		id = rewriteObjectIdentity{kind: 's', pointer: reflect.ValueOf(v).Pointer()}
+	default:
+		return nil, fmt.Errorf("invalid PDF resource object")
+	}
+	if ref, exists := c.copied[id]; exists {
+		for _, prev := range sourceRefs {
+			c.refCopied[rewriteRefIdentity{source: sourceKey, ref: prev}] = ref
+		}
+		return ref, nil
+	}
+	ref, err := appendRewriteObject(c.objects, c.number, nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(sourceRefs) > 0 {
+		for _, prev := range sourceRefs {
+			c.refCopied[rewriteRefIdentity{source: sourceKey, ref: prev}] = ref
+		}
+	} else {
+		c.copied[id] = ref
+		c.pinned[id] = value
+	}
+	switch v := value.(type) {
+	case Dictionary:
+		result := make(Dictionary, len(v))
+		for _, key := range slices.Sorted(maps.Keys(v)) {
+			if !validPDFName(key) {
+				return nil, fmt.Errorf("null byte in PDF name")
+			}
+			result[key], err = c.copy(v[key], depth+1)
+			if err != nil {
+				return nil, err
+			}
+		}
+		c.objects[ref] = result
+	case Array:
+		result := make(Array, len(v))
+		for i, value := range v {
+			result[i], err = c.copy(value, depth+1)
+			if err != nil {
+				return nil, err
+			}
+		}
+		c.objects[ref] = result
+	case *Stream:
+		c.objects[ref], err = c.copyStream(v, depth)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return ref, c.ctx.Err()
+}
+
+// copyStream 复制流编码及参数，将资源引用迁移到输出对象
+// 入参: stream 源数据流, depth 直接嵌套深度
+// 返回: *Stream 独立数据流, error 参数、引用或取消错误
+func (c *rewriteObjectCopy) copyStream(stream *Stream, depth int) (*Stream, error) {
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.ensureMaps()
+	dict := make(Dictionary, len(stream.Dictionary))
+	nested := *c
+	if !c.source.ownsObject(stream.reader, stream.cache) {
+		nested.source = stream.reader
+	}
+	filters, parameters, err := stream.filterChain(nested.source)
+	if err != nil {
+		return nil, err
+	}
+	for i, filter := range filters {
+		if name, ok := filter.(Name); ok && !validPDFName(name) {
+			return nil, fmt.Errorf("null byte in PDF name")
+		}
+		if filter != Name("Crypt") {
+			continue
+		}
+		param, _ := parameters[i].(Dictionary)
+		if i != 0 || param["Name"] != nil && param["Name"] != Name("Identity") {
+			return nil, &UnsupportedError{Feature: "stream crypt filter"}
+		}
+	}
+	if len(filters) != 0 && filters[0] == Name("Crypt") {
+		filters, parameters = filters[1:], parameters[1:]
+	}
+	for _, key := range slices.Sorted(maps.Keys(stream.Dictionary)) {
+		if !validPDFName(key) {
+			return nil, fmt.Errorf("null byte in PDF name")
+		}
+		if key == "Length" || key == "Filter" || key == "DecodeParms" {
+			continue
+		}
+		dict[key], err = nested.copy(stream.Dictionary[key], depth+1)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(filters) == 1 {
+		dict["Filter"] = filters[0]
+		if parameters[0] != nil {
+			dict["DecodeParms"], err = nested.copy(parameters[0], depth+1)
+		}
+	} else if len(filters) > 1 {
+		dict["Filter"] = filters
+		dict["DecodeParms"], err = nested.copy(parameters, depth+1)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &Stream{Dictionary: dict, Data: bytes.Clone(stream.Data)}, c.ctx.Err()
+}
+
+// TextReplacement 为连续文字对象指定整段原文，不改变绘制操作及字体编码
+// First为页面合并内容流中从零开始的BT序号，Count须大于零，不包含表单内部文字对象
+// Text使用UTF-8，允许为空；区段不得重叠、跨越已有内容标记边界，也不得位于已有ActualText内部或包含已有ActualText
+type TextReplacement struct {
+	First int
+	Count int
+	Text  string
+}
+
+// CompactText 合并相邻且显式重设文字矩阵的文字对象，不跨越内容标记、裁剪模式及外部图形状态边界
+// 入参: ctx 取消上下文, data 解码页面内容
+// 返回: []byte 精简内容，未变化时为nil, error 解析或取消错误
+func CompactText(ctx context.Context, data []byte) ([]byte, error) {
+	type textCompactState struct {
+		clipMode bool
+		gsDirty  bool
+	}
+	var output bytes.Buffer
+	position, endText, beginText := 0, -1, -1
+	pendingEnd, pendingBegin := -1, -1
+	var state textCompactState
+	var stack []textCompactState
+	inText, blocked := false, false
+	err := walkOperationsBorrowed(ctx, data, func(op Operation) error {
+		switch op.Operator {
+		case "q":
+			stack = append(stack, state)
+		case "Q":
+			if len(stack) > 0 {
+				state, stack = stack[len(stack)-1], stack[:len(stack)-1]
+			}
+		case "gs":
+			state.gsDirty = true
+		case "Tr":
+			state.clipMode = true
+			if len(op.Operands) == 1 {
+				switch v := op.Operands[0].(type) {
+				case Integer:
+					state.clipMode = v < 0 || v >= 4
+				case Real:
+					f := float64(v)
+					state.clipMode = math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < 0 || f >= 4
+				}
+			}
+		}
+		if op.Operator == "BT" {
+			if inText {
+				pendingEnd, pendingBegin = -1, -1
+			}
+			inText = true
+			blocked = state.clipMode || state.gsDirty
+		} else if inText {
+			blocked = blocked || state.clipMode || state.gsDirty
+		}
+		if op.Operator == "Tm" && len(op.Operands) == 6 && beginText >= 0 {
+			pendingEnd, pendingBegin = endText, beginText
+		}
+		if op.Operator == "BT" && endText >= 0 && len(op.Operands) == 0 {
+			beginText = int(op.Offset)
+		} else {
+			beginText = -1
+			endText = -1
+			if op.Operator == "ET" && len(op.Operands) == 0 {
+				if !blocked {
+					if pendingEnd >= 0 {
+						output.Write(data[position:pendingEnd])
+						position = pendingBegin + 2
+					}
+					endText = int(op.Offset)
+				}
+			}
+		}
+		if op.Operator == "ET" {
+			inText = false
+			blocked = false
+			pendingEnd, pendingBegin = -1, -1
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if position == 0 {
+		return nil, ctx.Err()
+	}
+	output.Write(data[position:])
+	return output.Bytes(), ctx.Err()
+}
+
+// textReplacements 按页写入标准替换文本，复制内容流以隔离共享资源
+// 入参: ctx 取消上下文, changes 页面替换区段, result 已有替换对象, deferCompress 是否延后至内容变换阶段压缩, compressLevel 流压缩级别
+// 返回: map[Reference][]byte 待变换的未压缩页面内容, bool 是否修改内容, error 参数、内容或取消错误
+func (r *Reader) textReplacements(ctx context.Context, changes map[Reference][]TextReplacement, result map[Reference]Object, deferCompress bool, compressLevel int) (map[Reference][]byte, bool, error) {
+	if len(changes) == 0 {
+		return nil, false, nil
+	}
+	number, err := r.maxRewriteObjectID(ctx, result)
+	if err != nil {
+		return nil, false, err
+	}
+	var pending map[Reference][]byte
+	if deferCompress {
+		pending = make(map[Reference][]byte, len(changes))
+	}
+	seen := make(map[Reference]bool)
+	matched := make(map[Reference]bool, len(changes))
+	changed := false
+	err = r.WalkPages(ctx, func(_ int, source *Page) error {
+		if source.Reference != (Reference{}) {
+			if seen[source.Reference] {
+				return nil
+			}
+			seen[source.Reference] = true
+		}
+		spans, exists := changes[source.Reference]
+		if !exists {
+			return nil
+		}
+		matched[source.Reference] = true
+		if len(spans) == 0 {
+			return nil
+		}
+		content, err := source.ContentContext(ctx)
+		if err != nil {
+			return err
+		}
+		data, err := r.replaceContentText(ctx, content, source.Resources, spans)
+		if err != nil {
+			return err
+		}
+		if deferCompress {
+			pending[source.Reference] = data
+			changed = true
+			return nil
+		}
+		encoded, err := compressPDFBytesLevel(ctx, data, compressLevel)
+		if err != nil {
+			return err
+		}
+		ref, err := appendRewriteObject(result, &number, &Stream{Dictionary: Dictionary{"Filter": Name("FlateDecode")}, Data: encoded, compressed: compressLevel == zlib.BestCompression})
+		if err != nil {
+			return err
+		}
+		page, err := r.rewriteDictionary(source.Reference, result)
+		if err != nil {
+			return err
+		}
+		page["Contents"] = ref
+		result[source.Reference] = page
+		changed = true
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if len(matched) != len(changes) {
+		return nil, false, fmt.Errorf("PDF text replacement page is not in the page tree")
+	}
+	return pending, changed, ctx.Err()
+}
+
+// replaceContentText 在完整文字区段外写入ActualText，保留原始操作字节
+// 入参: ctx 取消上下文, data 解码内容, resources 页面资源, changes 替换区段
+// 返回: []byte 更新内容, error 范围、标记或取消错误
+func (r *Reader) replaceContentText(ctx context.Context, data []byte, resources Dictionary, changes []TextReplacement) ([]byte, error) {
+	spans := slices.Clone(changes)
+	slices.SortFunc(spans, func(a, b TextReplacement) int {
+		if a.First < b.First {
+			return -1
+		}
+		if a.First > b.First {
+			return 1
+		}
+		return 0
+	})
+	texts := make([]String, len(spans))
+	for i, span := range spans {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if span.First < 0 || span.Count <= 0 || span.First+span.Count <= span.First || i > 0 && span.First < spans[i-1].First+spans[i-1].Count {
+			return nil, fmt.Errorf("invalid or overlapping PDF text replacement range")
+		}
+		var err error
+		texts[i], err = EncodeTextString(span.Text)
+		if err != nil {
+			return nil, err
+		}
+	}
+	p := pageInterpreter{reader: r, ctx: ctx, resources: resources, visitor: Visitor{MarkedContent: func(MarkedContentMark) error { return nil }}}
+	var result bytes.Buffer
+	var frames []int64
+	var gstack []int64
+	position, object, current := 0, 0, 0
+	inside, replacing := false, false
+	var frame int64 = -1
+	var gframe int64 = -1
+	depth, gdepth := 0, 0
+	err := walkOperations(ctx, data, func(op Operation) error {
+		switch op.Operator {
+		case "q":
+			if len(op.Operands) != 0 {
+				return fmt.Errorf("invalid PDF graphics state save")
+			}
+			gstack = append(gstack, op.Offset)
+		case "Q":
+			if len(op.Operands) != 0 || len(gstack) == 0 {
+				return fmt.Errorf("invalid PDF graphics state restore")
+			}
+			gstack = gstack[:len(gstack)-1]
+			if replacing && len(gstack) < gdepth {
+				return fmt.Errorf("PDF text replacement crosses graphics state boundary")
+			}
+		case "BMC", "BDC", "EMC", "MP", "DP":
+			if err := p.markedContent(op); err != nil {
+				return err
+			}
+			if replacing && p.replacement != nil {
+				return fmt.Errorf("PDF text replacement contains ActualText")
+			}
+			if op.Operator == "BMC" || op.Operator == "BDC" {
+				frames = append(frames, op.Offset)
+			} else if op.Operator == "EMC" {
+				frames = frames[:len(frames)-1]
+				if replacing && len(frames) < depth {
+					return fmt.Errorf("PDF text replacement crosses marked content boundary")
+				}
+			}
+		case "BT":
+			if inside || len(op.Operands) != 0 {
+				return fmt.Errorf("invalid PDF text object begin")
+			}
+			inside = true
+			if current < len(spans) && object == spans[current].First {
+				if p.replacement != nil {
+					return fmt.Errorf("PDF text replacement is enclosed by ActualText")
+				}
+				depth, frame = len(frames), -1
+				if depth > 0 {
+					frame = frames[depth-1]
+				}
+				gdepth, gframe = len(gstack), -1
+				if gdepth > 0 {
+					gframe = gstack[gdepth-1]
+				}
+				result.Write(data[position:int(op.Offset)])
+				result.WriteString("\n/Span << /ActualText <")
+				result.WriteString(hex.EncodeToString(texts[current]))
+				result.WriteString("> >> BDC\n")
+				position, replacing = int(op.Offset), true
+			}
+		case "ET":
+			if !inside || len(op.Operands) != 0 {
+				return fmt.Errorf("invalid PDF text object end")
+			}
+			inside = false
+			object++
+			if replacing && object == spans[current].First+spans[current].Count {
+				if len(frames) != depth || depth > 0 && frames[depth-1] != frame {
+					return fmt.Errorf("PDF text replacement crosses marked content boundary")
+				}
+				if len(gstack) != gdepth || gdepth > 0 && gstack[gdepth-1] != gframe {
+					return fmt.Errorf("PDF text replacement crosses graphics state boundary")
+				}
+				end := int(op.Offset) + len(op.Operator)
+				result.Write(data[position:end])
+				result.WriteString("\nEMC\n")
+				position, replacing = end, false
+				current++
+			}
+		}
+		return nil
+	}, func(value Object) (Object, error) { return r.resourceColorSpace(value, resources) }, nil, true)
+	if err != nil {
+		return nil, err
+	}
+	if inside || len(frames) != 0 || current != len(spans) {
+		return nil, fmt.Errorf("incomplete PDF text replacement range")
+	}
+	result.Write(data[position:])
+	return result.Bytes(), ctx.Err()
+}
+
+// transformPageContent 逐页替换内容流，独立封装共享内容并保留已有页面修改
+// 入参: ctx 取消上下文, transform 内容变换, pending 文字替换后的未压缩页面内容, result 本次替换对象, compressLevel 流压缩级别
+// 返回: error 读取、变换、写出或取消错误
+func (r *Reader) transformPageContent(ctx context.Context, transform func(context.Context, *Page, []byte) ([]byte, error), pending map[Reference][]byte, result map[Reference]Object, compressLevel int) error {
+	number, err := r.maxRewriteObjectID(ctx, result)
+	if err != nil {
+		return err
+	}
+	seen := make(map[Reference]bool)
+	return r.rewriteReader(result).WalkPages(ctx, func(_ int, page *Page) error {
+		if page.Reference != (Reference{}) {
+			if seen[page.Reference] {
+				return nil
+			}
+			seen[page.Reference] = true
+		}
+		raw, hasPending := pending[page.Reference]
+		var input []byte
+		if hasPending {
+			input = bytes.Clone(raw)
+		} else {
+			var err error
+			input, err = page.ContentContext(ctx)
+			if err != nil {
+				return err
+			}
+		}
+		data, err := transform(ctx, page, input)
+		if err != nil {
+			return err
+		}
+		if data == nil {
+			if !hasPending {
+				return ctx.Err()
+			}
+			data = raw
+		}
+		encoded, err := compressPDFBytesLevel(ctx, data, compressLevel)
+		if err != nil {
+			return err
+		}
+		stream := &Stream{Dictionary: Dictionary{"Filter": Name("FlateDecode")}, Data: encoded, compressed: compressLevel == zlib.BestCompression}
+		ref, err := appendRewriteObject(result, &number, stream)
+		if err != nil {
+			return err
+		}
+		dict, err := r.rewriteDictionary(page.Reference, result)
+		if err != nil {
+			return err
+		}
+		dict["Contents"] = ref
+		result[page.Reference] = dict
+		return ctx.Err()
+	})
 }

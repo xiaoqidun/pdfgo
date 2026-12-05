@@ -1,5 +1,5 @@
 # PDFGo [![PkgGoDev](https://pkg.go.dev/badge/github.com/xiaoqidun/pdfgo)](https://pkg.go.dev/github.com/xiaoqidun/pdfgo)
-原生、全平台、纯 Go 语言高性能 PDF 处理引擎
+全功能、全平台、纯 Go 实现的高性能 PDF 引擎
 
 # 安装指南
 ```shell

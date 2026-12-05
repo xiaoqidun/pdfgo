@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"io"
 	"maps"
 	"math"
@@ -2577,4 +2578,1013 @@ func isEmbeddedFileStream(ctx context.Context, stream *Stream, resolve func(Obje
 		}
 	}
 	return true, nil
+}
+
+// optimizationWriters 复用最高无损级别的流编码缓冲，不保留输出流
+var optimizationWriters sync.Pool
+
+// defaultOptimizationWriters 复用默认级别的流编码缓冲，用于原始写出模式的新增或重写流
+var defaultOptimizationWriters sync.Pool
+
+// optimizationCompressor 取得独占的高压缩级别编码器，每次使用后须归还
+// 入参: writer 压缩数据输出
+// 返回: *zlib.Writer 高压缩级别编码器
+func optimizationCompressor(writer io.Writer) *zlib.Writer {
+	return optimizationCompressorLevel(writer, zlib.BestCompression)
+}
+
+// releaseOptimizationCompressor 解除输出引用并归还高压缩级别编码缓冲，允许错误或取消后复用
+// 入参: writer 本次独占的压缩器
+func releaseOptimizationCompressor(writer *zlib.Writer) {
+	releaseOptimizationCompressorLevel(writer, zlib.BestCompression)
+}
+
+// optimizationCompressorLevel 按压缩级别取得独占的zlib编码器，每次使用后须按同级别归还
+// 入参: writer 压缩数据输出, level zlib压缩级别
+// 返回: *zlib.Writer 对应级别的编码器
+func optimizationCompressorLevel(writer io.Writer, level int) *zlib.Writer {
+	pool := &optimizationWriters
+	if level == zlib.DefaultCompression {
+		pool = &defaultOptimizationWriters
+	} else {
+		level = zlib.BestCompression
+	}
+	if cached, ok := pool.Get().(*zlib.Writer); ok {
+		cached.Reset(writer)
+		return cached
+	}
+	compressor, _ := zlib.NewWriterLevel(writer, level)
+	return compressor
+}
+
+// releaseOptimizationCompressorLevel 解除输出引用并按级别归还zlib编码缓冲
+// 入参: writer 本次独占的压缩器, level 获取时指定的压缩级别
+func releaseOptimizationCompressorLevel(writer *zlib.Writer, level int) {
+	writer.Reset(io.Discard)
+	if level == zlib.DefaultCompression {
+		defaultOptimizationWriters.Put(writer)
+		return
+	}
+	optimizationWriters.Put(writer)
+}
+
+// pageTreeDegree 定义平衡页面树各内部节点的最大分支度
+const pageTreeDegree = 64
+
+// balancedPageTree 保存平衡页面树重建产生的覆盖字典、移除节点与新增中间节点
+type balancedPageTree struct {
+	overrides map[Reference]Object
+	removed   map[Reference]bool
+	added     []Reference
+}
+
+// buildBalancedPageTree 在页面树过宽过深时重建度为64的平衡Pages树并下推可继承属性，有外部引用或未知键时保守跳过
+// 入参: ctx 取消上下文, trailer 尾字典, refs 当前可达对象, isStream 流对象标记, metadata 对象属性映射, aliases 对象别名映射, maxID 当前最大对象号指针
+// 返回: *balancedPageTree 重建结果，无需或不宜重建时为nil, error 取消错误
+func buildBalancedPageTree(ctx context.Context, trailer Dictionary, refs []Reference, isStream map[Reference]bool, metadata map[Reference]Object, aliases map[Reference]Reference, maxID *int64) (*balancedPageTree, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	resolveAlias := func(ref Reference) Reference {
+		if canonical, ok := aliases[ref]; ok {
+			return canonical
+		}
+		return ref
+	}
+	rootRef, ok := trailer["Root"].(Reference)
+	if !ok {
+		return nil, nil
+	}
+	rootRef = resolveAlias(rootRef)
+	catalog, ok := metadata[rootRef].(Dictionary)
+	if !ok || isStream[rootRef] {
+		return nil, nil
+	}
+	rootPagesRef, ok := catalog["Pages"].(Reference)
+	if !ok {
+		return nil, nil
+	}
+	rootPagesRef = resolveAlias(rootPagesRef)
+	if isStream[rootPagesRef] {
+		return nil, nil
+	}
+	rootPagesDict, ok := metadata[rootPagesRef].(Dictionary)
+	if !ok || rootPagesDict["Type"] != Name("Pages") {
+		return nil, nil
+	}
+	type inheritedAttrs struct {
+		resources Object
+		mediaBox  Object
+		cropBox   Object
+		rotation  Object
+	}
+	type pageEntry struct {
+		ref   Reference
+		dict  Dictionary
+		attrs inheritedAttrs
+	}
+	var pages []pageEntry
+	oldInternal := make(map[Reference]bool)
+	seenNodes := make(map[Reference]bool)
+	wide := false
+	maxDepth := 0
+	var walk func(ref Reference, depth int, attrs inheritedAttrs, isRoot bool) bool
+	walk = func(ref Reference, depth int, attrs inheritedAttrs, isRoot bool) bool {
+		if ctx.Err() != nil || depth > 256 || seenNodes[ref] || isStream[ref] {
+			return false
+		}
+		dict, ok := metadata[ref].(Dictionary)
+		if !ok {
+			return false
+		}
+		seenNodes[ref] = true
+		if depth > maxDepth {
+			maxDepth = depth
+		}
+		switch dict["Type"] {
+		case Name("Pages"):
+			if !isRoot {
+				for key := range dict {
+					switch key {
+					case "Type", "Parent", "Kids", "Count", "Resources", "MediaBox", "CropBox", "Rotate":
+					default:
+						return false
+					}
+				}
+				oldInternal[ref] = true
+				if dict["Resources"] != nil {
+					attrs.resources = dict["Resources"]
+				}
+				if dict["MediaBox"] != nil {
+					attrs.mediaBox = dict["MediaBox"]
+				}
+				if dict["CropBox"] != nil {
+					attrs.cropBox = dict["CropBox"]
+				}
+				if dict["Rotate"] != nil {
+					attrs.rotation = dict["Rotate"]
+				}
+			}
+			kids, ok := dict["Kids"].(Array)
+			if !ok {
+				return false
+			}
+			if len(kids) > pageTreeDegree {
+				wide = true
+			}
+			for _, kid := range kids {
+				kidRef, ok := kid.(Reference)
+				if !ok {
+					return false
+				}
+				if !walk(resolveAlias(kidRef), depth+1, attrs, false) {
+					return false
+				}
+			}
+			return true
+		case Name("Page"):
+			pages = append(pages, pageEntry{ref: ref, dict: dict, attrs: attrs})
+			return true
+		default:
+			return false
+		}
+	}
+	if !walk(rootPagesRef, 0, inheritedAttrs{}, true) {
+		return nil, ctx.Err()
+	}
+	if len(pages) <= pageTreeDegree {
+		return nil, ctx.Err()
+	}
+	idealDepth := 1
+	for capacity := pageTreeDegree; capacity < len(pages); capacity *= pageTreeDegree {
+		idealDepth++
+	}
+	if !wide && maxDepth <= idealDepth+2 {
+		return nil, ctx.Err()
+	}
+	if len(oldInternal) > 0 {
+		pageSet := make(map[Reference]bool, len(pages))
+		for _, page := range pages {
+			pageSet[page.ref] = true
+		}
+		var hasExternalRef func(val Object, depth int) bool
+		hasExternalRef = func(val Object, depth int) bool {
+			if depth > 256 {
+				return true
+			}
+			switch v := val.(type) {
+			case Reference:
+				return oldInternal[resolveAlias(v)]
+			case Array:
+				for _, item := range v {
+					if hasExternalRef(item, depth+1) {
+						return true
+					}
+				}
+			case Dictionary:
+				for _, item := range v {
+					if hasExternalRef(item, depth+1) {
+						return true
+					}
+				}
+			case *Stream:
+				return hasExternalRef(v.Dictionary, depth+1)
+			}
+			return false
+		}
+		if hasExternalRef(trailer, 0) {
+			return nil, ctx.Err()
+		}
+		for _, ref := range refs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if oldInternal[ref] {
+				continue
+			}
+			if ref == rootPagesRef {
+				for key, item := range rootPagesDict {
+					if key == "Kids" {
+						continue
+					}
+					if hasExternalRef(item, 0) {
+						return nil, ctx.Err()
+					}
+				}
+				continue
+			}
+			if pageSet[ref] {
+				if dict, ok := metadata[ref].(Dictionary); ok {
+					for key, item := range dict {
+						if key == "Parent" {
+							continue
+						}
+						if hasExternalRef(item, 0) {
+							return nil, ctx.Err()
+						}
+					}
+				}
+				continue
+			}
+			if hasExternalRef(metadata[ref], 0) {
+				return nil, ctx.Err()
+			}
+		}
+	}
+	type treeNode struct {
+		ref   Reference
+		count int
+		dict  Dictionary
+	}
+	overrides := make(map[Reference]Object, len(pages)+len(pages)/pageTreeDegree+2)
+	current := make([]treeNode, len(pages))
+	for i, page := range pages {
+		cloned := maps.Clone(page.dict)
+		if cloned["Resources"] == nil && page.attrs.resources != nil {
+			cloned["Resources"] = page.attrs.resources
+		}
+		if cloned["MediaBox"] == nil && page.attrs.mediaBox != nil {
+			cloned["MediaBox"] = page.attrs.mediaBox
+		}
+		if cloned["CropBox"] == nil && page.attrs.cropBox != nil {
+			cloned["CropBox"] = page.attrs.cropBox
+		}
+		if cloned["Rotate"] == nil && page.attrs.rotation != nil {
+			cloned["Rotate"] = page.attrs.rotation
+		}
+		overrides[page.ref] = cloned
+		current[i] = treeNode{ref: page.ref, count: 1, dict: cloned}
+	}
+	var added []Reference
+	for len(current) > pageTreeDegree {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		next := make([]treeNode, 0, (len(current)+pageTreeDegree-1)/pageTreeDegree)
+		for start := 0; start < len(current); start += pageTreeDegree {
+			end := min(start+pageTreeDegree, len(current))
+			*maxID++
+			parentRef := Reference{Number: *maxID}
+			kids := make(Array, 0, end-start)
+			count := 0
+			for _, child := range current[start:end] {
+				child.dict["Parent"] = parentRef
+				kids = append(kids, child.ref)
+				count += child.count
+			}
+			nodeDict := Dictionary{"Type": Name("Pages"), "Kids": kids, "Count": Integer(count)}
+			overrides[parentRef] = nodeDict
+			added = append(added, parentRef)
+			next = append(next, treeNode{ref: parentRef, count: count, dict: nodeDict})
+		}
+		current = next
+	}
+	rootDict := maps.Clone(rootPagesDict)
+	delete(rootDict, "Parent")
+	rootKids := make(Array, 0, len(current))
+	totalCount := 0
+	for _, child := range current {
+		child.dict["Parent"] = rootPagesRef
+		rootKids = append(rootKids, child.ref)
+		totalCount += child.count
+	}
+	rootDict["Type"] = Name("Pages")
+	rootDict["Kids"] = rootKids
+	rootDict["Count"] = Integer(totalCount)
+	overrides[rootPagesRef] = rootDict
+	return &balancedPageTree{overrides: overrides, removed: oldInternal, added: added}, ctx.Err()
+}
+
+// compactGrayPixels 将八位灰度精确打包为一、二或四位样本，不改变归一化值
+// 入参: ctx 取消上下文, pixels 已校验的灰度样本, width 宽度, height 高度
+// 返回: []byte 打包结果，不能降位深时为空, int 位深, error 取消错误
+func compactGrayPixels(ctx context.Context, pixels []byte, width, height int) ([]byte, int, error) {
+	step := byte(255)
+	bits := 1
+	for i, value := range pixels {
+		if i&65535 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+		}
+		if value%step == 0 {
+			continue
+		}
+		if step == 255 && value%85 == 0 {
+			step, bits = 85, 2
+		} else if value%17 == 0 {
+			step, bits = 17, 4
+		} else {
+			return nil, 8, ctx.Err()
+		}
+	}
+	row := (width*bits + 7) / 8
+	packed := make([]byte, row*height)
+	for y := range height {
+		for x := range width {
+			if x&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, 0, err
+				}
+			}
+			packed[y*row+x*bits/8] |= (pixels[y*width+x] / step) << uint(8-bits-x*bits%8)
+		}
+	}
+	return packed, bits, ctx.Err()
+}
+
+// encodeLosslessPixels 编码降采样后的线稿，避免JPEG引入边缘振铃
+// 入参: ctx 取消上下文, source 待编码属性流, cryptSource 原始加密策略流, img 图片, channels 通道数
+// 返回: *Stream 输出流, error 编码错误
+func (r *Reader) encodeLosslessPixels(ctx context.Context, source, cryptSource *Stream, img image.Image, channels int) (*Stream, error) {
+	b := img.Bounds()
+	if !pixelsWithinBudget(int64(b.Dx()), int64(b.Dy()), optimizationBufferLimit/int64(channels)) {
+		return nil, io.ErrShortBuffer
+	}
+	pixels := make([]byte, b.Dx()*b.Dy()*channels)
+	for y := 0; y < b.Dy(); y++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		for x := 0; x < b.Dx(); x++ {
+			c := color.NRGBAModel.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
+			i := (y*b.Dx() + x) * channels
+			pixels[i] = c.R
+			if channels == 3 {
+				pixels[i+1], pixels[i+2] = c.G, c.B
+			}
+		}
+	}
+	if cryptSource == nil {
+		cryptSource = source
+	}
+	result := *source
+	result.Dictionary = maps.Clone(source.Dictionary)
+	result.Data = pixels
+	result.Dictionary["Width"], result.Dictionary["Height"] = Integer(b.Dx()), Integer(b.Dy())
+	delete(result.Dictionary, "Filter")
+	delete(result.Dictionary, "DecodeParms")
+	result.decrypted = false
+	best, err := r.optimizeImagePixels(ctx, &result)
+	if err != nil {
+		return nil, err
+	}
+	if best == &result {
+		encoded, err := compressPDFBytes(ctx, pixels)
+		if err != nil {
+			return nil, err
+		}
+		result.Data = encoded
+		result.Dictionary["Filter"] = Name("FlateDecode")
+	}
+	if err := r.applyExplicitCryptFilter(cryptSource, best); err != nil {
+		return nil, err
+	}
+	if cryptSource.decrypted && r.security != nil {
+		best.decrypted = true
+	}
+	return best, nil
+}
+
+// optimizeImagePixels 比较预测编码、精确灰度与索引色，保留颜色解释和透明蒙版
+// 入参: ctx 取消上下文, stream 原始图片流
+// 返回: *Stream 更小的流, error 取消或编码错误
+func (r *Reader) optimizeImagePixels(ctx context.Context, stream *Stream) (*Stream, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	limit := optimizationBufferLimit
+	if maxBytes, _ := effectiveStreamLimits(r, stream); maxBytes > 0 && maxBytes < int64(limit) {
+		limit = int(maxBytes)
+	}
+	if len(stream.Data) > limit {
+		return stream, ctx.Err()
+	}
+	d, err := r.optimizationImageDictionary(stream)
+	if err != nil {
+		return stream, ctx.Err()
+	}
+	if d["Subtype"] != Name("Image") || d["BitsPerComponent"] != Integer(8) || d["ImageMask"] == Boolean(true) || d["F"] != nil {
+		return stream, nil
+	}
+	space := d["ColorSpace"]
+	if arr, ok := space.(Array); ok && len(arr) == 1 {
+		resolved, err := r.optimizationValue(arr[0])
+		if err != nil {
+			return stream, ctx.Err()
+		}
+		space = resolved
+	}
+	channels := 0
+	switch space {
+	case Name("DeviceRGB"):
+		channels = 3
+	case Name("DeviceGray"):
+		channels = 1
+	case Name("DeviceCMYK"):
+		channels = 4
+	default:
+		return stream, nil
+	}
+	w, _ := d["Width"].(Integer)
+	h, _ := d["Height"].(Integer)
+	if w > 1<<20 || h > 1<<20 || !pixelsWithinBudget(int64(w), int64(h), int64(limit)/int64(channels)) {
+		return stream, nil
+	}
+	filters, params, err := stream.filterChain(r)
+	if err != nil || len(filters) > 1 || len(filters) == 1 && filters[0] != Name("FlateDecode") {
+		return stream, nil
+	}
+	pixels := stream.Data
+	if len(filters) == 1 {
+		input, err := acquireZlibReader(bytes.NewReader(pixels))
+		if err != nil {
+			return stream, nil
+		}
+		pixels, err = readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1), estimateFlateCapacity(len(pixels), int64(limit)))
+		input.Close()
+		releaseZlibReader(input)
+		if err != nil || len(pixels) > limit {
+			return stream, ctx.Err()
+		}
+		dict, _ := params[0].(Dictionary)
+		pixels, err = restorePredictorContext(ctx, pixels, dict)
+		if err != nil {
+			return stream, ctx.Err()
+		}
+	}
+	if int64(len(pixels)) != int64(w*h)*int64(channels) {
+		return stream, nil
+	}
+	best := stream
+	encode := func(data []byte, row, bpp, bits, colors int, cs Object) error {
+		var buffer bytes.Buffer
+		limit := &optimizationBuffer{buffer: &buffer, limit: len(best.Data)}
+		zw := optimizationCompressor(limit)
+		defer releaseOptimizationCompressor(zw)
+		prior := make([]byte, row)
+		filters := [2][]byte{make([]byte, row+1), make([]byte, row+1)}
+		for start := 0; start < len(data); start += row {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			line := data[start : start+row]
+			selected, err := pngFilterRowOrder(ctx, line, prior, bpp, &filters, [4]byte{1, 2, 3, 4})
+			if err != nil {
+				return err
+			}
+			if _, err := zw.Write(selected); err != nil {
+				zw.Close()
+				if limit.exceeded {
+					return ctx.Err()
+				}
+				return err
+			}
+			prior = line
+		}
+		if err := zw.Close(); err != nil {
+			if limit.exceeded {
+				return ctx.Err()
+			}
+			return err
+		}
+		overhead := 100
+		if palette, ok := cs.(Array); ok {
+			if table, ok := palette[3].(String); ok {
+				overhead += len(table) * 2
+			}
+		}
+		if buffer.Len()+overhead >= len(best.Data) {
+			return nil
+		}
+		result := *stream
+		result.Dictionary = maps.Clone(stream.Dictionary)
+		result.Data = buffer.Bytes()
+		if cs != nil {
+			result.Dictionary["ColorSpace"] = cs
+			delete(result.Dictionary, "Decode")
+		}
+		result.Dictionary["BitsPerComponent"] = Integer(bits)
+		parameters := Dictionary{"Predictor": Integer(15), "Colors": Integer(colors), "BitsPerComponent": Integer(bits), "Columns": w}
+		result.Dictionary["Filter"] = Name("FlateDecode")
+		result.Dictionary["DecodeParms"] = parameters
+		if err := r.applyExplicitCryptFilter(stream, &result); err != nil {
+			return nil
+		}
+		best = &result
+		return nil
+	}
+	if err := encode(pixels, int(w)*channels, channels, 8, channels, nil); err != nil {
+		return nil, err
+	}
+	if channels == 1 && d["Mask"] == nil {
+		packed, bits, err := compactGrayPixels(ctx, pixels, int(w), int(h))
+		if err != nil {
+			return nil, err
+		}
+		if packed != nil {
+			if err := encode(packed, (int(w)*bits+7)/8, 1, bits, 1, nil); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if channels == 3 && r.isIdentityDecode(d["Decode"], 3) && d["Mask"] == nil && d["SMask"] == nil {
+		palette := make(map[uint32]byte)
+		var table []byte
+		for i := 0; i < len(pixels); i += 3 {
+			if i%65536 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			key := uint32(pixels[i]) | uint32(pixels[i+1])<<8 | uint32(pixels[i+2])<<16
+			_, ok := palette[key]
+			if !ok {
+				if len(palette) == 256 {
+					return best, ctx.Err()
+				}
+				palette[key] = byte(len(palette))
+				table = append(table, pixels[i:i+3]...)
+			}
+		}
+		bits := 8
+		if len(palette) <= 2 {
+			bits = 1
+		} else if len(palette) <= 4 {
+			bits = 2
+		} else if len(palette) <= 16 {
+			bits = 4
+		}
+		row := (int(w)*bits + 7) / 8
+		packed := make([]byte, row*int(h))
+		for y := 0; y < int(h); y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			for x := 0; x < int(w); x++ {
+				i := (y*int(w) + x) * 3
+				key := uint32(pixels[i]) | uint32(pixels[i+1])<<8 | uint32(pixels[i+2])<<16
+				packed[y*row+x*bits/8] |= palette[key] << uint(8-bits-x*bits%8)
+			}
+		}
+		if err := encode(packed, row, 1, bits, 1, Array{Name("Indexed"), space, Integer(len(palette) - 1), String(table)}); err != nil {
+			return nil, err
+		}
+	}
+	return best, ctx.Err()
+}
+
+// hasStreamIdentityKeys 检查流字典是否包含不可合并的身份或外部引用属性
+// 入参: dict 流字典
+// 返回: bool 是否含受保护属性
+func hasStreamIdentityKeys(dict Dictionary) bool {
+	return dict["StructParent"] != nil || dict["StructParents"] != nil || dict["ID"] != nil || dict["OPI"] != nil || dict["F"] != nil || dict["Ref"] != nil
+}
+
+// hasDictIdentityKeys 检查非流字典是否包含页面、结构、交互或外部身份语义键
+// 入参: dict 对象字典
+// 返回: bool 是否含受保护属性
+func hasDictIdentityKeys(dict Dictionary) bool {
+	return hasStreamIdentityKeys(dict) || dict["Parent"] != nil || dict["Kids"] != nil || dict["Annots"] != nil || dict["P"] != nil || dict["T"] != nil || dict["V"] != nil || dict["Rect"] != nil
+}
+
+// hashLazyReplacementImage 流式计算延迟替换图像的字典、配置及像素内容摘要，不分配整图编码缓冲
+// 入参: ctx 取消上下文, item 延迟替换图像, aliases 已有合并引用
+// 返回: [32]byte 内容摘要, error 哈希或取消错误
+func hashLazyReplacementImage(ctx context.Context, item *lazyReplacementImage, aliases map[Reference]Reference) ([32]byte, error) {
+	hash := sha256.New()
+	hash.Write([]byte("lazyimage\x00"))
+	out := pdfOutput{ctx: ctx, writer: hash, aliases: aliases}
+	if err := out.object(item.baseDict, Reference{}, 0, false); err != nil {
+		return [32]byte{}, err
+	}
+	var flags [2]byte
+	if item.interpolate {
+		flags[0] = 1
+	}
+	if item.options.PreblendBinary {
+		flags[1] = 1
+	}
+	hash.Write(flags[:])
+	img := unwrapImage(item.image)
+	bits, channels, space, alwaysOpaque := imageEncodingSpec(img)
+	var spec [6]byte
+	spec[0] = byte(bits)
+	spec[1] = byte(channels)
+	if alwaysOpaque {
+		spec[2] = 1
+	}
+	if img.ColorModel() == color.RGBAModel {
+		spec[3] = 1
+	}
+	binary.BigEndian.PutUint16(spec[4:6], uint16(len(space)))
+	hash.Write(spec[:])
+	hash.Write([]byte(space))
+	b := img.Bounds()
+	var dims [12]byte
+	binary.BigEndian.PutUint32(dims[0:4], uint32(b.Dx()))
+	binary.BigEndian.PutUint32(dims[4:8], uint32(b.Dy()))
+	switch src := img.(type) {
+	case *image.RGBA:
+		binary.BigEndian.PutUint32(dims[8:12], 1)
+		hash.Write(dims[:])
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return [32]byte{}, err
+			}
+			off := src.PixOffset(b.Min.X, y)
+			hash.Write(src.Pix[off : off+b.Dx()*4])
+		}
+	case *image.NRGBA:
+		binary.BigEndian.PutUint32(dims[8:12], 2)
+		hash.Write(dims[:])
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return [32]byte{}, err
+			}
+			off := src.PixOffset(b.Min.X, y)
+			hash.Write(src.Pix[off : off+b.Dx()*4])
+		}
+	case *image.Gray:
+		binary.BigEndian.PutUint32(dims[8:12], 3)
+		hash.Write(dims[:])
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return [32]byte{}, err
+			}
+			off := src.PixOffset(b.Min.X, y)
+			hash.Write(src.Pix[off : off+b.Dx()])
+		}
+	case *image.Gray16:
+		binary.BigEndian.PutUint32(dims[8:12], 4)
+		hash.Write(dims[:])
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return [32]byte{}, err
+			}
+			off := src.PixOffset(b.Min.X, y)
+			hash.Write(src.Pix[off : off+b.Dx()*2])
+		}
+	case *image.CMYK:
+		binary.BigEndian.PutUint32(dims[8:12], 5)
+		hash.Write(dims[:])
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return [32]byte{}, err
+			}
+			off := src.PixOffset(b.Min.X, y)
+			hash.Write(src.Pix[off : off+b.Dx()*4])
+		}
+	case *image.Paletted:
+		binary.BigEndian.PutUint32(dims[8:12], 6)
+		hash.Write(dims[:])
+		var palLen [4]byte
+		binary.BigEndian.PutUint32(palLen[:], uint32(len(src.Palette)))
+		hash.Write(palLen[:])
+		var entry [9]byte
+		for _, colorEntry := range src.Palette {
+			if colorEntry == nil {
+				entry = [9]byte{}
+			} else {
+				c := imageNRGBASample(colorEntry)
+				entry[0] = 1
+				binary.BigEndian.PutUint16(entry[1:3], c.R)
+				binary.BigEndian.PutUint16(entry[3:5], c.G)
+				binary.BigEndian.PutUint16(entry[5:7], c.B)
+				binary.BigEndian.PutUint16(entry[7:9], c.A)
+			}
+			hash.Write(entry[:])
+		}
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return [32]byte{}, err
+			}
+			off := src.PixOffset(b.Min.X, y)
+			hash.Write(src.Pix[off : off+b.Dx()])
+		}
+	default:
+		if channels == 4 && space == Name("DeviceCMYK") {
+			binary.BigEndian.PutUint32(dims[8:12], 8)
+			hash.Write(dims[:])
+			stride := 8
+			if !alwaysOpaque {
+				stride = 10
+			}
+			line := make([]byte, b.Dx()*stride)
+			for y := b.Min.Y; y < b.Max.Y; y++ {
+				if err := ctx.Err(); err != nil {
+					return [32]byte{}, err
+				}
+				for x := 0; x < b.Dx(); x++ {
+					var values [4]uint16
+					if c, ok := imageCMYKAt(img, b.Min.X+x, y); ok {
+						values = [4]uint16(c)
+					} else {
+						c := color.CMYKModel.Convert(img.At(b.Min.X+x, y)).(color.CMYK)
+						values = [4]uint16{uint16(c.C) * 257, uint16(c.M) * 257, uint16(c.Y) * 257, uint16(c.K) * 257}
+					}
+					off := x * stride
+					binary.BigEndian.PutUint16(line[off:off+2], values[0])
+					binary.BigEndian.PutUint16(line[off+2:off+4], values[1])
+					binary.BigEndian.PutUint16(line[off+4:off+6], values[2])
+					binary.BigEndian.PutUint16(line[off+6:off+8], values[3])
+					if !alwaysOpaque {
+						_, _, _, alphaValue := img.At(b.Min.X+x, y).RGBA()
+						binary.BigEndian.PutUint16(line[off+8:off+10], uint16(alphaValue))
+					}
+				}
+				hash.Write(line)
+			}
+			break
+		}
+		binary.BigEndian.PutUint32(dims[8:12], 7)
+		hash.Write(dims[:])
+		line := make([]byte, b.Dx()*8)
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return [32]byte{}, err
+			}
+			for x := 0; x < b.Dx(); x++ {
+				c := imageNRGBA64At(img, b.Min.X+x, y)
+				off := x * 8
+				binary.BigEndian.PutUint16(line[off:off+2], c.R)
+				binary.BigEndian.PutUint16(line[off+2:off+4], c.G)
+				binary.BigEndian.PutUint16(line[off+4:off+6], c.B)
+				binary.BigEndian.PutUint16(line[off+6:off+8], c.A)
+			}
+			hash.Write(line)
+		}
+	}
+	var key [32]byte
+	copy(key[:], hash.Sum(nil))
+	return key, nil
+}
+
+// optimizationAliases 复用扫描流摘要合并完全一致的图片、字体、流、资源与替换图像，同时维持对象身份与语义边界
+// 入参: ctx 取消上下文, refs 可达对象, isStream 流对象标记, metadata 已读取的对象属性, streamHashes 已计算的流内容摘要, skip 延迟编码替换图像集合, protected 不可合并的根级保护引用, lightOnly 是否仅执行轻量流与替换图去重
+// 返回: map[Reference]Reference 重复引用映射, error 哈希或取消错误
+func (r *Reader) optimizationAliases(ctx context.Context, refs []Reference, isStream map[Reference]bool, metadata map[Reference]Object, streamHashes map[Reference][32]byte, skip map[Reference]*lazyReplacementImage, protected map[Reference]bool, lightOnly bool) (map[Reference]Reference, error) {
+	aliases := make(map[Reference]Reference)
+	fonts := make(map[Reference]bool)
+	contents := make(map[Reference]bool)
+	toUnicode := make(map[Reference]bool)
+	extGStates := make(map[Reference]bool)
+	resources := make(map[Reference]bool)
+	var collect func(Object, int)
+	collect = func(value Object, depth int) {
+		if depth > 256 {
+			return
+		}
+		switch v := value.(type) {
+		case Array:
+			for _, item := range v {
+				collect(item, depth+1)
+			}
+		case *Stream:
+			collect(v.Dictionary, depth+1)
+		case Dictionary:
+			if v["Type"] == Name("FontDescriptor") {
+				for _, key := range []Name{"FontFile", "FontFile2", "FontFile3"} {
+					if ref, ok := v[key].(Reference); ok {
+						fonts[ref] = true
+					}
+				}
+			}
+			if v["Type"] == Name("Page") {
+				switch c := v["Contents"].(type) {
+				case Reference:
+					contents[c] = true
+				case Array:
+					for _, item := range c {
+						if ref, ok := item.(Reference); ok {
+							contents[ref] = true
+						}
+					}
+				}
+			}
+			if ref, ok := v["ToUnicode"].(Reference); ok {
+				toUnicode[ref] = true
+			}
+			if ref, ok := v["Resources"].(Reference); ok {
+				resources[ref] = true
+			}
+			if gs, ok := v["ExtGState"].(Dictionary); ok {
+				for _, item := range gs {
+					if ref, ok := item.(Reference); ok {
+						extGStates[ref] = true
+					}
+				}
+			}
+			for _, item := range v {
+				collect(item, depth+1)
+			}
+		}
+	}
+	for _, ref := range refs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		collect(metadata[ref], 0)
+	}
+	canonicalOf := func(ref Reference) Reference {
+		for range 8 {
+			next, ok := aliases[ref]
+			if !ok || next == ref {
+				break
+			}
+			ref = next
+		}
+		return ref
+	}
+	dedupStream := func(tag string, match func(Reference, Dictionary) bool) error {
+		seen := make(map[[32]byte]Reference)
+		for _, ref := range refs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if aliases[ref].Number != 0 || protected[ref] || skip[ref] != nil || !isStream[ref] {
+				continue
+			}
+			dict, ok := metadata[ref].(Dictionary)
+			if !ok || !match(ref, dict) || hasStreamIdentityKeys(dict) {
+				continue
+			}
+			dataHash, ok := streamHashes[ref]
+			if !ok {
+				continue
+			}
+			clean := maps.Clone(dict)
+			delete(clean, "Length")
+			hash := sha256.New()
+			hash.Write([]byte(tag))
+			out := pdfOutput{ctx: ctx, writer: hash, aliases: aliases}
+			if err := out.object(clean, Reference{}, 0, false); err != nil {
+				return err
+			}
+			hash.Write(dataHash[:])
+			var key [32]byte
+			copy(key[:], hash.Sum(nil))
+			if first, ok := seen[key]; ok {
+				aliases[ref] = canonicalOf(first)
+			} else {
+				seen[key] = ref
+			}
+		}
+		return nil
+	}
+	if err := dedupStream("font\x00", func(ref Reference, _ Dictionary) bool { return fonts[ref] }); err != nil {
+		return nil, err
+	}
+	if err := dedupStream("image\x00", func(ref Reference, dict Dictionary) bool { return !fonts[ref] && dict["Subtype"] == Name("Image") }); err != nil {
+		return nil, err
+	}
+	if err := dedupStream("tounicode\x00", func(ref Reference, dict Dictionary) bool {
+		return toUnicode[ref] && !fonts[ref] && dict["Subtype"] == nil
+	}); err != nil {
+		return nil, err
+	}
+	if err := dedupStream("contents\x00", func(ref Reference, dict Dictionary) bool {
+		return contents[ref] && !fonts[ref] && !toUnicode[ref] && dict["Type"] == nil && dict["Subtype"] == nil
+	}); err != nil {
+		return nil, err
+	}
+	if len(skip) > 1 {
+		seenLazy := make(map[[32]byte]Reference)
+		for _, ref := range refs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			lazy := skip[ref]
+			if lazy == nil || protected[ref] || hasStreamIdentityKeys(lazy.baseDict) {
+				continue
+			}
+			key, err := hashLazyReplacementImage(ctx, lazy, aliases)
+			if err != nil {
+				return nil, err
+			}
+			if first, ok := seenLazy[key]; ok {
+				aliases[ref] = canonicalOf(first)
+			} else {
+				seenLazy[key] = ref
+			}
+		}
+	}
+	if !lightOnly {
+		dedupDict := func(tag string, match func(Reference, Dictionary) bool) error {
+			seen := make(map[[32]byte]Reference)
+			for _, ref := range refs {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if aliases[ref].Number != 0 || protected[ref] || skip[ref] != nil || isStream[ref] {
+					continue
+				}
+				dict, ok := metadata[ref].(Dictionary)
+				if !ok || !match(ref, dict) || hasDictIdentityKeys(dict) {
+					continue
+				}
+				hash := sha256.New()
+				hash.Write([]byte(tag))
+				out := pdfOutput{ctx: ctx, writer: hash, aliases: aliases}
+				if err := out.object(dict, Reference{}, 0, false); err != nil {
+					return err
+				}
+				var key [32]byte
+				copy(key[:], hash.Sum(nil))
+				if first, ok := seen[key]; ok {
+					aliases[ref] = canonicalOf(first)
+				} else {
+					seen[key] = ref
+				}
+			}
+			return nil
+		}
+		if err := dedupDict("extgstate\x00", func(ref Reference, dict Dictionary) bool {
+			return extGStates[ref] && (dict["Type"] == nil || dict["Type"] == Name("ExtGState"))
+		}); err != nil {
+			return nil, err
+		}
+		if err := dedupDict("resources\x00", func(ref Reference, dict Dictionary) bool {
+			return resources[ref] && dict["Type"] == nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if err := dedupStream("form\x00", func(ref Reference, dict Dictionary) bool {
+		return !fonts[ref] && dict["Subtype"] == Name("Form")
+	}); err != nil {
+		return nil, err
+	}
+	if !lightOnly {
+		seenRes := make(map[[32]byte]Reference)
+		for _, ref := range refs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if aliases[ref].Number != 0 || protected[ref] || skip[ref] != nil || isStream[ref] || !resources[ref] {
+				continue
+			}
+			dict, ok := metadata[ref].(Dictionary)
+			if !ok || dict["Type"] != nil || hasDictIdentityKeys(dict) {
+				continue
+			}
+			hash := sha256.New()
+			hash.Write([]byte("resources2\x00"))
+			out := pdfOutput{ctx: ctx, writer: hash, aliases: aliases}
+			if err := out.object(dict, Reference{}, 0, false); err != nil {
+				return nil, err
+			}
+			var key [32]byte
+			copy(key[:], hash.Sum(nil))
+			if first, ok := seenRes[key]; ok {
+				aliases[ref] = canonicalOf(first)
+			} else {
+				seenRes[key] = ref
+			}
+		}
+	}
+	for ref, target := range aliases {
+		aliases[ref] = canonicalOf(target)
+	}
+	return aliases, nil
 }

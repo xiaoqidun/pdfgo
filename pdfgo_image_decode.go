@@ -1,0 +1,3249 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package pdfgo
+
+import (
+	"bytes"
+	"compress/zlib"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"io"
+	"math"
+	"os"
+	"sort"
+
+	"github.com/xiaoqidun/j2kgo"
+	baseimage "github.com/xiaoqidun/pdfgo/internal/base/image"
+)
+
+// jpegRecoveryPixelLimit 限制异常JPEG恢复验证的像素预算，不按损坏帧头扩大分配
+const jpegRecoveryPixelLimit = 128 << 20
+
+// jpegFrame 保存采样布局和独立显示元数据状态
+type jpegFrame struct {
+	components      int
+	width, height   int
+	progressive     bool
+	sampling        [4][2]int
+	displayMetadata bool
+}
+
+// jpegCMYKImage 为超大CMYK图像提供零拷贝印刷色彩视图，避免超预算缓冲分配
+type jpegCMYKImage struct {
+	source *image.CMYK
+	origin image.Point
+	bounds image.Rectangle
+}
+
+// ColorModel 返回十六位非预乘sRGB颜色模型
+// 返回: color.Model 颜色模型
+func (j *jpegCMYKImage) ColorModel() color.Model {
+	return color.NRGBA64Model
+}
+
+// Bounds 返回原点归一化后的图像边界
+// 返回: image.Rectangle 图像边界
+func (j *jpegCMYKImage) Bounds() image.Rectangle {
+	return j.bounds
+}
+
+// At 按内置印刷配置读取像素sRGB颜色
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.Color 十六位非预乘颜色
+func (j *jpegCMYKImage) At(x, y int) color.Color {
+	return imageNRGBA64At(j.source, j.origin.X+x, j.origin.Y+y)
+}
+
+// RGBA64At 按内置印刷配置读取像素十六位预乘颜色
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.RGBA64 十六位预乘颜色
+func (j *jpegCMYKImage) RGBA64At(x, y int) color.RGBA64 {
+	return imageRGBA64At(j.source, j.origin.X+x, j.origin.Y+y)
+}
+
+// jpegEncodingImage 为不透明八位及CMYK图像生成一致的JPEG编码视图，避免朴素CMYK公式与逐像素接口分配
+// 入参: ctx 取消上下文, source 待编码图像
+// 返回: image.Image 只读编码视图, error 缓冲或取消错误
+func jpegEncodingImage(ctx context.Context, source image.Image) (image.Image, error) {
+	switch s := source.(type) {
+	case *image.NRGBA:
+		opaque, err := imageOpaqueContext(ctx, s)
+		if err != nil {
+			return nil, err
+		}
+		if !opaque {
+			return source, nil
+		}
+		return &image.RGBA{Pix: s.Pix, Stride: s.Stride, Rect: s.Rect}, nil
+	case *image.CMYK:
+		return jpegCMYKEncodingImage(ctx, s)
+	default:
+		return source, ctx.Err()
+	}
+}
+
+// jpegCMYKEncodingImage 按内置印刷配置将CMYK图像转换为原点对齐的不透明RGBA，超预算时退回零拷贝视图
+// 入参: ctx 取消上下文, src 四色像素图像
+// 返回: image.Image sRGB编码视图, error 缓冲或取消错误
+func jpegCMYKEncodingImage(ctx context.Context, src *image.CMYK) (image.Image, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	bounds := src.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if bounds.Empty() || w <= 0 || h <= 0 {
+		return src, nil
+	}
+	if err := validateNativePixelBuffer(src.Pix, src.Stride, w, h, 4); err != nil {
+		return nil, err
+	}
+	if !pixelsWithinBudget(int64(w), int64(h), optimizationBufferLimit/4) {
+		return &jpegCMYKImage{source: src, origin: bounds.Min, bounds: image.Rect(0, 0, w, h)}, nil
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	type cmykCacheEntry struct {
+		key   uint32
+		rgb   [3]uint8
+		valid bool
+	}
+	var cache [4096]cmykCacheEntry
+	for y := 0; y < h; y++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		srcRow := src.Pix[src.PixOffset(bounds.Min.X, bounds.Min.Y+y):]
+		dstRow := dst.Pix[y*dst.Stride:]
+		for x := 0; x < w; x++ {
+			if x&4095 == 4095 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			off := x * 4
+			c, m, yv, k := srcRow[off], srcRow[off+1], srcRow[off+2], srcRow[off+3]
+			key := uint32(c) | uint32(m)<<8 | uint32(yv)<<16 | uint32(k)<<24
+			slot := (key * 2654435761) >> 20
+			entry := &cache[slot]
+			var rgb [3]uint8
+			if entry.valid && entry.key == key {
+				rgb = entry.rgb
+			} else {
+				pixel := imageNRGBASample(color.CMYK{C: c, M: m, Y: yv, K: k})
+				rgb = [3]uint8{
+					uint8((uint32(pixel.R) + 128) / 257),
+					uint8((uint32(pixel.G) + 128) / 257),
+					uint8((uint32(pixel.B) + 128) / 257),
+				}
+				entry.key, entry.rgb, entry.valid = key, rgb, true
+			}
+			dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = rgb[0], rgb[1], rgb[2], 255
+		}
+	}
+	return dst, ctx.Err()
+}
+
+// jpegAdobeMarker 构建四通道CMYK或YCCK的Adobe APP14标记
+// 入参: transform 是否采用YCCK颜色变换
+// 返回: []byte 16字节APP14标记段
+func jpegAdobeMarker(transform bool) []byte {
+	return baseimage.JPEGAdobeMarker(transform)
+}
+
+// jpegColorInfoContext 分段扫描JPEG标记及渐进数据，限制取消检查间隔
+// 入参: ctx 取消上下文, data JPEG数据
+// 返回: jpegFrame 采样布局, byte Adobe变换, bool Adobe标记, error 格式或取消错误
+func jpegColorInfoContext(ctx context.Context, data []byte) (jpegFrame, byte, bool, error) {
+	return jpegColorSegmentsContext(ctx, data, nil)
+}
+
+// jpegColorSegmentsContext 解析颜色标记并访问扫描前后的完整片段
+// 入参: ctx 取消上下文, data JPEG数据, visit 可选片段处理函数
+// 返回: jpegFrame 采样布局, byte Adobe变换, bool Adobe标记, error 格式、处理或取消错误
+func jpegColorSegmentsContext(ctx context.Context, data []byte, visit func(byte, int, int) error) (jpegFrame, byte, bool, error) {
+	return jpegReadSegmentsContext(ctx, data, visit, nil)
+}
+
+// jpegReadSegmentsContext 检查JPEG标记，恢复扫描时只移除扫描外的多余字节
+// 入参: ctx 取消上下文, data 编码数据, visit 片段访问函数, skip 多余字节处理函数
+// 返回: jpegFrame 采样布局, byte Adobe变换, bool Adobe标记, error 格式或取消错误
+func jpegReadSegmentsContext(ctx context.Context, data []byte, visit func(byte, int, int) error, skip func(int, int) error) (jpegFrame, byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return jpegFrame{}, 0, false, err
+	}
+	if len(data) < 2 || data[0] != 0xff || data[1] != 0xd8 {
+		return jpegFrame{}, 0, false, fmt.Errorf("invalid JPEG start marker")
+	}
+	var frame jpegFrame
+	adobe, tagged, entropy := byte(0), false, false
+	for pos := 2; pos < len(data); {
+		if err := ctx.Err(); err != nil {
+			return jpegFrame{}, 0, false, err
+		}
+		if data[pos] != 0xff {
+			if !entropy {
+				if skip == nil {
+					return jpegFrame{}, 0, false, fmt.Errorf("invalid JPEG marker")
+				}
+				end := pos + min(65536, len(data)-pos)
+				n := bytes.IndexByte(data[pos:end], 0xff)
+				if n >= 0 {
+					end = pos + n
+				}
+				if err := skip(pos, end); err != nil {
+					return jpegFrame{}, 0, false, err
+				}
+				pos = end
+				continue
+			}
+			end := pos + min(65536, len(data)-pos)
+			n := bytes.IndexByte(data[pos:end], 0xff)
+			if n < 0 {
+				if end == len(data) {
+					return jpegFrame{}, 0, false, fmt.Errorf("truncated JPEG scan")
+				}
+				pos = end
+				continue
+			}
+			pos += n
+		}
+		start := pos
+		for pos < len(data) && data[pos] == 0xff {
+			if pos&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return jpegFrame{}, 0, false, err
+				}
+			}
+			pos++
+		}
+		if pos == len(data) {
+			break
+		}
+		marker := data[pos]
+		pos++
+		if entropy && (marker == 0 || marker >= 0xd0 && marker <= 0xd7) {
+			continue
+		}
+		if skip != nil && marker == 0 {
+			if err := skip(start, pos); err != nil {
+				return jpegFrame{}, 0, false, err
+			}
+			continue
+		}
+		entropy = false
+		if marker == 0xd9 {
+			return frame, adobe, tagged, nil
+		}
+		if marker == 1 {
+			continue
+		}
+		if marker == 0 || marker == 0xd8 || len(data)-pos < 2 {
+			return jpegFrame{}, 0, false, fmt.Errorf("invalid JPEG marker")
+		}
+		size := int(binary.BigEndian.Uint16(data[pos:]))
+		if size < 2 || size > len(data)-pos {
+			return jpegFrame{}, 0, false, fmt.Errorf("invalid JPEG segment length")
+		}
+		segment := data[pos+2 : pos+size]
+		if marker == 0xe1 && bytes.HasPrefix(segment, []byte("Exif\x00\x00")) || marker == 0xe2 && bytes.HasPrefix(segment, []byte("ICC_PROFILE\x00")) {
+			frame.displayMetadata = true
+		}
+		if visit != nil {
+			if err := visit(marker, start, pos+size); err != nil {
+				return jpegFrame{}, 0, false, err
+			}
+		}
+		switch marker {
+		case 0xc0, 0xc1, 0xc2:
+			if len(segment) < 6 {
+				return jpegFrame{}, 0, false, fmt.Errorf("invalid JPEG frame header")
+			}
+			frame.components = int(segment[5])
+			frame.width = int(binary.BigEndian.Uint16(segment[3:5]))
+			frame.height = int(binary.BigEndian.Uint16(segment[1:3]))
+			frame.progressive = marker == 0xc2
+			if len(segment) != 6+3*frame.components {
+				return jpegFrame{}, 0, false, fmt.Errorf("invalid JPEG frame header")
+			}
+			for n := 0; n < min(frame.components, len(frame.sampling)); n++ {
+				frame.sampling[n] = [2]int{int(segment[7+3*n] >> 4), int(segment[7+3*n] & 15)}
+			}
+		case 0xee:
+			if len(segment) >= 12 && string(segment[:5]) == "Adobe" {
+				adobe, tagged = segment[11], true
+			}
+		case 0xda:
+			entropy = true
+		}
+		pos += size
+	}
+	return jpegFrame{}, 0, false, fmt.Errorf("missing JPEG end marker")
+}
+
+// jpegRestoreFramePrefix 保留原量化数据，仅恢复被前一片段长度吞入的帧标记前缀
+// 入参: ctx 取消上下文, data 待完整解码验证的JPEG副本
+// 返回: []byte 恢复标记前缀的编码或原编码, error 取消错误
+func jpegRestoreFramePrefix(ctx context.Context, data []byte) ([]byte, error) {
+	for position := 2; position+4 <= len(data); {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if data[position] != 255 {
+			if data[position-1] == 255 && (data[position] == 192 || data[position] == 193 || data[position] == 194) {
+				result := make([]byte, len(data)+1)
+				copy(result, data[:position])
+				result[position] = 255
+				copy(result[position+1:], data[position:])
+				return result, ctx.Err()
+			}
+			return data, nil
+		}
+		marker := data[position+1]
+		if marker == 218 || marker == 217 {
+			return data, nil
+		}
+		length := int(binary.BigEndian.Uint16(data[position+2:]))
+		if length < 2 || length > len(data)-position-2 {
+			return data, nil
+		}
+		position += length + 2
+	}
+	return data, ctx.Err()
+}
+
+// jpegDisplayFileContext 无损移除PDF忽略的Exif和ICC片段，保留颜色标记及扫描数据
+// 入参: ctx 取消上下文, data JPEG数据
+// 返回: []byte 独立JPEG副本, error 标记或取消错误
+func jpegDisplayFileContext(ctx context.Context, data []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	output := make([]byte, 0, len(data))
+	pos := 0
+	appendUntil := func(end int) error {
+		for pos < end {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			next := pos + min(65536, end-pos)
+			output = append(output, data[pos:next]...)
+			pos = next
+		}
+		return ctx.Err()
+	}
+	_, _, _, err := jpegColorSegmentsContext(ctx, data, func(marker byte, start, end int) error {
+		segment := start + 1
+		for data[segment] == 255 {
+			segment++
+		}
+		payload := data[segment+3 : end]
+		if !(marker == 0xe1 && bytes.HasPrefix(payload, []byte("Exif\x00\x00")) || marker == 0xe2 && bytes.HasPrefix(payload, []byte("ICC_PROFILE\x00"))) {
+			return nil
+		}
+		if err := appendUntil(start); err != nil {
+			return err
+		}
+		pos = end
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := appendUntil(len(data)); err != nil {
+		return nil, err
+	}
+	return output, nil
+}
+
+// jpegMetadataProfileContext 扫描JPEG元数据并按需剥离色彩标记与重组ICC分段
+// 入参: ctx 取消上下文, data JPEG数据, stripColor 是否剥离APP14与ICC_PROFILE段
+// 返回: []byte 保留的元数据段, []byte 重组后的ICC数据, jpegFrame 帧头信息, byte Adobe变换值, bool 是否含Adobe标记, bool ICC分段是否有效, error 解析或取消错误
+func jpegMetadataProfileContext(ctx context.Context, data []byte, stripColor bool) ([]byte, []byte, jpegFrame, byte, bool, bool, error) {
+	var metadata []byte
+	var parts [255][]byte
+	count, found, total := 0, 0, 0
+	iccValid := true
+	frame, adobe, tagged, err := jpegColorSegmentsContext(ctx, data, func(marker byte, start, end int) error {
+		if marker < 0xe0 || marker > 0xef && marker != 0xfe {
+			return nil
+		}
+		segment := start + 1
+		for data[segment] == 255 {
+			segment++
+		}
+		payload := data[segment+3 : end]
+		isICC := marker == 0xe2 && bytes.HasPrefix(payload, []byte("ICC_PROFILE\x00"))
+		isAdobe := marker == 0xee && len(payload) >= 12 && bytes.HasPrefix(payload, []byte("Adobe"))
+		if isICC && stripColor {
+			if len(payload) <= 14 {
+				iccValid = false
+			} else {
+				index, n := int(payload[12]), int(payload[13])
+				if index == 0 || index > n || count != 0 && count != n || parts[index-1] != nil {
+					iccValid = false
+				} else {
+					count, found = n, found+1
+					parts[index-1] = payload[14:]
+					total += len(payload) - 14
+				}
+			}
+			return nil
+		}
+		if isAdobe && stripColor {
+			return nil
+		}
+		for start < end {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			next := start + min(65536, end-start)
+			metadata = append(metadata, data[start:next]...)
+			start = next
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		return nil, nil, jpegFrame{}, 0, false, false, err
+	}
+	if !stripColor || found == 0 {
+		return metadata, nil, frame, adobe, tagged, iccValid, ctx.Err()
+	}
+	if !iccValid || found != count {
+		return metadata, nil, frame, adobe, tagged, false, ctx.Err()
+	}
+	profile := make([]byte, 0, total)
+	for _, part := range parts[:count] {
+		profile = append(profile, part...)
+	}
+	return metadata, profile, frame, adobe, tagged, true, ctx.Err()
+}
+
+// encodedImageDimensions 在取消上下文内只读取单层JPEG或JPEG2000图像头，不为无效字典推测尺寸
+// 入参: ctx 取消上下文, stream 图像编码流
+// 返回: int 编码宽度, int 编码高度, error 不可确定的尺寸、编码或取消错误
+func (r *Reader) encodedImageDimensions(ctx context.Context, stream *Stream) (int, int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	filters, _, err := stream.filterChain(r)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	if len(filters) == 1 {
+		switch filters[0] {
+		case Name("DCTDecode"):
+			config, err := jpeg.DecodeConfig(&contextInput{ctx: ctx, reader: bytes.NewReader(stream.Data)})
+			if err := ctx.Err(); err != nil {
+				return 0, 0, err
+			}
+			if err == nil && (config.Height <= 0 || config.Width <= 0 || config.Width > jpegRecoveryPixelLimit/config.Height) {
+				return 0, 0, fmt.Errorf("JPEG dimension recovery exceeds sample budget")
+			}
+			return config.Width, config.Height, err
+		case Name("JPXDecode"):
+			data, err := jpxCodestream(stream.Data)
+			if err != nil {
+				return 0, 0, err
+			}
+			if err := ctx.Err(); err != nil {
+				return 0, 0, err
+			}
+			width, height, _, err := jpxSize(data)
+			if err == nil && (height <= 0 || width <= 0 || width > jpegRecoveryPixelLimit/height) {
+				return 0, 0, fmt.Errorf("JPEG2000 dimension recovery exceeds sample budget")
+			}
+			return width, height, err
+		}
+	}
+	return 0, 0, fmt.Errorf("image encoding has no independent dimensions")
+}
+
+// JPEGFile 返回可脱离PDF字典直接显示的JPEG，移除PDF忽略的方向和配置文件
+// 返回: []byte 未重编码的JPEG或空值, error 解码参数错误
+func (i *Image) JPEGFile() ([]byte, error) {
+	return i.JPEGFileContext(context.Background())
+}
+
+// JPEGFileContext 返回可直接复用的JPEG，移除显示元数据期间检查取消
+// 支持灰度、RGB及符合Adobe反相约定的四通道CMYK图像直通，不重编码像素
+// 入参: ctx 取消上下文
+// 返回: []byte 未重编码的JPEG或空值, error 参数、编码或取消错误
+func (i *Image) JPEGFileContext(ctx context.Context) ([]byte, error) {
+	if ctx == nil || i == nil || i.Stream == nil {
+		return nil, fmt.Errorf("invalid image context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if i.reader != nil && i.reader.isClosed() {
+		return nil, os.ErrClosed
+	}
+	colorSpace := normalizeDeviceColorSpace(i.ColorSpace)
+	invertedCMYK := colorSpace == Name("DeviceCMYK") && i.isInvertedCMYKDecode()
+	if i.ImageMask || !invertedCMYK && (len(i.Decode) != 0 || colorSpace != Name("DeviceGray") && colorSpace != Name("DeviceRGB")) {
+		return nil, nil
+	}
+	masked, err := i.HasMask()
+	if err != nil || masked {
+		return nil, err
+	}
+	data, params, err := i.encodedFileContext(ctx, "DCTDecode")
+	if err != nil {
+		return nil, err
+	}
+	if data == nil {
+		return nil, nil
+	}
+	data, frame, transform, tagged, err := i.jpegReadTransformContext(ctx, data, params)
+	if err != nil {
+		return nil, err
+	}
+	reader := func() io.Reader { return bytes.NewReader(data) }
+	if invertedCMYK && frame.components == 4 && !tagged {
+		marker := jpegAdobeMarker(transform)
+		reader = func() io.Reader {
+			return io.MultiReader(bytes.NewReader(data[:2]), bytes.NewReader(marker), bytes.NewReader(data[2:]))
+		}
+	}
+	config, err := jpeg.DecodeConfig(&contextInput{ctx: ctx, reader: reader()})
+	if err != nil {
+		return nil, err
+	}
+	if config.Width != i.Width || config.Height != i.Height {
+		if i.Warning == nil || !jpegDimensionRecoveryAllowed(i.Width, i.Height, config.Width, config.Height) {
+			return nil, fmt.Errorf("JPEG dimensions differ from image dictionary")
+		}
+		i.Warning(Diagnostic{Message: fmt.Sprintf("JPEG dimensions differ from image dictionary; using complete image data dimensions %dx%d", config.Width, config.Height)})
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if frame.components == 1 && colorSpace == Name("DeviceGray") || frame.components == 3 && colorSpace == Name("DeviceRGB") && transform == (config.ColorModel == color.YCbCrModel) {
+		if frame.displayMetadata {
+			return jpegDisplayFileContext(ctx, data)
+		}
+		return bytes.Clone(data), nil
+	}
+	if invertedCMYK && frame.components == 4 && config.ColorModel == color.CMYKModel {
+		if frame.displayMetadata {
+			data, err = jpegDisplayFileContext(ctx, data)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if !tagged {
+			marker := jpegAdobeMarker(transform)
+			out := make([]byte, len(data)+len(marker))
+			copy(out, data[:2])
+			copy(out[2:], marker)
+			copy(out[2+len(marker):], data[2:])
+			return out, nil
+		}
+		return bytes.Clone(data), nil
+	}
+	return nil, nil
+}
+
+// isInvertedCMYKDecode 判断解码数组是否为标准四通道反相映射
+// 返回: bool 是否为反相四通道解码
+func (i *Image) isInvertedCMYKDecode() bool {
+	if len(i.Decode) != 8 {
+		return false
+	}
+	values, ok, err := i.optionalNumberArray(i.Decode, 8)
+	if err != nil || !ok {
+		return false
+	}
+	return values[0] == 1 && values[1] == 0 && values[2] == 1 && values[3] == 0 && values[4] == 1 && values[5] == 0 && values[6] == 1 && values[7] == 0
+}
+
+// jpegTransformContext 解析DCT颜色规则并检查标记扫描取消
+// 入参: ctx 取消上下文, data JPEG数据, params DCT参数
+// 返回: jpegFrame 采样布局, bool 颜色变换, bool Adobe标记, error 参数或取消错误
+func (i *Image) jpegTransformContext(ctx context.Context, data []byte, params Dictionary) (jpegFrame, bool, bool, error) {
+	frame, adobe, tagged, err := jpegColorInfoContext(ctx, data)
+	if err != nil {
+		return jpegFrame{}, false, false, err
+	}
+	components := frame.components
+	transform := components == 3
+	if tagged {
+		if components == 3 && adobe != 0 && adobe != 1 || components == 4 && adobe != 0 && adobe != 2 {
+			return jpegFrame{}, false, false, fmt.Errorf("invalid Adobe JPEG color transform")
+		}
+		transform = adobe != 0
+	} else if (components == 3 || components == 4) && params["ColorTransform"] != nil {
+		value, err := i.reader.resolveOptional(params["ColorTransform"])
+		if err != nil {
+			return jpegFrame{}, false, false, err
+		}
+		if value != Integer(0) && value != Integer(1) {
+			return jpegFrame{}, false, false, fmt.Errorf("invalid JPEG ColorTransform")
+		}
+		transform = value == Integer(1)
+	}
+	return frame, transform, tagged, nil
+}
+
+// jpegSamplesContext 按PDF的DCT颜色规则解码，在读取和逐行变换间检查取消
+// 入参: ctx 取消上下文, data JPEG数据, params DCT解码参数
+// 返回: image.Image 原始颜色样本, error 参数、解码或取消错误
+func (i *Image) jpegSamplesContext(ctx context.Context, data []byte, params Dictionary) (image.Image, error) {
+	return i.jpegSamplesSizeContext(ctx, data, params, image.Point{})
+}
+
+// jpegSamplesSizeContext 按PDF的DCT颜色规则解码，并在存在显式缩小需求时直接盒式降采样
+// 入参: ctx 取消上下文, data JPEG数据, params DCT解码参数, size 目标尺寸限制
+// 返回: image.Image 原始或降采样后的颜色样本, error 参数、解码或取消错误
+func (i *Image) jpegSamplesSizeContext(ctx context.Context, data []byte, params Dictionary, size image.Point) (image.Image, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	data, frame, transform, tagged, err := i.jpegReadTransformContext(ctx, data, params)
+	if err != nil {
+		return nil, err
+	}
+	components := frame.components
+	reader := func() io.Reader { return bytes.NewReader(data) }
+	if components == 4 && !tagged {
+		marker := jpegAdobeMarker(transform)
+		reader = func() io.Reader {
+			return io.MultiReader(bytes.NewReader(data[:2]), bytes.NewReader(marker), bytes.NewReader(data[2:]))
+		}
+	}
+	config, err := jpeg.DecodeConfig(&contextInput{ctx: ctx, reader: reader()})
+	if err != nil {
+		return nil, err
+	}
+	if config.Width != i.Width || config.Height != i.Height {
+		if i.Warning == nil || !jpegDimensionRecoveryAllowed(i.Width, i.Height, config.Width, config.Height) {
+			return nil, fmt.Errorf("JPEG dimensions differ from image dictionary")
+		}
+		i.Warning(Diagnostic{Message: fmt.Sprintf("JPEG dimensions differ from image dictionary; using image data dimensions %dx%d", config.Width, config.Height)})
+	}
+	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
+	if err := frame.sampleSize(maxBytes); err != nil {
+		return nil, err
+	}
+	dst := boundedSampleSize(config.Width, config.Height, size)
+	downscale := size.X > 0 && size.Y > 0 && (dst.X < config.Width || dst.Y < config.Height)
+	if !downscale && (components == 4 || components == 3 && (config.ColorModel != color.YCbCrModel || !transform)) {
+		if _, _, err := imageCompositeBufferSize(config.Width, config.Height, 4, maxBytes); err != nil {
+			return nil, err
+		}
+	}
+	result, err := jpeg.Decode(&contextInput{ctx: ctx, reader: reader()})
+	if err != nil {
+		return nil, err
+	}
+	if cmyk, ok := result.(*image.CMYK); ok {
+		out := &packedCMYKImage{data: cmyk.Pix, rect: cmyk.Rect, stride: cmyk.Stride, depth: 8}
+		if downscale {
+			scaled, err := downsampleDecodedImage(ctx, out, dst, maxBytes)
+			if err != nil {
+				return nil, err
+			}
+			out = scaled.(*packedCMYKImage)
+		}
+		for n := range out.data {
+			if n&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			out.data[n] = 255 - out.data[n]
+		}
+		return out, nil
+	}
+	if components != 3 {
+		if downscale {
+			return downsampleDecodedImage(ctx, result, dst, maxBytes)
+		}
+		return result, nil
+	}
+	ycbcr, rawYCbCr := result.(*image.YCbCr)
+	if downscale && rawYCbCr {
+		return downsampleYCbCr(ctx, ycbcr, dst, transform, maxBytes)
+	}
+	if transform == rawYCbCr {
+		if downscale {
+			return downsampleDecodedImage(ctx, result, dst, maxBytes)
+		}
+		return result, nil
+	}
+	if downscale {
+		result, err = downsampleDecodedImage(ctx, result, dst, maxBytes)
+		if err != nil {
+			return nil, err
+		}
+	}
+	out := image.NewRGBA(result.Bounds())
+	for y := out.Rect.Min.Y; y < out.Rect.Max.Y; y++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		for x := out.Rect.Min.X; x < out.Rect.Max.X; x++ {
+			var red, green, blue uint8
+			if rawYCbCr {
+				value := ycbcr.YCbCrAt(x, y)
+				red, green, blue = value.Y, value.Cb, value.Cr
+			} else {
+				r, g, b, _ := result.At(x, y).RGBA()
+				red, green, blue = color.YCbCrToRGB(uint8(r>>8), uint8(g>>8), uint8(b>>8))
+			}
+			out.SetRGBA(x, y, color.RGBA{R: red, G: green, B: blue, A: 255})
+		}
+	}
+	return out, nil
+}
+
+// jpegReadTransformContext 仅在完整样本可严格解码时恢复结束标记及扫描外冗余数据
+// 入参: ctx 取消上下文, data JPEG数据, params DCT参数
+// 返回: []byte 有效编码, jpegFrame 采样布局, bool 颜色变换, bool Adobe标记, error 解码或取消错误
+func (i *Image) jpegReadTransformContext(ctx context.Context, data []byte, params Dictionary) ([]byte, jpegFrame, bool, bool, error) {
+	frame, transform, tagged, err := i.jpegTransformContext(ctx, data, params)
+	if err == nil && i.Warning != nil && (frame.width != i.Width || frame.height != i.Height) {
+		data, err = i.jpegDimensionFileContext(ctx, data, frame, params)
+		if err == nil {
+			frame, transform, tagged, err = i.jpegTransformContext(ctx, data, params)
+		}
+		return data, frame, transform, tagged, err
+	}
+	if err == nil || i.Warning == nil || ctx.Err() != nil {
+		return data, frame, transform, tagged, err
+	}
+	originalErr := err
+	if len(data) < 2 || data[0] != 255 || data[1] != 216 || len(data) > imageBufferLimit()-2 {
+		return nil, jpegFrame{}, false, false, originalErr
+	}
+	candidate := make([]byte, 0, len(data)+2)
+	for position := 0; position < len(data); {
+		if err := ctx.Err(); err != nil {
+			return nil, jpegFrame{}, false, false, err
+		}
+		end := position + min(65536, len(data)-position)
+		candidate = append(candidate, data[position:end]...)
+		position = end
+	}
+	if data[len(data)-2] != 255 || data[len(data)-1] != 217 {
+		candidate = append(candidate, 255, 217)
+	}
+	candidate, err = jpegRestoreFramePrefix(ctx, candidate)
+	if err != nil {
+		return nil, jpegFrame{}, false, false, err
+	}
+	var normalized []byte
+	position := 0
+	frame, _, _, err = jpegReadSegmentsContext(ctx, candidate, nil, func(start, end int) error {
+		normalized = append(normalized, candidate[position:start]...)
+		position = end
+		return ctx.Err()
+	})
+	if err != nil {
+		return nil, jpegFrame{}, false, false, err
+	}
+	if position != 0 {
+		normalized = append(normalized, candidate[position:]...)
+		candidate = normalized
+	}
+	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
+	if err := frame.sampleSize(maxBytes); err != nil {
+		return nil, jpegFrame{}, false, false, err
+	}
+	if frame.height <= 0 || frame.width <= 0 || frame.width > jpegRecoveryPixelLimit/frame.height {
+		return nil, jpegFrame{}, false, false, fmt.Errorf("JPEG framing recovery exceeds sample budget")
+	}
+	validation := *i
+	validation.Width, validation.Height, validation.Warning = frame.width, frame.height, nil
+	if _, err := validation.jpegSamplesContext(ctx, candidate, params); err != nil {
+		return nil, jpegFrame{}, false, false, err
+	}
+	frame, transform, tagged, err = i.jpegTransformContext(ctx, candidate, params)
+	if err != nil {
+		return nil, jpegFrame{}, false, false, err
+	}
+	i.Warning(Diagnostic{Message: fmt.Sprintf("recovered JPEG framing after complete sample validation: %v", originalErr)})
+	return candidate, frame, transform, tagged, ctx.Err()
+}
+
+// jpegDimensionRecoveryAllowed 判断宽松模式下JPEG与字典的尺寸差异是否属于可恢复的单向偏差
+// 入参: dictWidth 字典宽度, dictHeight 字典高度, frameWidth 编码宽度, frameHeight 编码高度
+// 返回: bool 是否允许按编码尺寸恢复
+func jpegDimensionRecoveryAllowed(dictWidth, dictHeight, frameWidth, frameHeight int) bool {
+	if frameWidth <= 0 || frameHeight <= 0 {
+		return false
+	}
+	return frameWidth == dictWidth || frameHeight == dictHeight
+}
+
+// jpegDimensionFileContext 用完整扫描验证字典高度候选，禁止截去额外MCU行或按损坏高度分配巨幅图像
+// 入参: ctx 取消上下文, data JPEG数据, frame 原编码布局, params DCT参数
+// 返回: []byte 已验证的编码副本或原编码, error 不完整扫描、预算或取消错误
+func (i *Image) jpegDimensionFileContext(ctx context.Context, data []byte, frame jpegFrame, params Dictionary) ([]byte, error) {
+	if !jpegDimensionRecoveryAllowed(i.Width, i.Height, frame.width, frame.height) {
+		return nil, fmt.Errorf("JPEG dimensions differ from image dictionary")
+	}
+	validate := func(encoded []byte, width, height int) error {
+		if width <= 0 || height <= 0 || width > jpegRecoveryPixelLimit/height {
+			return fmt.Errorf("JPEG dimension recovery exceeds sample budget")
+		}
+		validation := *i
+		validation.Width, validation.Height, validation.Warning = width, height, nil
+		_, err := validation.jpegSamplesContext(ctx, encoded, params)
+		return err
+	}
+	maxH, maxV := 1, 1
+	for n := 0; n < min(frame.components, len(frame.sampling)); n++ {
+		maxH = max(maxH, frame.sampling[n][0])
+		maxV = max(maxV, frame.sampling[n][1])
+	}
+	if !frame.progressive && frame.width == i.Width && i.Height > 0 && i.Height < frame.height && (frame.width+8*maxH-1)/(8*maxH) > 8 {
+		frameStart, scanStart, scanCount := 0, 0, 0
+		_, _, _, err := jpegColorSegmentsContext(ctx, data, func(marker byte, start, end int) error {
+			switch marker {
+			case 0xc0, 0xc1:
+				if frameStart != 0 {
+					return fmt.Errorf("multiple JPEG frames cannot recover dimensions")
+				}
+				for data[start+1] == 255 {
+					start++
+				}
+				frameStart = start + 5
+			case 0xda:
+				scanCount++
+				for data[start+1] == 255 {
+					start++
+				}
+				if start+4 < end && int(data[start+4]) == frame.components {
+					scanStart = end
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if frameStart != 0 && scanStart != 0 && scanCount == 1 {
+			end := scanStart
+			for end+1 < len(data) {
+				if end&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				if data[end] != 255 {
+					end++
+					continue
+				}
+				marker := data[end+1]
+				if marker == 0 || marker >= 0xd0 && marker <= 0xd7 {
+					end += 2
+					continue
+				}
+				if marker == 255 {
+					end++
+					continue
+				}
+				break
+			}
+			if end > scanStart && end+1 < len(data) && data[end+1] == 217 && data[end-1] != 0 {
+				unit := 8 * maxV
+				firstHeight := (i.Height + unit - 1) / unit * unit
+				for _, height := range [2]int{firstHeight, firstHeight + unit} {
+					if height >= frame.height || height > 65535 {
+						continue
+					}
+					candidate := bytes.Clone(data)
+					binary.BigEndian.PutUint16(candidate[frameStart:], uint16(height))
+					if err := validate(candidate, frame.width, height); err == nil {
+						probe := make([]byte, end+1)
+						copy(probe, candidate[:end-1])
+						probe[end-1], probe[end] = 255, 217
+						if err := validate(probe, frame.width, height); err != nil && ctx.Err() == nil {
+							i.Warning(Diagnostic{Message: fmt.Sprintf("JPEG frame height %d disagrees with complete scan; recovered verified height %d", frame.height, height)})
+							return candidate, nil
+						}
+					}
+				}
+			}
+		}
+	}
+	if err := validate(data, frame.width, frame.height); err != nil {
+		return nil, err
+	}
+	return data, ctx.Err()
+}
+
+// sampleSize 校验JPEG解码器的采样平面、黑色通道、渐进系数及流内存预算
+// 入参: maxBytes 流解压字节上限，非正数表示仅校验平台缓冲上限
+// 返回: error 不可分配的缓冲尺寸或超限错误
+func (f jpegFrame) sampleSize(maxBytes int64) error {
+	if f.components != 1 && f.components != 3 && f.components != 4 {
+		return fmt.Errorf("invalid JPEG component count")
+	}
+	if f.width <= 0 || f.height <= 0 {
+		return fmt.Errorf("invalid JPEG dimensions")
+	}
+	if f.components == 1 {
+		f.sampling[0] = [2]int{1, 1}
+	}
+	maxH, maxV := 1, 1
+	for n := 0; n < f.components; n++ {
+		h, v := f.sampling[n][0], f.sampling[n][1]
+		if h < 1 || h > 4 || v < 1 || v > 4 {
+			return fmt.Errorf("invalid JPEG sampling factors")
+		}
+		maxH, maxV = max(maxH, h), max(maxV, v)
+	}
+	budget := imageCompositeBudget(maxBytes)
+	limit := int64(imageBufferLimit())
+	overflow := func(msg string) error {
+		if budget > 0 {
+			return fmt.Errorf("%w: JPEG sample buffer exceeds limit", ErrStreamLimitExceeded)
+		}
+		return fmt.Errorf("%s", msg)
+	}
+	if int64(f.width) > math.MaxInt64-int64(8*maxH) || int64(f.height) > math.MaxInt64-int64(8*maxV) {
+		return overflow("JPEG sample size exceeds platform buffer range")
+	}
+	columns := (int64(f.width) + int64(8*maxH) - 1) / int64(8*maxH)
+	rows := (int64(f.height) + int64(8*maxV) - 1) / int64(8*maxV)
+	width, height := columns*int64(8*maxH), rows*int64(8*maxV)
+	if width > math.MaxInt64/height {
+		return overflow("JPEG sample size exceeds platform buffer range")
+	}
+	size := width * height
+	imgBytes := size
+	if budget > 0 && imgBytes > budget {
+		return fmt.Errorf("%w: JPEG sample buffer exceeds limit", ErrStreamLimitExceeded)
+	}
+	sampleOverLimit := size > limit
+	if f.components > 1 {
+		chromaWidth, chromaHeight := width, height
+		if f.sampling[1] == f.sampling[2] && f.sampling[0] == [2]int{maxH, maxV} {
+			chromaWidth = columns * int64(8*f.sampling[1][0])
+			chromaHeight = rows * int64(8*f.sampling[1][1])
+		}
+		chromaSize := chromaWidth * chromaHeight
+		if f.components == 4 {
+			if size > math.MaxInt64-imgBytes {
+				return overflow("JPEG sample size exceeds platform buffer range")
+			}
+			imgBytes += size
+		}
+		if chromaSize > (math.MaxInt64-imgBytes)/2 {
+			return overflow("JPEG sample size exceeds platform buffer range")
+		}
+		imgBytes += 2 * chromaSize
+		if budget > 0 && imgBytes > budget {
+			return fmt.Errorf("%w: JPEG sample buffer exceeds limit", ErrStreamLimitExceeded)
+		}
+		if imgBytes > limit {
+			sampleOverLimit = true
+		}
+	}
+	total := imgBytes
+	progOverLimit := false
+	if f.progressive {
+		for n := 0; n < f.components; n++ {
+			pw, ph := columns*int64(8*f.sampling[n][0]), rows*int64(8*f.sampling[n][1])
+			if pw > math.MaxInt64/4/ph {
+				return overflow("JPEG progressive coefficient size exceeds platform buffer range")
+			}
+			progSize := pw * ph * 4
+			if progSize > math.MaxInt64-total {
+				return overflow("JPEG progressive coefficient size exceeds platform buffer range")
+			}
+			total += progSize
+			if budget > 0 && total > budget {
+				return fmt.Errorf("%w: JPEG sample buffer exceeds limit", ErrStreamLimitExceeded)
+			}
+			if total > limit {
+				progOverLimit = true
+			}
+		}
+	}
+	if sampleOverLimit {
+		return fmt.Errorf("JPEG sample size exceeds platform buffer range")
+	}
+	if progOverLimit {
+		return fmt.Errorf("JPEG progressive coefficient size exceeds platform buffer range")
+	}
+	return nil
+}
+
+// jpxSample 保存JPEG2000颜色分量与独立透明度
+type jpxSample struct {
+	values cmykSample
+	alpha  uint16
+	cmyk   bool
+}
+
+// jpxMapping 保存容器输出通道到码流分量或调色板列的映射
+type jpxMapping struct {
+	component int
+	precision int
+	palette   []uint16
+}
+
+// jpxSampleImage 保留原始分量平面，按通道定义和采样间隔读取
+type jpxSampleImage struct {
+	planes   []*j2kgo.Component
+	channels []int
+	mapping  []jpxMapping
+	alpha    int
+	bounds   image.Rectangle
+	x0, y0   int64
+	cmyk     bool
+	ycc      bool
+	chroma   [2]float64
+	rows     *jpxRowReader
+}
+
+// jpxTargetSize 调色板图像保留完整分辨率，其余图像使用请求尺寸
+// 入参: ctx 取消上下文, data 容器数据, size 像素需求
+// 返回: image.Point 解码目标尺寸, error 容器或取消错误
+func jpxTargetSize(ctx context.Context, data []byte, size image.Point) (image.Point, error) {
+	if size.X <= 0 || size.Y <= 0 {
+		return image.Point{}, ctx.Err()
+	}
+	if bytes.HasPrefix(data, []byte{255, 79}) {
+		return size, ctx.Err()
+	}
+	err := walkJPXBoxes(data, func(name string, payload []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if name != "jp2h" {
+			return nil
+		}
+		return walkJPXBoxes(payload, func(name string, payload []byte) error {
+			if name == "pclr" {
+				size = image.Point{}
+			}
+			return ctx.Err()
+		})
+	})
+	return size, err
+}
+
+// jpxReduction 查询码流在目标尺寸下可用的分辨率缩减级数
+// 入参: ctx 取消上下文, data 容器数据, stream 码流数据, size 像素需求
+// 返回: int 缩减级数, error 容器、码流或取消错误
+func jpxReduction(ctx context.Context, data, stream []byte, size image.Point) (int, error) {
+	size, err := jpxTargetSize(ctx, data, size)
+	if err != nil || size == (image.Point{}) {
+		return 0, err
+	}
+	decoder, err := j2kgo.NewDecoder(ctx, bytes.NewReader(stream), &j2kgo.DecodeOptions{Workers: 1})
+	if err != nil {
+		return 0, err
+	}
+	defer decoder.Close()
+	return decoder.Reduction(size)
+}
+
+// jpxSize 校验码流尺寸和分量描述，不依赖普通图像颜色模型或分配像素
+// 入参: data 原始码流
+// 返回: int 宽度, int 高度, int 分量数, error 头部或平台范围错误
+func jpxSize(data []byte) (int, int, int, error) {
+	if len(data) < 42 || !bytes.Equal(data[:4], []byte{255, 79, 255, 81}) {
+		return 0, 0, 0, fmt.Errorf("invalid JPEG2000 size marker")
+	}
+	count := int(binary.BigEndian.Uint16(data[40:42]))
+	if count == 0 || len(data) < 42+3*count || int(binary.BigEndian.Uint16(data[4:6])) != 38+3*count {
+		return 0, 0, 0, fmt.Errorf("invalid JPEG2000 component descriptors")
+	}
+	x, y := int64(binary.BigEndian.Uint32(data[8:12])), int64(binary.BigEndian.Uint32(data[12:16]))
+	x0, y0 := int64(binary.BigEndian.Uint32(data[16:20])), int64(binary.BigEndian.Uint32(data[20:24]))
+	maximum := int64(^uint(0) >> 1)
+	if x <= x0 || y <= y0 || x > maximum || y > maximum {
+		return 0, 0, 0, fmt.Errorf("invalid JPEG2000 reference grid or platform range")
+	}
+	width, height := int(x-x0), int(y-y0)
+	for n := 0; n < count; n++ {
+		if int(data[42+3*n]&127)+1 > 31 {
+			return 0, 0, 0, &UnsupportedError{Feature: "JPEG2000 component precision"}
+		}
+		if data[43+3*n] == 0 || data[44+3*n] == 0 {
+			return 0, 0, 0, fmt.Errorf("invalid JPEG2000 component sampling")
+		}
+	}
+	return width, height, count, nil
+}
+
+// jpxCheckSampleBudget 在解码前按码流分量步长与颜色通道数校验合成预算及平台缓冲上限
+// 入参: stream 原始码流, width 校验宽度, height 校验高度, streamCount 码流分量数, colorCount 生效颜色通道数, maxBytes 流解压字节上限
+// 返回: error 超限或平台缓冲范围错误
+func jpxCheckSampleBudget(stream []byte, width, height, streamCount, colorCount int, maxBytes int64) error {
+	if _, _, err := imageCompositeBufferSize(width, height, max(1, colorCount), maxBytes); err != nil {
+		return err
+	}
+	budget := imageCompositeBudget(maxBytes)
+	limit := int64(imageBufferLimit())
+	var total int64
+	for n := 0; n < streamCount; n++ {
+		bits := int(stream[42+3*n]&127) + 1
+		xStep := int64(stream[43+3*n])
+		yStep := int64(stream[44+3*n])
+		cw := (int64(width) + xStep - 1) / xStep
+		ch := (int64(height) + yStep - 1) / yStep
+		sampleBytes := int64(1)
+		if bits > 16 {
+			sampleBytes = 4
+		} else if bits > 8 {
+			sampleBytes = 2
+		}
+		if cw <= 0 || ch <= 0 || cw > math.MaxInt64/sampleBytes/ch {
+			if budget > 0 {
+				return fmt.Errorf("JPEG2000 %w", ErrStreamLimitExceeded)
+			}
+			return fmt.Errorf("image buffer size exceeds platform buffer range")
+		}
+		planeBytes := cw * ch * sampleBytes
+		if planeBytes > math.MaxInt64-total {
+			if budget > 0 {
+				return fmt.Errorf("JPEG2000 %w", ErrStreamLimitExceeded)
+			}
+			return fmt.Errorf("image buffer size exceeds platform buffer range")
+		}
+		total += planeBytes
+		if budget > 0 && total > budget {
+			return fmt.Errorf("JPEG2000 %w", ErrStreamLimitExceeded)
+		}
+		if total > limit {
+			return fmt.Errorf("image buffer size exceeds platform buffer range")
+		}
+	}
+	return nil
+}
+
+// wrapJPXError 将j2kgo资源上限错误统一映射为包装ErrStreamLimitExceeded的错误
+// 入参: err 原始错误
+// 返回: error 映射后的错误
+func wrapJPXError(err error) error {
+	var limitErr *j2kgo.LimitError
+	if errors.As(err, &limitErr) {
+		return fmt.Errorf("JPEG2000 %w: %w", ErrStreamLimitExceeded, err)
+	}
+	return err
+}
+
+// jpxComponentMapping 解析JP2调色板和直接通道映射，保留原始采样精度
+// 入参: data 容器数据, components 码流分量
+// 返回: []jpxMapping 输出通道映射, error 容器错误
+func jpxComponentMapping(data []byte, components []*j2kgo.Component) ([]jpxMapping, error) {
+	if len(data) >= 2 && data[0] == 255 && data[1] == 79 {
+		return nil, nil
+	}
+	var palette, channelMap []byte
+	err := walkJPXBoxes(data, func(name string, payload []byte) error {
+		if name != "jp2h" {
+			return nil
+		}
+		return walkJPXBoxes(payload, func(name string, payload []byte) error {
+			switch name {
+			case "pclr":
+				if palette != nil {
+					return fmt.Errorf("duplicate JPEG2000 palette")
+				}
+				palette = payload
+			case "cmap":
+				if channelMap != nil {
+					return fmt.Errorf("duplicate JPEG2000 component mapping")
+				}
+				channelMap = payload
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	if palette == nil && channelMap == nil {
+		return nil, nil
+	}
+	if len(channelMap) == 0 || len(channelMap)%4 != 0 {
+		return nil, fmt.Errorf("invalid JPEG2000 component mapping")
+	}
+	var columns [][]uint16
+	var depths []byte
+	if palette != nil {
+		if len(palette) < 3 {
+			return nil, fmt.Errorf("invalid JPEG2000 palette header")
+		}
+		entries, count := int(binary.BigEndian.Uint16(palette)), int(palette[2])
+		if entries == 0 || count == 0 || len(palette) < 3+count {
+			return nil, fmt.Errorf("invalid JPEG2000 palette dimensions")
+		}
+		depths = palette[3 : 3+count]
+		stride := 0
+		for _, depth := range depths {
+			bits := int(depth&127) + 1
+			if bits > 31 {
+				return nil, &UnsupportedError{Feature: "JPEG2000 palette precision"}
+			}
+			stride += (bits + 7) / 8
+		}
+		values := palette[3+count:]
+		if len(values) != entries*stride {
+			return nil, fmt.Errorf("invalid JPEG2000 palette data length")
+		}
+		columns = make([][]uint16, count)
+		for n := range columns {
+			columns[n] = make([]uint16, entries)
+		}
+		for row := 0; row < entries; row++ {
+			for n, depth := range depths {
+				bits := uint(depth&127) + 1
+				width := (bits + 7) / 8
+				v := uint64(0)
+				for _, b := range values[:width] {
+					v = v<<8 | uint64(b)
+				}
+				maximum := uint64(1)<<bits - 1
+				v &= maximum
+				if depth&128 != 0 {
+					v = (v + uint64(1)<<(bits-1)) & maximum
+				}
+				columns[n][row] = uint16((v*65535 + maximum/2) / maximum)
+				values = values[width:]
+			}
+		}
+	}
+	mapping := make([]jpxMapping, len(channelMap)/4)
+	for n := range mapping {
+		entry := channelMap[4*n:]
+		component, kind, column := int(binary.BigEndian.Uint16(entry)), entry[2], int(entry[3])
+		if component >= len(components) || kind > 1 || kind == 0 && column != 0 || kind == 1 && column >= len(columns) {
+			return nil, fmt.Errorf("invalid JPEG2000 mapped channel")
+		}
+		mapping[n] = jpxMapping{component: component, precision: int(components[component].Info().Precision)}
+		if kind == 1 {
+			mapping[n].palette = columns[column]
+			mapping[n].precision = int(depths[column]&127) + 1
+		}
+	}
+	return mapping, nil
+}
+
+// jpxChannelsFromCdef 按已收集的通道定义箱解析颜色排序及全通道软遮罩，未指定软遮罩时忽略透明度
+// 入参: cdefBoxes 通道定义数据列表, planes 分量数, colors 颜色数, masked 是否使用软遮罩
+// 返回: []int 颜色平面, int 透明平面, error 通道错误
+func jpxChannelsFromCdef(cdefBoxes [][]byte, planes, colors int, masked bool) ([]int, int, error) {
+	channels := make([]int, colors)
+	for c := range channels {
+		channels[c] = c
+	}
+	alpha, defined := -1, len(cdefBoxes) != 0
+	coverage := make([]bool, colors)
+	for _, entries := range cdefBoxes {
+		for c := range channels {
+			channels[c] = -1
+		}
+		alpha = -1
+		clear(coverage)
+		for entry := entries; len(entry) > 0; entry = entry[6:] {
+			channel, kind, association := int(binary.BigEndian.Uint16(entry)), binary.BigEndian.Uint16(entry[2:]), int(binary.BigEndian.Uint16(entry[4:]))
+			if channel >= planes {
+				return nil, -1, fmt.Errorf("invalid JPEG2000 channel index")
+			}
+			switch kind {
+			case 0:
+				if association < 1 || association > colors || channels[association-1] != -1 {
+					return nil, -1, fmt.Errorf("invalid JPEG2000 color association")
+				}
+				channels[association-1] = channel
+			case 1, 2:
+				if association == 65535 {
+					continue
+				}
+				if masked && alpha != -1 && alpha != channel {
+					return nil, -1, fmt.Errorf("JPEG2000 soft mask requires one opacity channel")
+				}
+				alpha = channel
+				if association == 0 {
+					for c := range coverage {
+						coverage[c] = true
+					}
+				} else if association <= colors {
+					coverage[association-1] = true
+				} else {
+					return nil, -1, fmt.Errorf("invalid JPEG2000 opacity association")
+				}
+			case 65535:
+			default:
+				return nil, -1, fmt.Errorf("invalid JPEG2000 channel type")
+			}
+		}
+	}
+	if !defined && planes == colors+1 {
+		alpha = colors
+		for c := range coverage {
+			coverage[c] = true
+		}
+	}
+	for _, c := range channels {
+		if c < 0 || c >= planes || masked && c == alpha {
+			return nil, -1, fmt.Errorf("JPEG2000 color channels differ from color space")
+		}
+	}
+	if masked && alpha < 0 {
+		return nil, -1, fmt.Errorf("missing JPEG2000 opacity channel")
+	}
+	if masked {
+		for _, covered := range coverage {
+			if !covered {
+				return nil, -1, fmt.Errorf("JPEG2000 soft mask must cover all color channels")
+			}
+		}
+	}
+	if !masked {
+		alpha = -1
+	}
+	return channels, alpha, nil
+}
+
+// jpxHasCmap 检测JP2容器头中是否存在非空分量映射盒
+// 入参: data 容器或码流数据
+// 返回: bool 是否存在非空cmap盒, error 容器错误
+func jpxHasCmap(data []byte) (bool, error) {
+	if len(data) >= 2 && data[0] == 255 && data[1] == 79 {
+		return false, nil
+	}
+	found := false
+	err := walkJPXBoxes(data, func(name string, payload []byte) error {
+		if name != "jp2h" {
+			return nil
+		}
+		return walkJPXBoxes(payload, func(name string, payload []byte) error {
+			if name == "cmap" && len(payload) > 0 {
+				found = true
+			}
+			return nil
+		})
+	})
+	return found, err
+}
+
+// jpxChannels 解析颜色排序及全通道软遮罩，未指定软遮罩时忽略透明度
+// 入参: data 容器数据, planes 分量数, colors 颜色数, masked 是否使用软遮罩
+// 返回: []int 颜色平面, int 透明平面, error 通道错误
+func jpxChannels(data []byte, planes, colors int, masked bool) ([]int, int, error) {
+	var cdefBoxes [][]byte
+	if !(len(data) >= 2 && data[0] == 0xff && data[1] == 0x4f) {
+		err := walkJPXBoxes(data, func(name string, payload []byte) error {
+			if name != "jp2h" {
+				return nil
+			}
+			return walkJPXBoxes(payload, func(name string, payload []byte) error {
+				if name != "cdef" {
+					return nil
+				}
+				if len(payload) < 2 || len(payload) != 2+6*int(binary.BigEndian.Uint16(payload)) {
+					return fmt.Errorf("invalid JPEG2000 channel definition")
+				}
+				cdefBoxes = append(cdefBoxes, payload[2:])
+				return nil
+			})
+		})
+		if err != nil {
+			return nil, -1, err
+		}
+	}
+	return jpxChannelsFromCdef(cdefBoxes, planes, colors, masked)
+}
+
+// jpxCodestream 读取单码流容器，颜色空间由PDF字典确定
+// 入参: data JPEG2000编码数据
+// 返回: []byte 原始码流, error 容器错误
+func jpxCodestream(data []byte) ([]byte, error) {
+	if len(data) >= 2 && data[0] == 0xff && data[1] == 0x4f {
+		return data, nil
+	}
+	if len(data) < 12 || !bytes.Equal(data[:12], []byte{0, 0, 0, 12, 'j', 'P', ' ', ' ', 13, 10, 135, 10}) {
+		return nil, fmt.Errorf("invalid JPEG2000 container signature")
+	}
+	var stream []byte
+	err := walkJPXBoxes(data, func(name string, payload []byte) error {
+		switch name {
+		case "jp2c":
+			if stream != nil {
+				return &UnsupportedError{Feature: "multiple JPEG2000 codestreams"}
+			}
+			stream = payload
+		case "jp2h":
+			return walkJPXBoxes(payload, func(name string, payload []byte) error {
+				switch name {
+				case "cdef":
+					if len(payload) < 2 {
+						return fmt.Errorf("invalid JPEG2000 channel definition")
+					}
+					n := int(binary.BigEndian.Uint16(payload))
+					if len(payload) != 2+6*n {
+						return fmt.Errorf("invalid JPEG2000 channel definition")
+					}
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(stream) == 0 {
+		return nil, fmt.Errorf("missing JPEG2000 codestream")
+	}
+	return stream, nil
+}
+
+// walkJPXBoxes 访问单层JPEG2000数据盒，支持扩展长度和末尾数据盒
+// 入参: data 数据盒序列, visit 数据盒访问函数
+// 返回: error 边界或访问错误
+func walkJPXBoxes(data []byte, visit func(string, []byte) error) error {
+	for len(data) > 0 {
+		if len(data) < 8 {
+			return fmt.Errorf("truncated JPEG2000 box")
+		}
+		length, header := uint64(binary.BigEndian.Uint32(data)), uint64(8)
+		if length == 1 {
+			if len(data) < 16 {
+				return fmt.Errorf("truncated JPEG2000 box length")
+			}
+			length, header = binary.BigEndian.Uint64(data[8:]), 16
+		} else if length == 0 {
+			length = uint64(len(data))
+		}
+		if length < header || length > uint64(len(data)) {
+			return fmt.Errorf("invalid JPEG2000 box length")
+		}
+		if err := visit(string(data[4:8]), data[header:length]); err != nil {
+			return err
+		}
+		data = data[length:]
+	}
+	return nil
+}
+
+// JPXLossless 查询JPEG2000图像流的无损编码标志及最大分量位深，仅解析头部不解码像素
+// 非JPXDecode图像返回false、0和nil错误
+// 返回: bool 是否无损编码, int 最大分量位深, error 容器或码流错误
+func (i *Image) JPXLossless() (bool, int, error) {
+	return i.JPXLosslessContext(context.Background())
+}
+
+// JPXLosslessContext 查询JPEG2000图像流的无损编码标志及最大分量位深，仅解析头部不解码像素
+// 非JPXDecode图像返回false、0和nil错误
+// 入参: ctx 取消上下文
+// 返回: bool 是否无损编码, int 最大分量位深, error 容器、码流或取消错误
+func (i *Image) JPXLosslessContext(ctx context.Context) (bool, int, error) {
+	if ctx == nil {
+		return false, 0, fmt.Errorf("invalid image context")
+	}
+	if err := ctx.Err(); err != nil {
+		return false, 0, err
+	}
+	if i == nil || i.Stream == nil {
+		return false, 0, nil
+	}
+	if i.reader != nil && i.reader.isClosed() {
+		return false, 0, os.ErrClosed
+	}
+	data, _, err := i.encodedFileContext(ctx, "JPXDecode")
+	if err != nil || data == nil {
+		return false, 0, err
+	}
+	stream, err := jpxCodestream(data)
+	if err != nil {
+		return false, 0, err
+	}
+	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
+	options := i.jpxDecodeOptions(false, maxBytes)
+	options.Workers = 1
+	decoder, err := j2kgo.NewDecoder(ctx, bytes.NewReader(stream), options)
+	if err != nil {
+		return false, 0, wrapJPXError(err)
+	}
+	defer decoder.Close()
+	info := decoder.Info()
+	maxBitDepth := 0
+	for _, component := range info.Components {
+		if int(component.Precision) > maxBitDepth {
+			maxBitDepth = int(component.Precision)
+		}
+	}
+	lossless, err := decoder.Lossless(ctx)
+	if err != nil {
+		return false, 0, wrapJPXError(err)
+	}
+	return lossless, maxBitDepth, ctx.Err()
+}
+
+// jpxMaskMode 在取消上下文内读取JPEG2000内嵌软遮罩模式
+// 入参: ctx 取消上下文
+// 返回: int 遮罩模式, error 参数或取消错误
+func (i *Image) jpxMaskMode(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	filters, _, err := i.Stream.filterChain(i.reader)
+	if err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if len(filters) == 0 || filters[len(filters)-1] != Name("JPXDecode") {
+		return 0, nil
+	}
+	value, err := i.reader.resolveOptional(i.Stream.Dictionary["SMaskInData"])
+	if err != nil || value == nil {
+		return 0, err
+	}
+	mode, ok := value.(Integer)
+	if !ok || mode < 0 || mode > 2 {
+		return 0, fmt.Errorf("invalid JPEG2000 SMaskInData")
+	}
+	return int(mode), ctx.Err()
+}
+
+// ColorModel 返回非预乘颜色模型
+// 返回: color.Model 颜色模型
+func (s *jpxSampleImage) ColorModel() color.Model { return color.NRGBA64Model }
+
+// Bounds 返回JPEG2000图像边界
+// 返回: image.Rectangle 图像边界
+func (s *jpxSampleImage) Bounds() image.Rectangle { return s.bounds }
+
+// Opaque 仅检查透明度通道，不执行逐像素颜色变换
+// 返回: bool 是否完全不透明
+func (s *jpxSampleImage) Opaque() bool {
+	if s.alpha < 0 {
+		return true
+	}
+	for y := s.bounds.Min.Y; y < s.bounds.Max.Y; y++ {
+		for x := s.bounds.Min.X; x < s.bounds.Max.X; x++ {
+			if s.sample(s.alpha, x, y) != 65535 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// At 读取映射后的颜色和透明度，不应用PDF色彩管理
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.Color 样本颜色
+func (s *jpxSampleImage) At(x, y int) color.Color {
+	if !image.Pt(x, y).In(s.bounds) {
+		return jpxSample{}
+	}
+	if len(s.channels) > 4 {
+		return jpxDeviceNSample{source: s, x: x, y: y}
+	}
+	return s.pixel(x, y)
+}
+
+// NRGBA64At 直接读取JPEG2000预览颜色，保留独立透明度
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.NRGBA64 非预乘颜色
+func (s *jpxSampleImage) NRGBA64At(x, y int) color.NRGBA64 {
+	if !image.Pt(x, y).In(s.bounds) {
+		return color.NRGBA64{}
+	}
+	if len(s.channels) > 4 {
+		return imageNRGBASample(jpxDeviceNSample{source: s, x: x, y: y})
+	}
+	pixel := s.pixel(x, y)
+	if pixel.cmyk {
+		r, g, b, a := pixel.RGBA()
+		return imageUnpremultiply(color.RGBA64{R: uint16(r), G: uint16(g), B: uint16(b), A: uint16(a)})
+	}
+	return color.NRGBA64{R: pixel.values[0], G: pixel.values[1], B: pixel.values[2], A: pixel.alpha}
+}
+
+// pixel 读取映射后的原始分量，不通过颜色接口传递
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: jpxSample 样本颜色
+func (s *jpxSampleImage) pixel(x, y int) jpxSample {
+	pixel := jpxSample{alpha: 65535, cmyk: s.cmyk}
+	for c, index := range s.channels {
+		pixel.values[c] = s.sample(index, x, y)
+	}
+	if len(s.channels) == 1 {
+		pixel.values[1], pixel.values[2] = pixel.values[0], pixel.values[0]
+	}
+	if s.ycc {
+		cb, cr := float64(pixel.values[1])-s.chroma[0], float64(pixel.values[2])-s.chroma[1]
+		y := float64(pixel.values[0])
+		pixel.values[0] = uint16(math.Round(math.Max(0, math.Min(65535, y+1.402*cr))))
+		pixel.values[1] = uint16(math.Round(math.Max(0, math.Min(65535, y-.344136*cb-.714136*cr))))
+		pixel.values[2] = uint16(math.Round(math.Max(0, math.Min(65535, y+1.772*cb))))
+	}
+	if s.alpha >= 0 {
+		pixel.alpha = s.sample(s.alpha, x, y)
+	}
+	return pixel
+}
+
+// sample 按采样网格读取原始样本并归一化为十六位分量
+// 入参: index 平面索引, x 横向坐标, y 纵向坐标
+// 返回: uint16 样本值
+func (s *jpxSampleImage) sample(index, x, y int) uint16 {
+	var palette []uint16
+	if len(s.mapping) != 0 {
+		palette = s.mapping[index].palette
+		index = s.mapping[index].component
+	}
+	c := s.planes[index]
+	spec, bounds := c.Info(), s.planeBounds(index)
+	sx, sy := x, y
+	if spec.XStep != 1 {
+		ratio := int64(spec.XStep)
+		sx = int((int64(x)+s.x0)/ratio - (s.x0+ratio-1)/ratio)
+	}
+	if spec.YStep != 1 {
+		ratio := int64(spec.YStep)
+		sy = int((int64(y)+s.y0)/ratio - (s.y0+ratio-1)/ratio)
+	}
+	sx, sy = min(bounds.Dx()-1, max(0, sx)), min(bounds.Dy()-1, max(0, sy))
+	raw := c.Sample(bounds.Min.X+sx, bounds.Min.Y+sy)
+	if spec.Signed {
+		raw += int64(1) << (spec.Precision - 1)
+	}
+	if palette != nil {
+		if raw < 0 {
+			raw = 0
+		}
+		return palette[min(uint64(raw), uint64(len(palette)-1))]
+	}
+	maximum := uint64(1)<<spec.Precision - 1
+	var value uint64
+	if raw > 0 {
+		value = min(uint64(raw), maximum)
+	}
+	switch spec.Precision {
+	case 1:
+		return uint16(value * 65535)
+	case 2:
+		return uint16(value * 21845)
+	case 4:
+		return uint16(value * 4369)
+	case 8:
+		return uint16(value * 257)
+	case 16:
+		return uint16(value)
+	}
+	return uint16((value*65535 + maximum/2) / maximum)
+}
+
+// precision 返回容器输出通道的有效位深
+// 入参: index 输出通道
+// 返回: int 分量位深
+func (s *jpxSampleImage) precision(index int) int {
+	if len(s.mapping) != 0 {
+		return s.mapping[index].precision
+	}
+	return int(s.planes[index].Info().Precision)
+}
+
+// RGBA 返回预乘设备色预览，原始分量由图像解码流程解释
+// 返回: uint32 红、绿、蓝及透明度
+func (s jpxSample) RGBA() (uint32, uint32, uint32, uint32) {
+	r, g, b := uint32(s.values[0]), uint32(s.values[1]), uint32(s.values[2])
+	if s.cmyk {
+		r, g, b, _ = s.values.RGBA()
+	}
+	a := uint32(s.alpha)
+	return r * a / 65535, g * a / 65535, b * a / 65535, a
+}
+
+// jpxCodestreamDepth 校验JPEG2000码流所有分量精度并返回各分量位深
+// 入参: code 原始码流, count 分量数
+// 返回: []int 各分量位深, error 精度超限错误
+func jpxCodestreamDepth(code []byte, count int) ([]int, error) {
+	compBits := make([]int, count)
+	for n := 0; n < count; n++ {
+		bits := int(code[42+3*n]&127) + 1
+		if bits > 16 {
+			return nil, &UnsupportedError{Feature: "JPEG2000 component precision"}
+		}
+		compBits[n] = bits
+	}
+	return compBits, nil
+}
+
+// jpxChannelPrecisions 从JPEG2000容器与已校验分量位深提取颜色通道的真实位深
+// 入参: data 容器或码流数据, compBits 已校验的各码流分量位深, colorCount 期望颜色分量数，零值按容器推导, explicitSpace 是否显式指定颜色空间, indexed 是否索引色, masked 是否启用内嵌软遮罩
+// 返回: []int 各颜色通道真实位深, error 精度超限或容器错误
+func jpxChannelPrecisions(data []byte, compBits []int, colorCount int, explicitSpace, indexed, masked bool) ([]int, error) {
+	count := len(compBits)
+	planeBits := compBits
+	applyMapping := !(indexed && explicitSpace)
+	hasCmap := false
+	var palette, channelMap []byte
+	var cdefBoxes [][]byte
+	if !(len(data) >= 2 && data[0] == 255 && data[1] == 79) {
+		err := walkJPXBoxes(data, func(name string, payload []byte) error {
+			if name != "jp2h" {
+				return nil
+			}
+			return walkJPXBoxes(payload, func(name string, payload []byte) error {
+				switch name {
+				case "pclr":
+					if applyMapping {
+						if palette != nil {
+							return fmt.Errorf("duplicate JPEG2000 palette")
+						}
+						palette = payload
+					}
+				case "cmap":
+					if len(payload) > 0 {
+						hasCmap = true
+					}
+					if applyMapping {
+						if channelMap != nil {
+							return fmt.Errorf("duplicate JPEG2000 component mapping")
+						}
+						channelMap = payload
+					}
+				case "cdef":
+					if len(payload) < 2 || len(payload) != 2+6*int(binary.BigEndian.Uint16(payload)) {
+						return fmt.Errorf("invalid JPEG2000 channel definition")
+					}
+					cdefBoxes = append(cdefBoxes, payload[2:])
+				}
+				return nil
+			})
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !applyMapping && hasCmap {
+		cdefBoxes = nil
+	}
+	if palette != nil || channelMap != nil {
+		if len(channelMap) == 0 || len(channelMap)%4 != 0 {
+			return nil, fmt.Errorf("invalid JPEG2000 component mapping")
+		}
+		var depths []byte
+		if palette != nil {
+			if len(palette) < 3 {
+				return nil, fmt.Errorf("invalid JPEG2000 palette header")
+			}
+			entries, cols := int(binary.BigEndian.Uint16(palette)), int(palette[2])
+			if entries == 0 || cols == 0 || len(palette) < 3+cols {
+				return nil, fmt.Errorf("invalid JPEG2000 palette dimensions")
+			}
+			depths = palette[3 : 3+cols]
+			for _, depth := range depths {
+				if int(depth&127)+1 > 31 {
+					return nil, &UnsupportedError{Feature: "JPEG2000 palette precision"}
+				}
+			}
+		}
+		mapped := make([]int, len(channelMap)/4)
+		for n := range mapped {
+			entry := channelMap[4*n:]
+			component, kind, column := int(binary.BigEndian.Uint16(entry)), entry[2], int(entry[3])
+			if component >= count || kind > 1 || kind == 0 && column != 0 || kind == 1 && column >= len(depths) {
+				return nil, fmt.Errorf("invalid JPEG2000 mapped channel")
+			}
+			if kind == 1 {
+				mapped[n] = min(int(depths[column]&127)+1, 16)
+			} else {
+				mapped[n] = compBits[component]
+			}
+		}
+		planeBits = mapped
+	}
+	if colorCount > 0 {
+		channels, _, err := jpxChannelsFromCdef(cdefBoxes, len(planeBits), colorCount, false)
+		if err == nil {
+			depths := make([]int, len(channels))
+			for n, ch := range channels {
+				depths[n] = planeBits[ch]
+			}
+			return depths, nil
+		}
+		if indexed {
+			return []int{planeBits[0]}, nil
+		}
+	}
+	if len(cdefBoxes) != 0 {
+		cdef := cdefBoxes[len(cdefBoxes)-1]
+		type colorEntry struct {
+			association int
+			bits        int
+		}
+		var entries []colorEntry
+		for entry := cdef; len(entry) != 0; entry = entry[6:] {
+			channel := int(binary.BigEndian.Uint16(entry))
+			kind := binary.BigEndian.Uint16(entry[2:])
+			association := int(binary.BigEndian.Uint16(entry[4:]))
+			if kind == 0 && channel < len(planeBits) && association >= 1 && association != 65535 {
+				entries = append(entries, colorEntry{association: association, bits: planeBits[channel]})
+			}
+		}
+		if len(entries) != 0 {
+			sort.SliceStable(entries, func(a, b int) bool { return entries[a].association < entries[b].association })
+			depths := make([]int, len(entries))
+			for n, entry := range entries {
+				depths[n] = entry.bits
+			}
+			return depths, nil
+		}
+	}
+	if colorCount > 0 && colorCount <= len(planeBits) {
+		return planeBits[:colorCount], nil
+	}
+	if masked && len(planeBits) > 1 {
+		return planeBits[:len(planeBits)-1], nil
+	}
+	return planeBits, nil
+}
+
+// jpxSpaceComponents 推导JPEG2000颜色空间的源通道数及索引标志，不解码配置流
+// 入参: space 已解析颜色空间
+// 返回: int 源颜色通道数，未知资源名返回零, bool 是否为索引色
+func (r *Reader) jpxSpaceComponents(space Object) (int, bool) {
+	switch value := space.(type) {
+	case Name:
+		switch value {
+		case "DeviceGray":
+			return 1, false
+		case "DeviceRGB":
+			return 3, false
+		case "DeviceCMYK":
+			return 4, false
+		}
+	case Array:
+		if len(value) == 0 {
+			return 0, false
+		}
+		switch value[0] {
+		case Name("Indexed"):
+			if len(value) == 4 {
+				return 1, true
+			}
+		case Name("CalGray"):
+			if len(value) == 2 {
+				return 1, false
+			}
+		case Name("Separation"):
+			if len(value) == 4 {
+				return 1, false
+			}
+		case Name("CalRGB"), Name("Lab"):
+			if len(value) == 2 {
+				return 3, false
+			}
+		case Name("ICCBased"):
+			if _, n, err := r.iccProfileStream(value); err == nil {
+				return int(n), false
+			}
+		case Name("DeviceN"):
+			if names, _, err := r.deviceNColorants(value); err == nil {
+				return len(names), false
+			}
+		}
+	}
+	return 0, false
+}
+
+// jpxDefaults 在取消上下文内读取JPEG2000颜色通道真实位深及容器颜色声明，按PDF标准选择回退空间
+// 入参: ctx 取消上下文, stream 图像流, explicitSpace 已解析的显式颜色空间
+// 返回: int 位深, Object 颜色空间, error 容器、颜色或取消错误
+func (r *Reader) jpxDefaults(ctx context.Context, stream *Stream, explicitSpace Object) (int, Object, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	filters, parameters, err := stream.filterChain(r)
+	if err != nil || len(filters) == 0 || filters[len(filters)-1] != Name("JPXDecode") {
+		return 0, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	data := stream.Data
+	if len(filters) > 1 {
+		data, err = r.DecodeStreamContext(ctx, &Stream{Dictionary: Dictionary{"Filter": filters[:len(filters)-1], "DecodeParms": parameters[:len(parameters)-1]}, Data: data, maxStreamBytes: stream.maxStreamBytes, maxFilterChain: stream.maxFilterChain})
+		if err != nil {
+			return 0, nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	code, err := jpxCodestream(data)
+	if err != nil {
+		return 0, nil, err
+	}
+	_, _, count, err := jpxSize(code)
+	if err != nil {
+		return 0, nil, err
+	}
+	compBits, err := jpxCodestreamDepth(code, count)
+	if err != nil {
+		return 0, nil, err
+	}
+	space, _, err := r.jpxColorSpace(ctx, data, stream.Dictionary, count)
+	if err != nil {
+		return 0, nil, err
+	}
+	effectiveSpace := explicitSpace
+	if effectiveSpace == nil {
+		effectiveSpace = space
+	}
+	colorCount, indexed := r.jpxSpaceComponents(effectiveSpace)
+	masked := false
+	if value, err := r.resolveOptional(stream.Dictionary["SMaskInData"]); err == nil {
+		if mode, ok := value.(Integer); ok && mode != 0 {
+			masked = true
+		}
+	}
+	depths, err := jpxChannelPrecisions(data, compBits, colorCount, explicitSpace != nil, indexed, masked)
+	if err != nil {
+		return 0, nil, err
+	}
+	depth := 0
+	for _, bits := range depths {
+		depth = max(depth, bits)
+	}
+	return depth, space, ctx.Err()
+}
+
+// jpxColorSpace 按颜色声明优先级和近似程度选择空间，未支持时按通道数回退
+// 入参: ctx 取消上下文, data 容器数据, dict 图像字典, count 码流通道数
+// 返回: Object 颜色空间, bool 是否使用sYCC, error 容器或取消错误
+func (r *Reader) jpxColorSpace(ctx context.Context, data []byte, dict Dictionary, count int) (Object, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	space, err := r.resolveOptional(dict["ColorSpace"])
+	if err != nil {
+		return nil, false, err
+	}
+	if space != nil {
+		return nil, false, nil
+	}
+	var specifications [][]byte
+	var definitions []byte
+	if len(data) >= 12 && bytes.Equal(data[:12], []byte{0, 0, 0, 12, 'j', 'P', ' ', ' ', 13, 10, 135, 10}) {
+		err := walkJPXBoxes(data, func(name string, payload []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if name != "jp2h" {
+				return nil
+			}
+			return walkJPXBoxes(payload, func(name string, payload []byte) error {
+				switch name {
+				case "colr":
+					if len(payload) < 3 {
+						return fmt.Errorf("invalid JPEG2000 color specification")
+					}
+					specifications = append(specifications, payload)
+				case "cmap":
+					if len(payload) == 0 || len(payload)%4 != 0 {
+						return fmt.Errorf("invalid JPEG2000 component mapping")
+					}
+					count = len(payload) / 4
+				case "cdef":
+					if len(payload) < 2 || len(payload) != 2+6*int(binary.BigEndian.Uint16(payload)) {
+						return fmt.Errorf("invalid JPEG2000 channel definition")
+					}
+					definitions = payload[2:]
+				}
+				return nil
+			})
+		})
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	sort.SliceStable(specifications, func(a, b int) bool {
+		x, y := specifications[a], specifications[b]
+		if x[1] != y[1] {
+			return int8(x[1]) > int8(y[1])
+		}
+		return x[2] < y[2]
+	})
+	for _, specification := range specifications {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		switch specification[0] {
+		case 1:
+			if len(specification) < 7 {
+				return nil, false, fmt.Errorf("invalid JPEG2000 enumerated color space")
+			}
+			code := binary.BigEndian.Uint32(specification[3:])
+			switch code {
+			case 16, 18:
+				return Name("DeviceRGB"), code == 18, nil
+			case 17:
+				return Name("DeviceGray"), false, nil
+			case 12:
+				return Name("DeviceCMYK"), false, nil
+			}
+		case 2, 3:
+			profile := specification[3:]
+			if len(profile) < 128 {
+				if r == nil || r.warning == nil {
+					return nil, false, fmt.Errorf("invalid JPEG2000 ICC profile")
+				}
+				continue
+			}
+			model := string(profile[16:20])
+			components := map[string]Integer{"GRAY": 1, "RGB ": 3, "CMYK": 4, "Lab ": 3}[model]
+			if components == 0 || r == nil {
+				continue
+			}
+			profile = bytes.Clone(profile)
+			parsed, err := r.readICCProfileData(profile, int(components))
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, false, ctx.Err()
+				}
+				if isFatalReaderError(err) {
+					return nil, false, err
+				}
+				continue
+			}
+			if parsed == nil {
+				continue
+			}
+			streamDict := Dictionary{"N": components}
+			if model == "Lab " {
+				streamDict["Range"] = Array{Integer(0), Integer(100), Integer(-128), Integer(127), Integer(-128), Integer(127)}
+			}
+			return Array{Name("ICCBased"), &Stream{Dictionary: streamDict, Data: profile, reader: r, cache: r.cache, hasWarning: r.warning != nil}}, false, nil
+		}
+	}
+	if definitions != nil {
+		nonColor := make(map[uint16]bool)
+		for entry := definitions; len(entry) != 0; entry = entry[6:] {
+			kind := binary.BigEndian.Uint16(entry[2:])
+			if kind == 1 || kind == 2 || kind == 65535 {
+				nonColor[binary.BigEndian.Uint16(entry)] = true
+			}
+		}
+		count -= len(nonColor)
+	} else {
+		value, err := r.resolveOptional(dict["SMaskInData"])
+		if err != nil {
+			return nil, false, err
+		}
+		if mode, ok := value.(Integer); ok && mode != 0 {
+			count--
+		}
+	}
+	fallback := map[int]Name{1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK"}[count]
+	if fallback == "" {
+		return nil, false, &UnsupportedError{Feature: "JPEG2000 color channel count"}
+	}
+	return fallback, false, nil
+}
+
+// jpxSamplesRowsContext 按PDF通道定义读取原始分量，行输出时保留区域解码器并执行流预算校验
+// 入参: ctx 取消上下文, data 编码数据, cmyk 四色空间, size 像素需求, rows 可选行解码资源, maxBytes 流解压字节上限
+// 返回: image.Image 分量图像, error 解码、超限或取消错误
+func (i *Image) jpxSamplesRowsContext(ctx context.Context, data []byte, cmyk bool, size image.Point, rows *imageRowContext, maxBytes int64) (image.Image, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	streamMax, _ := effectiveStreamLimits(i.reader, i.Stream)
+	if maxBytes <= 0 || streamMax > 0 && streamMax < maxBytes {
+		maxBytes = streamMax
+	}
+	stream, err := jpxCodestream(data)
+	if err != nil {
+		return nil, err
+	}
+	width, height, streamCount, err := jpxSize(stream)
+	if err != nil {
+		return nil, err
+	}
+	colorSpace := normalizeDeviceColorSpace(i.ColorSpace)
+	cmyk = cmyk || colorSpace == Name("DeviceCMYK")
+	count := 3
+	if cmyk {
+		count = 4
+	} else if colorSpace == Name("DeviceGray") || i.ImageMask {
+		count = 1
+	} else if space, ok := colorSpace.(Array); ok && len(space) > 0 {
+		switch space[0] {
+		case Name("CalGray"), Name("Indexed"), Name("Separation"):
+			count = 1
+		case Name("DeviceN"):
+			definition, err := i.reader.readDeviceNSpaceContext(ctx, space, i.effectiveColorSpace, 0)
+			if err != nil {
+				return nil, err
+			}
+			count = definition.components
+		case Name("ICCBased"):
+			_, n, err := i.reader.iccProfileStream(space)
+			if err != nil {
+				return nil, err
+			}
+			count = int(n)
+		}
+	}
+	mode, err := i.jpxMaskMode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	size, err = jpxTargetSize(ctx, data, size)
+	if err != nil {
+		return nil, err
+	}
+	checkW, checkH := width, height
+	if size != (image.Point{}) && rows == nil {
+		dst := boundedSampleSize(width, height, size)
+		checkW, checkH = dst.X, dst.Y
+	}
+	if width != i.Width || height != i.Height {
+		if i.Warning == nil {
+			return nil, fmt.Errorf("JPEG2000 dimensions differ from image dictionary")
+		}
+		if err := jpxCheckSampleBudget(stream, checkW, checkH, streamCount, count, maxBytes); err != nil {
+			return nil, err
+		}
+		if width <= 0 || height <= 0 || width > jpegRecoveryPixelLimit/height {
+			return nil, fmt.Errorf("JPEG2000 dimension recovery exceeds sample budget")
+		}
+		i.Warning(Diagnostic{Message: fmt.Sprintf("JPEG2000 dimensions differ from image dictionary; using image data dimensions %dx%d", width, height)})
+	} else if err := jpxCheckSampleBudget(stream, checkW, checkH, streamCount, count, maxBytes); err != nil {
+		return nil, err
+	}
+	options := i.jpxDecodeOptions(true, maxBytes)
+	decoder, err := j2kgo.NewDecoder(ctx, bytes.NewReader(stream), options)
+	var limitErr *j2kgo.LimitError
+	if err != nil && !errors.As(err, &limitErr) && i.Warning != nil && ctx.Err() == nil {
+		end := bytes.LastIndex(stream, []byte{255, 217}) + 2
+		if end > 2 && end < len(stream) {
+			if recovered, recoveredErr := j2kgo.NewDecoder(ctx, bytes.NewReader(stream[:end]), i.jpxDecodeOptions(false, maxBytes)); recoveredErr == nil {
+				i.Warning(Diagnostic{Message: fmt.Sprintf("JPEG2000 has %d trailing bytes after a complete EOC; retaining all validated tile-parts", len(stream)-end)})
+				decoder, err = recovered, nil
+			}
+		}
+	}
+	if err != nil {
+		return nil, wrapJPXError(err)
+	}
+	retained := false
+	defer func() {
+		if !retained {
+			decoder.Close()
+		}
+	}()
+	var raster *j2kgo.Raster
+	var rowReader *jpxRowReader
+	reduce, err := decoder.Reduction(size)
+	if err != nil {
+		return nil, wrapJPXError(err)
+	}
+	if rows != nil && reduce == 0 {
+		rowReader = newJPXRowReader(decoder)
+		raster, err = rowReader.read(ctx, 0, 1)
+	} else {
+		raster, err = decoder.DecodeSize(ctx, size)
+	}
+	if err != nil && size != (image.Point{}) {
+		full := decoder.Info().Bounds
+		for errors.As(err, &limitErr) {
+			shift := uint(reduce + 1)
+			if shift >= 31 {
+				break
+			}
+			nextSize := image.Point{X: max(1, full.Dx()>>shift), Y: max(1, full.Dy()>>shift)}
+			nextReduce, reduceErr := decoder.Reduction(nextSize)
+			if reduceErr != nil || nextReduce <= reduce {
+				break
+			}
+			reduce = nextReduce
+			raster, err = decoder.DecodeSize(ctx, nextSize)
+			if err == nil && i.Warning != nil {
+				b := raster.Info().Bounds
+				i.Warning(Diagnostic{Message: fmt.Sprintf("JPEG2000 target size reduced to %dx%d to stay within wavelet memory budget", b.Dx(), b.Dy())})
+			}
+		}
+	}
+	if err != nil {
+		return nil, wrapJPXError(err)
+	}
+	info := raster.Info()
+	if rowReader != nil {
+		info = rowReader.info
+	}
+	components := make([]*j2kgo.Component, len(info.Components))
+	for n := range components {
+		components[n] = raster.Component(n)
+		if components[n].Bounds().Empty() {
+			return nil, fmt.Errorf("empty JPEG2000 component plane")
+		}
+	}
+	if i.ImageMask && (len(components) != 1 || info.Components[0].Precision != 1) {
+		return nil, fmt.Errorf("JPEG2000 stencil requires one one-bit channel")
+	}
+	planeCount := len(components)
+	var mapping []jpxMapping
+	indexed := false
+	if space, ok := colorSpace.(Array); ok && len(space) > 0 {
+		indexed = space[0] == Name("Indexed")
+	}
+	channelData := data
+	if !(indexed && i.Stream.Dictionary["ColorSpace"] != nil) {
+		mapping, err = jpxComponentMapping(data, components)
+		if err != nil {
+			return nil, err
+		}
+		if len(mapping) != 0 {
+			planeCount = len(mapping)
+		}
+	} else {
+		hasCmap, err := jpxHasCmap(data)
+		if err != nil {
+			return nil, err
+		}
+		if hasCmap {
+			channelData = stream
+		}
+	}
+	channels, alpha, err := jpxChannels(channelData, planeCount, count, mode != 0)
+	if err != nil {
+		return nil, err
+	}
+	var ycc bool
+	if !i.ImageMask {
+		_, ycc, err = i.reader.jpxColorSpace(ctx, data, i.Stream.Dictionary, len(components))
+		if err != nil {
+			return nil, err
+		}
+	}
+	bounds := image.Rect(0, 0, info.Bounds.Dx(), info.Bounds.Dy())
+	x0, y0 := int64(info.Bounds.Min.X), int64(info.Bounds.Min.Y)
+	ycc = ycc && len(channels) >= 3
+	out := &jpxSampleImage{planes: components, channels: channels, mapping: mapping, alpha: alpha, bounds: bounds, x0: x0, y0: y0, cmyk: count == 4, ycc: ycc, rows: rowReader}
+	if ycc && len(channels) >= 3 {
+		for n := range out.chroma {
+			precision := out.precision(channels[n+1])
+			out.chroma[n] = float64(uint64(1)<<(precision-1)) * 65535 / float64(uint64(1)<<precision-1)
+		}
+	}
+	if rowReader != nil {
+		rows.sources = append(rows.sources, out)
+		retained = true
+	}
+	return out, nil
+}
+
+// jpxDecodeOptions 构造JPEG2000解码选项并透传并发与流内存预算上限
+// 入参: withWarning 是否附带诊断回调, maxBytes 流解压字节上限
+// 返回: *j2kgo.DecodeOptions 解码选项
+func (i *Image) jpxDecodeOptions(withWarning bool, maxBytes int64) *j2kgo.DecodeOptions {
+	workers := i.Workers
+	if workers <= 0 && i.reader != nil {
+		workers = i.reader.decodeWorkers
+	}
+	platformLimit := uint64(imageBufferLimit())
+	maxInput := min(platformLimit, uint64(1<<30))
+	maxSamples := min(platformLimit, uint64(1<<30))
+	maxMemory := min(platformLimit, uint64(512<<20))
+	if budget := imageCompositeBudget(maxBytes); budget > 0 {
+		limit := min(platformLimit, uint64(budget))
+		maxInput = min(maxInput, limit)
+		maxSamples = min(maxSamples, limit)
+		maxMemory = min(maxMemory, limit)
+	}
+	options := &j2kgo.DecodeOptions{
+		Workers: workers,
+		Limits: j2kgo.Limits{
+			MaxInputBytes:  maxInput,
+			MaxSamples:     maxSamples,
+			MaxMemoryBytes: maxMemory,
+		},
+	}
+	if withWarning && i.Warning != nil {
+		options.Warning = func(err error) { i.Warning(Diagnostic{Message: err.Error()}) }
+	}
+	return options
+}
+
+// pngRowCacheLimit 限制单个重采样器的临时缓存，超限仍按原图像采样
+const pngRowCacheLimit = 8 << 20
+
+// pngContextWriter 在分块写入前检查取消及短写
+type pngContextWriter struct {
+	ctx    context.Context
+	writer io.Writer
+}
+
+// pngChunkWriter 将压缩流分为定长IDAT块，不累积整幅编码数据
+type pngChunkWriter struct {
+	writer pngContextWriter
+	data   []byte
+}
+
+// pngImageEncoder 复用单行过滤及压缩缓冲，取消或写入失败后可独立释放
+type pngImageEncoder struct {
+	output     pngContextWriter
+	chunks     pngChunkWriter
+	compressed *zlib.Writer
+	optimized  bool
+	row        []byte
+	previous   []byte
+	filters    [2][]byte
+	pixelBytes int
+}
+
+// pngRowSampler 独立复用颜色及遮罩的重采样行，不展开整幅图像
+type pngRowSampler struct {
+	source image.Image
+	device *deviceSampleImage
+	colors *pngResampleRows
+	mask   *pngResampleRows
+}
+
+// pngResampleRows 保存两行预乘样本及像素中心的横向映射
+type pngResampleRows struct {
+	resample *imageResample
+	x        []pngSampleColumn
+	rows     [2][]color.RGBA64
+	y        [2]int
+	valid    [2]bool
+	weightY  float64
+}
+
+// pngSampleColumn 保存像素中心映射及相邻样本的插值比例
+type pngSampleColumn struct {
+	left   int
+	right  int
+	weight float64
+}
+
+// pngPrecisionImage 提供直接十六位采样，避免高精度调色板被量化为八位颜色
+type pngPrecisionImage struct {
+	image.Image
+}
+
+// pngNormalizedPaletteImage 统一八位精确调色板为非预乘颜色，保留索引PNG编码路径
+type pngNormalizedPaletteImage struct {
+	image.PalettedImage
+	palette color.Palette
+}
+
+// EncodePNG 按行无损编码图像，保留颜色精度及透明度，不展开整幅延迟图像
+// 图像解码由调用方完成，取消或写入失败时输出可能不完整
+// 入参: ctx 取消上下文, writer 输出流, source 已解码图像
+// 返回: error 图像参数、取消或写入错误
+func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error {
+	if ctx == nil || writer == nil {
+		return fmt.Errorf("missing PNG context or writer")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if source == nil {
+		return fmt.Errorf("missing PNG image")
+	}
+	bounds := source.Bounds()
+	if bounds.Empty() || bounds.Dx() <= 0 || bounds.Dy() <= 0 || int64(bounds.Dx()) > 1<<31-1 || int64(bounds.Dy()) > 1<<31-1 {
+		return fmt.Errorf("invalid PNG dimensions")
+	}
+	if err := validateSourceImage(ctx, source); err != nil {
+		return err
+	}
+	if palette, ok := source.ColorModel().(color.Palette); ok {
+		palImg, isPalImg := source.(image.PalettedImage)
+		precise := !isPalImg || len(palette) > 256
+		needsNormalize := false
+		if !precise {
+			for _, entry := range palette {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				pixel := imageNRGBASample(entry)
+				if pixel.R%257 != 0 || pixel.G%257 != 0 || pixel.B%257 != 0 || pixel.A%257 != 0 {
+					precise = true
+					break
+				}
+				if _, ok := entry.(color.NRGBA); !ok {
+					needsNormalize = true
+				}
+			}
+		}
+		if precise {
+			source = &pngPrecisionImage{source}
+		} else if needsNormalize {
+			normalized := make(color.Palette, len(palette))
+			for i, entry := range palette {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				pixel := imageNRGBASample(entry)
+				normalized[i] = color.NRGBA{R: uint8(pixel.R >> 8), G: uint8(pixel.G >> 8), B: uint8(pixel.B >> 8), A: uint8(pixel.A >> 8)}
+			}
+			if pal, ok := source.(*image.Paletted); ok {
+				copied := *pal
+				copied.Palette = normalized
+				source = &copied
+			} else {
+				source = &pngNormalizedPaletteImage{PalettedImage: palImg, palette: normalized}
+			}
+		}
+	}
+	output := pngContextWriter{ctx: ctx, writer: writer}
+	_, direct := source.(interface{ NRGBA64At(int, int) color.NRGBA64 })
+	nrgba, _ := source.(*image.NRGBA)
+	_, cmyk := source.(*image.CMYK)
+	if _, packed := source.(*packedGrayImage); !direct && !packed && !cmyk && nrgba == nil {
+		if _, rowBytes, err := imageBufferSize(bounds.Dx(), 6, 8); err != nil || bounds.Dx() > imageBufferLimit()/64 || rowBytes > optimizationBufferLimit {
+			return fmt.Errorf("PNG row exceeds platform buffer range")
+		}
+		return png.Encode(output, source)
+	}
+	depth, channels, kind, err := pngSampleFormat(ctx, source)
+	if err != nil {
+		return err
+	}
+	sampler, err := newPNGRowSampler(source)
+	if err != nil {
+		return err
+	}
+	gray, _ := source.(*mappedGrayImage)
+	var grayBytes [256]byte
+	if gray != nil && depth == gray.source.depth && depth < 8 {
+		grayBytes = pngGrayByteMap(gray, depth)
+	}
+	encoder, err := newPNGImageEncoder(ctx, writer, bounds, depth, channels, kind)
+	if err != nil {
+		return err
+	}
+	defer encoder.release()
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := sampler.prepare(ctx, y); err != nil {
+			return err
+		}
+		row := encoder.row
+		if nrgba != nil {
+			start := nrgba.PixOffset(bounds.Min.X, y)
+			input := nrgba.Pix[start : start+bounds.Dx()*4]
+			if channels == 4 {
+				copy(row, input)
+			} else {
+				for x := 0; x < bounds.Dx(); x++ {
+					if x&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					copy(row[x*3:x*3+3], input[x*4:x*4+3])
+				}
+			}
+		} else if gray != nil {
+			if err := pngGrayRow(ctx, row, gray, y, depth, &grayBytes); err != nil {
+				return err
+			}
+		} else {
+			written, err := pngJPXRow(ctx, row, source, y, depth, channels)
+			if err != nil {
+				return err
+			}
+			if !written {
+				for start := bounds.Min.X; start < bounds.Max.X; {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					end := start + min(4096, bounds.Max.X-start)
+					for x := start; x < end; x++ {
+						pixel := sampler.sample(x, y)
+						values := [4]uint16{pixel.R, pixel.G, pixel.B, pixel.A}
+						for c := 0; c < channels; c++ {
+							offset := (x-bounds.Min.X)*encoder.pixelBytes + c*depth/8
+							if depth == 8 {
+								row[offset] = byte(values[c] >> 8)
+							} else {
+								binary.BigEndian.PutUint16(row[offset:], values[c])
+							}
+						}
+					}
+					start = end
+				}
+			}
+		}
+		if err := encoder.writeRow(); err != nil {
+			return err
+		}
+	}
+	return encoder.finish()
+}
+
+// newPNGImageEncoder 建立标准PNG行编码器，不分配整幅彩色缓冲
+// 入参: ctx 取消上下文, writer 输出流, bounds 图像边界, depth 位深, channels 通道数, kind 颜色类型
+// 返回: *pngImageEncoder 行编码器, error 参数或写入错误
+func newPNGImageEncoder(ctx context.Context, writer io.Writer, bounds image.Rectangle, depth, channels, kind int) (*pngImageEncoder, error) {
+	return newPNGImageEncoderWithCompression(ctx, writer, bounds, depth, channels, kind, false)
+}
+
+// newPNGImageEncoderWithCompression 建立独立行编码器，按用途选择压缩缓冲池
+// 入参: ctx 取消上下文, writer 输出流, bounds 图像边界, depth 位深, channels 通道数, kind 颜色类型, optimized 是否使用最高无损压缩
+// 返回: *pngImageEncoder 行编码器, error 参数或写入错误
+func newPNGImageEncoderWithCompression(ctx context.Context, writer io.Writer, bounds image.Rectangle, depth, channels, kind int, optimized bool) (*pngImageEncoder, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if bounds.Empty() || bounds.Dx() <= 0 || bounds.Dy() <= 0 || int64(bounds.Dx()) > 1<<31-1 || int64(bounds.Dy()) > 1<<31-1 {
+		return nil, fmt.Errorf("invalid PNG dimensions")
+	}
+	stride, _, err := imageSampleSize(bounds.Dx(), 1, channels, depth)
+	if err != nil || stride >= imageBufferLimit()/4 || stride > optimizationBufferLimit/4 {
+		return nil, fmt.Errorf("PNG row exceeds platform buffer range")
+	}
+	s := &pngImageEncoder{output: pngContextWriter{ctx: ctx, writer: writer}, pixelBytes: max(1, channels*depth/8), optimized: optimized}
+	s.row, s.previous = make([]byte, stride), make([]byte, stride)
+	for n := range s.filters {
+		s.filters[n] = make([]byte, stride+1)
+	}
+	if _, err := s.output.Write([]byte("\x89PNG\r\n\x1a\n")); err != nil {
+		return nil, err
+	}
+	var header [13]byte
+	binary.BigEndian.PutUint32(header[:4], uint32(bounds.Dx()))
+	binary.BigEndian.PutUint32(header[4:8], uint32(bounds.Dy()))
+	header[8], header[9] = byte(depth), byte(kind)
+	if err := writePNGChunk(s.output, "IHDR", header[:]); err != nil {
+		return nil, err
+	}
+	s.chunks = pngChunkWriter{writer: s.output, data: make([]byte, 0, 32768)}
+	if optimized {
+		s.compressed = optimizationCompressor(&s.chunks)
+	} else {
+		s.compressed = imageCompressor(&s.chunks)
+	}
+	return s, nil
+}
+
+// pngJPXRow 批量读取分量行并按采样间隔展开，保留通道顺序、调色板及透明度精度
+// 入参: ctx 取消上下文, row 输出行, source 图像, y 行坐标, depth 输出位深, channels 输出通道数
+// 返回: bool 是否完成直接采样, error 读取或取消错误
+func pngJPXRow(ctx context.Context, row []byte, source image.Image, y, depth, channels int) (bool, error) {
+	var samples *jpxSampleImage
+	embedded := true
+	switch s := source.(type) {
+	case *jpxSampleImage:
+		samples = s
+	case *deviceSampleImage:
+		if s.mask != nil || s.palette != nil {
+			return false, nil
+		}
+		samples, _ = s.source.(*jpxSampleImage)
+		embedded = s.embedded
+	}
+	if samples == nil || samples.bounds.Min != (image.Point{}) || samples.cmyk || samples.ycc || len(samples.channels) != 1 && len(samples.channels) != 3 {
+		return false, nil
+	}
+	indices := [4]int{samples.channels[0], samples.channels[0], samples.channels[0], -1}
+	if len(samples.channels) == 3 {
+		copy(indices[:3], samples.channels)
+	}
+	if embedded {
+		indices[3] = samples.alpha
+	}
+	width := samples.bounds.Dx()
+	for _, index := range indices[:channels] {
+		if index < 0 {
+			continue
+		}
+		if len(samples.mapping) != 0 {
+			index = samples.mapping[index].component
+		}
+		plane := samples.planes[index]
+		if plane.Info().XStep == 1 && width > plane.Bounds().Dx() {
+			return false, nil
+		}
+	}
+	stride := channels * depth / 8
+	var data [4096]int64
+	for channel, index := range indices[:channels] {
+		var palette []uint16
+		var bias int64
+		var maximum, step uint64
+		var origin image.Point
+		xStep, xBase, xLast := int64(1), int64(0), int64(width-1)
+		if index >= 0 {
+			if len(samples.mapping) != 0 {
+				palette = samples.mapping[index].palette
+				index = samples.mapping[index].component
+			}
+			plane := samples.planes[index]
+			spec, bounds := plane.Info(), samples.planeBounds(index)
+			xStep = int64(spec.XStep)
+			xBase = (samples.x0 + xStep - 1) / xStep
+			xLast = int64(bounds.Dx() - 1)
+			ratio := int64(spec.YStep)
+			sy := min(bounds.Dy()-1, max(0, int((int64(y)+samples.y0)/ratio-(samples.y0+ratio-1)/ratio)))
+			origin = bounds.Min.Add(image.Pt(0, sy))
+			if spec.Signed {
+				bias = int64(1) << (spec.Precision - 1)
+			}
+			maximum = uint64(1)<<spec.Precision - 1
+			if 65535%maximum == 0 {
+				step = 65535 / maximum
+			}
+		}
+		for start := 0; start < width; start += 4096 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			end := min(start+4096, width)
+			if index >= 0 {
+				first, last := start, end-1
+				if xStep != 1 {
+					first = int(min(xLast, max(0, (int64(start)+samples.x0)/xStep-xBase)))
+					last = int(min(xLast, max(0, (int64(end-1)+samples.x0)/xStep-xBase)))
+				}
+				if err := samples.planes[index].ReadSamples(data[:last-first+1], origin.X+first, origin.Y); err != nil {
+					return false, err
+				}
+				if xStep != 1 {
+					for x := end - 1; x >= start; {
+						sample := min(xLast, max(0, (int64(x)+samples.x0)/xStep-xBase))
+						begin := start
+						if sample != 0 {
+							begin = max(start, int((sample+xBase)*xStep-samples.x0))
+						}
+						value := data[int(sample)-first]
+						for x >= begin {
+							data[x-start] = value
+							x--
+						}
+					}
+				}
+			}
+			for x := start; x < end; x++ {
+				value := uint16(65535)
+				if index >= 0 {
+					sample := data[x-start] + bias
+					if sample < 0 {
+						sample = 0
+					}
+					raw := uint64(sample)
+					if palette != nil {
+						value = palette[min(raw, uint64(len(palette)-1))]
+					} else {
+						raw = min(raw, maximum)
+						if step != 0 {
+							value = uint16(raw * step)
+						} else {
+							value = uint16((raw*65535 + maximum/2) / maximum)
+						}
+					}
+				}
+				offset := x*stride + channel*depth/8
+				if depth == 8 {
+					row[offset] = byte(value >> 8)
+				} else {
+					binary.BigEndian.PutUint16(row[offset:], value)
+				}
+			}
+		}
+	}
+	return true, nil
+}
+
+// pngSampleFormat 按颜色模型选择无损位深，已知不透明时省略透明度通道
+// 入参: ctx 取消上下文, source 图像
+// 返回: int 位深, int 通道数, int PNG颜色类型, error 取消错误
+func pngSampleFormat(ctx context.Context, source image.Image) (int, int, int, error) {
+	depth := 16
+	model := source.ColorModel()
+	if model == color.GrayModel || model == color.NRGBAModel || model == color.RGBAModel {
+		depth = 8
+	}
+	if model == color.GrayModel || model == color.Gray16Model {
+		if gray, ok := source.(*mappedGrayImage); ok && gray.byteExact {
+			for _, bits := range []int{1, 2, 4} {
+				step := uint16(65535 / (1<<bits - 1))
+				exact := true
+				for _, value := range gray.lookup[:1<<gray.source.depth] {
+					if value%step != 0 {
+						exact = false
+						break
+					}
+				}
+				if exact {
+					return bits, 1, 0, nil
+				}
+			}
+		}
+		return depth, 1, 0, nil
+	}
+	switch s := source.(type) {
+	case *image.CMYK, *image.YCbCr, *packedCMYKImage:
+		return depth, 3, 2, nil
+	case *image.NRGBA, *image.NRGBA64, *image.RGBA64, *image.NYCbCrA, *image.Paletted, *pngPrecisionImage:
+		opaque, err := imageOpaqueContext(ctx, s)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if opaque {
+			return depth, 3, 2, nil
+		}
+	case *deviceSampleImage:
+		if s.mask == nil && !s.embedded && s.palette == nil {
+			return depth, 3, 2, nil
+		}
+	case *jpxSampleImage:
+		if s.alpha < 0 {
+			return depth, 3, 2, nil
+		}
+	}
+	return depth, 4, 6, nil
+}
+
+// pngGrayByteMap 将同位深的灰度映射合并为逐字节查找表
+// 入参: source 紧凑灰度图像, depth 输出位深
+// 返回: [256]byte 字节映射表
+func pngGrayByteMap(source *mappedGrayImage, depth int) (lookup [256]byte) {
+	maximum := uint16(1<<depth - 1)
+	step := uint16(65535 / maximum)
+	for n := range lookup {
+		for shift := 8 - depth; shift >= 0; shift -= depth {
+			value := source.lookup[uint16(n>>shift)&maximum] / step
+			lookup[n] |= byte(value << shift)
+		}
+	}
+	return lookup
+}
+
+// pngGrayRow 按输出位深直接映射样本行，不展开整幅灰度图像
+// 入参: ctx 取消上下文, row 输出行, source 紧凑图像, y 源行坐标, depth 输出位深, lookup 字节映射表
+// 返回: error 取消错误
+func pngGrayRow(ctx context.Context, row []byte, source *mappedGrayImage, y, depth int, lookup *[256]byte) error {
+	width := source.Bounds().Dx()
+	input := source.source.data[(y-source.Bounds().Min.Y)*source.source.stride:]
+	if depth < 8 {
+		if depth == source.source.depth {
+			for n := range row {
+				if n&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				row[n] = lookup[input[n]]
+			}
+		} else {
+			clear(row)
+			step := uint16(65535 / (1<<depth - 1))
+			for x := 0; x < width; x++ {
+				if x&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				value := source.lookup[packedSample(input, int64(x), source.source.depth)] / step
+				setPackedSample(row, int64(x), depth, value)
+			}
+		}
+		if remainder := width % (8 / depth) * depth; remainder != 0 {
+			row[len(row)-1] &= byte(0xff << (8 - remainder))
+		}
+		return ctx.Err()
+	}
+	for x := 0; x < width; x++ {
+		if x&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		value := source.lookup[packedSample(input, int64(x), source.source.depth)]
+		if depth == 8 {
+			row[x] = byte(value >> 8)
+		} else {
+			binary.BigEndian.PutUint16(row[2*x:], value)
+		}
+	}
+	return ctx.Err()
+}
+
+// pngFilterRow 比较五种标准行过滤器，重复行直接生成零残差，保留原选择顺序
+// 入参: ctx 取消上下文, row 当前行, previous 上一行, pixelBytes 像素字节数, filters 复用缓冲
+// 返回: []byte 带过滤器编号的样本行, error 取消错误
+func pngFilterRow(ctx context.Context, row, previous []byte, pixelBytes int, filters *[2][]byte) ([]byte, error) {
+	return pngFilterRowOrder(ctx, row, previous, pixelBytes, filters, [4]byte{2, 1, 4, 3})
+}
+
+// pngFilterRowOrder 按指定顺序比较PNG预测器，得分相同时保留先选结果
+// 入参: ctx 取消上下文, row 当前行, previous 上一行, pixelBytes 像素字节数, filters 复用缓冲, order 非零预测器顺序
+// 返回: []byte 带预测器编号的样本行, error 取消错误
+func pngFilterRowOrder(ctx context.Context, row, previous []byte, pixelBytes int, filters *[2][]byte, order [4]byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if bytes.Equal(row, previous) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		clear(filters[0])
+		if !bytes.Equal(row, filters[0][1:]) {
+			filters[0][0] = 2
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return filters[0], nil
+	}
+	filters[0][0] = 0
+	copy(filters[0][1:], row)
+	var score uint64
+	for start := 0; start < len(row); start += 4096 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		part := row[start:min(start+4096, len(row))]
+		for len(part) >= 8 {
+			score += pngByteScore8(binary.LittleEndian.Uint64(part))
+			part = part[8:]
+		}
+		for _, value := range part {
+			score += uint64(min(int(value), 256-int(value)))
+		}
+	}
+	for _, kind := range order {
+		if score == 0 {
+			break
+		}
+		var candidate uint64
+		filters[1][0] = byte(kind)
+		output := filters[1][1:]
+		prefix := min(pixelBytes, len(row))
+		for index := 0; index < prefix; index++ {
+			prediction := previous[index]
+			if kind == 1 {
+				prediction = 0
+			} else if kind == 3 {
+				prediction /= 2
+			}
+			residual := row[index] - prediction
+			output[index] = residual
+			candidate += uint64(min(int(residual), 256-int(residual)))
+		}
+		for start := prefix; start < len(row) && candidate < score; start += 128 {
+			if (start-prefix)&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			end := min(start+128, len(row))
+			current, filtered := row[start:end], output[start:end]
+			switch kind {
+			case 1:
+				left := row[start-pixelBytes:][:len(current)]
+				if bytes.Equal(current, left) {
+					clear(filtered)
+					continue
+				}
+				candidate += pngFilterDifference(filtered, current, left)
+			case 2:
+				above := previous[start:end]
+				if bytes.Equal(current, above) {
+					clear(filtered)
+					continue
+				}
+				candidate += pngFilterDifference(filtered, current, above)
+			case 3:
+				left, above := row[start-pixelBytes:][:len(current)], previous[start:end]
+				for index, value := range current {
+					residual := value - byte((uint16(left[index])+uint16(above[index]))/2)
+					filtered[index] = residual
+					candidate += uint64(min(int(residual), 256-int(residual)))
+				}
+			case 4:
+				left, above, corner := row[start-pixelBytes:][:len(current)], previous[start:end], previous[start-pixelBytes:][:len(current)]
+				for index, value := range current {
+					residual := value - paeth(left[index], above[index], corner[index])
+					filtered[index] = residual
+					candidate += uint64(min(int(residual), 256-int(residual)))
+				}
+			}
+		}
+		if candidate < score {
+			filters[0], filters[1] = filters[1], filters[0]
+			score = candidate
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return filters[0], nil
+}
+
+// pngByteScore8 按独立字节计算八个有符号残差的绝对值之和
+// 入参: value 八字节残差
+// 返回: uint64 过滤得分
+func pngByteScore8(value uint64) uint64 {
+	sign := (value & 0x8080808080808080) >> 7
+	magnitude := (value ^ (sign * 255)) + sign
+	sum := (magnitude & 0x00ff00ff00ff00ff) + (magnitude >> 8 & 0x00ff00ff00ff00ff)
+	sum = (sum & 0x0000ffff0000ffff) + (sum >> 16 & 0x0000ffff0000ffff)
+	return (sum & 0xffffffff) + (sum >> 32)
+}
+
+// pngFilterDifference 按独立字节批量生成模256残差，不跨字节借位
+// 入参: output 残差缓冲, current 当前样本, predictor 预测样本
+// 返回: uint64 残差得分
+func pngFilterDifference(output, current, predictor []byte) uint64 {
+	var score uint64
+	for len(current) >= 8 {
+		a, b := binary.LittleEndian.Uint64(current), binary.LittleEndian.Uint64(predictor)
+		const high = uint64(0x8080808080808080)
+		residual := ((a | high) - (b &^ high)) ^ ((a ^ b ^ high) & high)
+		binary.LittleEndian.PutUint64(output, residual)
+		score += pngByteScore8(residual)
+		current, predictor, output = current[8:], predictor[8:], output[8:]
+	}
+	for i, value := range current {
+		residual := value - predictor[i]
+		output[i] = residual
+		score += uint64(min(int(residual), 256-int(residual)))
+	}
+	return score
+}
+
+// newPNGRowSampler 为颜色及遮罩建立独立缓存，其他图像保留直接采样
+// 入参: source 图像
+// 返回: pngRowSampler 行采样器, error 行缓冲尺寸错误
+func newPNGRowSampler(source image.Image) (pngRowSampler, error) {
+	s := pngRowSampler{source: source}
+	device, ok := source.(*deviceSampleImage)
+	if !ok {
+		return s, nil
+	}
+	s.device = device
+	var err error
+	if r, ok := device.source.(*imageResample); ok {
+		s.colors, err = newPNGResampleRows(r)
+		if err != nil {
+			return s, err
+		}
+	}
+	if device.mask != nil {
+		s.mask, err = newPNGResampleRows(device.mask)
+	}
+	return s, err
+}
+
+// newPNGResampleRows 为双线性插值建立有界行缓存，不改变超限图像的精度
+// 入参: r 重采样图像
+// 返回: *pngResampleRows 可选缓存, error 无效源尺寸
+func newPNGResampleRows(r *imageResample) (*pngResampleRows, error) {
+	if !r.interpolate || r.bounds == r.source.Bounds() {
+		return nil, nil
+	}
+	switch raw := r.source.(type) {
+	case *image.CMYK, *packedCMYKImage, *packedDeviceNImage, *imageResample:
+		return nil, nil
+	case *jpxSampleImage:
+		if raw.cmyk || len(raw.channels) > 4 {
+			return nil, nil
+		}
+	}
+	b := r.source.Bounds()
+	if b.Dx() <= 0 || b.Dy() <= 0 || r.bounds.Dx() <= 0 || r.bounds.Dy() <= 0 {
+		return nil, fmt.Errorf("invalid PNG resampling dimensions")
+	}
+	if b.Dx() > pngRowCacheLimit/16 || r.bounds.Dx() > (pngRowCacheLimit-b.Dx()*16)/24 {
+		return nil, nil
+	}
+	s := &pngResampleRows{resample: r}
+	s.rows = [2][]color.RGBA64{make([]color.RGBA64, b.Dx()), make([]color.RGBA64, b.Dx())}
+	s.x = make([]pngSampleColumn, r.bounds.Dx())
+	for index := range s.x {
+		coordinate := (float64(index)+.5)*float64(b.Dx())/float64(r.bounds.Dx()) - .5
+		left := int(math.Floor(coordinate))
+		s.x[index] = pngSampleColumn{left: min(b.Dx()-1, max(0, left)), right: min(b.Dx()-1, max(0, left+1)), weight: coordinate - float64(left)}
+	}
+	return s, nil
+}
+
+// pngInterpolate 按原有累加顺序插值非负样本，保留半值向上舍入
+// 入参: a 左上样本, b 右上样本, c 左下样本, d 右下样本, x 横向比例, y 纵向比例
+// 返回: uint16 插值样本
+func pngInterpolate(a, b, c, d uint16, x, y float64) uint16 {
+	value := float64(a) * (1 - x) * (1 - y)
+	value += float64(b) * x * (1 - y)
+	value += float64(c) * (1 - x) * y
+	value += float64(d) * x * y
+	integer := uint16(value)
+	if value-float64(integer) >= .5 {
+		integer++
+	}
+	return integer
+}
+
+// Unwrap 返回被包装的底层图像
+// 返回: image.Image 底层图像
+func (p *pngPrecisionImage) Unwrap() image.Image {
+	return p.Image
+}
+
+// NRGBA64At 读取非预乘颜色及独立透明度
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.NRGBA64 十六位颜色
+func (p *pngPrecisionImage) NRGBA64At(x, y int) color.NRGBA64 {
+	return imageNRGBA64At(p.Image, x, y)
+}
+
+// ColorModel 返回归一化后的八位非预乘调色板
+// 返回: color.Model 调色板颜色模型
+func (p *pngNormalizedPaletteImage) ColorModel() color.Model {
+	return p.palette
+}
+
+// At 按索引返回归一化后的八位非预乘颜色
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.Color 非预乘颜色
+func (p *pngNormalizedPaletteImage) At(x, y int) color.Color {
+	if len(p.palette) == 0 {
+		return color.NRGBA{}
+	}
+	if !image.Pt(x, y).In(p.Bounds()) {
+		return p.palette[0]
+	}
+	idx := int(p.ColorIndexAt(x, y))
+	if idx >= len(p.palette) {
+		return color.NRGBA{}
+	}
+	return p.palette[idx]
+}
+
+// writeRow 写入当前样本行并交换前后行缓冲，不保留已写像素
+// 返回: error 取消、过滤或写入错误
+func (s *pngImageEncoder) writeRow() error {
+	filtered, err := pngFilterRow(s.output.ctx, s.row, s.previous, s.pixelBytes, &s.filters)
+	if err != nil {
+		return err
+	}
+	for len(filtered) != 0 {
+		if err := s.output.ctx.Err(); err != nil {
+			return err
+		}
+		n := min(32768, len(filtered))
+		if _, err := s.compressed.Write(filtered[:n]); err != nil {
+			return err
+		}
+		filtered = filtered[n:]
+	}
+	s.row, s.previous = s.previous, s.row
+	return s.output.ctx.Err()
+}
+
+// finish 完成压缩数据及标准结束块，错误时不补写结束标记
+// 返回: error 取消或写入错误
+func (s *pngImageEncoder) finish() error {
+	if err := s.output.ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.compressed.Close(); err != nil {
+		return err
+	}
+	if err := s.chunks.flush(); err != nil {
+		return err
+	}
+	return writePNGChunk(s.output, "IEND", nil)
+}
+
+// release 解除输出引用并归还压缩器，取消或写入失败后同样释放
+func (s *pngImageEncoder) release() {
+	if s.compressed != nil {
+		if s.optimized {
+			releaseOptimizationCompressor(s.compressed)
+		} else {
+			releaseImageCompressor(s.compressed)
+		}
+		s.compressed = nil
+	}
+}
+
+// prepare 更新颜色及遮罩行缓存，在读取样本期间检查取消
+// 入参: ctx 取消上下文, y 输出行坐标
+// 返回: error 取消错误
+func (s *pngRowSampler) prepare(ctx context.Context, y int) error {
+	if err := prepareImageRows(ctx, s.source, y, y+1); err != nil {
+		return err
+	}
+	if s.colors != nil {
+		if err := s.colors.prepare(ctx, y); err != nil {
+			return err
+		}
+	}
+	if s.mask != nil {
+		return s.mask.prepare(ctx, y)
+	}
+	return ctx.Err()
+}
+
+// prepare 仅在源行变化时读取原始样本，取消后不继续填充缓存
+// 入参: ctx 取消上下文, y 输出行坐标
+// 返回: error 取消错误
+func (s *pngResampleRows) prepare(ctx context.Context, y int) error {
+	b := s.resample.source.Bounds()
+	coordinate := (float64(y-s.resample.bounds.Min.Y)+.5)*float64(b.Dy())/float64(s.resample.bounds.Dy()) - .5
+	low := int(math.Floor(coordinate))
+	s.weightY = coordinate - float64(low)
+	rows := [2]int{b.Min.Y + min(b.Dy()-1, max(0, low)), b.Min.Y + min(b.Dy()-1, max(0, low+1))}
+	if s.valid[1] && s.y[1] == rows[0] {
+		s.rows[0], s.rows[1] = s.rows[1], s.rows[0]
+		s.y[0], s.y[1] = s.y[1], s.y[0]
+		s.valid[0], s.valid[1] = s.valid[1], s.valid[0]
+	}
+	for n, row := range rows {
+		if s.valid[n] && s.y[n] == row {
+			continue
+		}
+		s.valid[n] = false
+		for x := range s.rows[n] {
+			if x&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			s.rows[n][x] = imageRGBA64At(s.resample.source, b.Min.X+x, row)
+		}
+		s.y[n], s.valid[n] = row, true
+	}
+	return ctx.Err()
+}
+
+// sample 使用缓存样本执行原有预乘插值和整数舍入，再合成遮罩
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.NRGBA64 非预乘颜色
+func (s *pngRowSampler) sample(x, y int) color.NRGBA64 {
+	if s.device == nil {
+		return imageNRGBA64At(s.source, x, y)
+	}
+	var pixel color.NRGBA64
+	if s.colors != nil {
+		pixel = s.colors.sample(x)
+	} else {
+		pixel = imageNRGBA64At(s.device.source, x, y)
+	}
+	alpha := uint32(65535)
+	if s.mask != nil {
+		alpha = uint32(s.mask.red(x))
+	} else if s.device.mask != nil {
+		alpha = uint32(imageRGBA64At(s.device.mask, x, y).R)
+	}
+	if s.device.mask != nil && s.device.inverted {
+		alpha = 65535 - alpha
+	}
+	return s.device.combineAlpha(pixel, alpha)
+}
+
+// sample 使用缓存执行预乘插值，已知不透明时不重复插值覆盖率
+// 入参: x 输出横向坐标
+// 返回: color.NRGBA64 非预乘颜色
+func (s *pngResampleRows) sample(x int) color.NRGBA64 {
+	column := s.x[x-s.resample.bounds.Min.X]
+	a, b, c, d := s.rows[0][column.left], s.rows[0][column.right], s.rows[1][column.left], s.rows[1][column.right]
+	alpha := uint16(65535)
+	if a.A != 65535 || b.A != 65535 || c.A != 65535 || d.A != 65535 {
+		alpha = pngInterpolate(a.A, b.A, c.A, d.A, column.weight, s.weightY)
+	}
+	return imageUnpremultiply(color.RGBA64{
+		R: pngInterpolate(a.R, b.R, c.R, d.R, column.weight, s.weightY),
+		G: pngInterpolate(a.G, b.G, c.G, d.G, column.weight, s.weightY),
+		B: pngInterpolate(a.B, b.B, c.B, d.B, column.weight, s.weightY),
+		A: alpha,
+	})
+}
+
+// red 直接读取遮罩插值后的预乘灰度，避免反预乘往返的舍入损失
+// 入参: x 输出横向坐标
+// 返回: uint16 遮罩覆盖率
+func (s *pngResampleRows) red(x int) uint16 {
+	column := s.x[x-s.resample.bounds.Min.X]
+	a, b, c, d := s.rows[0][column.left], s.rows[0][column.right], s.rows[1][column.left], s.rows[1][column.right]
+	return pngInterpolate(a.R, b.R, c.R, d.R, column.weight, s.weightY)
+}
+
+// Write 在写入前后检查取消，不接受未报告错误的短写
+// 入参: data 输出数据
+// 返回: int 已写字节数, error 取消或写入错误
+func (w pngContextWriter) Write(data []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := w.writer.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		err = w.ctx.Err()
+	}
+	return n, err
+}
+
+// Write 将压缩字节写入定长块缓冲，填充前检查取消，满块时直接输出
+// 入参: data 压缩数据
+// 返回: int 已接收字节数, error 写入错误
+func (w *pngChunkWriter) Write(data []byte) (int, error) {
+	if err := w.writer.ctx.Err(); err != nil {
+		return 0, err
+	}
+	written := 0
+	for len(data) != 0 {
+		if err := w.writer.ctx.Err(); err != nil {
+			return written, err
+		}
+		n := min(len(data), cap(w.data)-len(w.data))
+		w.data = append(w.data, data[:n]...)
+		data, written = data[n:], written+n
+		if len(w.data) == cap(w.data) {
+			if err := w.flush(); err != nil {
+				return written, err
+			}
+		}
+	}
+	return written, nil
+}
+
+// flush 写出剩余IDAT数据，保留缓冲供后续块复用
+// 返回: error 写入错误
+func (w *pngChunkWriter) flush() error {
+	if len(w.data) == 0 {
+		return nil
+	}
+	if err := writePNGChunk(w.writer, "IDAT", w.data); err != nil {
+		return err
+	}
+	w.data = w.data[:0]
+	return nil
+}

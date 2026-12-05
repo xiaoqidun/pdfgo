@@ -15,9 +15,18 @@
 package pdfgo
 
 import (
+	"bytes"
+	"context"
+	_ "embed"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"image/color"
 	"math"
+	"os"
+	"sort"
+	"sync"
+	"sync/atomic"
 )
 
 // calRGBSpace 保存校准RGB到D65白点的颜色变换参数
@@ -466,4 +475,1618 @@ func (s *calRGBSpace) color(a, b, c float64) color.NRGBA64 {
 func (s *calRGBSpace) linearXYZ(a, b, c float64) [3]float64 {
 	m := s.matrix
 	return [3]float64{m[0]*a + m[3]*b + m[6]*c + s.offset[0], m[1]*a + m[4]*b + m[7]*c + s.offset[1], m[2]*a + m[5]*b + m[8]*c + s.offset[2]}
+}
+
+// defaultCMYKProfile 保存CC0公有领域CGATS TR 001印刷配置文件，用于未标定DeviceCMYK屏显
+// https://github.com/saucecontrol/Compact-ICC-Profiles
+//
+//go:embed assets/color/CGATS001Compat-v2-micro.icc
+var defaultCMYKProfile []byte
+
+// defaultCMYKSpace 延迟解析内置印刷CMYK色彩空间，未处理CMYK文档时不占用内存
+var defaultCMYKSpace = sync.OnceValue(func() *iccColorSpace {
+	space, err := NewICCColorSpace(defaultCMYKProfile)
+	if err != nil {
+		return nil
+	}
+	return space.profile
+})
+
+// DeviceCMYKToSRGB 按内置印刷配置文件将未标定CMYK分量转换为sRGB显示颜色
+// 入参: c 青色分量, m 品红分量, y 黄色分量, k 黑色分量，范围均为0至1
+// 返回: [3]float64 sRGB单位分量
+func DeviceCMYKToSRGB(c, m, y, k float64) [3]float64 {
+	values := [4]float64{
+		math.Max(0, math.Min(1, c)),
+		math.Max(0, math.Min(1, m)),
+		math.Max(0, math.Min(1, y)),
+		math.Max(0, math.Min(1, k)),
+	}
+	if profile := defaultCMYKSpace(); profile != nil {
+		if rgb, err := profile.color(values[:], "Perceptual"); err == nil {
+			return rgb
+		}
+	}
+	return [3]float64{1 - math.Min(1, values[0]+values[3]), 1 - math.Min(1, values[1]+values[3]), 1 - math.Min(1, values[2]+values[3])}
+}
+
+// ColorFunction 保存单输入单输出颜色函数，解析后可独立于阅读器并发求值
+type ColorFunction struct {
+	function *gradientFunction
+}
+
+// ColorConversion 保存RGB转设备四色的黑版生成及底色去除函数，空值采用恒等设备默认值
+type ColorConversion struct {
+	BlackGeneration   *ColorFunction
+	UndercolorRemoval *ColorFunction
+}
+
+// ReadColorFunction 解析类型0、2、3及4的单分量颜色函数，不截断负输出
+// 入参: object 函数字典或数据流
+// 返回: *ColorFunction 已解析函数, error 引用或函数错误
+func (r *Reader) ReadColorFunction(object Object) (*ColorFunction, error) {
+	return r.readColorFunctionContext(context.Background(), object)
+}
+
+// readColorFunctionContext 在取消上下文内解析单分量颜色函数
+// 入参: ctx 取消上下文, object 函数字典或数据流
+// 返回: *ColorFunction 已解析函数, error 引用、函数或取消错误
+func (r *Reader) readColorFunctionContext(ctx context.Context, object Object) (*ColorFunction, error) {
+	if r == nil {
+		return nil, fmt.Errorf("invalid reader")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r.isClosed() {
+		return nil, os.ErrClosed
+	}
+	value, err := r.Resolve(object)
+	if err != nil {
+		return nil, err
+	}
+	switch value.(type) {
+	case Dictionary, *Stream:
+	default:
+		return nil, fmt.Errorf("invalid color function")
+	}
+	function, err := r.readGradientFunctionContext(ctx, value, 1, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &ColorFunction{function: function}, nil
+}
+
+// Evaluate 按函数定义域及输出范围求值，空函数为恒等函数
+// 入参: value 有限输入值
+// 返回: float64 函数结果, error 非有限值或计算错误
+func (f *ColorFunction) Evaluate(value float64) (float64, error) {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, fmt.Errorf("invalid color function input")
+	}
+	if f == nil || f.function == nil {
+		return value, nil
+	}
+	result, err := f.function.evaluate(value)
+	if err != nil {
+		return 0, err
+	}
+	if math.IsNaN(result[0]) || math.IsInf(result[0], 0) {
+		return 0, fmt.Errorf("nonfinite color function result")
+	}
+	return result[0], nil
+}
+
+// RGBToCMYK 按PDF设备转换规则生成黑版并去除底色，最终分量裁切至单位范围
+// 入参: rgb 设备RGB单位分量
+// 返回: [4]float64 设备四色分量, error 无效分量或函数错误
+func (c ColorConversion) RGBToCMYK(rgb [3]float64) ([4]float64, error) {
+	var result [4]float64
+	for _, value := range rgb {
+		if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > 1 {
+			return result, fmt.Errorf("invalid device RGB component")
+		}
+	}
+	k := 1 - math.Max(rgb[0], math.Max(rgb[1], rgb[2]))
+	black, err := c.BlackGeneration.Evaluate(k)
+	if err != nil {
+		return result, err
+	}
+	removed, err := c.UndercolorRemoval.Evaluate(k)
+	if err != nil {
+		return result, err
+	}
+	for i, value := range rgb {
+		result[i] = math.Max(0, math.Min(1, 1-value-removed))
+	}
+	result[3] = math.Max(0, math.Min(1, black))
+	return result, nil
+}
+
+// iccInverseMatrix 预计算RGB矩阵的逆向系数，不拒绝只能用于源绘制的配置
+// 入参: matrix 正向色度矩阵
+// 返回: [9]float64 逆向系数，不可逆时为零
+func iccInverseMatrix(matrix [9]float64) [9]float64 {
+	m := matrix
+	inverse := [9]float64{m[4]*m[8] - m[5]*m[7], m[5]*m[6] - m[3]*m[8], m[3]*m[7] - m[4]*m[6], m[2]*m[7] - m[1]*m[8], m[0]*m[8] - m[2]*m[6], m[1]*m[6] - m[0]*m[7], m[1]*m[5] - m[2]*m[4], m[2]*m[3] - m[0]*m[5], m[0]*m[4] - m[1]*m[3]}
+	determinant := m[0]*inverse[0] + m[1]*inverse[1] + m[2]*inverse[2]
+	if determinant == 0 || math.IsNaN(determinant) || math.IsInf(determinant, 0) {
+		return [9]float64{}
+	}
+	for i := range inverse {
+		inverse[i] /= determinant
+		if math.IsNaN(inverse[i]) || math.IsInf(inverse[i], 0) {
+			return [9]float64{}
+		}
+	}
+	return inverse
+}
+
+// iccProcessIntentIndex 选择浮点变换的渲染意图，绝对色度使用独立标签
+// 入参: intent 渲染意图
+// 返回: int 标签序号, error 未知意图
+func iccProcessIntentIndex(intent Name) (int, error) {
+	if intent == "AbsoluteColorimetric" {
+		return 3, nil
+	}
+	return iccIntentIndex(intent)
+}
+
+// iccFloatLabXYZ 将浮点Lab色度转换为D50的XYZ，不截断负值
+// 入参: lab Lab色度
+// 返回: [3]float64 XYZ色度
+func iccFloatLabXYZ(lab [3]float64) [3]float64 {
+	y := (lab[0] + 16) / 116
+	inverse := func(v float64) float64 {
+		if v > 6.0/29 {
+			return v * v * v
+		}
+		return 3 * (6.0 / 29) * (6.0 / 29) * (v - 4.0/29)
+	}
+	return [3]float64{.9642 * inverse(y+lab[1]/500), inverse(y), .8249 * inverse(y-lab[2]/200)}
+}
+
+// iccFloatXYZLab 将D50的XYZ转换为浮点Lab色度，不截断负值
+// 入参: xyz XYZ色度
+// 返回: [3]float64 Lab色度
+func iccFloatXYZLab(xyz [3]float64) [3]float64 {
+	f := func(v float64) float64 {
+		if v > (6.0/29)*(6.0/29)*(6.0/29) {
+			return math.Cbrt(v)
+		}
+		return v/(3*(6.0/29)*(6.0/29)) + 4.0/29
+	}
+	x, y, z := f(xyz[0]/.9642), f(xyz[1]), f(xyz[2]/.8249)
+	return [3]float64{116*y - 16, 500 * (x - y), 200 * (y - z)}
+}
+
+// xyz 将颜色分量转换到D50连接空间，避免通过sRGB中转截断色域
+// 入参: values 已校验的颜色分量, intent 渲染意图
+// 返回: [3]float64 D50色度, error 变换错误
+func (s *ColorSpace) xyz(values []float64, intent Name) ([3]float64, error) {
+	if p := s.profile; p != nil {
+		return p.xyz(values, intent)
+	}
+	rgb, err := s.SRGB(values, intent)
+	if err != nil {
+		return [3]float64{}, err
+	}
+	for i, v := range rgb {
+		if v <= .04045 {
+			rgb[i] = v / 12.92
+		} else {
+			rgb[i] = math.Pow((v+.055)/1.055, 2.4)
+		}
+	}
+	r, g, b := rgb[0], rgb[1], rgb[2]
+	cone := bradford([3]float64{.4124564*r + .3575761*g + .1804375*b, .2126729*r + .7151522*g + .0721750*b, .0193339*r + .1191920*g + .9503041*b})
+	source, target := bradford([3]float64{.95047, 1, 1.08883}), bradford([3]float64{.9642, 1, .8249})
+	for i := range cone {
+		cone[i] *= target[i] / source[i]
+	}
+	return [3]float64{.9869929*cone[0] - .1470543*cone[1] + .1599627*cone[2], .4323053*cone[0] + .5183603*cone[1] + .0492912*cone[2], -.0085287*cone[0] + .0400428*cone[1] + .9684867*cone[2]}, nil
+}
+
+// xyz 按渲染意图取得ICC连接空间色度，传统绝对色度由相对色度与媒体白点换算
+// 入参: values 单位分量, intent 渲染意图
+// 返回: [3]float64 色度, error 变换错误
+func (s *iccColorSpace) xyz(values []float64, intent Name) ([3]float64, error) {
+	if s.alternate != nil {
+		var input [4]float64
+		copy(input[:], values)
+		return s.alternateXYZ(input, intent)
+	}
+	device := s.deviceValues(values)
+	values = device[:len(values)]
+	if xyz, used, err := s.processXYZ(values, intent); used || err != nil {
+		if err == nil && !finiteFloats(xyz[:]) {
+			return [3]float64{}, fmt.Errorf("nonfinite ICC tristimulus value")
+		}
+		return xyz, err
+	}
+	legacy := intent
+	if legacy == "AbsoluteColorimetric" {
+		legacy = "RelativeColorimetric"
+	}
+	var xyz [3]float64
+	if s.lut != nil {
+		if s.lab {
+			index, err := iccIntentIndex(legacy)
+			if err != nil {
+				return xyz, err
+			}
+			active := s.lut.toPCS[index]
+			if active == nil {
+				active = s.lut.toPCS[0]
+			}
+			scale := 1.0
+			if active.precision == 16 && active.pipeline == nil {
+				scale = 65280.0 / 65535
+			}
+			device[0] = device[0] / 100 * scale
+			device[1], device[2] = (device[1]+128)/255*scale, (device[2]+128)/255*scale
+		}
+		var err error
+		xyz, err = s.lut.xyz(values, legacy)
+		if err != nil {
+			return xyz, err
+		}
+	} else {
+		if _, err := iccIntentIndex(legacy); err != nil {
+			return xyz, err
+		}
+		if s.gray != nil {
+			y := s.gray.curve.evaluate(values[0])
+			if s.gray.lab {
+				xyz = iccFloatLabXYZ([3]float64{100 * y, 0, 0})
+			} else {
+				xyz = s.gray.matrix.linearXYZ(y, y, y)
+			}
+		} else {
+			xyz = s.rgb.matrix.offset
+			for c, curve := range s.rgb.curves {
+				v := curve.evaluate(values[c])
+				for i := range xyz {
+					xyz[i] += s.rgb.matrix.matrix[3*c+i] * v
+				}
+			}
+		}
+	}
+	if !finiteFloats(xyz[:]) {
+		return [3]float64{}, fmt.Errorf("nonfinite ICC tristimulus value")
+	}
+	if intent == "AbsoluteColorimetric" {
+		return s.absoluteXYZ(xyz, false)
+	}
+	return xyz, nil
+}
+
+// absoluteXYZ 按ICC.1第6.3.2.2节在媒体相对色度与绝对色度间换算，不重复应用色适应矩阵
+// 入参: xyz 连接空间色度, inverse 是否由绝对色度恢复相对色度
+// 返回: [3]float64 换算色度, error 缺少或无效的媒体白点
+func (s *iccColorSpace) absoluteXYZ(xyz [3]float64, inverse bool) ([3]float64, error) {
+	for i, scale := range s.absoluteScale {
+		if scale == 0 {
+			return [3]float64{}, fmt.Errorf("invalid ICC media white point")
+		}
+		if inverse {
+			xyz[i] /= scale
+		} else {
+			xyz[i] *= scale
+		}
+		if !finiteFloat(xyz[i]) {
+			return [3]float64{}, fmt.Errorf("nonfinite ICC tristimulus value")
+		}
+	}
+	return xyz, nil
+}
+
+// fromXYZ 将D50连接空间转换到ICC合成分量
+// 入参: xyz D50色度, intent 渲染意图
+// 返回: [4]float64 合成分量, error 不可逆或未支持的变换
+func (s *iccColorSpace) fromXYZ(xyz [3]float64, intent Name) ([4]float64, error) {
+	if !finiteFloats(xyz[:]) {
+		return [4]float64{}, fmt.Errorf("nonfinite ICC tristimulus value")
+	}
+	if s.alternate != nil {
+		return s.alternateFromXYZ(xyz, intent)
+	}
+	values, err := s.fromDeviceXYZ(xyz, intent)
+	if err != nil {
+		return values, err
+	}
+	count := s.components()
+	if !finiteFloats(values[:count]) {
+		return [4]float64{}, fmt.Errorf("nonfinite ICC converted color")
+	}
+	normalized := s.normalize(values[:count])
+	if !finiteFloats(normalized[:count]) {
+		return [4]float64{}, fmt.Errorf("nonfinite ICC converted color")
+	}
+	return normalized, nil
+}
+
+// fromDeviceXYZ 将连接空间转换为ICC设备单位，不混淆Lab设备值与PCS编码
+// 入参: xyz D50色度, intent 渲染意图
+// 返回: [4]float64 ICC设备分量, error 不可逆或未支持的变换
+func (s *iccColorSpace) fromDeviceXYZ(xyz [3]float64, intent Name) ([4]float64, error) {
+	lut, floating, err := s.inverseTransforms()
+	if err != nil {
+		return [4]float64{}, err
+	}
+	index, err := iccProcessIntentIndex(intent)
+	if err != nil {
+		return [4]float64{}, err
+	}
+	transform := floating[index]
+	if intent == "AbsoluteColorimetric" && transform == nil {
+		xyz, err = s.absoluteXYZ(xyz, true)
+		if err != nil {
+			return [4]float64{}, err
+		}
+		intent = "RelativeColorimetric"
+		transform = floating[1]
+	}
+	if transform != nil {
+		if s.processPCS == "Lab " {
+			xyz = iccFloatXYZLab(xyz)
+		}
+		return transform.evaluate(xyz[:])
+	}
+	legacyIndex, err := iccIntentIndex(intent)
+	if err != nil {
+		return [4]float64{}, err
+	}
+	if s.lut != nil || lut != nil && (lut.fromPCS[legacyIndex] != nil || lut.fromPCS[0] != nil) {
+		values, err := lut.fromXYZ(xyz, intent)
+		if err == nil && s.lab {
+			active := lut.fromPCS[legacyIndex]
+			if active == nil {
+				active = lut.fromPCS[0]
+			}
+			scale := 1.0
+			if active.precision == 16 && active.pipeline == nil {
+				scale = 65535.0 / 65280
+			}
+			values[0] = math.Min(100, values[0]*100*scale)
+			values[1], values[2] = values[1]*255*scale-128, values[2]*255*scale-128
+		}
+		return values, err
+	}
+	var result [4]float64
+	if s.gray != nil {
+		if s.gray.lab {
+			value, err := s.gray.curve.inverse(iccFloatXYZLab(xyz)[0] / 100)
+			result[0] = value
+			return result, err
+		}
+		m := s.gray.matrix
+		scale := m.matrix[1] + m.matrix[4] + m.matrix[7]
+		if scale == 0 {
+			return result, fmt.Errorf("singular ICC gray matrix")
+		}
+		linear := (xyz[1] - m.offset[1]) / scale
+		if !finiteFloat(linear) {
+			return result, fmt.Errorf("nonfinite ICC converted color")
+		}
+		value, err := s.gray.curve.inverse(linear)
+		result[0] = value
+		return result, err
+	}
+	m := s.rgb.matrix.matrix
+	for n := range xyz {
+		xyz[n] -= s.rgb.matrix.offset[n]
+		if !finiteFloat(xyz[n]) {
+			return result, fmt.Errorf("nonfinite ICC converted color")
+		}
+	}
+	inverse := s.rgb.inverse
+	if inverse == ([9]float64{}) {
+		inverse = iccInverseMatrix(m)
+	}
+	if inverse == ([9]float64{}) {
+		return result, fmt.Errorf("singular ICC colorant matrix")
+	}
+	for i, curve := range s.rgb.curves {
+		linear := inverse[3*i]*xyz[0] + inverse[3*i+1]*xyz[1] + inverse[3*i+2]*xyz[2]
+		if !finiteFloat(linear) {
+			return result, fmt.Errorf("nonfinite ICC converted color")
+		}
+		v, err := curve.inverse(linear)
+		if err != nil {
+			return result, err
+		}
+		result[i] = v
+	}
+	return result, nil
+}
+
+// processXYZ 按对应浮点标签取得连接空间色度，无标签时保留原变换
+// 入参: values 设备分量, intent 渲染意图
+// 返回: [3]float64 色度, bool 是否使用浮点标签, error 求值错误
+func (s *iccColorSpace) processXYZ(values []float64, intent Name) ([3]float64, bool, error) {
+	index, err := iccProcessIntentIndex(intent)
+	if err != nil {
+		return [3]float64{}, false, err
+	}
+	transform := s.toFloat[index]
+	absolute := intent == "AbsoluteColorimetric" && transform == nil
+	if absolute {
+		transform = s.toFloat[1]
+	}
+	if transform == nil {
+		return [3]float64{}, false, nil
+	}
+	v, err := transform.evaluate(values)
+	if err != nil {
+		return [3]float64{}, true, err
+	}
+	xyz := [3]float64{v[0], v[1], v[2]}
+	if s.processPCS == "Lab " {
+		xyz = iccFloatLabXYZ(xyz)
+	}
+	if absolute {
+		xyz, err = s.absoluteXYZ(xyz, false)
+		return xyz, true, err
+	}
+	return xyz, true, nil
+}
+
+// inverse 反求单调ICC曲线，对超出曲线范围的有限值使用端点
+// 入参: value 线性分量
+// 返回: float64 编码分量, error 非有限值或不可逆的参数曲线
+func (c iccToneCurve) inverse(value float64) (float64, error) {
+	if !finiteFloat(value) {
+		return 0, fmt.Errorf("nonfinite ICC tone curve input")
+	}
+	if len(c.parameters) > 0 {
+		if c.direction == 2 || c.direction == 0 && c.evaluate(0) == c.evaluate(1) {
+			return 0, fmt.Errorf("noninvertible ICC constant curve")
+		}
+		p := c.parameters
+		if c.function >= 3 && (p[1] <= 0 || p[3] < 0) {
+			return 0, fmt.Errorf("nonmonotonic ICC parametric curve")
+		}
+		v := value
+		if c.function == 0 {
+			if !(v > 0) {
+				v = 0
+			} else if v > 1 {
+				v = 1
+			}
+			result := math.Pow(v, 1/p[0])
+			if !finiteFloat(result) {
+				return 0, fmt.Errorf("nonfinite ICC tone curve result")
+			}
+			return result, nil
+		}
+		if c.function <= 2 {
+			if c.function == 2 {
+				v -= p[3]
+			}
+			if !(v > 0) {
+				v = 0
+			}
+			v = (math.Pow(v, 1/p[0]) - p[2]) / p[1]
+		} else {
+			offset, lowOffset := 0.0, 0.0
+			if c.function == 4 {
+				offset, lowOffset = p[5], p[6]
+			}
+			boundary := math.Inf(1)
+			if p[4] <= 1 {
+				boundary = math.Pow(p[1]*math.Max(0, p[4])+p[2], p[0]) + offset
+			}
+			lower := p[3]*p[4] + lowOffset
+			if p[4] > 0 && p[4] < 1 && boundary < lower-1.0/65536 {
+				return 0, fmt.Errorf("nonmonotonic ICC parametric curve")
+			}
+			if v < boundary && p[4] > 0 {
+				if p[3] == 0 {
+					v = 0
+				} else {
+					v = math.Min(p[4], (v-lowOffset)/p[3])
+				}
+			} else {
+				base := v - offset
+				if !(base > 0) {
+					base = 0
+				}
+				v = (math.Pow(base, 1/p[0]) - p[2]) / p[1]
+			}
+		}
+		if math.IsNaN(v) {
+			return 0, fmt.Errorf("nonfinite ICC tone curve result")
+		}
+		if !(v > 0) {
+			return 0, nil
+		}
+		if v > 1 {
+			return 1, nil
+		}
+		return v, nil
+	}
+	if len(c.samples) > 1 {
+		direction := c.direction
+		if direction == 0 {
+			direction = iccCurveDirection(c.samples)
+		}
+		if direction == 2 {
+			return 0, fmt.Errorf("noninvertible ICC sampled curve")
+		}
+		sign := float64(direction)
+		v := value * 65535 * sign
+		i := sort.Search(len(c.samples), func(i int) bool { return float64(c.samples[i])*sign > v })
+		if i == 0 {
+			return 0, nil
+		}
+		if i == len(c.samples) {
+			if v == float64(c.samples[i-1])*sign {
+				i = sort.Search(len(c.samples), func(i int) bool { return float64(c.samples[i])*sign >= v })
+				return float64(i) / float64(len(c.samples)-1), nil
+			}
+			return 1, nil
+		}
+		fraction := (v - float64(c.samples[i-1])*sign) / ((float64(c.samples[i]) - float64(c.samples[i-1])) * sign)
+		return (float64(i-1) + fraction) / float64(len(c.samples)-1), nil
+	}
+	if !(value > 0) {
+		return 0, nil
+	}
+	if value > 1 {
+		return 1, nil
+	}
+	return value, nil
+}
+
+// ColorConverter 保存颜色空间及转换参数的只读快照，可用于并发分量转换
+type ColorConverter struct {
+	destination, source ColorSpace
+	intent              Name
+	conversion          ColorConversion
+	same                bool
+	ready               bool
+}
+
+// PrepareConversion 准备源空间到当前空间的转换，不近似配置文件或颜色函数
+// 入参: source 源空间, intent 渲染意图, conversion 设备转换函数
+// 返回: ColorConverter 只读转换器, error 无效空间
+func (s *ColorSpace) PrepareConversion(source *ColorSpace, intent Name, conversion ColorConversion) (ColorConverter, error) {
+	if s.Components() == 0 || source.Components() == 0 {
+		return ColorConverter{}, fmt.Errorf("invalid color conversion space")
+	}
+	return ColorConverter{
+		destination: ColorSpace{Model: s.Model, profile: s.profile, mapped: s.mapped},
+		source:      ColorSpace{Model: source.Model, profile: source.profile, mapped: source.mapped},
+		intent:      normalizeRenderingIntent(intent),
+		conversion:  conversion,
+		same:        s.Equal(source),
+		ready:       true,
+	}, nil
+}
+
+// Convert 验证源分量并使用已准备的空间转换，不保留输入或共享求值缓冲
+// 入参: values 源颜色分量
+// 返回: [4]float64 目标分量, error 分量或变换错误
+func (c *ColorConverter) Convert(values []float64) ([4]float64, error) {
+	if c == nil || !c.ready {
+		return [4]float64{}, fmt.Errorf("unprepared color converter")
+	}
+	if err := c.source.validate(values); err != nil {
+		return [4]float64{}, err
+	}
+	return c.destination.convert(values, &c.source, c.intent, c.conversion, c.same)
+}
+
+// selectColorSpace 设置已解析的颜色空间及初始颜色，保留透明度
+// 入参: object 有效颜色空间, fill 是否填充色
+// 返回: error 定义或初始颜色错误
+func (p *pageInterpreter) selectColorSpace(object Object, fill bool) error {
+	name := colorSpaceFamily(object)
+	var profile *iccColorSpace
+	var separation *separationSpace
+	var deviceN *deviceNSpace
+	var patternBase *patternColorSpace
+	var calibrated *graphicsColorSpace
+	array, _ := object.(Array)
+	var err error
+	switch name {
+	case "DeviceGray", "DeviceRGB", "DeviceCMYK":
+		if array != nil && len(array) != 1 {
+			return fmt.Errorf("invalid device color space")
+		}
+	case "Pattern":
+		if len(array) == 2 {
+			patternBase, err = p.reader.readPatternColorSpaceContext(p.ctx, array[1], true)
+		} else if array != nil && len(array) != 1 {
+			return fmt.Errorf("invalid Pattern color space")
+		}
+	case "Lab", "CalRGB", "CalGray", "Indexed":
+		calibrated = &graphicsColorSpace{displaySpace: ColorSpace{Model: "DeviceRGB", mapped: true}}
+		switch name {
+		case "Lab":
+			calibrated.lab, err = p.reader.readLab(array)
+		case "CalRGB":
+			calibrated.calRGB, err = p.reader.readCalRGB(array)
+		case "CalGray":
+			calibrated.gray = true
+			calibrated.calRGB, err = p.reader.readCalGray(array)
+		case "Indexed":
+			image := &Image{reader: p.reader, ColorSpace: array, Stream: &Stream{Dictionary: Dictionary{"Intent": p.state.style.RenderingIntent}}, Warning: p.visitor.Warning, effectiveColorSpace: true}
+			calibrated.palette, err = image.paletteContext(p.ctx)
+		}
+	case "DeviceN":
+		deviceN, err = p.reader.readDeviceNSpaceContext(p.ctx, array, true, 0)
+	case "Separation":
+		separation, err = p.reader.readSeparationSpaceContext(p.ctx, array, true, 0)
+	case "ICCBased":
+		profile, err = p.reader.readICCSourceSpaceContext(p.ctx, array, true)
+	default:
+		return &UnsupportedError{Feature: "color space " + string(name)}
+	}
+	if err != nil {
+		return err
+	}
+	paint := Paint{SourceSpace: name}
+	switch {
+	case name == "DeviceGray", name == "DeviceRGB":
+		paint.Space = &ColorSpace{Model: name}
+	case name == "DeviceCMYK":
+		paint.CMYK = &[4]float64{0, 0, 0, 1}
+		paint.Space = &ColorSpace{Model: name}
+		paint.Values = *paint.CMYK
+	case calibrated != nil:
+		values := []float64{0, 0, 0}
+		if calibrated.palette != nil || calibrated.gray {
+			values = values[:1]
+		}
+		paint, err = calibrated.paint(values)
+	case profile != nil:
+		paint, err = profile.paint(make([]float64, profile.components()), p.state.style.RenderingIntent)
+	case deviceN != nil:
+		values := make([]float64, deviceN.components)
+		for i := range values {
+			values[i] = 1
+		}
+		paint, err = deviceN.paint(values, p.state.style.RenderingIntent)
+	case separation != nil:
+		paint, err = separation.paint(1, p.state.style.RenderingIntent)
+	}
+	if err != nil {
+		return err
+	}
+	if fill {
+		paint.Alpha = p.state.style.Fill.Alpha
+		p.state.fillSpace, p.state.fillPatternBase, p.state.fillICC = name, patternBase, profile
+		p.state.fillICCValues = [4]float64{}
+		p.state.fillSeparation, p.state.fillDeviceN, p.state.fillColor = separation, deviceN, calibrated
+		p.state.style.Fill = paint
+	} else {
+		paint.Alpha = p.state.style.Stroke.Alpha
+		p.state.strokeSpace, p.state.strokePatternBase, p.state.strokeICC = name, patternBase, profile
+		p.state.strokeICCValues = [4]float64{}
+		p.state.strokeSeparation, p.state.strokeDeviceN, p.state.strokeColor = separation, deviceN, calibrated
+		p.state.style.Stroke = paint
+	}
+	return nil
+}
+
+// deviceColor 设置已选设备空间的颜色，不重复选择当前资源中的默认空间
+// 入参: operands 原始设备分量, fill 是否填充色
+// 返回: error 分量错误
+func (p *pageInterpreter) deviceColor(operands []Object, fill bool) error {
+	name := p.state.fillSpace
+	if !fill {
+		name = p.state.strokeSpace
+	}
+	count := (&ColorSpace{Model: name}).Components()
+	values, err := numbers(operands, count)
+	if err != nil {
+		return err
+	}
+	return p.setDeviceColor(values, name, fill)
+}
+
+// setDeviceColor 写入有限设备分量并清除先前颜色空间状态
+// 入参: values 设备分量, name 设备空间, fill 是否填充色
+// 返回: error 设备空间错误
+func (p *pageInterpreter) setDeviceColor(values []float64, name Name, fill bool) error {
+	alpha := p.state.style.Fill.Alpha
+	space := p.state.style.Fill.Space
+	if !fill {
+		alpha = p.state.style.Stroke.Alpha
+		space = p.state.style.Stroke.Space
+	}
+	for i := range values {
+		values[i] = math.Max(0, math.Min(1, values[i]))
+	}
+	if !space.Device() || space.Model != name {
+		space = &ColorSpace{Model: name}
+	}
+	rgb, err := space.SRGB(values, p.state.style.RenderingIntent)
+	if err != nil {
+		return err
+	}
+	paint := Paint{SourceSpace: name, Alpha: alpha, Space: space, RGB: rgb}
+	copy(paint.Values[:], values)
+	if len(values) == 4 {
+		paint.CMYK = &[4]float64{values[0], values[1], values[2], values[3]}
+	}
+	if fill {
+		p.state.fillSpace, p.state.fillPatternBase, p.state.fillICC = name, nil, nil
+		p.state.fillSeparation, p.state.fillDeviceN, p.state.fillColor = nil, nil, nil
+		p.state.style.Fill = paint
+	} else {
+		p.state.strokeSpace, p.state.strokePatternBase, p.state.strokeICC = name, nil, nil
+		p.state.strokeSeparation, p.state.strokeDeviceN, p.state.strokeColor = nil, nil, nil
+		p.state.style.Stroke = paint
+	}
+	return nil
+}
+
+// iccInverseSpace 按需读取共享逆向标签，不影响源颜色或配置身份
+type iccInverseSpace struct {
+	once      sync.Once
+	tags      map[string][]byte
+	tagBytes  int64
+	initBytes int64
+	ready     atomic.Bool
+	lut       *iccLUTSpace
+	process   [4]*iccProcessElements
+	err       error
+}
+
+// newICCInverse 保存逆向标签快照，不解码普通绘制用不到的查找表
+// 入参: tags 已校验标签, components 设备分量数, pcs 连接空间
+// 返回: *iccInverseSpace 延迟变换，无逆向标签时为空
+func newICCInverse(tags map[string][]byte, components int, pcs string) *iccInverseSpace {
+	var inverse *iccInverseSpace
+	for name, data := range tags {
+		if name != "B2A0" && name != "B2A1" && name != "B2A2" && name != "B2D0" && name != "B2D1" && name != "B2D2" && name != "B2D3" {
+			continue
+		}
+		if inverse == nil {
+			inverse = &iccInverseSpace{tags: make(map[string][]byte), lut: &iccLUTSpace{components: components, pcs: pcs}}
+		}
+		for previous, copy := range inverse.tags {
+			if sameICCTag(data, tags[previous]) {
+				inverse.tags[name] = copy
+				break
+			}
+		}
+		if inverse.tags[name] == nil {
+			inverse.tags[name] = bytes.Clone(data)
+			inverse.tagBytes += int64(len(data))
+		}
+	}
+	return inverse
+}
+
+// sameICCTag 判断标签是否引用同一段配置数据，不比较或修改内容
+// 入参: first 首个标签, second 另一个标签
+// 返回: bool 是否共享数据
+func sameICCTag(first, second []byte) bool {
+	return len(first) > 0 && len(first) == len(second) && &first[0] == &second[0]
+}
+
+// validateBlending 按PDF第11.3.4节排除明度色度空间，并检查全部基础意图的逆向变换
+// 返回: error 无效混合空间或不可逆的配置
+func (s *iccColorSpace) validateBlending() error {
+	if s.ranges != nil {
+		return fmt.Errorf("invalid ICC blending component range")
+	}
+	if s.alternate != nil {
+		if s.alternateBlending == nil {
+			return fmt.Errorf("invalid ICC alternate blending space")
+		}
+		if s.alternateBlending.profile != nil {
+			return s.alternateBlending.profile.validateBlending()
+		}
+		return nil
+	}
+	if s.lab {
+		return fmt.Errorf("invalid ICC lightness-chromaticity blending space")
+	}
+	lut, floating, err := s.inverseTransforms()
+	if err != nil {
+		return err
+	}
+	for i := range 3 {
+		if floating[i] != nil || lut != nil && (lut.fromPCS[i] != nil || lut.fromPCS[0] != nil) {
+			continue
+		}
+		if s.lut != nil {
+			return fmt.Errorf("missing ICC blending inverse for intent %d", i)
+		}
+		if s.gray != nil {
+			m := s.gray.matrix.matrix
+			if m[1]+m[4]+m[7] == 0 {
+				return fmt.Errorf("singular ICC gray matrix")
+			}
+			_, err = s.gray.curve.inverse(.5)
+		} else {
+			if s.rgb.inverse == ([9]float64{}) && iccInverseMatrix(s.rgb.matrix.matrix) == ([9]float64{}) {
+				return fmt.Errorf("singular ICC colorant matrix")
+			}
+			for _, curve := range s.rgb.curves {
+				if _, err = curve.inverse(.5); err != nil {
+					break
+				}
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+// inverseTransforms 取得目标颜色需要的逆向变换，不修改共享正向配置
+// 返回: *iccLUTSpace 传统变换, [4]*iccProcessElements 浮点变换, error 无效逆向信息
+func (s *iccColorSpace) inverseTransforms() (*iccLUTSpace, [4]*iccProcessElements, error) {
+	if s.inverse == nil {
+		return s.lut, [4]*iccProcessElements{}, nil
+	}
+	i := s.inverse
+	i.once.Do(i.initialize)
+	return i.lut, i.process, i.err
+}
+
+// initialize 校验实际使用的逆向标签并释放原始快照，失败结果同样只计算一次
+func (s *iccInverseSpace) initialize() {
+	defer func() {
+		s.tags = nil
+		if s.err != nil {
+			s.lut.fromPCS = [3]*iccLUT{}
+			s.process = [4]*iccProcessElements{}
+		}
+		var size int64
+		seenLUT := make(map[*iccLUT]bool, len(s.lut.fromPCS))
+		for _, lut := range s.lut.fromPCS {
+			if lut == nil || seenLUT[lut] {
+				continue
+			}
+			seenLUT[lut] = true
+			size += iccLUTMemoryBytes(lut)
+		}
+		seenProc := make(map[*iccProcessElements]bool, len(s.process))
+		for _, proc := range s.process {
+			if proc == nil || seenProc[proc] {
+				continue
+			}
+			seenProc[proc] = true
+			size += iccProcessMemoryBytes(proc)
+		}
+		s.initBytes = size
+		s.ready.Store(true)
+	}()
+	budget := maxICCLUTBytes
+	for i := range s.lut.fromPCS {
+		name := fmt.Sprintf("B2A%d", i)
+		if data := s.tags[name]; data != nil {
+			for j := 0; j < i; j++ {
+				if sameICCTag(data, s.tags[fmt.Sprintf("B2A%d", j)]) {
+					s.lut.fromPCS[i] = s.lut.fromPCS[j]
+					break
+				}
+			}
+			if s.lut.fromPCS[i] != nil {
+				continue
+			}
+			s.lut.fromPCS[i], s.err = iccLookupTransform(data, 3, s.lut.components, s.lut.pcs, true, &budget)
+			if s.err != nil {
+				s.err = fmt.Errorf("ICC %s: %w", name, s.err)
+				return
+			}
+		}
+	}
+	for i := range s.process {
+		name := fmt.Sprintf("B2D%d", i)
+		if data := s.tags[name]; data != nil {
+			for j := 0; j < i; j++ {
+				if sameICCTag(data, s.tags[fmt.Sprintf("B2D%d", j)]) {
+					s.process[i] = s.process[j]
+					break
+				}
+			}
+			if s.process[i] != nil {
+				continue
+			}
+			elements, sized := iccProcessElementsFloatCount(data)
+			if sized && (elements > math.MaxInt64/8 || elements*8 > budget) {
+				s.err = fmt.Errorf("ICC %s: %w: ICC lookup table memory limit exceeded", name, ErrStreamLimitExceeded)
+				return
+			}
+			transform, err := parseICCProcessElements(data)
+			var unsupported *UnsupportedError
+			if errors.As(err, &unsupported) {
+				continue
+			}
+			if err != nil {
+				s.err = fmt.Errorf("ICC %s: %w", name, err)
+				return
+			}
+			if transform.input != 3 || transform.output != s.lut.components {
+				s.err = fmt.Errorf("invalid ICC %s channels", name)
+				return
+			}
+			if sized {
+				if err := iccReserveLUTBytes(&budget, elements); err != nil {
+					s.err = fmt.Errorf("ICC %s: %w", name, err)
+					return
+				}
+			}
+			s.process[i] = transform
+		}
+	}
+}
+
+// iccPipeline 保存ICC.1的mAB、mBA曲线、矩阵和非均匀网格
+type iccPipeline struct {
+	a, b, m []iccToneCurve
+	matrix  []float64
+	grid    []int
+	values  []float64
+	input   int
+	output  int
+	reverse bool
+}
+
+// parseICCPipeline 解析ICC.1第10.12、10.13节的多阶段查找表并约束展开内存
+// 入参: data 标签数据, budget 剩余字节预算指针
+// 返回: *iccLUT 颜色变换, error 格式或预算错误
+func parseICCPipeline(data []byte, budget *int64) (*iccLUT, error) {
+	if len(data) < 32 || string(data[:4]) != "mAB " && string(data[:4]) != "mBA " {
+		return nil, fmt.Errorf("invalid ICC pipeline header")
+	}
+	s := &iccPipeline{input: int(data[8]), output: int(data[9]), reverse: string(data[:4]) == "mBA "}
+	if s.input < 1 || s.input > 4 || s.output < 1 || s.output > 4 {
+		return nil, fmt.Errorf("invalid ICC pipeline channels")
+	}
+	var offsets [5]int
+	for n := range offsets {
+		value := uint64(binary.BigEndian.Uint32(data[12+4*n:]))
+		if value != 0 && (value < 32 || value%4 != 0 || value >= uint64(len(data))) {
+			return nil, fmt.Errorf("invalid ICC pipeline offset")
+		}
+		offsets[n] = int(value)
+	}
+	if offsets[0] == 0 || (offsets[1] == 0) != (offsets[2] == 0) || (offsets[3] == 0) != (offsets[4] == 0) || offsets[3] == 0 && s.input != s.output {
+		return nil, fmt.Errorf("invalid ICC pipeline stage combination")
+	}
+	aCount, bCount := s.input, s.output
+	if s.reverse {
+		aCount, bCount = s.output, s.input
+	}
+	var err error
+	curveSets := make(map[int][]iccToneCurve, 3)
+	curveCache := make(map[int]iccToneCurve)
+	curvesAt := func(offset, count int) ([]iccToneCurve, error) {
+		if cached := curveSets[offset]; len(cached) >= count {
+			return cached[:count], nil
+		}
+		end := len(data)
+		for _, boundary := range []int{offsets[1], offsets[3]} {
+			if boundary > offset && boundary < end {
+				end = boundary
+			}
+		}
+		curves, err := iccEmbeddedCurves(data, offset, end, count, budget, curveCache)
+		if err != nil {
+			return nil, err
+		}
+		curveSets[offset] = curves
+		return curves, nil
+	}
+	s.b, err = curvesAt(offsets[0], bCount)
+	if err != nil {
+		return nil, err
+	}
+	if offsets[1] != 0 {
+		if bCount != 3 || len(data)-offsets[1] < 48 {
+			return nil, fmt.Errorf("invalid ICC pipeline matrix")
+		}
+		for n, offset := range offsets {
+			if n != 1 && offset >= offsets[1] && offset < offsets[1]+48 {
+				return nil, fmt.Errorf("overlapping ICC pipeline matrix")
+			}
+		}
+		s.matrix = make([]float64, 12)
+		for n := range s.matrix {
+			s.matrix[n] = float64(int32(binary.BigEndian.Uint32(data[offsets[1]+4*n:]))) / 65536
+		}
+		s.m, err = curvesAt(offsets[2], 3)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if offsets[3] != 0 {
+		s.a, err = curvesAt(offsets[4], aCount)
+		if err != nil {
+			return nil, err
+		}
+		clut := data[offsets[3]:]
+		if len(clut) < 20 || clut[16] != 1 && clut[16] != 2 {
+			return nil, fmt.Errorf("invalid ICC pipeline CLUT header")
+		}
+		width, count := int(clut[16]), s.output
+		s.grid = make([]int, s.input)
+		for n := range s.grid {
+			s.grid[n] = int(clut[n])
+			if s.grid[n] < 2 || count > (len(clut)-20)/width/s.grid[n] {
+				return nil, fmt.Errorf("invalid ICC pipeline CLUT dimensions")
+			}
+			count *= s.grid[n]
+		}
+		for n, offset := range offsets {
+			if n != 3 && offset >= offsets[3] && offset < offsets[3]+20+count*width {
+				return nil, fmt.Errorf("overlapping ICC pipeline CLUT")
+			}
+		}
+		if err := iccReserveLUTBytes(budget, int64(count)); err != nil {
+			return nil, err
+		}
+		s.values = make([]float64, count)
+		for n := range s.values {
+			if width == 1 {
+				s.values[n] = float64(clut[20+n]) / 255
+			} else {
+				s.values[n] = float64(binary.BigEndian.Uint16(clut[20+2*n:])) / 65535
+			}
+		}
+	}
+	return &iccLUT{input: make([][]float64, s.input), output: make([][]float64, s.output), precision: 16, pipeline: s}, nil
+}
+
+// iccEmbeddedCurves 按曲线自身长度读取四字节对齐的连续曲线，按偏移去重并纳入字节预算
+// 入参: data 标签数据, offset 起始偏移, end 边界终点, count 曲线数, budget 剩余字节预算指针, seen 已解析曲线偏移缓存
+// 返回: []iccToneCurve 色调曲线, error 格式或预算错误
+func iccEmbeddedCurves(data []byte, offset, end, count int, budget *int64, seen map[int]iccToneCurve) ([]iccToneCurve, error) {
+	curves := make([]iccToneCurve, count)
+	pos := offset
+	for n := range curves {
+		cur := data[pos:end]
+		if len(cur) < 12 {
+			return nil, fmt.Errorf("truncated ICC embedded curve")
+		}
+		length := uint64(12)
+		var samples uint64
+		switch string(cur[:4]) {
+		case "curv":
+			samples = uint64(binary.BigEndian.Uint32(cur[8:]))
+			if samples > uint64(len(cur)-12)/2 {
+				return nil, fmt.Errorf("truncated ICC embedded curve")
+			}
+			length += 2 * samples
+		case "para":
+			counts := [...]int{1, 3, 4, 5, 7}
+			kind := int(binary.BigEndian.Uint16(cur[8:]))
+			if kind >= len(counts) {
+				return nil, fmt.Errorf("invalid ICC embedded parametric curve")
+			}
+			length += uint64(4 * counts[kind])
+		default:
+			return nil, &UnsupportedError{Feature: "ICC embedded curve type " + string(cur[:4])}
+		}
+		if length > uint64(len(cur)) {
+			return nil, fmt.Errorf("truncated ICC embedded curve")
+		}
+		curve, cached := seen[pos]
+		if !cached {
+			var err error
+			curve, err = iccCurve(cur[:length], budget)
+			if err != nil {
+				return nil, err
+			}
+			seen[pos] = curve
+		}
+		curves[n] = curve
+		if n+1 < count {
+			length = (length + 3) &^ 3
+			if length > uint64(len(cur)) {
+				return nil, fmt.Errorf("truncated ICC curve padding")
+			}
+			pos += int(length)
+		}
+	}
+	return curves, nil
+}
+
+// evaluate 按mAB或mBA规定的顺序执行曲线、网格和带偏移矩阵
+// 入参: values 单位输入分量
+// 返回: [4]float64 单位输出分量
+func (s *iccPipeline) evaluate(values []float64) [4]float64 {
+	var v [4]float64
+	copy(v[:], values)
+	curves := func(set []iccToneCurve) {
+		for n, c := range set {
+			v[n] = c.evaluate(v[n])
+		}
+	}
+	matrix := func() {
+		if len(s.matrix) != 0 {
+			in := v
+			for n := 0; n < 3; n++ {
+				v[n] = s.matrix[3*n]*in[0] + s.matrix[3*n+1]*in[1] + s.matrix[3*n+2]*in[2] + s.matrix[9+n]
+			}
+		}
+	}
+	if !s.reverse {
+		curves(s.a)
+		v = s.lookup(v)
+		curves(s.m)
+		matrix()
+		curves(s.b)
+	} else {
+		curves(s.b)
+		matrix()
+		curves(s.m)
+		v = s.lookup(v)
+		curves(s.a)
+	}
+	return v
+}
+
+// lookup 对各维独立网格执行多线性插值，缺少网格时保留输入
+// 入参: input 单位输入分量
+// 返回: [4]float64 插值结果
+func (s *iccPipeline) lookup(input [4]float64) [4]float64 {
+	if len(s.grid) == 0 {
+		return input
+	}
+	var index [4]int
+	var fraction [4]float64
+	for n, size := range s.grid {
+		x := math.Max(0, math.Min(1, input[n])) * float64(size-1)
+		index[n] = min(int(x), size-2)
+		fraction[n] = x - float64(index[n])
+	}
+	var result [4]float64
+	for corner := 0; corner < 1<<len(s.grid); corner++ {
+		weight, offset := 1.0, 0
+		for n, size := range s.grid {
+			bit := corner >> n & 1
+			offset = offset*size + index[n] + bit
+			if bit == 0 {
+				weight *= 1 - fraction[n]
+			} else {
+				weight *= fraction[n]
+			}
+		}
+		for n := 0; n < s.output; n++ {
+			result[n] += weight * s.values[offset*s.output+n]
+		}
+	}
+	return result
+}
+
+// maxColorSpaceRemapNodes 限制单次颜色空间重映射允许访问的最大节点数，防止共享DAG指数展开
+const maxColorSpaceRemapNodes = 4096
+
+// colorRemapKey 标识单次重映射中可复用的间接颜色空间引用及设备色替换模式
+type colorRemapKey struct {
+	ref   Reference
+	remap bool
+}
+
+// iccAlternateKey 标识单次重映射中可复用的ICC备用颜色空间流及其替换模式
+type iccAlternateKey struct {
+	stream *Stream
+	count  int
+	remap  bool
+}
+
+// colorRemapState 保存单次颜色空间重映射的节点预算与中间缓存
+type colorRemapState struct {
+	nodes         int
+	cache         map[colorRemapKey]Object
+	defaults      map[Name]Object
+	iccValid      map[iccStreamKey]bool
+	iccV5         map[iccStreamKey]bool
+	iccAlternates map[iccAlternateKey]Object
+}
+
+// cloneColorantDictionary 复制需重映射的属性字典，不改变共享资源
+// 入参: source 源字典
+// 返回: Dictionary 独立浅副本
+func cloneColorantDictionary(source Dictionary) Dictionary {
+	result := make(Dictionary, len(source))
+	for key, value := range source {
+		result[key] = value
+	}
+	return result
+}
+
+// colorSpaceFamily 取得已解析颜色空间的族名
+// 入参: value 颜色空间定义
+// 返回: Name 族名，定义无效时为空
+func colorSpaceFamily(value Object) Name {
+	if name, ok := value.(Name); ok {
+		return name
+	}
+	if array, ok := value.(Array); ok && len(array) != 0 {
+		name, _ := array[0].(Name)
+		return name
+	}
+	return ""
+}
+
+// resourceColorSpace 解析当前资源的颜色空间及默认设备色，不修改共享定义
+// 入参: value 颜色空间, resources 当前资源字典
+// 返回: Object 有效颜色空间, error 引用或定义错误
+func (r *Reader) resourceColorSpace(value Object, resources Dictionary) (Object, error) {
+	return r.remapColorSpaceContext(context.Background(), value, resources, true)
+}
+
+// resourceColorSpaceContext 在取消上下文内解析当前资源的颜色空间及默认设备色
+// 入参: ctx 取消上下文, value 颜色空间, resources 当前资源字典
+// 返回: Object 有效颜色空间, error 引用、定义或取消错误
+func (r *Reader) resourceColorSpaceContext(ctx context.Context, value Object, resources Dictionary) (Object, error) {
+	return r.remapColorSpaceContext(ctx, value, resources, true)
+}
+
+// remapColorSpaceContext 在取消上下文内解析资源别名和底层设备色，默认空间本身不重复重映射
+// 入参: ctx 取消上下文, value 颜色空间, resources 当前资源, remap 是否替换设备色
+// 返回: Object 有效定义, error 引用、定义、预算或取消错误
+func (r *Reader) remapColorSpaceContext(ctx context.Context, value Object, resources Dictionary, remap bool) (Object, error) {
+	return r.remapColorSpaceState(ctx, value, resources, remap, 0, &colorRemapState{})
+}
+
+// remapColorSpaceState 携带节点预算与间接引用记忆表执行颜色空间重映射
+// 入参: ctx 取消上下文, value 颜色空间, resources 当前资源, remap 是否替换设备色, depth 嵌套深度, state 重映射状态
+// 返回: Object 有效定义, error 引用、定义、预算或取消错误
+func (r *Reader) remapColorSpaceState(ctx context.Context, value Object, resources Dictionary, remap bool, depth int, state *colorRemapState) (Object, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if depth >= 64 {
+		return nil, fmt.Errorf("color space recursion limit exceeded")
+	}
+	state.nodes++
+	if state.nodes > maxColorSpaceRemapNodes {
+		return nil, fmt.Errorf("%w: color space remap limit exceeded", ErrStreamLimitExceeded)
+	}
+	ref, isRef := value.(Reference)
+	key := colorRemapKey{ref: ref, remap: remap}
+	if isRef && state.cache != nil {
+		if cached, ok := state.cache[key]; ok {
+			return cached, nil
+		}
+	}
+	result, err := r.remapColorSpaceNode(ctx, value, resources, remap, depth, state)
+	if err != nil {
+		return nil, err
+	}
+	if isRef {
+		if state.cache == nil {
+			state.cache = make(map[colorRemapKey]Object)
+		}
+		state.cache[key] = result
+	}
+	return result, nil
+}
+
+// resolveColorSpaceAlias 仅展开颜色空间资源名称别名，不递归子树并保留末端间接引用
+// 入参: ctx 取消上下文, value 颜色空间对象, resources 当前资源, depth 当前嵌套深度, state 重映射状态
+// 返回: Object 保留末端引用的目标对象, Object 已解析的顶层定义, int 展开后的嵌套深度, error 引用、别名、预算或取消错误
+func (r *Reader) resolveColorSpaceAlias(ctx context.Context, value Object, resources Dictionary, depth int, state *colorRemapState) (Object, Object, int, error) {
+	current := value
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, 0, err
+		}
+		if depth >= 64 {
+			return nil, nil, 0, fmt.Errorf("color space recursion limit exceeded")
+		}
+		state.nodes++
+		if state.nodes > maxColorSpaceRemapNodes {
+			return nil, nil, 0, fmt.Errorf("%w: color space remap limit exceeded", ErrStreamLimitExceeded)
+		}
+		resolved, err := r.resolveColorSpace(current)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		name, named := resolved.(Name)
+		if array, ok := resolved.(Array); ok && len(array) == 1 {
+			name, named = array[0].(Name)
+		}
+		if !named || name == "DeviceGray" || name == "DeviceRGB" || name == "DeviceCMYK" || name == "Pattern" {
+			return current, resolved, depth, nil
+		}
+		object, err := r.Resolve(resources["ColorSpace"])
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		spaces, ok := object.(Dictionary)
+		if object != nil && !ok {
+			return nil, nil, 0, fmt.Errorf("invalid color space resources")
+		}
+		target := spaces[name]
+		resolvedTarget, err := r.Resolve(target)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		if resolvedTarget == nil {
+			if r.warning == nil {
+				return nil, nil, 0, fmt.Errorf("missing color space resource %q", name)
+			}
+			r.warning(Diagnostic{Message: fmt.Sprintf("missing named color space %q; PDF viewer DeviceGray default used", name)})
+			return Name("DeviceGray"), Name("DeviceGray"), depth, nil
+		}
+		current = target
+		depth++
+	}
+}
+
+// remapColorSpaceNode 解析单个颜色空间节点并按需替换默认设备色
+// 入参: ctx 取消上下文, value 颜色空间, resources 当前资源, remap 是否替换设备色, depth 嵌套深度, state 重映射状态
+// 返回: Object 有效定义, error 引用、定义、预算或取消错误
+func (r *Reader) remapColorSpaceNode(ctx context.Context, value Object, resources Dictionary, remap bool, depth int, state *colorRemapState) (Object, error) {
+	value, err := r.resolveColorSpace(value)
+	if err != nil {
+		return nil, err
+	}
+	name, named := value.(Name)
+	array, indexed := value.(Array)
+	if indexed && len(array) == 1 {
+		name, named = array[0].(Name)
+	}
+	if named {
+		key := Name("")
+		count := 0
+		switch name {
+		case "DeviceGray":
+			key, count = "DefaultGray", 1
+		case "DeviceRGB":
+			key, count = "DefaultRGB", 3
+		case "DeviceCMYK":
+			key, count = "DefaultCMYK", 4
+		case "Pattern":
+			return value, nil
+		}
+		if count != 0 && !remap {
+			return name, nil
+		}
+		object, err := r.Resolve(resources["ColorSpace"])
+		if err != nil {
+			return nil, err
+		}
+		spaces, ok := object.(Dictionary)
+		if object != nil && !ok {
+			return nil, fmt.Errorf("invalid color space resources")
+		}
+		if count == 0 {
+			target := spaces[name]
+			resolved, err := r.Resolve(target)
+			if err != nil {
+				return nil, err
+			}
+			if resolved == nil {
+				if r.warning == nil {
+					return nil, fmt.Errorf("missing color space resource %q", name)
+				}
+				r.warning(Diagnostic{Message: fmt.Sprintf("missing named color space %q; PDF viewer DeviceGray default used", name)})
+				return Name("DeviceGray"), nil
+			}
+			return r.remapColorSpaceState(ctx, target, resources, remap, depth+1, state)
+		}
+		if state.defaults != nil {
+			if cached, ok := state.defaults[key]; ok {
+				return cached, nil
+			}
+		}
+		defaultTarget := spaces[key]
+		defaultValue, err := r.Resolve(defaultTarget)
+		if err != nil {
+			return nil, err
+		}
+		if defaultValue == nil {
+			result := Object(name)
+			if profile := r.deviceProfile; profile != nil && profile.Dictionary["N"] == Integer(count) {
+				result = Array{Name("ICCBased"), profile}
+			}
+			if state.defaults == nil {
+				state.defaults = make(map[Name]Object)
+			}
+			state.defaults[key] = result
+			return result, nil
+		}
+		defaultValue, err = r.remapColorSpaceState(ctx, defaultTarget, resources, false, depth+1, state)
+		if err != nil {
+			return nil, err
+		}
+		family := colorSpaceFamily(defaultValue)
+		if family == "Lab" || family == "Indexed" || family == "Pattern" {
+			return nil, fmt.Errorf("invalid %s color space %q", key, family)
+		}
+		base, err := r.readPatternBaseContext(ctx, defaultValue)
+		if err != nil {
+			return nil, err
+		}
+		if base.components != count {
+			return nil, fmt.Errorf("invalid %s component count", key)
+		}
+		if state.defaults == nil {
+			state.defaults = make(map[Name]Object)
+		}
+		state.defaults[key] = defaultValue
+		return defaultValue, nil
+	}
+	if !indexed || len(array) == 0 {
+		return value, nil
+	}
+	if array[0] == Name("ICCBased") {
+		return r.remapICCAlternate(ctx, array, resources, remap, depth, state)
+	}
+	base := -1
+	switch array[0] {
+	case Name("Pattern"):
+		if len(array) == 2 {
+			base = 1
+		}
+	case Name("Indexed"):
+		if len(array) == 4 {
+			base = 1
+		}
+	case Name("Separation"):
+		if len(array) == 4 {
+			colorant, err := r.Resolve(array[1])
+			if err != nil {
+				return nil, err
+			}
+			if colorant != Name("All") && colorant != Name("None") {
+				base = 2
+			}
+		}
+	case Name("DeviceN"):
+		if len(array) == 4 || len(array) == 5 {
+			_, none, err := r.deviceNColorants(array)
+			if err != nil {
+				return nil, err
+			}
+			if !none {
+				base = 2
+			}
+		}
+	}
+	if base < 0 {
+		return value, nil
+	}
+	target := array[base]
+	nextDepth := depth + 1
+	if base == 2 {
+		var original Object
+		target, original, nextDepth, err = r.resolveColorSpaceAlias(ctx, target, resources, nextDepth, state)
+		if err != nil {
+			return nil, err
+		}
+		switch colorSpaceFamily(original) {
+		case "DeviceGray", "DeviceRGB", "DeviceCMYK", "CalGray", "CalRGB", "Lab", "ICCBased":
+		default:
+			return nil, fmt.Errorf("invalid alternate color space")
+		}
+	}
+	resolved, err := r.remapColorSpaceState(ctx, target, resources, remap, nextDepth, state)
+	if err != nil {
+		return nil, err
+	}
+	array = append(Array(nil), array...)
+	array[base] = resolved
+	if array[0] == Name("DeviceN") && len(array) == 5 {
+		return r.remapNChannelAttributes(ctx, array, resources, remap, depth+1, state)
+	}
+	return array, nil
+}
+
+// remapNChannelAttributes 解析过程空间别名与所用专色备用色，忽略未用和过程色的同名专色定义
+// 入参: ctx 取消上下文, space 多色定义, resources 当前资源, remap 是否替换设备备用色, depth 嵌套深度, state 重映射状态
+// 返回: Object 独立属性副本, error 引用、定义、预算或取消错误
+func (r *Reader) remapNChannelAttributes(ctx context.Context, space Array, resources Dictionary, remap bool, depth int, state *colorRemapState) (Object, error) {
+	value, err := r.Resolve(space[4])
+	if err != nil {
+		return nil, err
+	}
+	attrs, ok := value.(Dictionary)
+	if !ok {
+		return nil, fmt.Errorf("invalid DeviceN attributes")
+	}
+	subtype, err := r.Resolve(attrs["Subtype"])
+	if err != nil || subtype != Name("NChannel") {
+		return space, err
+	}
+	attrs = cloneColorantDictionary(attrs)
+	processNames := map[Name]bool{}
+	value, err = r.Resolve(attrs["Process"])
+	if err != nil {
+		return nil, err
+	}
+	if value != nil {
+		process, ok := value.(Dictionary)
+		if !ok {
+			return nil, fmt.Errorf("invalid NChannel process dictionary")
+		}
+		process = cloneColorantDictionary(process)
+		process["ColorSpace"], err = r.remapColorSpaceState(ctx, process["ColorSpace"], resources, false, depth, state)
+		if err != nil {
+			return nil, err
+		}
+		family := colorSpaceFamily(process["ColorSpace"])
+		if family != "DeviceGray" && family != "DeviceRGB" && family != "DeviceCMYK" && family != "CalGray" && family != "CalRGB" && family != "Lab" && family != "ICCBased" {
+			return nil, fmt.Errorf("invalid NChannel process color space")
+		}
+		output, _, err := r.readDeviceNAlternateContext(ctx, process["ColorSpace"])
+		if err != nil {
+			return nil, err
+		}
+		components, err := r.Resolve(process["Components"])
+		if err != nil {
+			return nil, err
+		}
+		array, ok := components.(Array)
+		if !ok {
+			return nil, fmt.Errorf("invalid NChannel process components")
+		}
+		for _, component := range array {
+			name, err := r.Resolve(component)
+			if err != nil {
+				return nil, err
+			}
+			if name, ok := name.(Name); ok {
+				processNames[name] = true
+			}
+		}
+		if output.Model == "DeviceCMYK" {
+			for _, name := range [...]Name{"Cyan", "Magenta", "Yellow", "Black"} {
+				processNames[name] = true
+			}
+		}
+		attrs["Process"] = process
+	}
+	names, _, err := r.deviceNColorants(space)
+	if err != nil {
+		return nil, err
+	}
+	var colorants Dictionary
+	for _, name := range names {
+		if processNames[name] {
+			continue
+		}
+		if colorants == nil {
+			value, err := r.Resolve(attrs["Colorants"])
+			if err != nil {
+				return nil, err
+			}
+			dictionary, ok := value.(Dictionary)
+			if !ok {
+				return nil, fmt.Errorf("missing NChannel spot colorants")
+			}
+			colorants = cloneColorantDictionary(dictionary)
+		}
+		target, resolved, nextDepth, err := r.resolveColorSpaceAlias(ctx, colorants[name], resources, depth, state)
+		if err != nil {
+			return nil, err
+		}
+		definition, ok := resolved.(Array)
+		if !ok || len(definition) != 4 || definition[0] != Name("Separation") {
+			return nil, fmt.Errorf("invalid NChannel spot colorant %q", name)
+		}
+		colorants[name], err = r.remapColorSpaceState(ctx, target, resources, remap, nextDepth, state)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if colorants != nil {
+		attrs["Colorants"] = colorants
+	}
+	space[4] = attrs
+	return space, nil
+}
+
+// resourceBlendingSpaceContext 在取消上下文内解析当前资源中的混合空间及默认设备色
+// 入参: ctx 取消上下文, value 混合空间, resources 当前资源字典
+// 返回: *ColorSpace 混合空间, error 定义、双向变换或取消错误
+func (r *Reader) resourceBlendingSpaceContext(ctx context.Context, value Object, resources Dictionary) (*ColorSpace, error) {
+	value, err := r.resourceColorSpaceContext(ctx, value, resources)
+	if err != nil {
+		return nil, err
+	}
+	return r.readBlendingSpaceContext(ctx, value)
 }

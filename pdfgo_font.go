@@ -16,12 +16,16 @@ package pdfgo
 
 import (
 	"context"
+	"embed"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -1398,4 +1402,1101 @@ func (f *Font) hasCIDGlyph(cid uint32) bool {
 		return id != 0 && (f.glyphCount == 0 || id < f.glyphCount)
 	}
 	return f.glyphCount == 0 || cid < f.glyphCount
+}
+
+// errFontCmapUnavailable 表示缺少适用字符表，非符号字体可改用名称表
+var errFontCmapUnavailable = errors.New("TrueType cmap unavailable")
+
+// errRecoveredCmapGlyphUnavailable 表示恢复字符表与名称表均未提供实际字形
+var errRecoveredCmapGlyphUnavailable = errors.New("recovered cmap has no valid glyph mapping")
+
+// fontTable 读取SFNT字体的指定表并校验目录与数据范围
+// 入参: data 字体数据, tag 表标签
+// 返回: []byte 表数据或空值, error 解析错误
+func fontTable(data []byte, tag string) ([]byte, error) {
+	return fontTableContext(context.Background(), data, tag)
+}
+
+// fontTableContext 读取字体表目录并响应本次取消
+// 入参: ctx 取消上下文, data 字体数据, tag 表标签
+// 返回: []byte 表数据或空值, error 解析或取消错误
+func fontTableContext(ctx context.Context, data []byte, tag string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(data) < 12 {
+		return nil, fmt.Errorf("truncated SFNT font")
+	}
+	count := int(binary.BigEndian.Uint16(data[4:6]))
+	if count > (len(data)-12)/16 {
+		return nil, fmt.Errorf("invalid SFNT directory")
+	}
+	var table []byte
+	for n := 0; n < count; n++ {
+		if n&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		record := data[12+n*16:]
+		if string(record[:4]) != tag {
+			continue
+		}
+		offset, length := uint64(binary.BigEndian.Uint32(record[8:])), uint64(binary.BigEndian.Uint32(record[12:]))
+		if offset+length > uint64(len(data)) {
+			return nil, fmt.Errorf("invalid SFNT %s table", tag)
+		}
+		if table != nil {
+			return nil, fmt.Errorf("duplicate SFNT %s table", tag)
+		}
+		table = data[offset : offset+length]
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return table, nil
+}
+
+// fontCmapContext 选择并校验TrueType字符表，检查目录及分组解析的取消
+// 入参: ctx 取消上下文, data 字体数据, symbolic 是否为符号字体, warning 独立候选恢复诊断
+// 返回: []byte 已校验字符表, Name 映射编码, error 解析或取消错误
+func fontCmapContext(ctx context.Context, data []byte, symbolic bool, warning func(Diagnostic)) ([]byte, Name, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	cmap, err := fontTableContext(ctx, data, "cmap")
+	if err != nil {
+		return nil, "", err
+	}
+	if len(cmap) == 0 {
+		return nil, "", errFontCmapUnavailable
+	}
+	if len(cmap) < 4 {
+		return nil, "", fmt.Errorf("truncated TrueType cmap")
+	}
+	entries := int(binary.BigEndian.Uint16(cmap[2:]))
+	if entries > (len(cmap)-4)/8 {
+		return nil, "", fmt.Errorf("invalid cmap directory")
+	}
+	type candidate struct {
+		index, priority int
+		offset          uint32
+		encoding        Name
+	}
+	var candidates []candidate
+	for n := 0; n < entries; n++ {
+		if n&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, "", err
+			}
+		}
+		record := cmap[4+n*8:]
+		offset := binary.BigEndian.Uint32(record[4:])
+		platform, encoding := binary.BigEndian.Uint16(record), binary.BigEndian.Uint16(record[2:])
+		priority := -1
+		if symbolic {
+			if entries == 1 {
+				priority = 1
+			}
+			if platform == 1 && encoding == 0 {
+				priority = 2
+			}
+			if platform == 3 && encoding == 0 {
+				priority = 3
+			}
+		} else {
+			if platform == 1 && encoding == 0 {
+				priority = 0
+			}
+			if platform == 0 && encoding != 5 {
+				priority = 1
+				if encoding == 4 {
+					priority = 2
+				}
+			}
+			if platform == 3 && encoding == 1 {
+				priority = 3
+			}
+			if platform == 3 && encoding == 10 {
+				priority = 4
+			}
+		}
+		if priority >= 0 {
+			encodingName := Name("Unicode")
+			if platform == 3 && encoding == 0 {
+				encodingName = "Symbol"
+			} else if platform == 1 && encoding == 0 {
+				encodingName = "MacRomanEncoding"
+			}
+			candidates = append(candidates, candidate{n, priority, offset, encodingName})
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	if len(candidates) == 0 {
+		return nil, "", errFontCmapUnavailable
+	}
+	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].priority > candidates[j].priority })
+	if warning == nil {
+		candidates = candidates[:1]
+	}
+	var firstErr error
+	var failedOffsets map[uint32]bool
+	for _, candidate := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		if failedOffsets[candidate.offset] {
+			continue
+		}
+		var table []byte
+		var err error
+		if uint64(candidate.offset) < uint64(4+entries*8) {
+			err = fmt.Errorf("invalid cmap offset")
+		} else {
+			table, err = fontCmapSubtableContext(ctx, cmap, uint64(candidate.offset))
+		}
+		if cancelled := ctx.Err(); cancelled != nil {
+			return nil, "", cancelled
+		}
+		if err != nil {
+			if warning == nil {
+				return nil, "", err
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			if failedOffsets == nil {
+				failedOffsets = make(map[uint32]bool)
+			}
+			failedOffsets[candidate.offset] = true
+			continue
+		}
+		if firstErr != nil {
+			warning(Diagnostic{Message: fmt.Sprintf("PDF font cmap preferred subtable unavailable: %v; independent subtable %d (%s) retained", firstErr, candidate.index, candidate.encoding)})
+			if err := ctx.Err(); err != nil {
+				return nil, "", err
+			}
+		}
+		return table, candidate.encoding, nil
+	}
+	return nil, "", firstErr
+}
+
+// fontCmapSubtableContext 校验独立子表声明的完整范围及内部映射，不修补原始字节
+// 入参: ctx 取消上下文, cmap 字符表可用范围, offset 子表起点
+// 返回: []byte 已校验子表, error 解析或取消错误
+func fontCmapSubtableContext(ctx context.Context, cmap []byte, offset uint64) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if offset+2 > uint64(len(cmap)) {
+		return nil, fmt.Errorf("invalid cmap offset")
+	}
+	table := cmap[offset:]
+	format := binary.BigEndian.Uint16(table)
+	var length uint64
+	switch format {
+	case 0, 2, 4, 6:
+		if len(table) < 4 {
+			return nil, fmt.Errorf("truncated cmap")
+		}
+		length = uint64(binary.BigEndian.Uint16(table[2:]))
+	case 8, 10, 12, 13:
+		if len(table) < 8 {
+			return nil, fmt.Errorf("truncated cmap")
+		}
+		length = uint64(binary.BigEndian.Uint32(table[4:]))
+	default:
+		return nil, &UnsupportedError{Feature: fmt.Sprintf("TrueType cmap format %d", format)}
+	}
+	if length < 4 || length > uint64(len(table)) {
+		return nil, fmt.Errorf("invalid cmap length")
+	}
+	table = table[:length]
+	if err := validateFontCmap(ctx, table); err != nil {
+		return nil, err
+	}
+	return table, nil
+}
+
+// validateFontCmap 校验字符表范围、分段顺序及字形数组，不展开字符集合
+// 入参: ctx 取消上下文, table 已截取的字符表
+// 返回: error 字符表或取消错误
+func validateFontCmap(ctx context.Context, table []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(table) < 4 {
+		return fmt.Errorf("truncated cmap")
+	}
+	u16 := func(n int) uint16 { return binary.BigEndian.Uint16(table[n:]) }
+	format := u16(0)
+	switch format {
+	case 0:
+		if len(table) < 262 {
+			return fmt.Errorf("truncated cmap format 0")
+		}
+	case 2:
+		if len(table) < 526 {
+			return fmt.Errorf("truncated cmap format 2")
+		}
+		maximum := 0
+		for index := range 256 {
+			key := int(u16(6 + 2*index))
+			if key%8 != 0 || key > len(table)-526 {
+				return fmt.Errorf("invalid cmap subheader")
+			}
+			maximum = max(maximum, key)
+		}
+		for key := 0; key <= maximum; key += 8 {
+			if key&2047 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			address := 518 + key
+			first, count, offset := int(u16(address)), int(u16(address+2)), int(u16(address+6))
+			if first+count > 256 || offset%2 != 0 || count != 0 && (address+6+offset < 526+maximum || count*2 > len(table)-address-6-offset) {
+				return fmt.Errorf("invalid cmap subheader glyph range")
+			}
+		}
+	case 4:
+		if len(table) < 16 {
+			return fmt.Errorf("truncated cmap format 4")
+		}
+		count := int(u16(6)) / 2
+		if u16(6)%2 != 0 || count == 0 || count > (len(table)-16)/8 {
+			return fmt.Errorf("invalid cmap segments")
+		}
+		for index := range count {
+			if index&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			end, start := int(u16(14+index*2)), int(u16(16+count*2+index*2))
+			if start > end || index != 0 && start <= int(u16(12+index*2)) {
+				return fmt.Errorf("invalid cmap segment order")
+			}
+			address := 16 + count*6 + index*2
+			offset := int(u16(address))
+			terminal := index == count-1 && start == 65535 && end == 65535
+			if offset != 0 && !terminal && (offset%2 != 0 || address+offset < 16+count*8 || 2*(end-start+1) > len(table)-address-offset) {
+				return fmt.Errorf("invalid cmap glyph offset")
+			}
+		}
+	case 6:
+		if len(table) < 10 {
+			return fmt.Errorf("truncated cmap format 6")
+		}
+		first, count := int(u16(6)), int(u16(8))
+		if first+count > 65536 || count > (len(table)-10)/2 {
+			return fmt.Errorf("invalid cmap glyph range")
+		}
+	case 10:
+		if len(table) < 20 {
+			return fmt.Errorf("truncated cmap format 10")
+		}
+		first, count := uint64(binary.BigEndian.Uint32(table[12:])), uint64(binary.BigEndian.Uint32(table[16:]))
+		if first+count > 1<<32 || count > uint64((len(table)-20)/2) {
+			return fmt.Errorf("invalid cmap glyph range")
+		}
+	case 8, 12, 13:
+		offset := 16
+		if format == 8 {
+			offset = 8208
+		}
+		if len(table) < offset {
+			return fmt.Errorf("truncated cmap format %d", format)
+		}
+		count := uint64(binary.BigEndian.Uint32(table[offset-4:]))
+		if count > uint64((len(table)-offset)/12) {
+			return fmt.Errorf("invalid cmap groups")
+		}
+		var previous uint32
+		for index := uint64(0); index < count; index++ {
+			if index&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			group := table[offset+int(index)*12:]
+			start, end, glyph := binary.BigEndian.Uint32(group), binary.BigEndian.Uint32(group[4:]), uint64(binary.BigEndian.Uint32(group[8:]))
+			if start > end || index != 0 && start <= previous {
+				return fmt.Errorf("invalid cmap group order")
+			}
+			previous = end
+			if format != 13 {
+				glyph += uint64(end) - uint64(start)
+			}
+			if glyph > 65535 {
+				return fmt.Errorf("glyph index overflow")
+			}
+			if format == 8 {
+				if start <= 65535 && end > 65535 {
+					return fmt.Errorf("mixed cmap character range")
+				}
+				first, last := start, end
+				wide := start > 65535
+				if wide {
+					first, last = start>>16, end>>16
+				}
+				for word := first; word <= last; word++ {
+					if (word-first)&255 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					if (table[12+word/8]&(1<<(7-word%8)) != 0) != wide {
+						return fmt.Errorf("invalid cmap character width")
+					}
+				}
+			}
+		}
+	default:
+		return &UnsupportedError{Feature: fmt.Sprintf("TrueType cmap format %d", format)}
+	}
+	return ctx.Err()
+}
+
+// cmapUnicodeGlyph 查询Unicode字符，格式8按声明的宽字符前缀匹配编码值
+// 入参: table 已校验字符表, code Unicode字符
+// 返回: uint16 字形编号, error 映射或编码冲突错误
+func cmapUnicodeGlyph(table []byte, code uint32) (uint16, error) {
+	id, err := cmapGlyph(table, code)
+	if err != nil || len(table) < 2 || binary.BigEndian.Uint16(table) != 8 || code <= 65535 || code > utf8.MaxRune {
+		return id, err
+	}
+	high, low := utf16.EncodeRune(rune(code))
+	packed, err := cmapGlyph(table, uint32(high)<<16|uint32(low))
+	if err != nil {
+		return 0, err
+	}
+	if id != 0 && packed != 0 && id != packed {
+		return 0, fmt.Errorf("ambiguous cmap Unicode character")
+	}
+	if packed != 0 {
+		return packed, nil
+	}
+	return id, nil
+}
+
+// cmapGlyph 从已校验的字符表查询字形编号，分段映射使用二分查找
+// 入参: table 字符映射表, code 字符编码
+// 返回: uint16 字形编号, error 解析错误
+func cmapGlyph(table []byte, code uint32) (uint16, error) {
+	if len(table) < 4 {
+		return 0, fmt.Errorf("truncated cmap")
+	}
+	u16 := func(n int) uint16 { return binary.BigEndian.Uint16(table[n:]) }
+	switch u16(0) {
+	case 0:
+		if len(table) < 262 {
+			return 0, fmt.Errorf("truncated cmap format 0")
+		}
+		if code < 256 {
+			return uint16(table[6+code]), nil
+		}
+	case 6:
+		if len(table) < 10 {
+			return 0, fmt.Errorf("truncated cmap format 6")
+		}
+		first, count := uint32(u16(6)), uint32(u16(8))
+		if uint64(10)+uint64(count)*2 > uint64(len(table)) {
+			return 0, fmt.Errorf("truncated cmap glyphs")
+		}
+		if code >= first && code-first < count {
+			return u16(10 + int(code-first)*2), nil
+		}
+	case 2:
+		if len(table) < 526 {
+			return 0, fmt.Errorf("truncated cmap format 2")
+		}
+		if code > 65535 {
+			return 0, nil
+		}
+		key := int(u16(6 + int(code>>8)*2))
+		if code < 256 {
+			if u16(6+int(code)*2) != 0 {
+				return 0, nil
+			}
+			key = 0
+		} else if key == 0 {
+			return 0, nil
+		}
+		if key%8 != 0 || 526+key > len(table) {
+			return 0, fmt.Errorf("invalid cmap subheader")
+		}
+		address := 518 + key
+		first, count := uint32(u16(address)), uint32(u16(address+2))
+		if first+count > 256 {
+			return 0, fmt.Errorf("invalid cmap byte range")
+		}
+		low := code & 255
+		if low < first || low-first >= count {
+			return 0, nil
+		}
+		offset := address + 6 + int(u16(address+6)) + int(low-first)*2
+		if offset+2 > len(table) {
+			return 0, fmt.Errorf("invalid cmap glyph offset")
+		}
+		glyph := u16(offset)
+		if glyph != 0 {
+			glyph += u16(address + 4)
+		}
+		return glyph, nil
+	case 10:
+		if len(table) < 20 {
+			return 0, fmt.Errorf("truncated cmap format 10")
+		}
+		first := uint64(binary.BigEndian.Uint32(table[12:]))
+		count := uint64(binary.BigEndian.Uint32(table[16:]))
+		if count > uint64((len(table)-20)/2) || first+count > 1<<32 {
+			return 0, fmt.Errorf("invalid cmap glyph range")
+		}
+		if uint64(code) >= first && uint64(code)-first < count {
+			return u16(20 + int(uint64(code)-first)*2), nil
+		}
+	case 4:
+		if len(table) < 16 {
+			return 0, fmt.Errorf("truncated cmap format 4")
+		}
+		count := int(u16(6)) / 2
+		if count == 0 || 16+count*8 > len(table) {
+			return 0, fmt.Errorf("invalid cmap segments")
+		}
+		if code > 65535 {
+			return 0, nil
+		}
+		low, high := 0, count
+		for low < high {
+			middle := low + (high-low)/2
+			if uint32(u16(14+middle*2)) < code {
+				low = middle + 1
+			} else {
+				high = middle
+			}
+		}
+		if n := low; n < count {
+			start := uint32(u16(16 + count*2 + n*2))
+			if code < start {
+				return 0, nil
+			}
+			delta := u16(16 + count*4 + n*2)
+			address := 16 + count*6 + n*2
+			offset := u16(address)
+			if offset == 0 {
+				return uint16(code) + delta, nil
+			}
+			glyphAddress := address + int(offset) + int(code-start)*2
+			if offset%2 != 0 || glyphAddress < 16+count*8 || glyphAddress+2 > len(table) {
+				return 0, fmt.Errorf("invalid cmap glyph offset")
+			}
+			glyph := u16(glyphAddress)
+			if glyph != 0 {
+				glyph += delta
+			}
+			return glyph, nil
+		}
+	case 8, 12, 13:
+		format, offset := u16(0), 16
+		if format == 8 {
+			offset = 8208
+		}
+		if len(table) < offset {
+			return 0, fmt.Errorf("truncated cmap format %d", format)
+		}
+		count := uint64(binary.BigEndian.Uint32(table[offset-4:]))
+		if count > uint64((len(table)-offset)/12) {
+			return 0, fmt.Errorf("invalid cmap groups")
+		}
+		if format == 8 {
+			word := code
+			if code > 65535 {
+				word >>= 16
+			}
+			if (table[12+word/8]&(1<<(7-word%8)) != 0) != (code > 65535) {
+				return 0, nil
+			}
+		}
+		low, high := 0, int(count)
+		for low < high {
+			middle := low + (high-low)/2
+			if binary.BigEndian.Uint32(table[offset+middle*12+4:]) < code {
+				low = middle + 1
+			} else {
+				high = middle
+			}
+		}
+		if low < int(count) {
+			group := table[offset+low*12:]
+			start, end, glyph := binary.BigEndian.Uint32(group), binary.BigEndian.Uint32(group[4:]), binary.BigEndian.Uint32(group[8:])
+			if start > end {
+				return 0, fmt.Errorf("reversed cmap range")
+			}
+			if code >= start && code <= end {
+				id := uint64(glyph)
+				if format != 13 {
+					id += uint64(code - start)
+				}
+				if id > 65535 {
+					return 0, fmt.Errorf("glyph index overflow")
+				}
+				return uint16(id), nil
+			}
+		}
+	default:
+		return 0, &UnsupportedError{Feature: fmt.Sprintf("TrueType cmap format %d", u16(0))}
+	}
+	return 0, nil
+}
+
+// simpleGlyphContext 按字符表或字形名称选择字形，名称解析响应本次取消
+// 入参: ctx 取消上下文, code 原始字符码, name 编码名称
+// 返回: uint16 字形编号, error 映射或取消错误
+func (f *Font) simpleGlyphContext(ctx context.Context, code uint32, name string) (uint16, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if f.symbolic {
+		id, err := cmapGlyph(f.simpleCmap, code)
+		if err != nil || f.cmapEncoding != "Symbol" {
+			return id, err
+		}
+		for _, base := range [...]uint32{0xF000, 0xF100, 0xF200} {
+			candidate, err := cmapGlyph(f.simpleCmap, base+code)
+			if err != nil {
+				return 0, err
+			}
+			if candidate != 0 {
+				if id != 0 && id != candidate {
+					return 0, fmt.Errorf("ambiguous symbol cmap")
+				}
+				id = candidate
+			}
+		}
+		return id, nil
+	}
+	if name == "" || name == ".notdef" {
+		return 0, nil
+	}
+	if f.simpleCmap == nil {
+		return f.post.lookupContext(ctx, name)
+	}
+	var codepoint uint32
+	mapped := false
+	if f.cmapEncoding == "MacRomanEncoding" {
+		for index, glyphName := range pdfMacRomanNames {
+			if index == 219 {
+				glyphName = "Euro"
+			}
+			if glyphName == name {
+				codepoint, mapped = uint32(index), true
+				break
+			}
+		}
+	} else {
+		text, found := glyphNameUnicode(name)
+		character, size := utf8.DecodeRuneInString(text)
+		if found && size == len(text) && size != 0 {
+			codepoint, mapped = uint32(character), true
+		}
+	}
+	if mapped {
+		id, err := cmapUnicodeGlyph(f.simpleCmap, codepoint)
+		if err != nil || id != 0 {
+			return id, err
+		}
+	}
+	return f.post.lookupContext(ctx, name)
+}
+
+// coreFontResources 保存标准14种字体的原始度量资源及授权文件
+// https://github.com/apache/pdfbox/tree/trunk/pdfbox/src/main/resources/org/apache/pdfbox/resources/afm
+//
+//go:embed assets/afm
+var coreFontResources embed.FS
+
+// coreFonts 按需加载标准字体度量，后续解码共享只读数据
+var coreFonts = sync.OnceValues(func() (map[string]*coreFontMetrics, error) {
+	fonts := make(map[string]*coreFontMetrics, 14)
+	for _, name := range []string{"Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique", "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique", "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic", "Symbol", "ZapfDingbats"} {
+		data, err := coreFontResources.ReadFile("assets/afm/" + name + ".afm")
+		if err != nil {
+			return nil, err
+		}
+		metrics, err := parseCoreFontMetrics(data)
+		if err != nil {
+			return nil, fmt.Errorf("font %s: %w", name, err)
+		}
+		fonts[name] = metrics
+	}
+	return fonts, nil
+})
+
+// coreFontMetrics 保存标准字体的缺省编码、字宽及整体边界
+type coreFontMetrics struct {
+	names  [256]string
+	widths map[string]float64
+	bounds *Rectangle
+}
+
+// coreFontAlias 匹配明确的Base14度量兼容名称，不将任意外部字体替换为标准字体
+// 入参: name 原始字体名称
+// 返回: string 对应Base14名称，未匹配时为空
+func coreFontAlias(name string) string {
+	switch name {
+	case "Arial", "ArialMT":
+		return "Helvetica"
+	case "Arial,Bold", "Arial-BoldMT":
+		return "Helvetica-Bold"
+	case "Arial,Italic", "Arial-ItalicMT":
+		return "Helvetica-Oblique"
+	case "Arial,BoldItalic", "Arial-BoldItalicMT":
+		return "Helvetica-BoldOblique"
+	case "TimesNewRoman", "TimesNewRomanPSMT":
+		return "Times-Roman"
+	case "TimesNewRoman,Bold", "TimesNewRomanPS-BoldMT":
+		return "Times-Bold"
+	case "TimesNewRoman,Italic", "TimesNewRomanPS-ItalicMT":
+		return "Times-Italic"
+	case "TimesNewRoman,BoldItalic", "TimesNewRomanPS-BoldItalicMT":
+		return "Times-BoldItalic"
+	case "CourierNew", "CourierNewPSMT":
+		return "Courier"
+	case "CourierNew,Bold", "CourierNewPS-BoldMT":
+		return "Courier-Bold"
+	case "CourierNew,Italic", "CourierNewPS-ItalicMT":
+		return "Courier-Oblique"
+	case "CourierNew,BoldItalic", "CourierNewPS-BoldItalicMT":
+		return "Courier-BoldOblique"
+	}
+	return ""
+}
+
+// parseCoreFontMetrics 读取内置AFM资源中的字符编码、名称、横向字宽及边界
+// 入参: data 原始AFM资源
+// 返回: *coreFontMetrics 标准字体度量, error 无效字符度量
+func parseCoreFontMetrics(data []byte) (*coreFontMetrics, error) {
+	metrics := &coreFontMetrics{widths: make(map[string]float64)}
+	remaining := -1
+	boundsFound := false
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "StartCharMetrics" {
+			if len(fields) != 2 || remaining != -1 {
+				return nil, fmt.Errorf("invalid AFM character count")
+			}
+			var err error
+			remaining, err = strconv.Atoi(fields[1])
+			if err != nil || remaining <= 0 {
+				return nil, fmt.Errorf("invalid AFM character count")
+			}
+			continue
+		}
+		if fields[0] == "EndCharMetrics" {
+			if remaining != 0 {
+				return nil, fmt.Errorf("AFM character count mismatch")
+			}
+			return metrics, nil
+		}
+		if remaining < 0 && fields[0] == "FontBBox" {
+			if len(fields) != 5 || boundsFound {
+				return nil, fmt.Errorf("invalid AFM font bounds")
+			}
+			boundsFound = true
+			var values [4]float64
+			for index := range values {
+				value, err := strconv.ParseFloat(fields[index+1], 64)
+				if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+					return nil, fmt.Errorf("invalid AFM font bounds")
+				}
+				values[index] = value
+			}
+			bounds := Rectangle{values[0], values[1], values[2], values[3]}
+			if bounds.XMin > bounds.XMax || bounds.YMin > bounds.YMax {
+				return nil, fmt.Errorf("invalid AFM font bounds")
+			}
+			if bounds.XMin < bounds.XMax && bounds.YMin < bounds.YMax {
+				metrics.bounds = &bounds
+			}
+		}
+		if remaining < 0 || fields[0] == "Comment" {
+			continue
+		}
+		code, name, width, hasWidth := -2, "", float64(0), false
+		for _, field := range strings.Split(line, ";") {
+			values := strings.Fields(field)
+			if len(values) == 0 {
+				continue
+			}
+			switch values[0] {
+			case "C":
+				if len(values) != 2 {
+					return nil, fmt.Errorf("invalid AFM character code")
+				}
+				var err error
+				code, err = strconv.Atoi(values[1])
+				if err != nil || code < -1 || code > 255 {
+					return nil, fmt.Errorf("invalid AFM character code")
+				}
+			case "N":
+				if len(values) != 2 {
+					return nil, fmt.Errorf("invalid AFM glyph name")
+				}
+				name = values[1]
+			case "WX":
+				if len(values) != 2 {
+					return nil, fmt.Errorf("invalid AFM glyph width")
+				}
+				var err error
+				width, err = strconv.ParseFloat(values[1], 64)
+				if err != nil || math.IsNaN(width) || math.IsInf(width, 0) {
+					return nil, fmt.Errorf("invalid AFM glyph width")
+				}
+				hasWidth = true
+			}
+		}
+		if remaining == 0 || code == -2 || name == "" || !hasWidth {
+			return nil, fmt.Errorf("invalid AFM character metrics")
+		}
+		if _, exists := metrics.widths[name]; exists || code >= 0 && metrics.names[code] != "" {
+			return nil, fmt.Errorf("duplicate AFM character metrics")
+		}
+		metrics.widths[name] = width
+		if code >= 0 {
+			metrics.names[code] = name
+		}
+		remaining--
+	}
+	return nil, fmt.Errorf("missing AFM character metrics terminator")
+}
+
+// adobeGlyphResources 保存Adobe字形映射、命名资源及授权文件
+// https://github.com/adobe-type-tools/agl-aglfn
+//
+//go:embed assets/glyph/agl-aglfn
+var adobeGlyphResources embed.FS
+
+// adobeGlyphNames 按需构建字形名称与Unicode映射
+var adobeGlyphNames = sync.OnceValue(func() map[string]string {
+	return loadGlyphNames("glyphlist.txt")
+})
+
+// dingbatGlyphNames 按需合并特殊符号与通用字形名称映射
+var dingbatGlyphNames = sync.OnceValue(func() map[string]string {
+	names := loadGlyphNames("glyphlist.txt")
+	for name, value := range loadGlyphNames("zapfdingbats.txt") {
+		names[name] = value
+	}
+	return names
+})
+
+// loadGlyphNames 加载内置字形映射
+// 入参: name 内置映射文件名
+// 返回: map[string]string 名称映射
+func loadGlyphNames(name string) map[string]string {
+	data, err := adobeGlyphResources.ReadFile("assets/glyph/agl-aglfn/" + name)
+	if err != nil {
+		panic(err)
+	}
+	return parseGlyphNames(data)
+}
+
+// parseGlyphNames 读取Adobe字形列表的名称和Unicode字段
+// 入参: data 字形列表资源
+// 返回: map[string]string 名称映射
+func parseGlyphNames(data []byte) map[string]string {
+	names := make(map[string]string)
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		name, codes, ok := strings.Cut(line, ";")
+		if !ok {
+			continue
+		}
+		var value strings.Builder
+		for _, code := range strings.Fields(codes) {
+			n, err := strconv.ParseUint(code, 16, 32)
+			if err != nil {
+				continue
+			}
+			value.WriteRune(rune(n))
+		}
+		names[name] = value.String()
+	}
+	return names
+}
+
+// glyphNameUnicode 按Adobe字形名称规则取得Unicode文本
+// 入参: name 字形名称
+// 返回: string Unicode文本, bool 是否有明确映射
+func glyphNameUnicode(name string) (string, bool) {
+	return glyphNameUnicodeMap(name, adobeGlyphNames())
+}
+
+// glyphNameUnicodeMap 按指定字形列表解析名称、后缀及组合字形
+// 入参: name 字形名称, names 字形列表
+// 返回: string Unicode文本, bool 是否有明确映射
+func glyphNameUnicodeMap(name string, names map[string]string) (string, bool) {
+	name, _, _ = strings.Cut(name, ".")
+	if value, ok := names[name]; ok {
+		return value, true
+	}
+	if strings.Contains(name, "_") {
+		var value strings.Builder
+		for _, part := range strings.Split(name, "_") {
+			text, ok := glyphNameUnicodeMap(part, names)
+			if !ok {
+				return "", false
+			}
+			value.WriteString(text)
+		}
+		return value.String(), true
+	}
+	if strings.HasPrefix(name, "uni") && len(name) > 3 && (len(name)-3)%4 == 0 && isUpperHex(name[3:]) {
+		var value strings.Builder
+		for i := 3; i < len(name); i += 4 {
+			n, err := strconv.ParseUint(name[i:i+4], 16, 16)
+			if err != nil || n >= 0xD800 && n <= 0xDFFF {
+				return "", false
+			}
+			value.WriteRune(rune(n))
+		}
+		return value.String(), true
+	}
+	if strings.HasPrefix(name, "u") && len(name) >= 5 && len(name) <= 7 && isUpperHex(name[1:]) {
+		n, err := strconv.ParseUint(name[1:], 16, 32)
+		if err == nil && n <= 0x10FFFF && (n < 0xD800 || n > 0xDFFF) {
+			return string(rune(n)), true
+		}
+	}
+	return "", false
+}
+
+// isUpperHex 判断字符串是否全部由大写十六进制数字组成
+// 入参: text 待检字符串
+// 返回: bool 是否全为大写十六进制数字
+func isUpperHex(text string) bool {
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if (c < '0' || c > '9') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return len(text) != 0
+}
+
+// macPostNames 保存TrueType标准Macintosh字形编号对应的名称，不等同于字符编码
+var macPostNames = func() []string {
+	names := make([]string, 0, 258)
+	names = append(names, ".notdef", ".null", "nonmarkingreturn")
+	names = append(names, pdfMacRomanNames[32:127]...)
+	names = append(names, pdfMacRomanNames[128:256]...)
+	names[172] = "nonbreakingspace"
+	return append(names, strings.Fields(`
+Lslash lslash Scaron scaron Zcaron zcaron brokenbar Eth eth Yacute yacute Thorn thorn minus multiply onesuperior
+twosuperior threesuperior onehalf onequarter threequarters franc Gbreve gbreve Idotaccent Scedilla scedilla Cacute cacute Ccaron ccaron dcroat
+`)...)
+}()
+
+// fontPostMapping 延迟解析只读名称表，字体副本共用映射而不复制同步状态
+type fontPostMapping struct {
+	program []byte
+	mu      sync.RWMutex
+	ready   bool
+	glyphs  map[string]uint16
+	err     error
+}
+
+// fontPostGlyphsContext 解析字形名称表，检查数组及名称展开的取消
+// 入参: ctx 取消上下文, data SFNT字体数据
+// 返回: map[string]uint16 完整名称映射, error 解析或取消错误
+func fontPostGlyphsContext(ctx context.Context, data []byte) (map[string]uint16, error) {
+	table, err := fontTableContext(ctx, data, "post")
+	if err != nil || len(table) == 0 {
+		return nil, err
+	}
+	if len(table) < 32 {
+		return nil, fmt.Errorf("truncated TrueType post header")
+	}
+	format := binary.BigEndian.Uint32(table)
+	if format == 0x30000 {
+		return nil, nil
+	}
+	maxp, err := fontTableContext(ctx, data, "maxp")
+	if err != nil {
+		return nil, err
+	}
+	if len(maxp) < 6 {
+		return nil, fmt.Errorf("missing TrueType post glyph count")
+	}
+	count := int(binary.BigEndian.Uint16(maxp[4:]))
+	result := make(map[string]uint16)
+	add := func(index int, name string) {
+		if name != "" && name != ".notdef" {
+			if _, exists := result[name]; !exists {
+				result[name] = uint16(index)
+			}
+		}
+	}
+	switch format {
+	case 0x10000:
+		if count != len(macPostNames) {
+			return nil, fmt.Errorf("invalid TrueType post standard glyph count")
+		}
+		for index, name := range macPostNames {
+			add(index, name)
+		}
+	case 0x20000, 0x25000:
+		if len(table) < 34 || int(binary.BigEndian.Uint16(table[32:])) != count {
+			return nil, fmt.Errorf("invalid TrueType post glyph count")
+		}
+		if format == 0x25000 {
+			if count > len(table)-34 {
+				return nil, fmt.Errorf("truncated TrueType post offsets")
+			}
+			for index, offset := range table[34 : 34+count] {
+				if index&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				nameIndex := index + int(int8(offset))
+				if nameIndex < 0 || nameIndex >= len(macPostNames) {
+					return nil, fmt.Errorf("invalid TrueType post name offset")
+				}
+				add(index, macPostNames[nameIndex])
+			}
+			break
+		}
+		if count > (len(table)-34)/2 {
+			return nil, fmt.Errorf("truncated TrueType post indices")
+		}
+		customCount := 0
+		for index := range count {
+			if index&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			name := int(binary.BigEndian.Uint16(table[34+index*2:]))
+			customCount = max(customCount, name-len(macPostNames)+1)
+		}
+		position := 34 + count*2
+		if customCount > len(table)-position {
+			return nil, fmt.Errorf("truncated TrueType post names")
+		}
+		custom := make([]string, customCount)
+		for index := range custom {
+			if index&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			if position >= len(table) {
+				return nil, fmt.Errorf("truncated TrueType post name")
+			}
+			length := int(table[position])
+			position++
+			if length > len(table)-position {
+				return nil, fmt.Errorf("truncated TrueType post name")
+			}
+			custom[index] = string(table[position : position+length])
+			position += length
+		}
+		for index := range count {
+			if index&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			name := int(binary.BigEndian.Uint16(table[34+index*2:]))
+			if name < len(macPostNames) {
+				add(index, macPostNames[name])
+			} else {
+				add(index, custom[name-len(macPostNames)])
+			}
+		}
+	case 0x40000:
+		if count > (len(table)-32)/2 {
+			return nil, fmt.Errorf("truncated TrueType post character codes")
+		}
+		for index := range count {
+			if index&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			code := binary.BigEndian.Uint16(table[32+index*2:])
+			if code != 0xffff {
+				add(index, fmt.Sprintf("a%04X", code))
+			}
+		}
+	default:
+		return nil, &UnsupportedError{Feature: fmt.Sprintf("TrueType post format %#x", format)}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// lookupContext 查询字形名称，取消的解析不进入共用缓存
+// 入参: ctx 取消上下文, name 字形名称
+// 返回: uint16 字形编号, error 名称表或取消错误
+func (p *fontPostMapping) lookupContext(ctx context.Context, name string) (uint16, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if p == nil {
+		return 0, nil
+	}
+	p.mu.RLock()
+	if p.ready {
+		glyph, err := p.glyphs[name], p.err
+		p.mu.RUnlock()
+		if cancelled := ctx.Err(); cancelled != nil {
+			return 0, cancelled
+		}
+		return glyph, err
+	}
+	p.mu.RUnlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if !p.ready {
+		glyphs, err := fontPostGlyphsContext(ctx, p.program)
+		if cancelled := ctx.Err(); cancelled != nil {
+			return 0, cancelled
+		}
+		p.glyphs, p.err, p.ready = glyphs, err, true
+	}
+	return p.glyphs[name], p.err
+}
+
+// TextShaper 使用源字体整形单行文字，包括脚本分段和双向排列，不替换字体或修改源数据
+// 字形编号须对应Font.Program；rightToLeft指定段落方向，断行后保持该方向
+// 入参: ctx 取消上下文, font 源字体, text 单行原文, rightToLeft 段落是否从右向左
+// 返回: []ShapedGlyph 逻辑簇顺序的定位字形, error 整形或取消错误
+type TextShaper func(ctx context.Context, font *Font, text string, rightToLeft bool) ([]ShapedGlyph, error)
+
+// ShapedGlyph 保存整形后的字形编号、原文簇及千分之一字号的定位与推进量
+// Cluster为原文的符文索引，VisualOrder为簇从左到右的零起始连续序号，同簇字形共用序号
+// X和Y相对行起点及基线，横轴向右、纵轴向上，Advance为横向推进量
+// Width为字体程序的横向字宽，不含整形调整，同一字形须保持一致
+type ShapedGlyph struct {
+	ID            uint16
+	Cluster       int
+	VisualOrder   int
+	X, Y, Advance float64
+	Width         float64
 }

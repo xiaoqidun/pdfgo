@@ -29,6 +29,8 @@ import (
 	"os"
 	"reflect"
 	"slices"
+
+	baseimage "github.com/xiaoqidun/pdfgo/internal/base/image"
 )
 
 // pixelsWithinBudget 判断宽高像素数是否合法且不超过上限，避免整数乘法溢出
@@ -3266,7 +3268,7 @@ func (r *Reader) optimizePDFDCTImage(ctx context.Context, orig *Stream, dict, dc
 		if frameErr == nil && frame.components == expectedComp && !(frame.components == 3 && tagged && adobe != 1) {
 			downscale := size.X > 0 && size.Y > 0 && size.X < config.Width && size.Y < config.Height
 			if !downscale {
-				sufficient, err := jpegQualitySufficient(ctx, bestData, options.ImageQuality())
+				sufficient, err := baseimage.JPEGQualitySufficient(ctx, bestData, options.ImageQuality())
 				if err != nil {
 					return nil, err
 				}

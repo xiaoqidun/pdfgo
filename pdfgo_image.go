@@ -30,6 +30,7 @@ import (
 	"sync"
 
 	"github.com/xiaoqidun/jbig2"
+	baseimage "github.com/xiaoqidun/pdfgo/internal/base/image"
 )
 
 // jbig2FileHeader 为顺序组织且页数未知的JBIG2文件头
@@ -455,12 +456,18 @@ func ccittImageReader(source io.Reader, width, height int, params Dictionary) (i
 		}
 		height = int(rows)
 	}
-	row := make([]byte, width/8+min(1, width%8))
-	var previous []byte
-	if damage != 0 {
-		previous = make([]byte, len(row))
-	}
-	return &faxReader{source: source, width: width, height: height, row: row, previous: previous, offset: len(row), changes: []int{width}, mixed: k > 0, group4: k < 0, eol: endOfLine, align: align, invert: invert, eob: endOfBlock, allowDamage: int(damage)}, endOfBlock, nil
+	return baseimage.NewFaxReader(baseimage.FaxConfig{
+		Source:      source,
+		Width:       width,
+		Height:      height,
+		K:           int(k),
+		EndOfLine:   endOfLine,
+		Align:       align,
+		Invert:      invert,
+		EndOfBlock:  endOfBlock,
+		AllowDamage: int(damage),
+		Unsupported: func(feature string) error { return &UnsupportedError{Feature: feature} },
+	}), endOfBlock, nil
 }
 
 // imageNRGBASample 取得非预乘颜色，保留透明像素中仍有效的原始颜色分量
