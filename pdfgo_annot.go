@@ -55,6 +55,89 @@ type Destination struct {
 	Parameters Array
 }
 
+// textAnnotationIconSize 定义无AP便签注解的标准图标边长，textAnnotationMinRectSize 区分点状微框与显式小图标框
+const (
+	textAnnotationIconSize    = 20.0
+	textAnnotationMinRectSize = 12.0
+)
+
+// annotationIcons 保存标准和附加注解名称对应的矢量图标，不依赖外部字体
+var annotationIcons = map[Name]string{
+	"Note":         "2 2 12 12 re B 4 11 m 12 11 l 4 8 m 12 8 l 4 5 m 9 5 l S",
+	"Comment":      "2 5 m 2 14 l 14 14 l 14 5 l 7 5 l 3 2 l 3 5 l h B",
+	"Key":          "6 9 m 2 9 2 14 6 14 c 10 14 10 9 6 9 c h B 8 9 m 14 3 l 12 1 l 10 3 l 11 4 l 9 6 l S",
+	"Help":         "5 11 m 5 15 12 15 12 11 c 12 8 8 9 8 6 c S 7.5 2 1 1 re f",
+	"Paragraph":    "9 2 m 9 14 l 5 14 l 1 14 1 8 5 8 c 9 8 l S 12 14 m 12 2 l S",
+	"NewParagraph": "9 2 m 9 14 l 5 14 l 1 14 1 8 5 8 c 9 8 l S 12 14 m 12 2 l 2 4 m 6 4 l 4 2 m 4 6 l S",
+	"Insert":       "2 3 m 8 13 l 14 3 l S",
+	"Check":        "1 8 m 4 11 l 7 7 l 12 14 l 15 12 l 7 2 l h B",
+	"Circle":       "2 8 m 2 11.3 4.7 14 8 14 c 11.3 14 14 11.3 14 8 c 14 4.7 11.3 2 8 2 c 4.7 2 2 4.7 2 8 c h B",
+	"Cross":        "2 4 m 4 2 l 8 6 l 12 2 l 14 4 l 10 8 l 14 12 l 12 14 l 8 10 l 4 14 l 2 12 l 6 8 l h B",
+	"Star":         "8 15 m 9.8 10 l 15 10 l 11 6.6 l 12.4 1.5 l 8 4.4 l 3.6 1.5 l 5 6.6 l 1 10 l 6.2 10 l h B",
+	"RightArrow":   "1 6 m 9 6 l 9 2 l 15 8 l 9 14 l 9 10 l 1 10 l h B",
+	"RightPointer": "3 2 m 14 8 l 3 14 l h B",
+	"UpArrow":      "6 1 m 6 9 l 2 9 l 8 15 l 14 9 l 10 9 l 10 1 l h B",
+	"UpLeftArrow":  "2 7 m 2 14 l 9 14 l 7 12 l 14 5 l 11 2 l 4 9 l h B",
+	"CrossHairs":   "3 8 m 3 10.8 5.2 13 8 13 c 10.8 13 13 10.8 13 8 c 13 5.2 10.8 3 8 3 c 5.2 3 3 5.2 3 8 c h B 1 8 m 15 8 l 8 1 m 8 15 l S",
+	"Graph":        "2 14 m 2 2 l 14 2 l 4 4 m 7 8 l 10 6 l 14 12 l S",
+	"PushPin":      "5 14 m 11 14 l 10 10 l 13 7 l 3 7 l 6 10 l h B 8 7 m 8 1 l S",
+	"Paperclip":    "11 5 m 5 11 l 7 13 10 13 12 11 c 16 7 10 1 6 3 c 1 6 2 10 5 13 c 8 16 l S",
+	"Tag":          "2 2 m 2 9 l 8 15 l 15 8 l 9 2 l h B 7 11 1 1 re f",
+	"Speaker":      "2 6 m 5 6 l 10 2 l 10 14 l 5 10 l 2 10 l h B 12 5 m 15 8 15 8 12 11 c S",
+	"Mic":          "5 8 m 5 15 11 15 11 8 c 11 3 5 3 5 8 c h B 3 8 m 3 1 13 1 13 8 c 8 3 m 8 1 l 5 1 m 11 1 l S",
+}
+
+// ProjectionAnnotation 保存依赖运行环境的批注及其可选三维测量关联
+// Measurement为空不代表无效，其他运行环境可不提供ExData或使用其他子类型
+type ProjectionAnnotation struct {
+	Measurement  *ThreeDMeasurement
+	ExternalData Dictionary
+	Dictionary   Dictionary
+}
+
+// Redaction 保存待删改区域和移除内容后使用的覆盖属性，不表示内容已安全移除
+// Regions使用页面默认用户坐标，Overlay存在时其余覆盖属性不读取
+type Redaction struct {
+	Regions           [][4]Point
+	Overlay           *Stream
+	InteriorColor     *[3]float64
+	OverlayText       string
+	Repeat            bool
+	DefaultAppearance String
+	Alignment         int
+}
+
+// annotationStampLabels 保存标准图章名称对应的缺省标题，图形样式由阅读器定义
+var annotationStampLabels = map[Name]string{
+	"Approved":            "APPROVED",
+	"Experimental":        "EXPERIMENTAL",
+	"NotApproved":         "NOT APPROVED",
+	"AsIs":                "AS IS",
+	"Expired":             "EXPIRED",
+	"NotForPublicRelease": "NOT FOR PUBLIC RELEASE",
+	"Confidential":        "CONFIDENTIAL",
+	"Final":               "FINAL",
+	"Sold":                "SOLD",
+	"Departmental":        "DEPARTMENTAL",
+	"ForComment":          "FOR COMMENT",
+	"TopSecret":           "TOP SECRET",
+	"Draft":               "DRAFT",
+	"ForPublicRelease":    "FOR PUBLIC RELEASE",
+}
+
+// annotationRewrittenGS 保存图形状态剥离字体覆盖后的资源名映射
+type annotationRewrittenGS struct {
+	font  Name
+	state Name
+}
+
+// annotationGraphicsStateCache 保存单次外观生成的资源写时拷贝与图形状态复用缓存
+type annotationGraphicsStateCache struct {
+	cloned    map[Name]bool
+	nextIndex map[Name]int
+	rewritten map[Name]annotationRewrittenGS
+}
+
 // IsStandard 判断注解类型是否由PDF标准定义，不表示交互能力已实现
 // 返回: bool 标准类型
 func (a Annotation) IsStandard() bool {
@@ -1088,38 +1171,6 @@ func writeAnnotationCloud(ctx context.Context, content *strings.Builder, points 
 	return ctx.Err()
 }
 
-// textAnnotationIconSize 定义无AP便签注解的标准图标边长，textAnnotationMinRectSize 区分点状微框与显式小图标框
-const (
-	textAnnotationIconSize    = 20.0
-	textAnnotationMinRectSize = 12.0
-)
-
-// annotationIcons 保存标准和附加注解名称对应的矢量图标，不依赖外部字体
-var annotationIcons = map[Name]string{
-	"Note":         "2 2 12 12 re B 4 11 m 12 11 l 4 8 m 12 8 l 4 5 m 9 5 l S",
-	"Comment":      "2 5 m 2 14 l 14 14 l 14 5 l 7 5 l 3 2 l 3 5 l h B",
-	"Key":          "6 9 m 2 9 2 14 6 14 c 10 14 10 9 6 9 c h B 8 9 m 14 3 l 12 1 l 10 3 l 11 4 l 9 6 l S",
-	"Help":         "5 11 m 5 15 12 15 12 11 c 12 8 8 9 8 6 c S 7.5 2 1 1 re f",
-	"Paragraph":    "9 2 m 9 14 l 5 14 l 1 14 1 8 5 8 c 9 8 l S 12 14 m 12 2 l S",
-	"NewParagraph": "9 2 m 9 14 l 5 14 l 1 14 1 8 5 8 c 9 8 l S 12 14 m 12 2 l 2 4 m 6 4 l 4 2 m 4 6 l S",
-	"Insert":       "2 3 m 8 13 l 14 3 l S",
-	"Check":        "1 8 m 4 11 l 7 7 l 12 14 l 15 12 l 7 2 l h B",
-	"Circle":       "2 8 m 2 11.3 4.7 14 8 14 c 11.3 14 14 11.3 14 8 c 14 4.7 11.3 2 8 2 c 4.7 2 2 4.7 2 8 c h B",
-	"Cross":        "2 4 m 4 2 l 8 6 l 12 2 l 14 4 l 10 8 l 14 12 l 12 14 l 8 10 l 4 14 l 2 12 l 6 8 l h B",
-	"Star":         "8 15 m 9.8 10 l 15 10 l 11 6.6 l 12.4 1.5 l 8 4.4 l 3.6 1.5 l 5 6.6 l 1 10 l 6.2 10 l h B",
-	"RightArrow":   "1 6 m 9 6 l 9 2 l 15 8 l 9 14 l 9 10 l 1 10 l h B",
-	"RightPointer": "3 2 m 14 8 l 3 14 l h B",
-	"UpArrow":      "6 1 m 6 9 l 2 9 l 8 15 l 14 9 l 10 9 l 10 1 l h B",
-	"UpLeftArrow":  "2 7 m 2 14 l 9 14 l 7 12 l 14 5 l 11 2 l 4 9 l h B",
-	"CrossHairs":   "3 8 m 3 10.8 5.2 13 8 13 c 10.8 13 13 10.8 13 8 c 13 5.2 10.8 3 8 3 c 5.2 3 3 5.2 3 8 c h B 1 8 m 15 8 l 8 1 m 8 15 l S",
-	"Graph":        "2 14 m 2 2 l 14 2 l 4 4 m 7 8 l 10 6 l 14 12 l S",
-	"PushPin":      "5 14 m 11 14 l 10 10 l 13 7 l 3 7 l 6 10 l h B 8 7 m 8 1 l S",
-	"Paperclip":    "11 5 m 5 11 l 7 13 10 13 12 11 c 16 7 10 1 6 3 c 1 6 2 10 5 13 c 8 16 l S",
-	"Tag":          "2 2 m 2 9 l 8 15 l 15 8 l 9 2 l h B 7 11 1 1 re f",
-	"Speaker":      "2 6 m 5 6 l 10 2 l 10 14 l 5 10 l 2 10 l h B 12 5 m 15 8 15 8 12 11 c S",
-	"Mic":          "5 8 m 5 15 11 15 11 8 c 11 3 5 3 5 8 c h B 3 8 m 3 1 13 1 13 8 c 8 3 m 8 1 l 5 1 m 11 1 l S",
-}
-
 // iconAppearance 为便笺、附件、声音和插入标记生成缺省外观
 // 入参: annotation 注解
 // 返回: *Stream 矢量外观, error 边界、图标或颜色错误
@@ -1214,14 +1265,6 @@ func (r *Reader) iconAppearance(annotation Annotation) (*Stream, error) {
 	return r.annotationAppearance(annotation, content.String(), nil)
 }
 
-// ProjectionAnnotation 保存依赖运行环境的批注及其可选三维测量关联
-// Measurement为空不代表无效，其他运行环境可不提供ExData或使用其他子类型
-type ProjectionAnnotation struct {
-	Measurement  *ThreeDMeasurement
-	ExternalData Dictionary
-	Dictionary   Dictionary
-}
-
 // ReadProjectionAnnotation 解析投影批注，不要求静态外观或递归展开测量的回指
 // 入参: annotation 投影批注
 // 返回: ProjectionAnnotation 关联数据, error 类型、参数或引用错误
@@ -1269,18 +1312,6 @@ func (r *Reader) ReadProjectionAnnotation(annotation Annotation) (ProjectionAnno
 	}
 	result.Measurement = &measurement
 	return result, nil
-}
-
-// Redaction 保存待删改区域和移除内容后使用的覆盖属性，不表示内容已安全移除
-// Regions使用页面默认用户坐标，Overlay存在时其余覆盖属性不读取
-type Redaction struct {
-	Regions           [][4]Point
-	Overlay           *Stream
-	InteriorColor     *[3]float64
-	OverlayText       string
-	Repeat            bool
-	DefaultAppearance String
-	Alignment         int
 }
 
 // annotationQuadrilateral 校验逆时针凸四边形，兼容既有文字标记的Z序坐标
@@ -1513,24 +1544,6 @@ func (r *Reader) redactionAppearance(ctx context.Context, annotation Annotation)
 	return r.annotationAppearance(annotation, content.String(), nil)
 }
 
-// annotationStampLabels 保存标准图章名称对应的缺省标题，图形样式由阅读器定义
-var annotationStampLabels = map[Name]string{
-	"Approved":            "APPROVED",
-	"Experimental":        "EXPERIMENTAL",
-	"NotApproved":         "NOT APPROVED",
-	"AsIs":                "AS IS",
-	"Expired":             "EXPIRED",
-	"NotForPublicRelease": "NOT FOR PUBLIC RELEASE",
-	"Confidential":        "CONFIDENTIAL",
-	"Final":               "FINAL",
-	"Sold":                "SOLD",
-	"Departmental":        "DEPARTMENTAL",
-	"ForComment":          "FOR COMMENT",
-	"TopSecret":           "TOP SECRET",
-	"Draft":               "DRAFT",
-	"ForPublicRelease":    "FOR PUBLIC RELEASE",
-}
-
 // stampAppearance 为十四种标准橡皮图章生成缺省外观，标题按字体度量居中并缩放
 // 入参: annotation 图章注解
 // 返回: *Stream 矢量与标题外观, error 名称、颜色或尺寸错误
@@ -1632,19 +1645,6 @@ func (r *Reader) stampAppearance(annotation Annotation) (*Stream, error) {
 	fmt.Fprintf(&content, "<%X> Tj\nET\n", []byte(label))
 	resources := Dictionary{"Font": Dictionary{"StampFont": fontObject}}
 	return r.annotationAppearance(annotation, content.String(), resources)
-}
-
-// annotationRewrittenGS 保存图形状态剥离字体覆盖后的资源名映射
-type annotationRewrittenGS struct {
-	font  Name
-	state Name
-}
-
-// annotationGraphicsStateCache 保存单次外观生成的资源写时拷贝与图形状态复用缓存
-type annotationGraphicsStateCache struct {
-	cloned    map[Name]bool
-	nextIndex map[Name]int
-	rewritten map[Name]annotationRewrittenGS
 }
 
 // annotationTextGraphicsState 分离已生效的字体覆盖，避免重放状态时覆盖排版字号并复用重复图形状态

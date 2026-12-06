@@ -57,6 +57,31 @@ type meshBits struct {
 	pos  int64
 }
 
+// meshLinearVertex 保存三角形裁切顶点及归一化函数输入
+type meshLinearVertex struct {
+	point Point
+	value float64
+}
+
+// MeshSampler 复用网格颜色函数，备用色与原始浓度各缓存最多1024项
+// 使用期间网格应保持只读；并发采样应分别创建采样器
+type MeshSampler struct {
+	mesh      *MeshGradient
+	seed      maphash.Seed
+	entries   []meshSampleEntry
+	colorants []meshSampleEntry
+}
+
+// meshSampleEntry 保存函数输入的位模式及成功求值的颜色分量
+type meshSampleEntry struct {
+	input  uint64
+	values [4]float64
+	valid  bool
+}
+
+// maxMeshLinearPolygons 限制单个网格三角形按仿射截断边界拆分后的最大多边形及三角形数
+const maxMeshLinearPolygons = 4096
+
 // meshBernstein 计算三次伯恩斯坦基函数
 // 入参: t 参数
 // 返回: [4]float64 基函数值
@@ -636,12 +661,6 @@ func (p *MeshPatch) completeCoons() {
 	}
 }
 
-// meshLinearVertex 保存三角形裁切顶点及归一化函数输入
-type meshLinearVertex struct {
-	point Point
-	value float64
-}
-
 // meshLinearClamp 裁切三个顶点的分量，仅在整个三角形内保持线性时返回成功
 // 入参: values 顶点分量, low 下界, high 上界
 // 返回: [3]float64 裁切后的分量, bool 是否保持线性
@@ -872,22 +891,6 @@ func (g *MeshGradient) linearTintColors(triangle MeshTriangle) ([3][4]float64, e
 	return result, nil
 }
 
-// MeshSampler 复用网格颜色函数，备用色与原始浓度各缓存最多1024项
-// 使用期间网格应保持只读；并发采样应分别创建采样器
-type MeshSampler struct {
-	mesh      *MeshGradient
-	seed      maphash.Seed
-	entries   []meshSampleEntry
-	colorants []meshSampleEntry
-}
-
-// meshSampleEntry 保存函数输入的位模式及成功求值的颜色分量
-type meshSampleEntry struct {
-	input  uint64
-	values [4]float64
-	valid  bool
-}
-
 // NewSampler 创建独立的网格采样器，不修改网格或共享函数
 // 返回: *MeshSampler 网格采样器
 func (g *MeshGradient) NewSampler() *MeshSampler {
@@ -979,9 +982,6 @@ func (s *MeshSampler) ColorantValuesAt(patch int, u, v float64, out []float64) e
 	copy(entry.values[:], out)
 	return nil
 }
-
-// maxMeshLinearPolygons 限制单个网格三角形按仿射截断边界拆分后的最大多边形及三角形数
-const maxMeshLinearPolygons = 4096
 
 // meshTriangleValue 按重心坐标插值分量，避免有限端点相减溢出
 // 入参: point 第二、第三顶点权重, a 第一顶点分量, b 第二顶点分量, c 第三顶点分量

@@ -33,6 +33,54 @@ type affineStackItem struct {
 	integer bool
 }
 
+// calculatorStackSize 采用PDF要求至少支持的百项操作数栈容量
+const calculatorStackSize = 100
+
+// maxCalculatorInstructions 限制单个计算器函数允许编译的最大指令条数
+const maxCalculatorInstructions = 65536
+
+// maxCalculatorSteps 限制单次计算器函数求值允许执行的最大步数
+const maxCalculatorSteps = 65536
+
+// 计算器操作数类型
+const (
+	_ uint8 = iota
+	calculatorIntegerKind
+	calculatorBooleanKind
+)
+
+// calculatorValue 保存实数、整数或布尔操作数，避免逐像素装箱分配
+type calculatorValue struct {
+	number float64
+	kind   uint8
+}
+
+// calculatorInstruction 保存计算器操作及已编译的条件分支
+type calculatorInstruction struct {
+	op       string
+	value    calculatorValue
+	branches [][]calculatorInstruction
+}
+
+// calculatorFunction 保存编译代码和单次兼容诊断，不改变严格求值器的类型规则
+type calculatorFunction struct {
+	program []calculatorInstruction
+	warning func(Diagnostic)
+	once    sync.Once
+}
+
+// maxSampledEvalPoints 限制单次多维采样插值展开的最大角点或控制点数，防止高维组合爆炸
+const maxSampledEvalPoints = 4096
+
+// sampledFunction 保存多输入采样函数及高位优先的数据表
+type sampledFunction struct {
+	domain, encode, decode, bounds []float64
+	sizes, strides, activeDims     []int
+	table                          tintFunction
+	order                          int
+	bytes                          int64
+}
+
 // affineCalculator 符号执行计算器函数，保留多输入仿射关系
 // 入参: data 函数内容, inputs 输入分量数, outputs 输出分量数
 // 返回: []affineValue 输出表达式, error 格式或非仿射运算错误
@@ -187,42 +235,6 @@ func (v affineValue) constant() bool {
 		}
 	}
 	return true
-}
-
-// calculatorStackSize 采用PDF要求至少支持的百项操作数栈容量
-const calculatorStackSize = 100
-
-// maxCalculatorInstructions 限制单个计算器函数允许编译的最大指令条数
-const maxCalculatorInstructions = 65536
-
-// maxCalculatorSteps 限制单次计算器函数求值允许执行的最大步数
-const maxCalculatorSteps = 65536
-
-// 计算器操作数类型
-const (
-	_ uint8 = iota
-	calculatorIntegerKind
-	calculatorBooleanKind
-)
-
-// calculatorValue 保存实数、整数或布尔操作数，避免逐像素装箱分配
-type calculatorValue struct {
-	number float64
-	kind   uint8
-}
-
-// calculatorInstruction 保存计算器操作及已编译的条件分支
-type calculatorInstruction struct {
-	op       string
-	value    calculatorValue
-	branches [][]calculatorInstruction
-}
-
-// calculatorFunction 保存编译代码和单次兼容诊断，不改变严格求值器的类型规则
-type calculatorFunction struct {
-	program []calculatorInstruction
-	warning func(Diagnostic)
-	once    sync.Once
 }
 
 // newCalculatorFunction 编译函数并绑定本次阅读器的兼容策略
@@ -706,18 +718,6 @@ func functionValue(position, lower, upper float64) float64 {
 		return math.FMA(position, span, lower)
 	}
 	return lower + position*span
-}
-
-// maxSampledEvalPoints 限制单次多维采样插值展开的最大角点或控制点数，防止高维组合爆炸
-const maxSampledEvalPoints = 4096
-
-// sampledFunction 保存多输入采样函数及高位优先的数据表
-type sampledFunction struct {
-	domain, encode, decode, bounds []float64
-	sizes, strides, activeDims     []int
-	table                          tintFunction
-	order                          int
-	bytes                          int64
 }
 
 // sampledMemoryBytes 估算采样函数及其数据表占用的近似字节数

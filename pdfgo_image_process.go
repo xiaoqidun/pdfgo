@@ -49,22 +49,6 @@ type imageColorCache struct {
 	entries [4096]imageColorEntry
 }
 
-// entry 定位颜色缓存，完整分量用于核对散列碰撞
-// 入参: values 原始16位分量, alpha 背景还原透明度，无背景还原时为零
-// 返回: *imageColorEntry 缓存位置或空值, [5]uint16 精确分量键
-func (c *imageColorCache) entry(values [4]uint16, alpha uint16) (*imageColorEntry, [5]uint16) {
-	if c == nil {
-		return nil, [5]uint16{}
-	}
-	key := [5]uint16{values[0], values[1], values[2], values[3], alpha}
-	packed := struct {
-		components uint64
-		alpha      uint16
-	}{uint64(values[0]) | uint64(values[1])<<16 | uint64(values[2])<<32 | uint64(values[3])<<48, alpha}
-	index := maphash.Comparable(c.seed, packed) % uint64(len(c.entries))
-	return &c.entries[index], key
-}
-
 // ImageComponents 保存经Decode、索引映射及遮罩处理后的16位非预乘颜色分量，Pix交错保存各通道分量与透明度
 // DecodeComponentsView的设备色Pix可为空，请通过ValuesAt读取只读分量；模板图像保留灰度样本，由调用方应用填充色
 // Process保留原生过程通道并由ValuesAt返回；Colorants与Tints保留专色名称与逐像素浓度
@@ -80,6 +64,140 @@ type ImageComponents struct {
 	ColorantAlpha []uint16
 	view          *imageComponentView
 	processOnly   bool
+}
+
+// imageComponentView 在独立原始样本上应用设备色映射，不展开整幅十六位缓冲
+type imageComponentView struct {
+	source   image.Image
+	mask     *imageResample
+	channels int
+	ranges   []float64
+	keys     []float64
+	matte    []float64
+	inverted bool
+	embedded bool
+	maximum  float64
+	maxima   []float64
+}
+
+// imageComponentSample 保留超过四色的原始图像分量
+type imageComponentSample interface {
+	color.Color
+	component(int) uint16
+}
+
+// packedDeviceNImage 按行保留任意数量专色的紧凑样本
+type packedDeviceNImage struct {
+	data                    []byte
+	rect                    image.Rectangle
+	stride, depth, channels int
+}
+
+// packedDeviceNSample 按需读取专色像素，不截断原始分量
+type packedDeviceNSample struct {
+	source *packedDeviceNImage
+	x, y   int
+}
+
+// jpxDeviceNSample 按需读取JPEG2000专色及独立透明度
+type jpxDeviceNSample struct {
+	source *jpxSampleImage
+	x, y   int
+}
+
+// resampledDeviceNSample 保留重采样后的全部专色分量及透明度
+type resampledDeviceNSample struct {
+	samples [4]imageComponentSample
+	weights [4]float64
+}
+
+// mappedGrayImage 在紧凑灰度样本上按需应用Decode映射
+type mappedGrayImage struct {
+	source    *packedGrayImage
+	lookup    [256]uint16
+	byteExact bool
+}
+
+// pngGrayAlphaImage 标记已经验证的等值灰度通道，保留原始非预乘透明样本
+type pngGrayAlphaImage struct {
+	image.Image
+}
+
+// ImageProcess 保存已校验的原生图像采样，源分量和色料定义在使用期间须保持只读
+// 不复制像素缓冲，可并发采样，不执行备用变换或图像插值
+type ImageProcess struct {
+	source  *ImageComponents
+	process *ColorantProcess
+}
+
+// imageScaleSource 为延迟图像补齐预乘采样接口，避免缩放器跳过非预乘目标
+type imageScaleSource struct{ image.Image }
+
+// catmullRomSpan 保存目标轴上单个输出坐标对应的源采样权重区间
+type catmullRomSpan struct {
+	start              int
+	end                int
+	invTotalWeight     float64
+	invTotalWeightFFFF float64
+}
+
+// catmullRomContrib 保存单个源坐标对目标像素的卷积权重
+type catmullRomContrib struct {
+	coord  int
+	weight float64
+}
+
+// catmullRomDistrib 保存一维Catmull-Rom缩放权重分布
+type catmullRomDistrib struct {
+	spans    []catmullRomSpan
+	contribs []catmullRomContrib
+}
+
+// jpxRowMemoryLimit 设置条带样本与小波重建缓冲的估算内存目标
+const jpxRowMemoryLimit = 8 << 20
+
+// imageRowContext 管理一次图像导出使用的区域解码器
+type imageRowContext struct {
+	sources []*jpxSampleImage
+}
+
+// jpxRowReader 保存完整图像信息及当前已解码的行范围
+type jpxRowReader struct {
+	decoder *j2kgo.Decoder
+	info    j2kgo.Info
+	planes  []image.Rectangle
+	ready   image.Rectangle
+	margin  int
+	height  int
+}
+
+// rowGrayImage 按需映射灰度样本，避免展开整幅遮罩
+type rowGrayImage struct {
+	source    *jpxSampleImage
+	lower     float64
+	upper     float64
+	byteExact bool
+}
+
+// imageUnwrapper 允许包装图像暴露底层原生图像以启用快速路径
+type imageUnwrapper interface {
+	Unwrap() image.Image
+}
+
+// entry 定位颜色缓存，完整分量用于核对散列碰撞
+// 入参: values 原始16位分量, alpha 背景还原透明度，无背景还原时为零
+// 返回: *imageColorEntry 缓存位置或空值, [5]uint16 精确分量键
+func (c *imageColorCache) entry(values [4]uint16, alpha uint16) (*imageColorEntry, [5]uint16) {
+	if c == nil {
+		return nil, [5]uint16{}
+	}
+	key := [5]uint16{values[0], values[1], values[2], values[3], alpha}
+	packed := struct {
+		components uint64
+		alpha      uint16
+	}{uint64(values[0]) | uint64(values[1])<<16 | uint64(values[2])<<32 | uint64(values[3])<<48, alpha}
+	index := maphash.Comparable(c.seed, packed) % uint64(len(c.entries))
+	return &c.entries[index], key
 }
 
 // ColorantSpace 读取图像或索引基础空间的只读色料定义及独立专色变换
@@ -430,20 +548,6 @@ func (i *Image) DecodeComponentsContext(ctx context.Context) (*ImageComponents, 
 	return result, nil
 }
 
-// imageComponentView 在独立原始样本上应用设备色映射，不展开整幅十六位缓冲
-type imageComponentView struct {
-	source   image.Image
-	mask     *imageResample
-	channels int
-	ranges   []float64
-	keys     []float64
-	matte    []float64
-	inverted bool
-	embedded bool
-	maximum  float64
-	maxima   []float64
-}
-
 // DecodeComponentsView 读取原生分量的只读视图，设备色和模板图像保持按需访问
 // Pix可为空，使用ValuesAt采样；其他空间保留备用、过程和专色分量
 // 返回: *ImageComponents 只读颜色分量及透明度, error 解码错误
@@ -693,37 +797,6 @@ func resizeJFIFDensity(payload []byte, before, after image.Point) bool {
 	return true
 }
 
-// imageComponentSample 保留超过四色的原始图像分量
-type imageComponentSample interface {
-	color.Color
-	component(int) uint16
-}
-
-// packedDeviceNImage 按行保留任意数量专色的紧凑样本
-type packedDeviceNImage struct {
-	data                    []byte
-	rect                    image.Rectangle
-	stride, depth, channels int
-}
-
-// packedDeviceNSample 按需读取专色像素，不截断原始分量
-type packedDeviceNSample struct {
-	source *packedDeviceNImage
-	x, y   int
-}
-
-// jpxDeviceNSample 按需读取JPEG2000专色及独立透明度
-type jpxDeviceNSample struct {
-	source *jpxSampleImage
-	x, y   int
-}
-
-// resampledDeviceNSample 保留重采样后的全部专色分量及透明度
-type resampledDeviceNSample struct {
-	samples [4]imageComponentSample
-	weights [4]float64
-}
-
 // ColorModel 返回原始分量预览使用的颜色模型
 // 返回: color.Model 颜色模型
 func (s *packedDeviceNImage) ColorModel() color.Model { return color.NRGBA64Model }
@@ -811,13 +884,6 @@ func (i *Image) EncodePNG(ctx context.Context, writer io.Writer) error {
 	}
 	_, err := i.decodeImageOutput(ctx, nil, false, image.Point{}, writer)
 	return err
-}
-
-// mappedGrayImage 在紧凑灰度样本上按需应用Decode映射
-type mappedGrayImage struct {
-	source    *packedGrayImage
-	lookup    [256]uint16
-	byteExact bool
 }
 
 // decodeGrayImageContext 应用灰度映射，紧凑样本保持延迟展开并校验合成内存预算
@@ -984,11 +1050,6 @@ func (s *mappedGrayImage) RGBA64At(x, y int) color.RGBA64 {
 	return color.RGBA64{R: value, G: value, B: value, A: 65535}
 }
 
-// pngGrayAlphaImage 标记已经验证的等值灰度通道，保留原始非预乘透明样本
-type pngGrayAlphaImage struct {
-	image.Image
-}
-
 // compactPNGGray 逐行编码灰度候选，支持精确降位和独立透明通道
 // 入参: ctx 取消上下文, img 已验证灰度图像, depth 可精确表示样本的位深, alpha 是否保留透明通道, best 已有候选
 // 返回: []byte 更小的编码, error 编码或取消错误
@@ -1072,13 +1133,6 @@ func compactPNGGray(ctx context.Context, img image.Image, depth int, alpha bool,
 // 返回: color.NRGBA64 原始颜色及透明度
 func (p *pngGrayAlphaImage) NRGBA64At(x, y int) color.NRGBA64 {
 	return imageNRGBA64At(p.Image, x, y)
-}
-
-// ImageProcess 保存已校验的原生图像采样，源分量和色料定义在使用期间须保持只读
-// 不复制像素缓冲，可并发采样，不执行备用变换或图像插值
-type ImageProcess struct {
-	source  *ImageComponents
-	process *ColorantProcess
 }
 
 // DecodeProcess 只解码设备可直接使用的原生过程通道，不生成备用颜色缓冲
@@ -1213,29 +1267,6 @@ func (p *ImageProcess) Opaque() bool {
 		}
 	}
 	return true
-}
-
-// imageScaleSource 为延迟图像补齐预乘采样接口，避免缩放器跳过非预乘目标
-type imageScaleSource struct{ image.Image }
-
-// catmullRomSpan 保存目标轴上单个输出坐标对应的源采样权重区间
-type catmullRomSpan struct {
-	start              int
-	end                int
-	invTotalWeight     float64
-	invTotalWeightFFFF float64
-}
-
-// catmullRomContrib 保存单个源坐标对目标像素的卷积权重
-type catmullRomContrib struct {
-	coord  int
-	weight float64
-}
-
-// catmullRomDistrib 保存一维Catmull-Rom缩放权重分布
-type catmullRomDistrib struct {
-	spans    []catmullRomSpan
-	contribs []catmullRomContrib
 }
 
 // ResizeImage 按两轴像素需求等比缩小图片，保留灰度和透明通道，不修改输入
@@ -1564,32 +1595,6 @@ func (i *Image) DecodeImageSizeContext(ctx context.Context, size image.Point) (i
 	return ResizeImage(ctx, decoded, size)
 }
 
-// jpxRowMemoryLimit 设置条带样本与小波重建缓冲的估算内存目标
-const jpxRowMemoryLimit = 8 << 20
-
-// imageRowContext 管理一次图像导出使用的区域解码器
-type imageRowContext struct {
-	sources []*jpxSampleImage
-}
-
-// jpxRowReader 保存完整图像信息及当前已解码的行范围
-type jpxRowReader struct {
-	decoder *j2kgo.Decoder
-	info    j2kgo.Info
-	planes  []image.Rectangle
-	ready   image.Rectangle
-	margin  int
-	height  int
-}
-
-// rowGrayImage 按需映射灰度样本，避免展开整幅遮罩
-type rowGrayImage struct {
-	source    *jpxSampleImage
-	lower     float64
-	upper     float64
-	byteExact bool
-}
-
 // newJPXRowReader 按分量宽度估算条带高度，保留原始网格与采样邻域
 // 入参: decoder 区域解码器
 // 返回: *jpxRowReader 行读取器
@@ -1748,11 +1753,6 @@ func (s *rowGrayImage) NRGBA64At(x, y int) color.NRGBA64 {
 	value := s.source.NRGBA64At(x, y).R
 	value = uint16(math.Round(math.Max(0, math.Min(1, functionValue(float64(value)/65535, s.lower, s.upper))) * 65535))
 	return color.NRGBA64{R: value, G: value, B: value, A: 65535}
-}
-
-// imageUnwrapper 允许包装图像暴露底层原生图像以启用快速路径
-type imageUnwrapper interface {
-	Unwrap() image.Image
 }
 
 // unwrapImage 解包包装图像直至得到最内层有效图像

@@ -35,6 +35,100 @@ type ColorSpace struct {
 	mapped    bool
 }
 
+// ColorantSpace 保存不可变分色定义，Names与Process切片只读，不持有Reader
+// NChannel保留独立过程空间和专色变换，普通DeviceN使用整体备用变换
+type ColorantSpace struct {
+	Names      []Name
+	NChannel   bool
+	Process    *ProcessColorants
+	separation *separationSpace
+	tint       *deviceNSpace
+	spots      []*separationSpace
+	lab        *labSpace
+	none       bool
+}
+
+// ColorantPaint 保存只读源浓度快照，普通四分量内嵌保存，避免独立浓度缓冲分配
+type ColorantPaint struct {
+	Space  *ColorantSpace
+	Tints  []float64
+	values [4]float64
+}
+
+// ColorantDevice 保存输出设备的原生过程空间与额外色料
+// 原生过程空间仅接受设备色，额外色料仅用于减色设备，不代表屏幕备用颜色
+type ColorantDevice struct {
+	space *ColorSpace
+	spots []Name
+	index map[Name]int
+}
+
+// ColorantResult 分别保存设备过程色、设备专色与不可用色料的备用画刷
+// ProcessMask与SpotMask区分未指定通道和显式零值，Spots按输出设备顺序保存
+// Alternates不预先混合，调用方须按输出设备及透明组规则合成，不将近似RGB当作原生色料
+type ColorantResult struct {
+	Process     *Paint
+	ProcessMask [4]bool
+	Spots       []float64
+	SpotMask    []bool
+	Alternates  []Paint
+}
+
+// deviceNSpace 保存专色分量、备用空间及着色函数
+type deviceNSpace struct {
+	alternate     *ColorSpace
+	process       *ProcessColorants
+	colorants     *ColorantSpace
+	lab           *labSpace
+	transform     *gradientFunction
+	components    int
+	none          bool
+	input, output []float64
+	expressions   []affineValue
+	processInputs []int
+	program       *calculatorFunction
+	sampled       *sampledFunction
+	nested        *tintAlternate
+}
+
+// ProcessColorants 保存过程空间及源分量对应的过程通道，专色通道为-1，Channels切片只读
+type ProcessColorants struct {
+	Space    *ColorSpace
+	Channels []int
+}
+
+// separationSpace 保存分色名、备用空间及着色变换
+type separationSpace struct {
+	name      Name
+	space     *ColorSpace
+	lab       *labSpace
+	icc       *iccColorSpace
+	transform *gradientFunction
+	nested    *tintAlternate
+	none      bool
+	colorants *ColorantSpace
+}
+
+// tintFunction 保存单输入函数的定义及采样数据
+type tintFunction struct {
+	domain, values, decode, outputRange []float64
+	samples                             []byte
+	size, bits, channels, order         int
+	exponent                            float64
+	encoded                             [2]float64
+	sampled                             bool
+}
+
+// tintAlternate 保存默认设备色替换后的输入分量和最终备用空间
+type tintAlternate struct {
+	space      *ColorSpace
+	lab        *labSpace
+	separation *separationSpace
+	deviceN    *deviceNSpace
+	components int
+	none       bool
+}
+
 // NewDeviceColorSpace 创建标准设备颜色空间
 // 入参: model 设备颜色模型，仅接受DeviceGray、DeviceRGB或DeviceCMYK
 // 返回: *ColorSpace 设备颜色空间, error 不支持的模型错误
@@ -612,45 +706,6 @@ func (r *Reader) readCalibratedSpace(array Array) (*ColorSpace, error) {
 	return &ColorSpace{Model: model, profile: profile}, nil
 }
 
-// ColorantSpace 保存不可变分色定义，Names与Process切片只读，不持有Reader
-// NChannel保留独立过程空间和专色变换，普通DeviceN使用整体备用变换
-type ColorantSpace struct {
-	Names      []Name
-	NChannel   bool
-	Process    *ProcessColorants
-	separation *separationSpace
-	tint       *deviceNSpace
-	spots      []*separationSpace
-	lab        *labSpace
-	none       bool
-}
-
-// ColorantPaint 保存只读源浓度快照，普通四分量内嵌保存，避免独立浓度缓冲分配
-type ColorantPaint struct {
-	Space  *ColorantSpace
-	Tints  []float64
-	values [4]float64
-}
-
-// ColorantDevice 保存输出设备的原生过程空间与额外色料
-// 原生过程空间仅接受设备色，额外色料仅用于减色设备，不代表屏幕备用颜色
-type ColorantDevice struct {
-	space *ColorSpace
-	spots []Name
-	index map[Name]int
-}
-
-// ColorantResult 分别保存设备过程色、设备专色与不可用色料的备用画刷
-// ProcessMask与SpotMask区分未指定通道和显式零值，Spots按输出设备顺序保存
-// Alternates不预先混合，调用方须按输出设备及透明组规则合成，不将近似RGB当作原生色料
-type ColorantResult struct {
-	Process     *Paint
-	ProcessMask [4]bool
-	Spots       []float64
-	SpotMask    []bool
-	Alternates  []Paint
-}
-
 // NewColorantDevice 建立只读输出设备定义，复制色料列表并拒绝保留名称和重复色料
 // 入参: space 原生设备空间，nil使用设备RGB, spots 额外减色色料
 // 返回: *ColorantDevice 输出设备, error 设备或色料错误
@@ -1113,23 +1168,6 @@ func (d *ColorantDevice) native(names []Name, tints []float64, intent Name) (Col
 	return result, nil
 }
 
-// deviceNSpace 保存专色分量、备用空间及着色函数
-type deviceNSpace struct {
-	alternate     *ColorSpace
-	process       *ProcessColorants
-	colorants     *ColorantSpace
-	lab           *labSpace
-	transform     *gradientFunction
-	components    int
-	none          bool
-	input, output []float64
-	expressions   []affineValue
-	processInputs []int
-	program       *calculatorFunction
-	sampled       *sampledFunction
-	nested        *tintAlternate
-}
-
 // outputComponents 返回着色函数的输出数，不使用嵌套变换后的显示分量数
 // 返回: int 备用空间输入数
 func (s *deviceNSpace) outputComponents() int {
@@ -1502,12 +1540,6 @@ func (r *Reader) readDeviceNAlternateSpaceContext(ctx context.Context, object Ob
 	}
 	space, err := r.readEffectiveColorSpaceContext(ctx, object, effective)
 	return space, nil, err
-}
-
-// ProcessColorants 保存过程空间及源分量对应的过程通道，专色通道为-1，Channels切片只读
-type ProcessColorants struct {
-	Space    *ColorSpace
-	Channels []int
 }
 
 // nChannelCMYKComponent 返回保留过程色的标准分量位置
@@ -2035,28 +2067,6 @@ func (r *Reader) colorSpaceNoneDepth(ctx context.Context, object Object, effecti
 	return false, nil
 }
 
-// separationSpace 保存分色名、备用空间及着色变换
-type separationSpace struct {
-	name      Name
-	space     *ColorSpace
-	lab       *labSpace
-	icc       *iccColorSpace
-	transform *gradientFunction
-	nested    *tintAlternate
-	none      bool
-	colorants *ColorantSpace
-}
-
-// tintFunction 保存单输入函数的定义及采样数据
-type tintFunction struct {
-	domain, values, decode, outputRange []float64
-	samples                             []byte
-	size, bits, channels, order         int
-	exponent                            float64
-	encoded                             [2]float64
-	sampled                             bool
-}
-
 // readSeparationSpaceContext 在取消上下文内读取原始分色或已校验的默认空间替换
 // 入参: ctx 取消上下文, space 分色数组, effective 是否已按资源校验并替换, depth 嵌套深度
 // 返回: *separationSpace 分色变换, error 定义、函数或取消错误
@@ -2432,16 +2442,6 @@ func (s *separationSpace) values(tint float64) ([4]float64, error) {
 		values[i] = math.Max(0, math.Min(1, values[i]))
 	}
 	return values, nil
-}
-
-// tintAlternate 保存默认设备色替换后的输入分量和最终备用空间
-type tintAlternate struct {
-	space      *ColorSpace
-	lab        *labSpace
-	separation *separationSpace
-	deviceN    *deviceNSpace
-	components int
-	none       bool
 }
 
 // readTintAlternateContext 在取消上下文内读取备用空间，特殊嵌套只允许已校验的默认设备色替换

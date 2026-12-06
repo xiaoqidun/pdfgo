@@ -356,6 +356,45 @@ type pageInterpreter struct {
 	walk                   *pageWalkState
 }
 
+// ForkOptions 配置工作视图的数据源、诊断回调与文字整形回调
+// Source为空时沿用原阅读器数据源，调用方须在视图使用期间保持源Reader未关闭
+type ForkOptions struct {
+	Source    io.ReaderAt
+	Warning   func(Diagnostic)
+	ShapeText TextShaper
+}
+
+// formCacheLimit 限制单次内容访问保留的表单数据及操作估算字节数
+const formCacheLimit = 8 << 20
+
+// formCache 共享同次访问的解码数据，不保存调用图形状态
+type formCache struct {
+	entries map[*Stream]*formContent
+	images  map[*Stream]contentImageSamples
+	bytes   int
+}
+
+// formContent 保存表单内容及可独立于资源作用域重放的操作
+type formContent struct {
+	data       []byte
+	operations []Operation
+	parsed     bool
+}
+
+// PostScriptMark 交付仅用于PostScript输出的原始程序，不执行程序
+// Data及Level1为独立解码数据，Level1为nil表示未提供低版本程序
+// Resources属于阅读器，字体按BaseFont名称由输出方处理
+type PostScriptMark struct {
+	Data      []byte
+	Level1    []byte
+	Matrix    Matrix
+	Style     Style
+	Resources Dictionary
+}
+
+// maxActualTextCacheEntries 限制单次遍历驻留的ActualText解码去重缓存条目数
+const maxActualTextCacheEntries = 4096
+
 // ensureWalkState 返回当前遍历共享状态，未初始化时按需创建
 // 返回: *pageWalkState 遍历共享状态
 func (p *pageInterpreter) ensureWalkState() *pageWalkState {
@@ -636,14 +675,6 @@ func (m Matrix) MaxScale() float64 {
 	}
 	a, b, c, d := m[0]/scale, m[1]/scale, m[2]/scale, m[3]/scale
 	return scale * ((math.Hypot(a+d, b-c) + math.Hypot(a-d, b+c)) / 2)
-}
-
-// ForkOptions 配置工作视图的数据源、诊断回调与文字整形回调
-// Source为空时沿用原阅读器数据源，调用方须在视图使用期间保持源Reader未关闭
-type ForkOptions struct {
-	Source    io.ReaderAt
-	Warning   func(Diagnostic)
-	ShapeText TextShaper
 }
 
 // Fork 创建共享只读底层数据与并发安全缓存的独立工作视图，供多页并发读取使用
@@ -3100,23 +3131,6 @@ func (r *Reader) readBlendMode(ctx context.Context, value Object) (Name, error) 
 	return "Normal", nil
 }
 
-// formCacheLimit 限制单次内容访问保留的表单数据及操作估算字节数
-const formCacheLimit = 8 << 20
-
-// formCache 共享同次访问的解码数据，不保存调用图形状态
-type formCache struct {
-	entries map[*Stream]*formContent
-	images  map[*Stream]contentImageSamples
-	bytes   int
-}
-
-// formContent 保存表单内容及可独立于资源作用域重放的操作
-type formContent struct {
-	data       []byte
-	operations []Operation
-	parsed     bool
-}
-
 // formOperationSize 估算操作及操作数占用，可变语义对象不参与重放
 // 入参: operation 内容操作
 // 返回: int 估算字节数, bool 是否可复用
@@ -3259,17 +3273,6 @@ func (p *pageInterpreter) contentColorSpace(value Object) (Object, error) {
 	}
 }
 
-// PostScriptMark 交付仅用于PostScript输出的原始程序，不执行程序
-// Data及Level1为独立解码数据，Level1为nil表示未提供低版本程序
-// Resources属于阅读器，字体按BaseFont名称由输出方处理
-type PostScriptMark struct {
-	Data      []byte
-	Level1    []byte
-	Matrix    Matrix
-	Style     Style
-	Resources Dictionary
-}
-
 // postscript 仅向显式输出访问器交付原始程序，缺省在非严格模式下警告并跳过
 // 入参: stream PostScript数据流
 // 返回: error 解码、访问或取消错误
@@ -3333,9 +3336,6 @@ func (p *pageInterpreter) postscript(stream *Stream) error {
 	}
 	return p.ctx.Err()
 }
-
-// maxActualTextCacheEntries 限制单次遍历驻留的ActualText解码去重缓存条目数
-const maxActualTextCacheEntries = 4096
 
 // replacementText 读取Span的替换文本，区分空字符串与未声明属性，按间接引用与指针去重并受字节预算约束
 // 入参: properties 区段属性

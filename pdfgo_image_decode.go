@@ -53,6 +53,97 @@ type jpegCMYKImage struct {
 	bounds image.Rectangle
 }
 
+// jpxSample 保存JPEG2000颜色分量与独立透明度
+type jpxSample struct {
+	values cmykSample
+	alpha  uint16
+	cmyk   bool
+}
+
+// jpxMapping 保存容器输出通道到码流分量或调色板列的映射
+type jpxMapping struct {
+	component int
+	precision int
+	palette   []uint16
+}
+
+// jpxSampleImage 保留原始分量平面，按通道定义和采样间隔读取
+type jpxSampleImage struct {
+	planes   []*j2kgo.Component
+	channels []int
+	mapping  []jpxMapping
+	alpha    int
+	bounds   image.Rectangle
+	x0, y0   int64
+	cmyk     bool
+	ycc      bool
+	chroma   [2]float64
+	rows     *jpxRowReader
+}
+
+// pngRowCacheLimit 限制单个重采样器的临时缓存，超限仍按原图像采样
+const pngRowCacheLimit = 8 << 20
+
+// pngContextWriter 在分块写入前检查取消及短写
+type pngContextWriter struct {
+	ctx    context.Context
+	writer io.Writer
+}
+
+// pngChunkWriter 将压缩流分为定长IDAT块，不累积整幅编码数据
+type pngChunkWriter struct {
+	writer pngContextWriter
+	data   []byte
+}
+
+// pngImageEncoder 复用单行过滤及压缩缓冲，取消或写入失败后可独立释放
+type pngImageEncoder struct {
+	output     pngContextWriter
+	chunks     pngChunkWriter
+	compressed *zlib.Writer
+	optimized  bool
+	row        []byte
+	previous   []byte
+	filters    [2][]byte
+	pixelBytes int
+}
+
+// pngRowSampler 独立复用颜色及遮罩的重采样行，不展开整幅图像
+type pngRowSampler struct {
+	source image.Image
+	device *deviceSampleImage
+	colors *pngResampleRows
+	mask   *pngResampleRows
+}
+
+// pngResampleRows 保存两行预乘样本及像素中心的横向映射
+type pngResampleRows struct {
+	resample *imageResample
+	x        []pngSampleColumn
+	rows     [2][]color.RGBA64
+	y        [2]int
+	valid    [2]bool
+	weightY  float64
+}
+
+// pngSampleColumn 保存像素中心映射及相邻样本的插值比例
+type pngSampleColumn struct {
+	left   int
+	right  int
+	weight float64
+}
+
+// pngPrecisionImage 提供直接十六位采样，避免高精度调色板被量化为八位颜色
+type pngPrecisionImage struct {
+	image.Image
+}
+
+// pngNormalizedPaletteImage 统一八位精确调色板为非预乘颜色，保留索引PNG编码路径
+type pngNormalizedPaletteImage struct {
+	image.PalettedImage
+	palette color.Palette
+}
+
 // ColorModel 返回十六位非预乘sRGB颜色模型
 // 返回: color.Model 颜色模型
 func (j *jpegCMYKImage) ColorModel() color.Model {
@@ -990,34 +1081,6 @@ func (f jpegFrame) sampleSize(maxBytes int64) error {
 		return fmt.Errorf("JPEG progressive coefficient size exceeds platform buffer range")
 	}
 	return nil
-}
-
-// jpxSample 保存JPEG2000颜色分量与独立透明度
-type jpxSample struct {
-	values cmykSample
-	alpha  uint16
-	cmyk   bool
-}
-
-// jpxMapping 保存容器输出通道到码流分量或调色板列的映射
-type jpxMapping struct {
-	component int
-	precision int
-	palette   []uint16
-}
-
-// jpxSampleImage 保留原始分量平面，按通道定义和采样间隔读取
-type jpxSampleImage struct {
-	planes   []*j2kgo.Component
-	channels []int
-	mapping  []jpxMapping
-	alpha    int
-	bounds   image.Rectangle
-	x0, y0   int64
-	cmyk     bool
-	ycc      bool
-	chroma   [2]float64
-	rows     *jpxRowReader
 }
 
 // jpxTargetSize 调色板图像保留完整分辨率，其余图像使用请求尺寸
@@ -2291,69 +2354,6 @@ func (i *Image) jpxDecodeOptions(withWarning bool, maxBytes int64) *j2kgo.Decode
 		options.Warning = func(err error) { i.Warning(Diagnostic{Message: err.Error()}) }
 	}
 	return options
-}
-
-// pngRowCacheLimit 限制单个重采样器的临时缓存，超限仍按原图像采样
-const pngRowCacheLimit = 8 << 20
-
-// pngContextWriter 在分块写入前检查取消及短写
-type pngContextWriter struct {
-	ctx    context.Context
-	writer io.Writer
-}
-
-// pngChunkWriter 将压缩流分为定长IDAT块，不累积整幅编码数据
-type pngChunkWriter struct {
-	writer pngContextWriter
-	data   []byte
-}
-
-// pngImageEncoder 复用单行过滤及压缩缓冲，取消或写入失败后可独立释放
-type pngImageEncoder struct {
-	output     pngContextWriter
-	chunks     pngChunkWriter
-	compressed *zlib.Writer
-	optimized  bool
-	row        []byte
-	previous   []byte
-	filters    [2][]byte
-	pixelBytes int
-}
-
-// pngRowSampler 独立复用颜色及遮罩的重采样行，不展开整幅图像
-type pngRowSampler struct {
-	source image.Image
-	device *deviceSampleImage
-	colors *pngResampleRows
-	mask   *pngResampleRows
-}
-
-// pngResampleRows 保存两行预乘样本及像素中心的横向映射
-type pngResampleRows struct {
-	resample *imageResample
-	x        []pngSampleColumn
-	rows     [2][]color.RGBA64
-	y        [2]int
-	valid    [2]bool
-	weightY  float64
-}
-
-// pngSampleColumn 保存像素中心映射及相邻样本的插值比例
-type pngSampleColumn struct {
-	left   int
-	right  int
-	weight float64
-}
-
-// pngPrecisionImage 提供直接十六位采样，避免高精度调色板被量化为八位颜色
-type pngPrecisionImage struct {
-	image.Image
-}
-
-// pngNormalizedPaletteImage 统一八位精确调色板为非预乘颜色，保留索引PNG编码路径
-type pngNormalizedPaletteImage struct {
-	image.PalettedImage
-	palette color.Palette
 }
 
 // EncodePNG 按行无损编码图像，保留颜色精度及透明度，不展开整幅延迟图像

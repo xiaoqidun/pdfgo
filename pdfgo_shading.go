@@ -64,6 +64,192 @@ type RadialGradient struct {
 	domain                 [2]float64
 }
 
+// FunctionGradient 保存二维函数着色的定义域、源颜色及坐标变换
+// Matrix将定义域映射到页面，PatternMatrix将着色坐标映射到页面
+// Background及Bounds仅用于着色图案，Bounds使用着色坐标
+type FunctionGradient struct {
+	Domain        Rectangle
+	Matrix        Matrix
+	PatternMatrix Matrix
+	Space         *ColorSpace
+	Intent        Name
+	Background    *[4]float64
+	Bounds        *Rectangle
+	function      *coordinateFunction
+	tint          *deviceNSpace
+	lab           *labSpace
+}
+
+// coordinateFunction 保存二维采样或计算器函数及各分量的独立函数
+type coordinateFunction struct {
+	domain  [4]float64
+	bounds  []float64
+	outputs int
+	sampled *sampledFunction
+	program *calculatorFunction
+	parts   []*coordinateFunction
+}
+
+// coordinateFunctionState 保存单次二维函数着色解析的节点预算、解码字节预算及间接引用记忆表
+type coordinateFunctionState struct {
+	nodes  int
+	bytes  int64
+	limit  int64
+	cached map[Reference]*coordinateFunction
+}
+
+// maxGradientLinearStops 限制一维采样渐变展开为线性分段的最大断点数，超限时退回按需函数求值
+const maxGradientLinearStops = 65536
+
+// maxGradientTotalStops 限制单次渐变函数解析跨全部子节点累计保留的最大线性断点数
+const maxGradientTotalStops = maxGradientLinearStops * 4
+
+// maxGradientFunctionNodes 限制单次渐变函数解析允许访问的最大节点数，防止共享DAG指数展开
+const maxGradientFunctionNodes = 4096
+
+// gradientParseStateKey 作为上下文键传递单次颜色或着色解析共享的渐变函数预算与记忆表
+type gradientParseStateKey struct{}
+
+// gradientFunctionKey 标识单次解析中可复用的间接函数对象及通道数
+type gradientFunctionKey struct {
+	ref      Reference
+	channels int
+}
+
+// streamFunctionKey 标识单次解析中按流指针与输入输出维度复用的函数条目
+type streamFunctionKey struct {
+	stream  *Stream
+	inputs  int
+	outputs int
+}
+
+// cachedCalculator 保存单次解析复用的多分量计算器函数与仿射快路径
+type cachedCalculator struct {
+	input       []float64
+	output      []float64
+	expressions []affineValue
+	program     *calculatorFunction
+}
+
+// gradientParseState 保存单次渐变函数解析的节点、停点与解码字节预算及间接引用记忆表
+type gradientParseState struct {
+	nodes       int
+	stops       int
+	bytes       int64
+	limit       int64
+	functions   map[gradientFunctionKey]*gradientFunction
+	vectors     map[gradientFunctionKey]*gradientVector
+	sampled     map[streamFunctionKey]*sampledFunction
+	calculators map[streamFunctionKey]*cachedCalculator
+}
+
+// gradientFunction 保存已解析的一维颜色函数及可精确展开的线性分段
+type gradientFunction struct {
+	value     func(float64) [4]float64
+	calculate func(float64) ([4]float64, error)
+	linear    func([2]float64) []GradientStop
+	colorants *ColorantSpace
+	colorant  func(float64, []float64) error
+	bytes     int64
+}
+
+// ShadingPattern 保留着色图案的源画刷和内部状态，遍历时生成非隔离挖空组
+// Paint及Style只读，Background使用原始背景色，不经过渐变函数
+type ShadingPattern struct {
+	Paint      Paint
+	Style      Style
+	Background *Paint
+}
+
+// shadingPatternKey 标识当前内容流作用域内可复用的着色图案结果
+type shadingPatternKey struct {
+	ref      Reference
+	name     Name
+	matrix   Matrix
+	blending *ColorSpace
+}
+
+// shadingStreamKey 标识当前内容流作用域内可复用的网格着色流结果
+type shadingStreamKey struct {
+	stream   *Stream
+	matrix   Matrix
+	intent   Name
+	blending *ColorSpace
+}
+
+// shadingFillKey 标识当前内容流作用域内可复用的轴向或径向着色静态定义键
+type shadingFillKey struct {
+	ref      Reference
+	name     Name
+	intent   Name
+	blending *ColorSpace
+	inMask   bool
+}
+
+// cachedShadingFill 保存与绘制矩阵无关的轴向或径向着色静态定义及已求值停靠点
+type cachedShadingFill struct {
+	none     bool
+	radial   bool
+	coords   [6]float64
+	extend   [2]bool
+	domain   [2]float64
+	stops    []GradientStop
+	space    *ColorSpace
+	function *gradientFunction
+	process  *ProcessColorants
+}
+
+// shadingPatternCache 有界缓存着色图案、直绘着色停靠点与底层网格着色结果，超大结果通过单槽复用避免重复分配
+type shadingPatternCache struct {
+	byPattern  map[shadingPatternKey]Paint
+	byStream   map[shadingStreamKey]Paint
+	byFill     map[shadingFillKey]*cachedShadingFill
+	lastKey    shadingPatternKey
+	lastPaint  Paint
+	hasLast    bool
+	lastStream shadingStreamKey
+	lastMesh   Paint
+	hasMesh    bool
+	bytes      int64
+}
+
+// shadingByteTracker 按节点指针去重统计着色画刷及其关联状态的子对象内存
+type shadingByteTracker struct {
+	functions   map[*gradientFunction]bool
+	vectors     map[*gradientVector]bool
+	tints       map[*deviceNSpace]bool
+	separations map[*separationSpace]bool
+	colorants   map[*ColorantSpace]bool
+	alternates  map[*tintAlternate]bool
+	profiles    map[*iccColorSpace]bool
+	halftones   map[*Halftone]bool
+	palettes    map[*imagePalette]bool
+	sampled     map[*sampledFunction]bool
+	programs    map[*calculatorFunction]bool
+}
+
+// GradientPosition 保存只读渐变几何，独立于颜色函数及着色图案边界
+type GradientPosition struct {
+	start      Point
+	dx, dy, dr float64
+	radius     float64
+	scale      float64
+	inverse    Matrix
+	extend     [2]bool
+	radial     bool
+}
+
+// maxGradientVectorTotalStops 限制多分量渐变函数跨全部通道展开线性分段的总断点数
+const maxGradientVectorTotalStops = maxGradientLinearStops
+
+// gradientVector 保留任意数量渐变分量及各分量的精确线性分段
+type gradientVector struct {
+	scalar    *gradientFunction
+	calculate func(float64, []float64) error
+	parts     []*gradientFunction
+	bytes     int64
+}
+
 // gradientValues 优先计算原始函数，保留非线性、定义域和边界语义
 // 入参: stops 线性分段, function 原始函数, domain 着色定义域, position 归一化位置
 // 返回: [4]float64 源空间分量, error 无效参数或结果
@@ -580,7 +766,8 @@ func (p *pageInterpreter) shadingFill(operands []Object, offset int64) error {
 	if resources != nil && !ok {
 		return fmt.Errorf("invalid Shading dictionary")
 	}
-	value, err := p.reader.Resolve(dictionary[name])
+	raw := dictionary[name]
+	value, err := p.reader.Resolve(raw)
 	if err != nil {
 		return err
 	}
@@ -598,7 +785,9 @@ func (p *pageInterpreter) shadingFill(operands []Object, offset int64) error {
 		dict = stream.Dictionary
 		paint, err = p.meshPaint(stream, p.state.matrix)
 	} else if ok {
-		paint, err = p.shadingPaint(dict, p.state.matrix)
+		ref, _ := raw.(Reference)
+		key := shadingFillKey{ref: ref, name: name, intent: p.state.style.RenderingIntent, blending: p.blendingSpace, inMask: p.maskGroup != nil}
+		paint, err = p.shadingFillPaint(dict, p.state.matrix, key)
 	} else {
 		return &UnsupportedError{Feature: "shading dictionary"}
 	}
@@ -635,19 +824,42 @@ func (p *pageInterpreter) shadingFill(operands []Object, offset int64) error {
 	return p.visitor.Path(PathMark{Sequence: p.sequence, Path: shadingRectangle(p.bounds, Identity()), Style: style, Fill: true})
 }
 
-// shadingPaint 解析轴向或径向着色的坐标及颜色函数
-// 入参: shading 着色字典, m 着色坐标到页面的变换
+// shadingFillPaint 优先复用当前内容流作用域内已求值的轴向或径向着色定义并按当前矩阵实例化
+// 入参: shading 着色字典, m 着色坐标到页面的变换, key 缓存键
 // 返回: Paint 渐变画刷, error 解析错误
-func (p *pageInterpreter) shadingPaint(shading Dictionary, m Matrix) (Paint, error) {
-	object, err := p.shadingColorSpace(shading["ColorSpace"])
-	if err != nil {
-		return Paint{}, err
+func (p *pageInterpreter) shadingFillPaint(shading Dictionary, m Matrix, key shadingFillKey) (Paint, error) {
+	if cache := p.shadingPatterns; cache != nil {
+		if def := cache.byFill[key]; def != nil {
+			return p.buildShadingPaintFromDef(def, m, key.intent)
+		}
 	}
-	visible, err := p.colorSpaceVisible(object)
-	if err != nil {
-		return Paint{}, err
+	def, handled, paint, err := p.parseShadingDef(shading, m)
+	if err != nil || !handled {
+		return paint, err
 	}
-	if !visible {
+	if p.shadingPatterns == nil {
+		p.shadingPatterns = &shadingPatternCache{}
+	}
+	cost := int64(len(def.stops)) * 64
+	budget := int64(formCacheLimit)
+	if maxBytes, _ := effectiveStreamLimits(p.reader, nil); maxBytes > 0 && maxBytes < budget {
+		budget = maxBytes
+	}
+	if len(p.shadingPatterns.byFill) < 1024 && cost <= budget-p.shadingPatterns.bytes {
+		if p.shadingPatterns.byFill == nil {
+			p.shadingPatterns.byFill = make(map[shadingFillKey]*cachedShadingFill)
+		}
+		p.shadingPatterns.byFill[key] = def
+		p.shadingPatterns.bytes += cost
+	}
+	return p.buildShadingPaintFromDef(def, m, key.intent)
+}
+
+// buildShadingPaintFromDef 根据缓存的静态着色定义与本次绘制矩阵实例化渐变画刷
+// 入参: def 静态着色定义, m 着色坐标到页面的变换, intent 渲染意图
+// 返回: Paint 渐变画刷, error 几何变换错误
+func (p *pageInterpreter) buildShadingPaintFromDef(def *cachedShadingFill, m Matrix, intent Name) (Paint, error) {
+	if def.none {
 		return Paint{None: true}, nil
 	}
 	inverse, ok := m.Inverse()
@@ -658,50 +870,10 @@ func (p *pageInterpreter) shadingPaint(shading Dictionary, m Matrix) (Paint, err
 		p.visitor.Warning(Diagnostic{Message: "singular shading transform ignored"})
 		return Paint{None: true}, p.ctx.Err()
 	}
-	kind, err := p.reader.Resolve(shading["ShadingType"])
-	if err != nil {
-		return Paint{}, err
-	}
-	if kind == Integer(1) {
-		return p.functionShading(shading, m)
-	}
-	domain := [2]float64{0, 1}
-	domainValue, err := p.reader.Resolve(shading["Domain"])
-	if err != nil {
-		return Paint{}, err
-	}
-	if domainValue != nil {
-		d, err := p.reader.numberArray(domainValue, 2)
-		if err != nil {
-			return Paint{}, err
-		}
-		if !finiteFloats(d) {
-			return Paint{}, fmt.Errorf("invalid shading domain")
-		}
-		domain = [2]float64(d)
-	}
-	count := 4
-	if kind == Integer(3) {
-		count = 6
-	} else if kind != Integer(2) {
-		return Paint{}, &UnsupportedError{Feature: "shading type"}
-	}
-	coords, err := p.reader.numberArray(shading["Coords"], count)
-	if err != nil {
-		return Paint{}, err
-	}
-	if !finiteFloats(coords) {
-		return Paint{}, fmt.Errorf("invalid shading coordinates")
-	}
-	start := Point{coords[0], coords[1]}
-	if count == 6 {
-		if coords[2] < 0 || coords[5] < 0 {
-			return Paint{}, &UnsupportedError{Feature: "radial shading radius"}
-		}
-	}
-	paint := Paint{}
-	if count == 4 {
-		end := Point{coords[2], coords[3]}
+	start := Point{def.coords[0], def.coords[1]}
+	paint := Paint{Process: def.process}
+	if !def.radial {
+		end := Point{def.coords[2], def.coords[3]}
 		if start == end {
 			if p.visitor.Warning == nil {
 				return Paint{}, fmt.Errorf("degenerate shading axis")
@@ -726,67 +898,132 @@ func (p *pageInterpreter) shadingPaint(shading Dictionary, m Matrix) (Paint, err
 		if math.IsNaN(start.X) || math.IsInf(start.X, 0) || math.IsNaN(start.Y) || math.IsInf(start.Y, 0) || math.IsNaN(endPoint.X) || math.IsInf(endPoint.X, 0) || math.IsNaN(endPoint.Y) || math.IsInf(endPoint.Y, 0) {
 			return Paint{}, fmt.Errorf("invalid axial shading axis")
 		}
-		paint.Axial = &AxialGradient{Matrix: m, Start: start, End: endPoint}
-	} else {
-		end := Point{coords[3], coords[4]}
-		paint.Radial = &RadialGradient{Matrix: m, Start: start, End: end, StartRadius: coords[2], EndRadius: coords[5]}
+		paint.Axial = &AxialGradient{Matrix: m, Start: start, End: endPoint, Extend: def.extend, Stops: def.stops, Space: def.space, Intent: intent, function: def.function, domain: def.domain}
+		return paint, nil
 	}
+	end := Point{def.coords[3], def.coords[4]}
+	paint.Radial = &RadialGradient{Matrix: m, Start: start, End: end, StartRadius: def.coords[2], EndRadius: def.coords[5], Extend: def.extend, Stops: def.stops, Space: def.space, Intent: intent, function: def.function, domain: def.domain}
+	return paint, nil
+}
+
+// parseShadingDef 解析与绘制矩阵无关的轴向或径向着色静态定义，二维函数着色直接回退求值
+// 入参: shading 着色字典, m 着色坐标到页面的变换
+// 返回: *cachedShadingFill 静态定义, bool 是否为可缓存的轴向/径向定义, Paint 回退直接结果, error 解析错误
+func (p *pageInterpreter) parseShadingDef(shading Dictionary, m Matrix) (*cachedShadingFill, bool, Paint, error) {
+	object, err := p.shadingColorSpace(shading["ColorSpace"])
+	if err != nil {
+		return nil, false, Paint{}, err
+	}
+	visible, err := p.colorSpaceVisible(object)
+	if err != nil {
+		return nil, false, Paint{}, err
+	}
+	if !visible {
+		return &cachedShadingFill{none: true}, true, Paint{}, nil
+	}
+	kind, err := p.reader.Resolve(shading["ShadingType"])
+	if err != nil {
+		return nil, false, Paint{}, err
+	}
+	if kind == Integer(1) {
+		if _, ok := m.Inverse(); !ok {
+			if p.visitor.Warning == nil {
+				return nil, false, Paint{}, fmt.Errorf("singular shading transform")
+			}
+			p.visitor.Warning(Diagnostic{Message: "singular shading transform ignored"})
+			return nil, false, Paint{None: true}, p.ctx.Err()
+		}
+		paint, err := p.functionShading(shading, m)
+		return nil, false, paint, err
+	}
+	domain := [2]float64{0, 1}
+	domainValue, err := p.reader.Resolve(shading["Domain"])
+	if err != nil {
+		return nil, false, Paint{}, err
+	}
+	if domainValue != nil {
+		d, err := p.reader.numberArray(domainValue, 2)
+		if err != nil {
+			return nil, false, Paint{}, err
+		}
+		if !finiteFloats(d) {
+			return nil, false, Paint{}, fmt.Errorf("invalid shading domain")
+		}
+		domain = [2]float64(d)
+	}
+	count := 4
+	if kind == Integer(3) {
+		count = 6
+	} else if kind != Integer(2) {
+		return nil, false, Paint{}, &UnsupportedError{Feature: "shading type"}
+	}
+	coords, err := p.reader.numberArray(shading["Coords"], count)
+	if err != nil {
+		return nil, false, Paint{}, err
+	}
+	if !finiteFloats(coords) {
+		return nil, false, Paint{}, fmt.Errorf("invalid shading coordinates")
+	}
+	if count == 6 && (coords[2] < 0 || coords[5] < 0) {
+		return nil, false, Paint{}, &UnsupportedError{Feature: "radial shading radius"}
+	}
+	def := &cachedShadingFill{radial: count == 6, domain: domain}
+	copy(def.coords[:count], coords)
 	extendValue, err := p.reader.Resolve(shading["Extend"])
 	if err != nil {
-		return Paint{}, err
+		return nil, false, Paint{}, err
 	}
 	if extendValue != nil {
 		a, ok := extendValue.(Array)
 		if !ok || len(a) != 2 {
-			return Paint{}, fmt.Errorf("invalid shading extension")
+			return nil, false, Paint{}, fmt.Errorf("invalid shading extension")
 		}
 		for i, v := range a {
 			v, err = p.reader.Resolve(v)
 			if err != nil {
-				return Paint{}, err
+				return nil, false, Paint{}, err
 			}
 			b, ok := v.(Boolean)
 			if !ok {
-				return Paint{}, fmt.Errorf("invalid shading extension")
+				return nil, false, Paint{}, fmt.Errorf("invalid shading extension")
 			}
-			if paint.Axial != nil {
-				paint.Axial.Extend[i] = bool(b)
-			} else {
-				paint.Radial.Extend[i] = bool(b)
-			}
+			def.extend[i] = bool(b)
 		}
 	}
 	stops, space, function, err := p.shadingStops(shading["ColorSpace"], shading["Function"], domain)
 	if err != nil {
-		return Paint{}, err
+		return nil, false, Paint{}, err
 	}
 	for i := range stops {
 		if err := p.ctx.Err(); err != nil {
-			return Paint{}, err
+			return nil, false, Paint{}, err
 		}
 		stop := &stops[i]
 		stop.RGB, err = space.SRGB(stop.Values[:space.Components()], p.state.style.RenderingIntent)
 		if err != nil {
-			return Paint{}, err
+			return nil, false, Paint{}, err
 		}
 	}
-	if paint.Axial != nil {
-		paint.Axial.Stops, paint.Axial.Space = stops, space
-		paint.Axial.Intent = p.state.style.RenderingIntent
-		paint.Axial.function, paint.Axial.domain = function, domain
-	} else {
-		paint.Radial.Stops, paint.Radial.Space = stops, space
-		paint.Radial.Intent = p.state.style.RenderingIntent
-		paint.Radial.function, paint.Radial.domain = function, domain
-	}
+	def.stops, def.space, def.function = stops, space, function
 	if array, ok := object.(Array); ok && len(array) == 5 && array[0] == Name("DeviceN") {
 		tint, err := p.reader.readDeviceNSpaceContext(p.ctx, array, true, 0)
 		if err != nil {
-			return Paint{}, err
+			return nil, false, Paint{}, err
 		}
-		paint.Process = tint.process
+		def.process = tint.process
 	}
-	return paint, nil
+	return def, true, Paint{}, nil
+}
+
+// shadingPaint 解析轴向或径向着色的坐标及颜色函数
+// 入参: shading 着色字典, m 着色坐标到页面的变换
+// 返回: Paint 渐变画刷, error 解析错误
+func (p *pageInterpreter) shadingPaint(shading Dictionary, m Matrix) (Paint, error) {
+	def, handled, paint, err := p.parseShadingDef(shading, m)
+	if err != nil || !handled {
+		return paint, err
+	}
+	return p.buildShadingPaintFromDef(def, m, p.state.style.RenderingIntent)
 }
 
 // shadingStops 解析渐变源空间，专色按着色函数映射到备用空间
@@ -1235,32 +1472,6 @@ func (g *MeshGradient) sourceValues(weights [4]float64, colors [4][]float64, out
 	return nil
 }
 
-// FunctionGradient 保存二维函数着色的定义域、源颜色及坐标变换
-// Matrix将定义域映射到页面，PatternMatrix将着色坐标映射到页面
-// Background及Bounds仅用于着色图案，Bounds使用着色坐标
-type FunctionGradient struct {
-	Domain        Rectangle
-	Matrix        Matrix
-	PatternMatrix Matrix
-	Space         *ColorSpace
-	Intent        Name
-	Background    *[4]float64
-	Bounds        *Rectangle
-	function      *coordinateFunction
-	tint          *deviceNSpace
-	lab           *labSpace
-}
-
-// coordinateFunction 保存二维采样或计算器函数及各分量的独立函数
-type coordinateFunction struct {
-	domain  [4]float64
-	bounds  []float64
-	outputs int
-	sampled *sampledFunction
-	program *calculatorFunction
-	parts   []*coordinateFunction
-}
-
 // ValuesAt 按定义域内坐标计算源颜色分量，定义域外使用边界坐标
 // 入参: point 定义域坐标，不含Matrix变换
 // 返回: [4]float64 源颜色或备用空间分量, error 坐标或求值错误
@@ -1319,14 +1530,6 @@ func (f *coordinateFunction) evaluate(point [2]float64, out []float64) error {
 		out[i] = math.Max(f.bounds[2*i], math.Min(f.bounds[2*i+1], value))
 	}
 	return nil
-}
-
-// coordinateFunctionState 保存单次二维函数着色解析的节点预算、解码字节预算及间接引用记忆表
-type coordinateFunctionState struct {
-	nodes  int
-	bytes  int64
-	limit  int64
-	cached map[Reference]*coordinateFunction
 }
 
 // calculatorProgramBytes 估算已编译计算器函数指令树与条件分支的实际堆内存占用
@@ -1596,51 +1799,6 @@ func (p *pageInterpreter) functionShading(shading Dictionary, matrix Matrix) (Pa
 	return paint, nil
 }
 
-// maxGradientLinearStops 限制一维采样渐变展开为线性分段的最大断点数，超限时退回按需函数求值
-const maxGradientLinearStops = 65536
-
-// maxGradientTotalStops 限制单次渐变函数解析跨全部子节点累计保留的最大线性断点数
-const maxGradientTotalStops = maxGradientLinearStops * 4
-
-// maxGradientFunctionNodes 限制单次渐变函数解析允许访问的最大节点数，防止共享DAG指数展开
-const maxGradientFunctionNodes = 4096
-
-// gradientParseStateKey 作为上下文键传递单次颜色或着色解析共享的渐变函数预算与记忆表
-type gradientParseStateKey struct{}
-
-// gradientFunctionKey 标识单次解析中可复用的间接函数对象及通道数
-type gradientFunctionKey struct {
-	ref      Reference
-	channels int
-}
-
-// streamFunctionKey 标识单次解析中按流指针与输入输出维度复用的函数条目
-type streamFunctionKey struct {
-	stream  *Stream
-	inputs  int
-	outputs int
-}
-
-// cachedCalculator 保存单次解析复用的多分量计算器函数与仿射快路径
-type cachedCalculator struct {
-	input       []float64
-	output      []float64
-	expressions []affineValue
-	program     *calculatorFunction
-}
-
-// gradientParseState 保存单次渐变函数解析的节点、停点与解码字节预算及间接引用记忆表
-type gradientParseState struct {
-	nodes       int
-	stops       int
-	bytes       int64
-	limit       int64
-	functions   map[gradientFunctionKey]*gradientFunction
-	vectors     map[gradientFunctionKey]*gradientVector
-	sampled     map[streamFunctionKey]*sampledFunction
-	calculators map[streamFunctionKey]*cachedCalculator
-}
-
 // withGradientParseBudget 在上下文中附着单次颜色或着色解析共享的渐变函数预算与记忆表
 // 入参: ctx 取消上下文, r 文档阅读器
 // 返回: context.Context 携带共享解析状态的上下文
@@ -1745,16 +1903,6 @@ func checkSampledSizesBudget(sizes []float64, outputs, bits int, state *gradient
 		return fmt.Errorf("%w: gradient function memory limit exceeded", ErrStreamLimitExceeded)
 	}
 	return nil
-}
-
-// gradientFunction 保存已解析的一维颜色函数及可精确展开的线性分段
-type gradientFunction struct {
-	value     func(float64) [4]float64
-	calculate func(float64) ([4]float64, error)
-	linear    func([2]float64) []GradientStop
-	colorants *ColorantSpace
-	colorant  func(float64, []float64) error
-	bytes     int64
 }
 
 // constantGradientFunction 保存单点函数的确定结果及常量分段
@@ -2414,14 +2562,6 @@ func (r *Reader) readGradientFunctionNode(ctx context.Context, object Object, ch
 	return f, nil
 }
 
-// ShadingPattern 保留着色图案的源画刷和内部状态，遍历时生成非隔离挖空组
-// Paint及Style只读，Background使用原始背景色，不经过渐变函数
-type ShadingPattern struct {
-	Paint      Paint
-	Style      Style
-	Background *Paint
-}
-
 // Walk 在页面坐标范围内遍历背景和着色，不应用外层对象的几何或透明度
 // 入参: ctx 取消上下文, bounds 求值范围, visitor 组及路径访问器
 // 返回: error 参数、访问或取消错误
@@ -2529,50 +2669,6 @@ func (p *ShadingPattern) source() (Paint, *Path, *Paint, error) {
 		bg = &Paint{Space: space, Values: *background, Alpha: 1}
 	}
 	return paint, clip, bg, nil
-}
-
-// shadingPatternKey 标识当前内容流作用域内可复用的着色图案结果
-type shadingPatternKey struct {
-	ref      Reference
-	name     Name
-	matrix   Matrix
-	blending *ColorSpace
-}
-
-// shadingStreamKey 标识当前内容流作用域内可复用的网格着色流结果
-type shadingStreamKey struct {
-	stream   *Stream
-	matrix   Matrix
-	intent   Name
-	blending *ColorSpace
-}
-
-// shadingPatternCache 有界缓存着色图案与底层网格着色结果，超大结果通过单槽复用避免重复分配
-type shadingPatternCache struct {
-	byPattern  map[shadingPatternKey]Paint
-	byStream   map[shadingStreamKey]Paint
-	lastKey    shadingPatternKey
-	lastPaint  Paint
-	hasLast    bool
-	lastStream shadingStreamKey
-	lastMesh   Paint
-	hasMesh    bool
-	bytes      int64
-}
-
-// shadingByteTracker 按节点指针去重统计着色画刷及其关联状态的子对象内存
-type shadingByteTracker struct {
-	functions   map[*gradientFunction]bool
-	vectors     map[*gradientVector]bool
-	tints       map[*deviceNSpace]bool
-	separations map[*separationSpace]bool
-	colorants   map[*ColorantSpace]bool
-	alternates  map[*tintAlternate]bool
-	profiles    map[*iccColorSpace]bool
-	halftones   map[*Halftone]bool
-	palettes    map[*imagePalette]bool
-	sampled     map[*sampledFunction]bool
-	programs    map[*calculatorFunction]bool
 }
 
 // shadingPaintBytes 估算着色画刷及其底层函数、专色、色彩配置和图案状态的完整内存占用
@@ -3079,17 +3175,6 @@ func (p *pageInterpreter) shadingPattern(name Name) (Paint, error) {
 	return result, nil
 }
 
-// GradientPosition 保存只读渐变几何，独立于颜色函数及着色图案边界
-type GradientPosition struct {
-	start      Point
-	dx, dy, dr float64
-	radius     float64
-	scale      float64
-	inverse    Matrix
-	extend     [2]bool
-	radial     bool
-}
-
 // gradientRatio 缩放参数，避免中间乘除溢出，超出有限范围时保留端点方向
 // 入参: value 参数, numerator 分子尺度, denominator 非零分母尺度
 // 返回: float64 有限参数，非法参数仍返回NaN
@@ -3266,17 +3351,6 @@ func (g GradientPosition) PositionAt(point Point) (float64, bool) {
 // 返回: bool 是否可着色
 func (g GradientPosition) accept(position float64) bool {
 	return !math.IsNaN(position) && !math.IsInf(position, 0) && (position >= 0 || g.extend[0]) && (position <= 1 || g.extend[1])
-}
-
-// maxGradientVectorTotalStops 限制多分量渐变函数跨全部通道展开线性分段的总断点数
-const maxGradientVectorTotalStops = maxGradientLinearStops
-
-// gradientVector 保留任意数量渐变分量及各分量的精确线性分段
-type gradientVector struct {
-	scalar    *gradientFunction
-	calculate func(float64, []float64) error
-	parts     []*gradientFunction
-	bytes     int64
 }
 
 // projectedTintStops 单遍提取全部输出分量的精确断点，超限或非有限时返回nil退回按需求值

@@ -32,6 +32,148 @@ const maxActionWalkSteps = 65536
 // ErrInvalidAction 表示已识别的动作结构或参数错误，不包含资源读取和取消错误
 var ErrInvalidAction = errors.New("invalid action")
 
+// ActionInfo 保存动作类型和原始属性，不执行脚本、启动程序或访问网络
+type ActionInfo struct {
+	Type       Name
+	Dictionary Dictionary
+}
+
+// actionFrame 保存动作链遍历位置，退出标记用于识别循环而非重复引用
+type actionFrame struct {
+	object   Object
+	leave    uintptr
+	leaveRef Reference
+}
+
+// ActionTarget 保存注解或字段的间接引用或完整字段名称，两者仅有一个有效
+type ActionTarget struct {
+	Reference Reference
+	Name      string
+}
+
+// ResetFormAction 保存表单重置范围，不修改字段值
+// AllFields表示Fields缺省，此时忽略Exclude；空数组与缺省范围不同
+type ResetFormAction struct {
+	Fields    []ActionTarget
+	AllFields bool
+	Exclude   bool
+}
+
+// ImportDataAction 保存FDF导入目标，不读取文件或修改表单
+type ImportDataAction struct {
+	File FileSpecification
+}
+
+// HideAction 保存注解或表单字段的显示动作，不改变可见性
+type HideAction struct {
+	Targets []ActionTarget
+	Hide    bool
+}
+
+// RemoteDestination 保存目标文档中的零基页码或原始命名目标，不引用源文档页面
+// Named仅为Name或String，非空时不使用Page、Mode和Parameters
+type RemoteDestination struct {
+	Named      Object
+	Page       int64
+	Mode       Name
+	Parameters Array
+}
+
+// EmbeddedTarget 保存嵌入目标路径的一步，Relation为P或C
+// Name为名称树原始键；Page为零基页码或命名目标字节串；Annotation为零基索引或文本名称
+type EmbeddedTarget struct {
+	Relation   Name
+	Name       *String
+	Page       Object
+	Annotation Object
+}
+
+// ExternalGoToAction 保存GoToR或GoToE目标，不执行跳转或读取目标文件
+// GoToE的File相对于源文档根文件，Target按顺序遍历；NewWindow为空时沿用阅读器偏好
+type ExternalGoToAction struct {
+	Type        Name
+	File        *FileSpecification
+	Destination RemoteDestination
+	Target      []EmbeddedTarget
+	NewWindow   *bool
+}
+
+// WindowsLaunchParameters 保存Windows启动参数，路径和参数保留原始字节
+// Operation缺省为open，Parameters为空不代表允许执行应用程序
+type WindowsLaunchParameters struct {
+	File       String
+	Directory  String
+	Operation  string
+	Parameters String
+}
+
+// LaunchAction 保存文件启动动作，不执行应用程序、打印或访问外部文件
+// File为跨平台后备目标，平台参数优先；Mac和Unix保留标准未定义的只读原始值
+// NewWindow为空时使用阅读器偏好，仅对PDF目标文档有效
+type LaunchAction struct {
+	File      *FileSpecification
+	Windows   *WindowsLaunchParameters
+	Mac, Unix Object
+	NewWindow *bool
+}
+
+// MovieTime 保存非负视频时间，Scale为0表示使用媒体自身的时间单位
+type MovieTime struct {
+	Value int64
+	Scale int64
+}
+
+// MovieActivation 保存视频播放参数，不播放媒体或读取外部文件
+// Start为空表示从头播放，Duration为空表示播放至结尾，FloatingScale为空表示嵌入显示
+type MovieActivation struct {
+	Start, Duration           *MovieTime
+	Rate, Volume              float64
+	ShowControls, Synchronous bool
+	Mode                      Name
+	FloatingScale             *[2]int64
+	FloatingPosition          [2]float64
+}
+
+// MovieAction 保存视频目标和播放操作，Activation中的显式值覆盖目标注解的参数
+// Annotation和Title指定原有目标，Target用于写入时引用本次新增的视频注解，不可同时指定
+// 未声明参数需由调用方结合目标注解解析
+type MovieAction struct {
+	Annotation Reference
+	Target     *MovieAnnotation
+	Title      string
+	Operation  Name
+	Activation Dictionary
+}
+
+// JavaScriptAction 保存脚本文字，不解释或执行JavaScript
+type JavaScriptAction struct {
+	Script string
+}
+
+// SoundAction 保存音频及有效播放参数，不解码采样或执行播放
+// Volume取值范围[-1,1]，Repeat为true时忽略Synchronous
+type SoundAction struct {
+	Sound       Sound
+	Volume      float64
+	Synchronous bool
+	Repeat      bool
+	Mix         bool
+}
+
+// ActionTrigger 保存附加动作的事件、间接引用和只读字典，不执行动作或展开Next链
+type ActionTrigger struct {
+	Event     Name
+	Reference Reference
+	Action    Dictionary
+}
+
+// OpenAction 区分文档初始目标与打开动作，均为空时使用阅读器默认视图
+type OpenAction struct {
+	Destination *Destination
+	Reference   Reference
+	Action      Dictionary
+}
+
 // wrapActionError 将动作解析期产生的结构或参数错误统一包装为ErrInvalidAction，保留读取、认证、超限、取消、关闭及未支持错误
 // 入参: err 原始错误
 // 返回: error 包装后的错误
@@ -44,19 +186,6 @@ func wrapActionError(err error) error {
 		return err
 	}
 	return fmt.Errorf("%w: %w", ErrInvalidAction, err)
-}
-
-// ActionInfo 保存动作类型和原始属性，不执行脚本、启动程序或访问网络
-type ActionInfo struct {
-	Type       Name
-	Dictionary Dictionary
-}
-
-// actionFrame 保存动作链遍历位置，退出标记用于识别循环而非重复引用
-type actionFrame struct {
-	object   Object
-	leave    uintptr
-	leaveRef Reference
 }
 
 // WalkActions 按动作及Next顺序遍历动作链，允许不同分支共享动作并限制访问步数
@@ -227,31 +356,6 @@ func (r *Reader) actionDictionary(ctx context.Context, object Object, kind Name)
 	return dict, ctx.Err()
 }
 
-// ActionTarget 保存注解或字段的间接引用或完整字段名称，两者仅有一个有效
-type ActionTarget struct {
-	Reference Reference
-	Name      string
-}
-
-// ResetFormAction 保存表单重置范围，不修改字段值
-// AllFields表示Fields缺省，此时忽略Exclude；空数组与缺省范围不同
-type ResetFormAction struct {
-	Fields    []ActionTarget
-	AllFields bool
-	Exclude   bool
-}
-
-// ImportDataAction 保存FDF导入目标，不读取文件或修改表单
-type ImportDataAction struct {
-	File FileSpecification
-}
-
-// HideAction 保存注解或表单字段的显示动作，不改变可见性
-type HideAction struct {
-	Targets []ActionTarget
-	Hide    bool
-}
-
 // ReadResetFormAction 按PDF标准表238和表239解析重置范围及排除标志
 // 入参: ctx 取消上下文, object 动作字典或引用
 // 返回: ResetFormAction 重置范围, error 字段、标志、引用、超限或取消错误
@@ -374,34 +478,6 @@ func (r *Reader) actionTargets(ctx context.Context, objects Array, annotations b
 		result = append(result, ActionTarget{Reference: ref})
 	}
 	return result, ctx.Err()
-}
-
-// RemoteDestination 保存目标文档中的零基页码或原始命名目标，不引用源文档页面
-// Named仅为Name或String，非空时不使用Page、Mode和Parameters
-type RemoteDestination struct {
-	Named      Object
-	Page       int64
-	Mode       Name
-	Parameters Array
-}
-
-// EmbeddedTarget 保存嵌入目标路径的一步，Relation为P或C
-// Name为名称树原始键；Page为零基页码或命名目标字节串；Annotation为零基索引或文本名称
-type EmbeddedTarget struct {
-	Relation   Name
-	Name       *String
-	Page       Object
-	Annotation Object
-}
-
-// ExternalGoToAction 保存GoToR或GoToE目标，不执行跳转或读取目标文件
-// GoToE的File相对于源文档根文件，Target按顺序遍历；NewWindow为空时沿用阅读器偏好
-type ExternalGoToAction struct {
-	Type        Name
-	File        *FileSpecification
-	Destination RemoteDestination
-	Target      []EmbeddedTarget
-	NewWindow   *bool
 }
 
 // ReadExternalGoToAction 解析单个跨文件或嵌入文件跳转，检测目标路径循环
@@ -891,25 +967,6 @@ func (r *Reader) embeddedTargetAnnotation(ctx context.Context, target EmbeddedTa
 	return value, nil
 }
 
-// WindowsLaunchParameters 保存Windows启动参数，路径和参数保留原始字节
-// Operation缺省为open，Parameters为空不代表允许执行应用程序
-type WindowsLaunchParameters struct {
-	File       String
-	Directory  String
-	Operation  string
-	Parameters String
-}
-
-// LaunchAction 保存文件启动动作，不执行应用程序、打印或访问外部文件
-// File为跨平台后备目标，平台参数优先；Mac和Unix保留标准未定义的只读原始值
-// NewWindow为空时使用阅读器偏好，仅对PDF目标文档有效
-type LaunchAction struct {
-	File      *FileSpecification
-	Windows   *WindowsLaunchParameters
-	Mac, Unix Object
-	NewWindow *bool
-}
-
 // ReadLaunchAction 按PDF标准表203和表204解析启动动作及平台参数
 // 入参: ctx 取消上下文, object 动作字典或引用
 // 返回: LaunchAction 启动信息, error 结构、参数或取消错误
@@ -994,34 +1051,6 @@ func (r *Reader) ReadLaunchAction(ctx context.Context, object Object) (LaunchAct
 		result.NewWindow = &flag
 	}
 	return result, ctx.Err()
-}
-
-// MovieTime 保存非负视频时间，Scale为0表示使用媒体自身的时间单位
-type MovieTime struct {
-	Value int64
-	Scale int64
-}
-
-// MovieActivation 保存视频播放参数，不播放媒体或读取外部文件
-// Start为空表示从头播放，Duration为空表示播放至结尾，FloatingScale为空表示嵌入显示
-type MovieActivation struct {
-	Start, Duration           *MovieTime
-	Rate, Volume              float64
-	ShowControls, Synchronous bool
-	Mode                      Name
-	FloatingScale             *[2]int64
-	FloatingPosition          [2]float64
-}
-
-// MovieAction 保存视频目标和播放操作，Activation中的显式值覆盖目标注解的参数
-// Annotation和Title指定原有目标，Target用于写入时引用本次新增的视频注解，不可同时指定
-// 未声明参数需由调用方结合目标注解解析
-type MovieAction struct {
-	Annotation Reference
-	Target     *MovieAnnotation
-	Title      string
-	Operation  Name
-	Activation Dictionary
 }
 
 // ReadMovieAction 按PDF标准表209解析视频引用、标题及播放操作
@@ -1261,11 +1290,6 @@ func (r *Reader) movieTime(object Object) (MovieTime, error) {
 	return result, nil
 }
 
-// JavaScriptAction 保存脚本文字，不解释或执行JavaScript
-type JavaScriptAction struct {
-	Script string
-}
-
 // ReadJavaScriptAction 按PDF标准表217读取文本串或文本流中的脚本
 // 入参: ctx 取消上下文, object 动作字典或引用
 // 返回: JavaScriptAction 脚本文字, error 字典、编码、流解码或取消错误
@@ -1303,16 +1327,6 @@ func (r *Reader) ReadJavaScriptAction(ctx context.Context, object Object) (JavaS
 		return JavaScriptAction{}, err
 	}
 	return result, nil
-}
-
-// SoundAction 保存音频及有效播放参数，不解码采样或执行播放
-// Volume取值范围[-1,1]，Repeat为true时忽略Synchronous
-type SoundAction struct {
-	Sound       Sound
-	Volume      float64
-	Synchronous bool
-	Repeat      bool
-	Mix         bool
 }
 
 // ReadSoundAction 解析标准音频动作，保留原始音频对象及外部文件说明
@@ -1368,13 +1382,6 @@ func (r *Reader) ReadSoundAction(ctx context.Context, object Object) (SoundActio
 	return result, ctx.Err()
 }
 
-// ActionTrigger 保存附加动作的事件、间接引用和只读字典，不执行动作或展开Next链
-type ActionTrigger struct {
-	Event     Name
-	Reference Reference
-	Action    Dictionary
-}
-
 // Entry 返回供WalkActions遍历的动作入口，优先保留原始间接引用
 // 返回: Object 动作引用或字典，无动作时为nil
 func (t ActionTrigger) Entry() Object {
@@ -1385,13 +1392,6 @@ func (t ActionTrigger) Entry() Object {
 		return nil
 	}
 	return t.Action
-}
-
-// OpenAction 区分文档初始目标与打开动作，均为空时使用阅读器默认视图
-type OpenAction struct {
-	Destination *Destination
-	Reference   Reference
-	Action      Dictionary
 }
 
 // Entry 返回供WalkActions遍历的打开动作入口，优先保留原始间接引用

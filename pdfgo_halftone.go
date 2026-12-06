@@ -56,6 +56,57 @@ type halftoneReadState struct {
 	cached         map[Reference]halftoneCacheEntry
 }
 
+// Halftone 保存设备空间半色调定义，连续色调显示不需要网屏化
+// Thresholds保持标准中的数组顺序，类型16使用高位优先的16位阈值
+type Halftone struct {
+	Type                           int
+	Name                           []byte
+	Dictionary                     Dictionary
+	Frequency, Angle               float64
+	SpotFunction                   Object
+	TransferFunction               Object
+	AccurateScreens                bool
+	Width, Height, Width2, Height2 int
+	Xsquare, Ysquare               int
+	Thresholds                     []uint16
+	Components                     map[Name]*Halftone
+	reader                         *Reader
+	cache                          *objectCache
+}
+
+// HalftoneOptions 保存设备网屏参数，分量值采用黑零白一的加色形式
+// Origin指定设备像素原点，不自动换算用户坐标或分辨率
+type HalftoneOptions struct {
+	Resolution    float64
+	Bits          int
+	Colorant      Name
+	Transfer      Object
+	Named         map[string]*Halftone
+	MaxCellPixels int
+	Origin        image.Point
+}
+
+// HalftoneScreen 保存独立于阅读器的设备网屏，编译后可并发读取
+type HalftoneScreen struct {
+	width, height int
+	width2        int
+	height2       int
+	xsign, ysign  int
+	originX       uint64
+	originY       uint64
+	originKey     [2]uint64
+	levels        uint64
+	thresholds    []uint16
+	tiled         map[[2]uint64]uint16
+	transfer      []uint16
+}
+
+// SpotFunction 保存预定义或自定义的二维网点函数，编译后不依赖阅读器
+type SpotFunction struct {
+	value func(float64, float64) (float64, error)
+	cost  int
+}
+
 // newHalftoneReadState 创建受生效流限制约束的单次半色调解析状态
 // 返回: *halftoneReadState 解析状态
 func (r *Reader) newHalftoneReadState() *halftoneReadState {
@@ -151,24 +202,6 @@ func (s *halftoneReadState) reserveMemory(cost int64) error {
 	}
 	s.bytes += cost
 	return nil
-}
-
-// Halftone 保存设备空间半色调定义，连续色调显示不需要网屏化
-// Thresholds保持标准中的数组顺序，类型16使用高位优先的16位阈值
-type Halftone struct {
-	Type                           int
-	Name                           []byte
-	Dictionary                     Dictionary
-	Frequency, Angle               float64
-	SpotFunction                   Object
-	TransferFunction               Object
-	AccurateScreens                bool
-	Width, Height, Width2, Height2 int
-	Xsquare, Ysquare               int
-	Thresholds                     []uint16
-	Components                     map[Name]*Halftone
-	reader                         *Reader
-	cache                          *objectCache
 }
 
 // ReadHalftone 读取类型1、5、6、10和16的网屏定义，Default返回空值
@@ -690,33 +723,6 @@ func (h *Halftone) component(colorant Name) (*Halftone, error) {
 	return part, nil
 }
 
-// HalftoneOptions 保存设备网屏参数，分量值采用黑零白一的加色形式
-// Origin指定设备像素原点，不自动换算用户坐标或分辨率
-type HalftoneOptions struct {
-	Resolution    float64
-	Bits          int
-	Colorant      Name
-	Transfer      Object
-	Named         map[string]*Halftone
-	MaxCellPixels int
-	Origin        image.Point
-}
-
-// HalftoneScreen 保存独立于阅读器的设备网屏，编译后可并发读取
-type HalftoneScreen struct {
-	width, height int
-	width2        int
-	height2       int
-	xsign, ysign  int
-	originX       uint64
-	originY       uint64
-	originKey     [2]uint64
-	levels        uint64
-	thresholds    []uint16
-	tiled         map[[2]uint64]uint16
-	transfer      []uint16
-}
-
 // halftonePhase 从坐标余数扣除原点相位，避免有符号坐标相减溢出
 // 入参: value 坐标余数, origin 原点余数, period 网格周期
 // 返回: uint64 平移后的非负余数
@@ -1157,12 +1163,6 @@ func (s *HalftoneScreen) Apply(ctx context.Context, source *image.Gray16) (*imag
 		}
 	}
 	return result, nil
-}
-
-// SpotFunction 保存预定义或自定义的二维网点函数，编译后不依赖阅读器
-type SpotFunction struct {
-	value func(float64, float64) (float64, error)
-	cost  int
 }
 
 // predefinedSpot 按ISO32000-1表128定义预置网点，不引入资源文件

@@ -41,6 +41,118 @@ const maxCMapTargetBytes = 4096
 // maxCMapTotalBytes 限制Unicode映射表累计展开与保存的最大总字节数
 const maxCMapTotalBytes uint64 = 8 << 20
 
+// errInvalidUnicodeSurrogate 表示Unicode映射中的代理项配对无效
+var errInvalidUnicodeSurrogate = errors.New("invalid Unicode surrogate")
+
+// UnicodeMap 保存字符码到Unicode文本的映射，不将字符码等同于字形编号
+type UnicodeMap map[string]string
+
+// maxCMapStreamDepth 限制CMap流级UseCMap的最大继承深度
+const maxCMapStreamDepth = 64
+
+// maxCMapCodespaceRanges 限制单条CID CMap继承链去重后的最大编码范围条数
+const maxCMapCodespaceRanges = 4096
+
+// maxCIDReverseSteps 限制CID到字符码反查允许检验的最大候选步数，防止重复覆盖区间耗尽CPU
+const maxCIDReverseSteps = 1 << 20
+
+// maxSpaceSecondBucketEntries 限制编码范围二级分桶索引允许分配的最大槽位总数
+const maxSpaceSecondBucketEntries = 65536
+
+// CIDMap 保存字符码到CID的映射
+type CIDMap map[string]uint16
+
+// cidCodeRange 保存逐字节判定的字符码范围
+type cidCodeRange struct {
+	first [4]byte
+	last  [4]byte
+	size  uint8
+}
+
+// cidNotdefRange 保存未定义字符到单个替代CID的映射
+type cidNotdefRange struct {
+	first uint64
+	last  uint64
+	cid   uint16
+	order int
+}
+
+// cidCMapBudget 跟踪单条CID CMap继承链的累计条目预算
+type cidCMapBudget struct {
+	spaces       uint64
+	uniqueSpaces map[cidCodeRange]struct{}
+	notdef       uint64
+	ranges       uint64
+}
+
+// cidMappedRange 保留连续CID区间及定义顺序，避免展开大量逐字符映射
+type cidMappedRange struct {
+	first   uint64
+	last    uint64
+	cid     uint16
+	order   int
+	invalid bool
+}
+
+// cidSecondBucket 保存大首字节桶按次字节划分的有序范围索引
+type cidSecondBucket struct {
+	bySecond [256][]uint16
+}
+
+// cidCMap 保存编码范围、字形选择和只读继承关系
+type cidCMap struct {
+	ranges          []cidMappedRange
+	spaces          []cidCodeRange
+	spaceByFirst    [256][]uint16
+	spaceMinByFirst [256]uint8
+	spaceSingle     [256]uint16
+	spaceSecondMask *[256][4]uint64
+	spaceSecond     map[byte]*cidSecondBucket
+	minSpace        uint8
+	notdef          []cidNotdefRange
+	notdefFlat      bool
+	registry        string
+	ordering        string
+	vertical        bool
+	modeSet         bool
+	use             Name
+	base            *cidCMap
+	recovered       bool
+}
+
+// cmapResources 保存Adobe官方原始映射，按上游目录区分编码和Unicode资源
+// https://github.com/adobe-type-tools/cmap-resources
+// https://github.com/adobe-type-tools/mapping-resources-pdf
+//
+//go:embed assets/cmap/cmap-resources assets/cmap/mapping-resources-pdf
+var cmapResources embed.FS
+
+// cmapResourceIndex 延迟索引资源名称，不在启动时解析全部映射
+var cmapResourceIndex = sync.OnceValues(func() (map[Name]string, error) {
+	index := map[Name]string{}
+	err := fs.WalkDir(cmapResources, "assets/cmap", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		if !strings.Contains(name, "/CMap/") && !strings.Contains(name, "/pdf2unicode/") && !strings.Contains(name, "/pdf2other/") {
+			return nil
+		}
+		key := Name(path.Base(name))
+		if _, exists := index[key]; exists {
+			return fmt.Errorf("duplicate CMap resource %s", key)
+		}
+		index[key] = name
+		return nil
+	})
+	return index, err
+})
+
+// predefinedCIDMaps 复用只读编码映射，竖排资源共享横排基础映射
+var predefinedCIDMaps sync.Map
+
+// predefinedUnicodeMaps 复用只读Unicode映射
+var predefinedUnicodeMaps sync.Map
+
 // unicodeMapBytes 统计Unicode映射表已占用的键与文本总字节数，超限时返回错误
 // 入参: ctx 取消上下文, mapping 字符映射
 // 返回: uint64 总字节数, error 超限或取消错误
@@ -62,12 +174,6 @@ func unicodeMapBytes(ctx context.Context, mapping UnicodeMap) (uint64, error) {
 	}
 	return total, ctx.Err()
 }
-
-// errInvalidUnicodeSurrogate 表示Unicode映射中的代理项配对无效
-var errInvalidUnicodeSurrogate = errors.New("invalid Unicode surrogate")
-
-// UnicodeMap 保存字符码到Unicode文本的映射，不将字符码等同于字形编号
-type UnicodeMap map[string]string
 
 // ParseUnicodeMap 读取ToUnicode映射中的字符与范围定义
 // 入参: data 已解码的CMap数据
@@ -447,79 +553,6 @@ func unicodeBytes(data []byte) (string, error) {
 		}
 	}
 	return string(utf16.Decode(values)), nil
-}
-
-// maxCMapStreamDepth 限制CMap流级UseCMap的最大继承深度
-const maxCMapStreamDepth = 64
-
-// maxCMapCodespaceRanges 限制单条CID CMap继承链去重后的最大编码范围条数
-const maxCMapCodespaceRanges = 4096
-
-// maxCIDReverseSteps 限制CID到字符码反查允许检验的最大候选步数，防止重复覆盖区间耗尽CPU
-const maxCIDReverseSteps = 1 << 20
-
-// maxSpaceSecondBucketEntries 限制编码范围二级分桶索引允许分配的最大槽位总数
-const maxSpaceSecondBucketEntries = 65536
-
-// CIDMap 保存字符码到CID的映射
-type CIDMap map[string]uint16
-
-// cidCodeRange 保存逐字节判定的字符码范围
-type cidCodeRange struct {
-	first [4]byte
-	last  [4]byte
-	size  uint8
-}
-
-// cidNotdefRange 保存未定义字符到单个替代CID的映射
-type cidNotdefRange struct {
-	first uint64
-	last  uint64
-	cid   uint16
-	order int
-}
-
-// cidCMapBudget 跟踪单条CID CMap继承链的累计条目预算
-type cidCMapBudget struct {
-	spaces       uint64
-	uniqueSpaces map[cidCodeRange]struct{}
-	notdef       uint64
-	ranges       uint64
-}
-
-// cidMappedRange 保留连续CID区间及定义顺序，避免展开大量逐字符映射
-type cidMappedRange struct {
-	first   uint64
-	last    uint64
-	cid     uint16
-	order   int
-	invalid bool
-}
-
-// cidSecondBucket 保存大首字节桶按次字节划分的有序范围索引
-type cidSecondBucket struct {
-	bySecond [256][]uint16
-}
-
-// cidCMap 保存编码范围、字形选择和只读继承关系
-type cidCMap struct {
-	ranges          []cidMappedRange
-	spaces          []cidCodeRange
-	spaceByFirst    [256][]uint16
-	spaceMinByFirst [256]uint8
-	spaceSingle     [256]uint16
-	spaceSecondMask *[256][4]uint64
-	spaceSecond     map[byte]*cidSecondBucket
-	minSpace        uint8
-	notdef          []cidNotdefRange
-	notdefFlat      bool
-	registry        string
-	ordering        string
-	vertical        bool
-	modeSet         bool
-	use             Name
-	base            *cidCMap
-	recovered       bool
 }
 
 // makeCIDCodeRange 将原始编码范围压缩为固定字节值类型以便去重和比较
@@ -2015,39 +2048,6 @@ func (c *cidCMap) walkValidCIDs(ctx context.Context, validCIDs []uint16, maxCID 
 	}
 	return ctx.Err()
 }
-
-// cmapResources 保存Adobe官方原始映射，按上游目录区分编码和Unicode资源
-// https://github.com/adobe-type-tools/cmap-resources
-// https://github.com/adobe-type-tools/mapping-resources-pdf
-//
-//go:embed assets/cmap/cmap-resources assets/cmap/mapping-resources-pdf
-var cmapResources embed.FS
-
-// cmapResourceIndex 延迟索引资源名称，不在启动时解析全部映射
-var cmapResourceIndex = sync.OnceValues(func() (map[Name]string, error) {
-	index := map[Name]string{}
-	err := fs.WalkDir(cmapResources, "assets/cmap", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return err
-		}
-		if !strings.Contains(name, "/CMap/") && !strings.Contains(name, "/pdf2unicode/") && !strings.Contains(name, "/pdf2other/") {
-			return nil
-		}
-		key := Name(path.Base(name))
-		if _, exists := index[key]; exists {
-			return fmt.Errorf("duplicate CMap resource %s", key)
-		}
-		index[key] = name
-		return nil
-	})
-	return index, err
-})
-
-// predefinedCIDMaps 复用只读编码映射，竖排资源共享横排基础映射
-var predefinedCIDMaps sync.Map
-
-// predefinedUnicodeMaps 复用只读Unicode映射
-var predefinedUnicodeMaps sync.Map
 
 // cmapResource 读取命名资源，不将资源名解释为文件系统路径
 // 入参: name 资源名称

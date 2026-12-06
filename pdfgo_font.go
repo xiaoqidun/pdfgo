@@ -100,6 +100,102 @@ type Glyph struct {
 	WordSpace bool
 }
 
+// errFontCmapUnavailable 表示缺少适用字符表，非符号字体可改用名称表
+var errFontCmapUnavailable = errors.New("TrueType cmap unavailable")
+
+// errRecoveredCmapGlyphUnavailable 表示恢复字符表与名称表均未提供实际字形
+var errRecoveredCmapGlyphUnavailable = errors.New("recovered cmap has no valid glyph mapping")
+
+// coreFontResources 保存标准14种字体的原始度量资源及授权文件
+// https://github.com/apache/pdfbox/tree/trunk/pdfbox/src/main/resources/org/apache/pdfbox/resources/afm
+//
+//go:embed assets/afm
+var coreFontResources embed.FS
+
+// coreFonts 按需加载标准字体度量，后续解码共享只读数据
+var coreFonts = sync.OnceValues(func() (map[string]*coreFontMetrics, error) {
+	fonts := make(map[string]*coreFontMetrics, 14)
+	for _, name := range []string{"Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique", "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique", "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic", "Symbol", "ZapfDingbats"} {
+		data, err := coreFontResources.ReadFile("assets/afm/" + name + ".afm")
+		if err != nil {
+			return nil, err
+		}
+		metrics, err := parseCoreFontMetrics(data)
+		if err != nil {
+			return nil, fmt.Errorf("font %s: %w", name, err)
+		}
+		fonts[name] = metrics
+	}
+	return fonts, nil
+})
+
+// coreFontMetrics 保存标准字体的缺省编码、字宽及整体边界
+type coreFontMetrics struct {
+	names  [256]string
+	widths map[string]float64
+	bounds *Rectangle
+}
+
+// adobeGlyphResources 保存Adobe字形映射、命名资源及授权文件
+// https://github.com/adobe-type-tools/agl-aglfn
+//
+//go:embed assets/glyph/agl-aglfn
+var adobeGlyphResources embed.FS
+
+// adobeGlyphNames 按需构建字形名称与Unicode映射
+var adobeGlyphNames = sync.OnceValue(func() map[string]string {
+	return loadGlyphNames("glyphlist.txt")
+})
+
+// dingbatGlyphNames 按需合并特殊符号与通用字形名称映射
+var dingbatGlyphNames = sync.OnceValue(func() map[string]string {
+	names := loadGlyphNames("glyphlist.txt")
+	for name, value := range loadGlyphNames("zapfdingbats.txt") {
+		names[name] = value
+	}
+	return names
+})
+
+// macPostNames 保存TrueType标准Macintosh字形编号对应的名称，不等同于字符编码
+var macPostNames = func() []string {
+	names := make([]string, 0, 258)
+	names = append(names, ".notdef", ".null", "nonmarkingreturn")
+	names = append(names, pdfMacRomanNames[32:127]...)
+	names = append(names, pdfMacRomanNames[128:256]...)
+	names[172] = "nonbreakingspace"
+	return append(names, strings.Fields(`
+Lslash lslash Scaron scaron Zcaron zcaron brokenbar Eth eth Yacute yacute Thorn thorn minus multiply onesuperior
+twosuperior threesuperior onehalf onequarter threequarters franc Gbreve gbreve Idotaccent Scedilla scedilla Cacute cacute Ccaron ccaron dcroat
+`)...)
+}()
+
+// fontPostMapping 延迟解析只读名称表，字体副本共用映射而不复制同步状态
+type fontPostMapping struct {
+	program []byte
+	mu      sync.RWMutex
+	ready   bool
+	glyphs  map[string]uint16
+	err     error
+}
+
+// TextShaper 使用源字体整形单行文字，包括脚本分段和双向排列，不替换字体或修改源数据
+// 字形编号须对应Font.Program；rightToLeft指定段落方向，断行后保持该方向
+// 入参: ctx 取消上下文, font 源字体, text 单行原文, rightToLeft 段落是否从右向左
+// 返回: []ShapedGlyph 逻辑簇顺序的定位字形, error 整形或取消错误
+type TextShaper func(ctx context.Context, font *Font, text string, rightToLeft bool) ([]ShapedGlyph, error)
+
+// ShapedGlyph 保存整形后的字形编号、原文簇及千分之一字号的定位与推进量
+// Cluster为原文的符文索引，VisualOrder为簇从左到右的零起始连续序号，同簇字形共用序号
+// X和Y相对行起点及基线，横轴向右、纵轴向上，Advance为横向推进量
+// Width为字体程序的横向字宽，不含整形调整，同一字形须保持一致
+type ShapedGlyph struct {
+	ID            uint16
+	Cluster       int
+	VisualOrder   int
+	X, Y, Advance float64
+	Width         float64
+}
+
 // predefinedCodeUnicode 还原以Unicode编码命名的官方CMap字符，不推测其他编码
 // 入参: name 官方编码名称, raw 字符码
 // 返回: string Unicode文本, bool 是否为有效Unicode编码
@@ -1404,12 +1500,6 @@ func (f *Font) hasCIDGlyph(cid uint32) bool {
 	return f.glyphCount == 0 || cid < f.glyphCount
 }
 
-// errFontCmapUnavailable 表示缺少适用字符表，非符号字体可改用名称表
-var errFontCmapUnavailable = errors.New("TrueType cmap unavailable")
-
-// errRecoveredCmapGlyphUnavailable 表示恢复字符表与名称表均未提供实际字形
-var errRecoveredCmapGlyphUnavailable = errors.New("recovered cmap has no valid glyph mapping")
-
 // fontTable 读取SFNT字体的指定表并校验目录与数据范围
 // 入参: data 字体数据, tag 表标签
 // 返回: []byte 表数据或空值, error 解析错误
@@ -2013,36 +2103,6 @@ func (f *Font) simpleGlyphContext(ctx context.Context, code uint32, name string)
 	return f.post.lookupContext(ctx, name)
 }
 
-// coreFontResources 保存标准14种字体的原始度量资源及授权文件
-// https://github.com/apache/pdfbox/tree/trunk/pdfbox/src/main/resources/org/apache/pdfbox/resources/afm
-//
-//go:embed assets/afm
-var coreFontResources embed.FS
-
-// coreFonts 按需加载标准字体度量，后续解码共享只读数据
-var coreFonts = sync.OnceValues(func() (map[string]*coreFontMetrics, error) {
-	fonts := make(map[string]*coreFontMetrics, 14)
-	for _, name := range []string{"Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique", "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique", "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic", "Symbol", "ZapfDingbats"} {
-		data, err := coreFontResources.ReadFile("assets/afm/" + name + ".afm")
-		if err != nil {
-			return nil, err
-		}
-		metrics, err := parseCoreFontMetrics(data)
-		if err != nil {
-			return nil, fmt.Errorf("font %s: %w", name, err)
-		}
-		fonts[name] = metrics
-	}
-	return fonts, nil
-})
-
-// coreFontMetrics 保存标准字体的缺省编码、字宽及整体边界
-type coreFontMetrics struct {
-	names  [256]string
-	widths map[string]float64
-	bounds *Rectangle
-}
-
 // coreFontAlias 匹配明确的Base14度量兼容名称，不将任意外部字体替换为标准字体
 // 入参: name 原始字体名称
 // 返回: string 对应Base14名称，未匹配时为空
@@ -2177,26 +2237,6 @@ func parseCoreFontMetrics(data []byte) (*coreFontMetrics, error) {
 	return nil, fmt.Errorf("missing AFM character metrics terminator")
 }
 
-// adobeGlyphResources 保存Adobe字形映射、命名资源及授权文件
-// https://github.com/adobe-type-tools/agl-aglfn
-//
-//go:embed assets/glyph/agl-aglfn
-var adobeGlyphResources embed.FS
-
-// adobeGlyphNames 按需构建字形名称与Unicode映射
-var adobeGlyphNames = sync.OnceValue(func() map[string]string {
-	return loadGlyphNames("glyphlist.txt")
-})
-
-// dingbatGlyphNames 按需合并特殊符号与通用字形名称映射
-var dingbatGlyphNames = sync.OnceValue(func() map[string]string {
-	names := loadGlyphNames("glyphlist.txt")
-	for name, value := range loadGlyphNames("zapfdingbats.txt") {
-		names[name] = value
-	}
-	return names
-})
-
 // loadGlyphNames 加载内置字形映射
 // 入参: name 内置映射文件名
 // 返回: map[string]string 名称映射
@@ -2291,28 +2331,6 @@ func isUpperHex(text string) bool {
 		}
 	}
 	return len(text) != 0
-}
-
-// macPostNames 保存TrueType标准Macintosh字形编号对应的名称，不等同于字符编码
-var macPostNames = func() []string {
-	names := make([]string, 0, 258)
-	names = append(names, ".notdef", ".null", "nonmarkingreturn")
-	names = append(names, pdfMacRomanNames[32:127]...)
-	names = append(names, pdfMacRomanNames[128:256]...)
-	names[172] = "nonbreakingspace"
-	return append(names, strings.Fields(`
-Lslash lslash Scaron scaron Zcaron zcaron brokenbar Eth eth Yacute yacute Thorn thorn minus multiply onesuperior
-twosuperior threesuperior onehalf onequarter threequarters franc Gbreve gbreve Idotaccent Scedilla scedilla Cacute cacute Ccaron ccaron dcroat
-`)...)
-}()
-
-// fontPostMapping 延迟解析只读名称表，字体副本共用映射而不复制同步状态
-type fontPostMapping struct {
-	program []byte
-	mu      sync.RWMutex
-	ready   bool
-	glyphs  map[string]uint16
-	err     error
 }
 
 // fontPostGlyphsContext 解析字形名称表，检查数组及名称展开的取消
@@ -2481,22 +2499,4 @@ func (p *fontPostMapping) lookupContext(ctx context.Context, name string) (uint1
 		p.glyphs, p.err, p.ready = glyphs, err, true
 	}
 	return p.glyphs[name], p.err
-}
-
-// TextShaper 使用源字体整形单行文字，包括脚本分段和双向排列，不替换字体或修改源数据
-// 字形编号须对应Font.Program；rightToLeft指定段落方向，断行后保持该方向
-// 入参: ctx 取消上下文, font 源字体, text 单行原文, rightToLeft 段落是否从右向左
-// 返回: []ShapedGlyph 逻辑簇顺序的定位字形, error 整形或取消错误
-type TextShaper func(ctx context.Context, font *Font, text string, rightToLeft bool) ([]ShapedGlyph, error)
-
-// ShapedGlyph 保存整形后的字形编号、原文簇及千分之一字号的定位与推进量
-// Cluster为原文的符文索引，VisualOrder为簇从左到右的零起始连续序号，同簇字形共用序号
-// X和Y相对行起点及基线，横轴向右、纵轴向上，Advance为横向推进量
-// Width为字体程序的横向字宽，不含整形调整，同一字形须保持一致
-type ShapedGlyph struct {
-	ID            uint16
-	Cluster       int
-	VisualOrder   int
-	X, Y, Advance float64
-	Width         float64
 }

@@ -53,6 +53,27 @@ type tilingPatternCache struct {
 	bytes    int64
 }
 
+// patternColorSpace 保存无色图案的底层分量数和颜色变换
+type patternColorSpace struct {
+	components int
+	convert    func([]float64, Name) (Paint, error)
+	invisible  bool
+	blending   *ColorSpace
+	separation *separationSpace
+	deviceN    *deviceNSpace
+	palette    *imagePalette
+}
+
+// SoftMask 保存透明度或亮度蒙版及其传递函数
+type SoftMask struct {
+	Subtype     Name
+	ColorSpace  *ColorSpace
+	Backdrop    []float64
+	transfer    *gradientFunction
+	interpreter pageInterpreter
+	stream      *Stream
+}
+
 // patternBaseColor 按底层颜色空间解释无色图案的颜色分量
 // 入参: paint 当前画刷, space 底层色空间, operands 颜色分量, intent 渲染意图
 // 返回: []float64 解析后的底层分量, error 分量或颜色转换错误
@@ -311,17 +332,6 @@ func (p *pageInterpreter) tilingPattern(name Name) (*TilingPattern, error) {
 	return pattern, nil
 }
 
-// patternColorSpace 保存无色图案的底层分量数和颜色变换
-type patternColorSpace struct {
-	components int
-	convert    func([]float64, Name) (Paint, error)
-	invisible  bool
-	blending   *ColorSpace
-	separation *separationSpace
-	deviceN    *deviceNSpace
-	palette    *imagePalette
-}
-
 // readPatternBaseContext 在取消上下文内读取无色图案的设备、校准、索引或专色空间
 // 入参: ctx 取消上下文, object 底层颜色空间
 // 返回: *patternColorSpace 颜色变换, error 解析或取消错误
@@ -453,16 +463,6 @@ func (r *Reader) readPatternColorSpaceContext(ctx context.Context, object Object
 		invisible: space.profile != nil && space.profile.alternate != nil && space.profile.alternate.invisible,
 		blending:  space,
 	}, nil
-}
-
-// SoftMask 保存透明度或亮度蒙版及其传递函数
-type SoftMask struct {
-	Subtype     Name
-	ColorSpace  *ColorSpace
-	Backdrop    []float64
-	transfer    *gradientFunction
-	interpreter pageInterpreter
-	stream      *Stream
 }
 
 // Transfer 将蒙版透明度或亮度映射到最终不透明度

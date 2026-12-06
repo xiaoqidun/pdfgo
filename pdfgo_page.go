@@ -53,6 +53,12 @@ type pageAttributes struct {
 	rotation  Object
 }
 
+// limitedBuffer 将写入数据缓存在内存中，超出正数字节上限时中止写入
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int64
+}
+
 // WalkPages 按页面顺序访问页面，不执行动作或访问外部资源
 // 入参: ctx 取消上下文, visit 页面访问函数
 // 返回: error 错误信息
@@ -206,12 +212,6 @@ func (r *Reader) WalkPages(ctx context.Context, visit func(int, *Page) error) er
 // 返回: []byte 内容操作符数据, error 错误信息
 func (p *Page) Content() ([]byte, error) {
 	return p.ContentContext(context.Background())
-}
-
-// limitedBuffer 将写入数据缓存在内存中，超出正数字节上限时中止写入
-type limitedBuffer struct {
-	buf   bytes.Buffer
-	limit int64
 }
 
 // Write 校验累计字节上限后追加数据

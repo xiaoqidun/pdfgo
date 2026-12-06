@@ -36,6 +36,54 @@ type OutlineItem struct {
 	Dictionary  Dictionary
 }
 
+// DestinationTarget 保存左上原点、向右向下坐标中的目标，不依赖窗口或界面
+// KeepLeft、KeepTop和KeepZoom保留目标中的空值语义，坐标单位由变换矩阵确定
+type DestinationTarget struct {
+	Mode                           Name
+	Left, Top, Right, Bottom, Zoom float64
+	KeepLeft, KeepTop, KeepZoom    bool
+}
+
+// DestinationView 保存视口左上位置和缩放率，位置使用未缩放的页面坐标
+type DestinationView struct {
+	Left, Top, Zoom float64
+}
+
+// DestinationViewport 提供目标计算所需的窗口尺寸、当前视图和页面范围
+// Width和Height与目标坐标采用相同单位，Zoom为1时不缩放；不包含工具栏或页间距
+// PageBounds为变换后的CropBox，不使用MediaBox或界面外框代替
+// ContentBounds须由调用方度量，使用变换后的页面坐标，FitB系列不以整页冒充内容范围
+type DestinationViewport struct {
+	Width, Height float64
+	Current       DestinationView
+	PageBounds    Rectangle
+	ContentBounds *Rectangle
+}
+
+// textStringBudget 在单次批量读取中缓存共享间接文本字符串并限制累计解码字节数
+type textStringBudget struct {
+	limit int64
+	used  int64
+	cache map[Reference]string
+}
+
+// ChoiceOption 保存选择字段的导出值和显示文字
+type ChoiceOption struct {
+	Value string
+	Label string
+}
+
+// ChoiceField 保存选择字段当前状态，Options保持文档顺序，Selected为零基索引
+type ChoiceField struct {
+	Options     []ChoiceOption
+	Values      []string
+	Selected    []int
+	TopIndex    int
+	Combo       bool
+	Editable    bool
+	MultiSelect bool
+}
+
 // WalkOutlines 按先序访问文档目录，包括折叠节点的子项，不限制层级
 // 配置Warning时跳过损坏、循环或格式异常的目录根及目录项，保留可访问条目并记录诊断
 // 入参: ctx 取消上下文, visit 零基层级和目录项的访问函数
@@ -250,30 +298,6 @@ func (r *Reader) WalkOutlines(ctx context.Context, visit func(int, OutlineItem) 
 		stack = append(stack, entry{dict["Next"], next.level}, entry{dict["First"], next.level + 1})
 	}
 	return ctx.Err()
-}
-
-// DestinationTarget 保存左上原点、向右向下坐标中的目标，不依赖窗口或界面
-// KeepLeft、KeepTop和KeepZoom保留目标中的空值语义，坐标单位由变换矩阵确定
-type DestinationTarget struct {
-	Mode                           Name
-	Left, Top, Right, Bottom, Zoom float64
-	KeepLeft, KeepTop, KeepZoom    bool
-}
-
-// DestinationView 保存视口左上位置和缩放率，位置使用未缩放的页面坐标
-type DestinationView struct {
-	Left, Top, Zoom float64
-}
-
-// DestinationViewport 提供目标计算所需的窗口尺寸、当前视图和页面范围
-// Width和Height与目标坐标采用相同单位，Zoom为1时不缩放；不包含工具栏或页间距
-// PageBounds为变换后的CropBox，不使用MediaBox或界面外框代替
-// ContentBounds须由调用方度量，使用变换后的页面坐标，FitB系列不以整页冒充内容范围
-type DestinationViewport struct {
-	Width, Height float64
-	Current       DestinationView
-	PageBounds    Rectangle
-	ContentBounds *Rectangle
 }
 
 // destinationParameterCount 返回标准显式目标的参数数量
@@ -1437,13 +1461,6 @@ func (r *Reader) catalogDictionary() (Dictionary, error) {
 	return catalog, nil
 }
 
-// textStringBudget 在单次批量读取中缓存共享间接文本字符串并限制累计解码字节数
-type textStringBudget struct {
-	limit int64
-	used  int64
-	cache map[Reference]string
-}
-
 // newTextStringBudget 创建受流解压上限和十六兆字节双重约束的文本解码预算
 // 入参: reader 关联阅读器
 // 返回: textStringBudget 文本解码预算
@@ -1491,23 +1508,6 @@ func (b *textStringBudget) decodeString(ref Reference, data String, label string
 		b.cache[ref] = text
 	}
 	return text, nil
-}
-
-// ChoiceOption 保存选择字段的导出值和显示文字
-type ChoiceOption struct {
-	Value string
-	Label string
-}
-
-// ChoiceField 保存选择字段当前状态，Options保持文档顺序，Selected为零基索引
-type ChoiceField struct {
-	Options     []ChoiceOption
-	Values      []string
-	Selected    []int
-	TopIndex    int
-	Combo       bool
-	Editable    bool
-	MultiSelect bool
 }
 
 // ReadChoiceField 读取选择字段，区分显示文字和导出值，不执行交互动作

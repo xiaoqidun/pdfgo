@@ -56,6 +56,137 @@ type FileSpecification struct {
 // FileResolver 由调用方读取外部文件，库不自动访问网络或本地路径
 type FileResolver func(context.Context, FileSpecification) ([]byte, error)
 
+// maxRichMediaInstances 限制单次读取富媒体注解允许展开的最大实例总数
+const maxRichMediaInstances = 4096
+
+// ThreeD 保存3D数据、视图和激活参数，不解码模型或执行脚本
+// AnnotationBackground仅在面色要求宿主背景时读取，空值表示透明
+// AnnotationBox使用页面用户坐标，ViewBox以注解中心为原点
+type ThreeD struct {
+	Stream                *Stream
+	Format                Name
+	Views                 []Dictionary
+	ViewReferences        []Reference
+	DefaultView           Object
+	SelectedView          Dictionary
+	SelectedViewReference Reference
+	Activation            Dictionary
+	ActivationPolicy      ThreeDActivation
+	AnimationStyle        ThreeDAnimation
+	Projection            *ThreeDProjection
+	Camera                ThreeDCamera
+	Background            ThreeDBackground
+	AnnotationBackground  *[3]float64
+	Lighting              ThreeDLighting
+	Presentation          ThreeDPresentation
+	Measurements          []ThreeDMeasurement
+	AnnotationBox         Rectangle
+	ViewBox               Rectangle
+	Resources             Object
+	OnInstantiate         *Stream
+	Animation             Dictionary
+	Interactive           bool
+	Dictionary            Dictionary
+}
+
+// RichMedia 保存富媒体资源、配置、视图和播放设置，不执行脚本
+type RichMedia struct {
+	Assets              []MediaAsset
+	Configurations      []MediaConfiguration
+	Views               []Dictionary
+	Settings            Dictionary
+	Dictionary          Dictionary
+	Activation          Dictionary
+	Deactivation        Dictionary
+	Presentation        Dictionary
+	ActiveConfiguration int
+}
+
+// MediaAsset 保存名称树中的媒体文件及其原始文件说明
+type MediaAsset struct {
+	Name string
+	File FileSpecification
+}
+
+// MediaConfiguration 保存媒体实例组合及其原始配置
+type MediaConfiguration struct {
+	Reference  Reference
+	Subtype    Name
+	Instances  []MediaInstance
+	Dictionary Dictionary
+}
+
+// MediaInstance 保存实例类型、媒体文件和运行参数
+type MediaInstance struct {
+	Subtype    Name
+	Asset      FileSpecification
+	Parameters Dictionary
+	Dictionary Dictionary
+}
+
+// Rendition 保存媒体呈现及有序候选树，不自行选择播放器或执行脚本
+type Rendition struct {
+	Subtype      Name
+	Name         string
+	Clip         *MediaClip
+	Alternatives []*Rendition
+	Play         Dictionary
+	Screen       Dictionary
+	MustHonor    Dictionary
+	BestEffort   Dictionary
+	Dictionary   Dictionary
+}
+
+// MediaClip 保存媒体数据、嵌套片段及必须遵守的播放约束
+type MediaClip struct {
+	Subtype     Name
+	Name        string
+	ContentType string
+	File        *FileSpecification
+	Form        *Stream
+	Section     *MediaClip
+	Permissions Dictionary
+	Players     Dictionary
+	MustHonor   Dictionary
+	BestEffort  Dictionary
+	Dictionary  Dictionary
+}
+
+// mediaReadEntry 记录已解析资源及其最大嵌套层数，空值表示正在解析
+type mediaReadEntry[T any] struct {
+	value  *T
+	height int
+}
+
+// mediaReader 在一次解析中复用共享呈现、片段、文件说明与文本字符串，同时控制循环、嵌套深度与文本预算
+type mediaReader struct {
+	*Reader
+	renditions   map[uintptr]mediaReadEntry[Rendition]
+	clips        map[uintptr]mediaReadEntry[MediaClip]
+	files        map[Reference]FileSpecification
+	contentTypes map[Reference]string
+	budget       textStringBudget
+}
+
+// MoviePlayback 保存动作目标、视频资源及合并后的播放参数，不读取文件或执行播放
+type MoviePlayback struct {
+	Annotation Annotation
+	Movie      Movie
+	Operation  Name
+	Activation MovieActivation
+}
+
+// RenditionPlayback 保存媒体动作、屏幕归属及脚本后备操作，不执行播放或脚本
+// Operation为空表示仅有脚本；同时存在时Script优先，Operation用于无法执行脚本的环境
+// Page为屏幕声明的所属页，调用方可进一步检查其是否在所需页面集合中
+type RenditionPlayback struct {
+	Annotation Annotation
+	Page       Reference
+	Operation  *int64
+	Rendition  *Rendition
+	Script     *JavaScriptAction
+}
+
 // ReadFileData 读取内嵌文件或交给调用方解析外部文件，不改变文件编码
 // 入参: ctx 取消上下文, file 文件说明, resolver 外部文件读取器，可为空
 // 返回: []byte 文件数据, error 解码、取消或外部文件不可用
@@ -351,74 +482,6 @@ func (r *Reader) readFileSpecificationDict(dict Dictionary, budget *textStringBu
 		}
 	}
 	return result, nil
-}
-
-// maxRichMediaInstances 限制单次读取富媒体注解允许展开的最大实例总数
-const maxRichMediaInstances = 4096
-
-// ThreeD 保存3D数据、视图和激活参数，不解码模型或执行脚本
-// AnnotationBackground仅在面色要求宿主背景时读取，空值表示透明
-// AnnotationBox使用页面用户坐标，ViewBox以注解中心为原点
-type ThreeD struct {
-	Stream                *Stream
-	Format                Name
-	Views                 []Dictionary
-	ViewReferences        []Reference
-	DefaultView           Object
-	SelectedView          Dictionary
-	SelectedViewReference Reference
-	Activation            Dictionary
-	ActivationPolicy      ThreeDActivation
-	AnimationStyle        ThreeDAnimation
-	Projection            *ThreeDProjection
-	Camera                ThreeDCamera
-	Background            ThreeDBackground
-	AnnotationBackground  *[3]float64
-	Lighting              ThreeDLighting
-	Presentation          ThreeDPresentation
-	Measurements          []ThreeDMeasurement
-	AnnotationBox         Rectangle
-	ViewBox               Rectangle
-	Resources             Object
-	OnInstantiate         *Stream
-	Animation             Dictionary
-	Interactive           bool
-	Dictionary            Dictionary
-}
-
-// RichMedia 保存富媒体资源、配置、视图和播放设置，不执行脚本
-type RichMedia struct {
-	Assets              []MediaAsset
-	Configurations      []MediaConfiguration
-	Views               []Dictionary
-	Settings            Dictionary
-	Dictionary          Dictionary
-	Activation          Dictionary
-	Deactivation        Dictionary
-	Presentation        Dictionary
-	ActiveConfiguration int
-}
-
-// MediaAsset 保存名称树中的媒体文件及其原始文件说明
-type MediaAsset struct {
-	Name string
-	File FileSpecification
-}
-
-// MediaConfiguration 保存媒体实例组合及其原始配置
-type MediaConfiguration struct {
-	Reference  Reference
-	Subtype    Name
-	Instances  []MediaInstance
-	Dictionary Dictionary
-}
-
-// MediaInstance 保存实例类型、媒体文件和运行参数
-type MediaInstance struct {
-	Subtype    Name
-	Asset      FileSpecification
-	Parameters Dictionary
-	Dictionary Dictionary
 }
 
 // mediaDictionary 读取媒体字典，保留未知扩展字段
@@ -965,50 +1028,6 @@ func (r *Reader) ReadRichMedia(ctx context.Context, annotation Annotation) (Rich
 	return result, ctx.Err()
 }
 
-// Rendition 保存媒体呈现及有序候选树，不自行选择播放器或执行脚本
-type Rendition struct {
-	Subtype      Name
-	Name         string
-	Clip         *MediaClip
-	Alternatives []*Rendition
-	Play         Dictionary
-	Screen       Dictionary
-	MustHonor    Dictionary
-	BestEffort   Dictionary
-	Dictionary   Dictionary
-}
-
-// MediaClip 保存媒体数据、嵌套片段及必须遵守的播放约束
-type MediaClip struct {
-	Subtype     Name
-	Name        string
-	ContentType string
-	File        *FileSpecification
-	Form        *Stream
-	Section     *MediaClip
-	Permissions Dictionary
-	Players     Dictionary
-	MustHonor   Dictionary
-	BestEffort  Dictionary
-	Dictionary  Dictionary
-}
-
-// mediaReadEntry 记录已解析资源及其最大嵌套层数，空值表示正在解析
-type mediaReadEntry[T any] struct {
-	value  *T
-	height int
-}
-
-// mediaReader 在一次解析中复用共享呈现、片段、文件说明与文本字符串，同时控制循环、嵌套深度与文本预算
-type mediaReader struct {
-	*Reader
-	renditions   map[uintptr]mediaReadEntry[Rendition]
-	clips        map[uintptr]mediaReadEntry[MediaClip]
-	files        map[Reference]FileSpecification
-	contentTypes map[Reference]string
-	budget       textStringBudget
-}
-
 // ReadRendition 读取媒体呈现及选择器候选树，保留必须遵守与尽力处理的约束
 // 入参: ctx 取消上下文, object 呈现字典或间接引用
 // 返回: *Rendition 媒体呈现, error 定义、循环引用、超限或取消错误
@@ -1407,14 +1426,6 @@ func (m *Rendition) selectRendition(ctx context.Context, viable func(*Rendition)
 	return nil, nil
 }
 
-// MoviePlayback 保存动作目标、视频资源及合并后的播放参数，不读取文件或执行播放
-type MoviePlayback struct {
-	Annotation Annotation
-	Movie      Movie
-	Operation  Name
-	Activation MovieActivation
-}
-
 // ReadMoviePlayback 在指定页面内解析视频动作目标，以显式动作参数覆盖注解播放参数
 // page应为执行动作时的页面；库不执行前序跳转，也不在其他页面猜测同名目标
 // 入参: ctx 取消上下文, page 当前页面, object 视频动作字典或引用
@@ -1544,17 +1555,6 @@ func (r *Reader) movieTarget(ctx context.Context, page *Page, action MovieAction
 		return Annotation{}, fmt.Errorf("%w: movie target is not on the current page", ErrInvalidAction)
 	}
 	return result, ctx.Err()
-}
-
-// RenditionPlayback 保存媒体动作、屏幕归属及脚本后备操作，不执行播放或脚本
-// Operation为空表示仅有脚本；同时存在时Script优先，Operation用于无法执行脚本的环境
-// Page为屏幕声明的所属页，调用方可进一步检查其是否在所需页面集合中
-type RenditionPlayback struct {
-	Annotation Annotation
-	Page       Reference
-	Operation  *int64
-	Rendition  *Rendition
-	Script     *JavaScriptAction
 }
 
 // ReadRenditionPlayback 按PDF表214读取媒体动作，校验屏幕在所属页注解数组中的引用

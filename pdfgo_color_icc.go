@@ -70,6 +70,109 @@ type colorParseState struct {
 	separations  map[separationCacheKey]*separationSpace
 }
 
+// iccRGBSpace 保存RGB矩阵曲线配置文件到sRGB的变换
+type iccRGBSpace struct {
+	matrix  calRGBSpace
+	curves  [3]iccToneCurve
+	inverse [9]float64
+}
+
+// iccGraySpace 保存灰度曲线及XYZ或Lab连接空间到sRGB的变换
+type iccGraySpace struct {
+	matrix calRGBSpace
+	curve  iccToneCurve
+	lab    bool
+}
+
+// iccToneCurve 保存ICC采样曲线或参数曲线
+type iccToneCurve struct {
+	samples    []uint16
+	parameters []float64
+	function   uint16
+	direction  int8
+}
+
+// iccColorSpace 统一灰度、RGB、CMYK与Lab配置文件的绘制颜色变换
+type iccColorSpace struct {
+	data               []byte
+	rgb                *iccRGBSpace
+	gray               *iccGraySpace
+	lut                *iccLUTSpace
+	toFloat            [4]*iccProcessElements
+	processPCS         string
+	absoluteScale      [3]float64
+	ranges             *[8]float64
+	lab                bool
+	inverse            *iccInverseSpace
+	signature          *[32]byte
+	alternate          *patternColorSpace
+	alternateBlending  *ColorSpace
+	alternateCount     int
+	alternateDigest    [32]byte
+	hasAlternateDigest bool
+	intent             Name
+}
+
+// maxCanonicalDigestNodes 限制颜色空间规范摘要允许遍历的最大对象节点数
+const maxCanonicalDigestNodes = 4096
+
+// maxCanonicalDigestBytes 限制颜色空间规范摘要允许参与SHA-256计算的最大总字节数
+const maxCanonicalDigestBytes int64 = 4 << 20
+
+// canonicalMemoKey 标识内存中可共享复用的复合对象指针与长度
+type canonicalMemoKey struct {
+	kind   uint8
+	ptr    uintptr
+	length int
+}
+
+// errICCSourceProfileClass 区分非源配置类别，不将设备链接或抽象变换替换为设备色
+var errICCSourceProfileClass = errors.New("invalid ICC source profile class")
+
+// iccD50ToLinearSRGB 保存D50白点经Bradford适应到D65并转线性sRGB的合并矩阵
+var iccD50ToLinearSRGB = [9]float64{
+	3.133782735081906, -1.616878091008565, -0.490623328209115,
+	-0.978761812801972, 1.916136685826815, 0.033441008074734,
+	0.071966941276779, -0.229027051584764, 1.405790510443146,
+}
+
+// iccSRGBEncodeTable 延迟初始化线性sRGB到sRGB编码查找表，避免逐像素幂运算
+var iccSRGBEncodeTable = sync.OnceValue(func() *[8193]float32 {
+	table := new([8193]float32)
+	for i := range table {
+		v := float64(i) / 8192
+		if v <= 0.0031308 {
+			table[i] = float32(12.92 * v)
+		} else {
+			table[i] = float32(1.055*math.Pow(v, 1/2.4) - 0.055)
+		}
+	}
+	return table
+})
+
+// iccLUT 保存ICC输入曲线、多维查找表及输出曲线
+type iccLUT struct {
+	input, output  [][]float64
+	inputIdentity  bool
+	outputIdentity bool
+	grid           int
+	values         []float64
+	matrix         [9]float64
+	precision      int
+	pipeline       *iccPipeline
+}
+
+// iccLUTSpace 保存按渲染意图划分的设备与连接空间变换
+type iccLUTSpace struct {
+	components int
+	pcs        string
+	toPCS      [3]*iccLUT
+	fromPCS    [3]*iccLUT
+}
+
+// maxICCLUTBytes 限制单个ICC配置展开多维查找表与管线浮点网格的累计内存上限
+const maxICCLUTBytes int64 = 64 << 20
+
 // colorParseICCLimit 计算单次颜色空间解析允许累计驻留的ICC字节上限
 // 入参: r 文档阅读器
 // 返回: int64 驻留字节上限
@@ -117,49 +220,6 @@ func consumeColorParseNode(ctx context.Context) (context.Context, *colorParseSta
 		return ctx, state, fmt.Errorf("%w: color space parse limit exceeded", ErrStreamLimitExceeded)
 	}
 	return ctx, state, nil
-}
-
-// iccRGBSpace 保存RGB矩阵曲线配置文件到sRGB的变换
-type iccRGBSpace struct {
-	matrix  calRGBSpace
-	curves  [3]iccToneCurve
-	inverse [9]float64
-}
-
-// iccGraySpace 保存灰度曲线及XYZ或Lab连接空间到sRGB的变换
-type iccGraySpace struct {
-	matrix calRGBSpace
-	curve  iccToneCurve
-	lab    bool
-}
-
-// iccToneCurve 保存ICC采样曲线或参数曲线
-type iccToneCurve struct {
-	samples    []uint16
-	parameters []float64
-	function   uint16
-	direction  int8
-}
-
-// iccColorSpace 统一灰度、RGB、CMYK与Lab配置文件的绘制颜色变换
-type iccColorSpace struct {
-	data               []byte
-	rgb                *iccRGBSpace
-	gray               *iccGraySpace
-	lut                *iccLUTSpace
-	toFloat            [4]*iccProcessElements
-	processPCS         string
-	absoluteScale      [3]float64
-	ranges             *[8]float64
-	lab                bool
-	inverse            *iccInverseSpace
-	signature          *[32]byte
-	alternate          *patternColorSpace
-	alternateBlending  *ColorSpace
-	alternateCount     int
-	alternateDigest    [32]byte
-	hasAlternateDigest bool
-	intent             Name
 }
 
 // NewICCColorSpace 解析独立ICC配置快照，复用PDF颜色变换，不依赖PDF阅读器
@@ -1190,22 +1250,6 @@ func (c iccToneCurve) evaluate(value float64) float64 {
 	return v
 }
 
-// maxCanonicalDigestNodes 限制颜色空间规范摘要允许遍历的最大对象节点数
-const maxCanonicalDigestNodes = 4096
-
-// maxCanonicalDigestBytes 限制颜色空间规范摘要允许参与SHA-256计算的最大总字节数
-const maxCanonicalDigestBytes int64 = 4 << 20
-
-// canonicalMemoKey 标识内存中可共享复用的复合对象指针与长度
-type canonicalMemoKey struct {
-	kind   uint8
-	ptr    uintptr
-	length int
-}
-
-// errICCSourceProfileClass 区分非源配置类别，不将设备链接或抽象变换替换为设备色
-var errICCSourceProfileClass = errors.New("invalid ICC source profile class")
-
 // validateICCSourceHeader 按PDF要求校验源配置类别、模型与分量数
 // 入参: data 配置数据, count PDF声明的分量数
 // 返回: error 配置格式或声明冲突
@@ -1762,50 +1806,6 @@ func (s *iccColorSpace) alternateFromXYZ(xyz [3]float64, intent Name) ([4]float6
 	rgb := iccXYZRGB(xyz)
 	return s.alternateBlending.Convert(rgb[:], &ColorSpace{Model: "DeviceRGB"}, intent)
 }
-
-// iccD50ToLinearSRGB 保存D50白点经Bradford适应到D65并转线性sRGB的合并矩阵
-var iccD50ToLinearSRGB = [9]float64{
-	3.133782735081906, -1.616878091008565, -0.490623328209115,
-	-0.978761812801972, 1.916136685826815, 0.033441008074734,
-	0.071966941276779, -0.229027051584764, 1.405790510443146,
-}
-
-// iccSRGBEncodeTable 延迟初始化线性sRGB到sRGB编码查找表，避免逐像素幂运算
-var iccSRGBEncodeTable = sync.OnceValue(func() *[8193]float32 {
-	table := new([8193]float32)
-	for i := range table {
-		v := float64(i) / 8192
-		if v <= 0.0031308 {
-			table[i] = float32(12.92 * v)
-		} else {
-			table[i] = float32(1.055*math.Pow(v, 1/2.4) - 0.055)
-		}
-	}
-	return table
-})
-
-// iccLUT 保存ICC输入曲线、多维查找表及输出曲线
-type iccLUT struct {
-	input, output  [][]float64
-	inputIdentity  bool
-	outputIdentity bool
-	grid           int
-	values         []float64
-	matrix         [9]float64
-	precision      int
-	pipeline       *iccPipeline
-}
-
-// iccLUTSpace 保存按渲染意图划分的设备与连接空间变换
-type iccLUTSpace struct {
-	components int
-	pcs        string
-	toPCS      [3]*iccLUT
-	fromPCS    [3]*iccLUT
-}
-
-// maxICCLUTBytes 限制单个ICC配置展开多维查找表与管线浮点网格的累计内存上限
-const maxICCLUTBytes int64 = 64 << 20
 
 // iccReserveBytes 从ICC查找表预算中扣减指定字节数
 // 入参: budget 剩余字节预算指针, size 新增字节数

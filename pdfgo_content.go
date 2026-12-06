@@ -35,6 +35,24 @@ type Operation struct {
 	Offset   int64
 }
 
+// contentImageSamples 缓存独立图像样本流及是否恢复了缺失的结束码
+type contentImageSamples struct {
+	stream    *Stream
+	recovered bool
+}
+
+// missingColorSpaceResourceError 表示颜色空间资源字典中不存在指定名称
+type missingColorSpaceResourceError struct {
+	name Name
+}
+
+// inlineByteReader 限制解码器预读，避免读取内联图像后的内容操作符
+type inlineByteReader struct {
+	ctx  context.Context
+	data []byte
+	pos  int
+}
+
 // WalkOperations 顺序解析内容操作，未知操作符交由调用方处理
 // 入参: ctx 取消上下文, data 内容流, visit 操作访问函数
 // 返回: error 错误信息
@@ -448,28 +466,10 @@ func (p *objectParser) contentArray(ctx context.Context) (Array, error) {
 	}
 }
 
-// contentImageSamples 缓存独立图像样本流及是否恢复了缺失的结束码
-type contentImageSamples struct {
-	stream    *Stream
-	recovered bool
-}
-
-// missingColorSpaceResourceError 表示颜色空间资源字典中不存在指定名称
-type missingColorSpaceResourceError struct {
-	name Name
-}
-
 // Error 返回缺失颜色空间资源的描述文本
 // 返回: string 错误信息
 func (e missingColorSpaceResourceError) Error() string {
 	return "missing ColorSpace resource " + string(e.name)
-}
-
-// inlineByteReader 限制解码器预读，避免读取内联图像后的内容操作符
-type inlineByteReader struct {
-	ctx  context.Context
-	data []byte
-	pos  int
 }
 
 // inlineCCITTLength 按声明行数或块结束标记解码并确定内联数据边界

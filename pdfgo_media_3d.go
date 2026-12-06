@@ -90,6 +90,79 @@ type ThreeDPresentation struct {
 	ResetNodes    bool
 }
 
+// ThreeDMarkup 保存三维批注的宿主、视图及可选模型校验和，不决定激活状态
+type ThreeDMarkup struct {
+	Annotation    Annotation
+	View          Dictionary
+	ViewReference Reference
+	Checksum      *[16]byte
+	Dictionary    Dictionary
+	reader        *Reader
+}
+
+// ThreeDMeasurement 保存三维测量及批注参数，不执行投影或重算声明的测量值
+// 空指针表示字段不适用或未提供，Comment不递归展开关联批注
+type ThreeDMeasurement struct {
+	Subtype         Name
+	Name            string
+	Plane           *[3]float64
+	Anchors         [4]*[3]float64
+	Parts           [2]*string
+	Directions      [2]*[3]float64
+	TextPosition    [3]float64
+	TextX           *[3]float64
+	TextY           *[3]float64
+	TextBox         *[2]int64
+	TextSize        float64
+	Color           [3]float64
+	Value           *float64
+	Units           *string
+	Precision       int64
+	UserText        string
+	Degrees         bool
+	ExtensionLength float64
+	ShowCircle      bool
+	Radius          bool
+	Comment         Reference
+	Dictionary      Dictionary
+}
+
+// ThreeDRenderMode 保存三维绘制参数，FaceColor为空时沿用视图背景色
+// AnnotationBackground为真时改用宿主注解背景色，对应未知的面色名称
+// Opacity为附加不透明度，CreaseAngle为轮廓夹角，不适用的字段保持默认值
+type ThreeDRenderMode struct {
+	Subtype              Name
+	AuxiliaryColor       [3]float64
+	FaceColor            *[3]float64
+	AnnotationBackground bool
+	Opacity              float64
+	CreaseAngle          float64
+	Dictionary           Dictionary
+}
+
+// ThreeDNode 保存PDF三维节点覆盖，空透明度和可见性沿父节点继承
+// Matrix为空时保留原变换，非空时替换相对父节点的变换
+type ThreeDNode struct {
+	Name       string
+	Opacity    *float64
+	Visible    *bool
+	Matrix     *[12]float64
+	Dictionary Dictionary
+}
+
+// ThreeDCrossSection 保存世界坐标中的剖切面，Axis为初始法线轴索引
+// Rotation按XYZ顺序旋转，Axis对应分量不参与旋转，正侧几何被裁去
+type ThreeDCrossSection struct {
+	Center              [3]float64
+	Axis                int
+	Rotation            [3]float64
+	Opacity             float64
+	Color               [3]float64
+	IntersectionVisible bool
+	IntersectionColor   [3]float64
+	Dictionary          Dictionary
+}
+
 // cloneThreeDNode 复制节点的可变数值指针字段并共享不可变名称和源字典
 // 入参: node 源三维节点
 // 返回: ThreeDNode 克隆后的节点
@@ -689,16 +762,6 @@ func (r *Reader) threeDNumber(dict Dictionary, key Name, target *float64) error 
 	return nil
 }
 
-// ThreeDMarkup 保存三维批注的宿主、视图及可选模型校验和，不决定激活状态
-type ThreeDMarkup struct {
-	Annotation    Annotation
-	View          Dictionary
-	ViewReference Reference
-	Checksum      *[16]byte
-	Dictionary    Dictionary
-	reader        *Reader
-}
-
 // ThreeDArtworkChecksum 在当前阅读器视图下计算三维模型数据的MD5，保留诊断回调与间接过滤器解析能力
 // 校验仅用于检测模型变化，不用于安全认证
 // 入参: ctx 取消上下文, stream 三维模型流
@@ -921,33 +984,6 @@ func (r *Reader) threeDAnnotationNames(ctx context.Context, annotations []Annota
 		names[name] = append(names[name], annotation)
 	}
 	return names, nil
-}
-
-// ThreeDMeasurement 保存三维测量及批注参数，不执行投影或重算声明的测量值
-// 空指针表示字段不适用或未提供，Comment不递归展开关联批注
-type ThreeDMeasurement struct {
-	Subtype         Name
-	Name            string
-	Plane           *[3]float64
-	Anchors         [4]*[3]float64
-	Parts           [2]*string
-	Directions      [2]*[3]float64
-	TextPosition    [3]float64
-	TextX           *[3]float64
-	TextY           *[3]float64
-	TextBox         *[2]int64
-	TextSize        float64
-	Color           [3]float64
-	Value           *float64
-	Units           *string
-	Precision       int64
-	UserText        string
-	Degrees         bool
-	ExtensionLength float64
-	ShowCircle      bool
-	Radius          bool
-	Comment         Reference
-	Dictionary      Dictionary
 }
 
 // threeDMeasurementTextBytes 计算三维测量对象中全部已解码文本字段的总字节数
@@ -1349,19 +1385,6 @@ func (r *Reader) threeDMeasureText(ctx context.Context, object Object, required 
 	return &text, nil
 }
 
-// ThreeDRenderMode 保存三维绘制参数，FaceColor为空时沿用视图背景色
-// AnnotationBackground为真时改用宿主注解背景色，对应未知的面色名称
-// Opacity为附加不透明度，CreaseAngle为轮廓夹角，不适用的字段保持默认值
-type ThreeDRenderMode struct {
-	Subtype              Name
-	AuxiliaryColor       [3]float64
-	FaceColor            *[3]float64
-	AnnotationBackground bool
-	Opacity              float64
-	CreaseAngle          float64
-	Dictionary           Dictionary
-}
-
 // ReadThreeDRenderMode 按PDF标准表307及表308读取绘制模式，仅解析生效字段
 // 入参: object 绘制字典或引用，空值及未知模式忽略
 // 返回: *ThreeDRenderMode 绘制参数, error 类型、数值或引用错误
@@ -1448,16 +1471,6 @@ func (r *Reader) ReadThreeDRenderMode(object Object) (*ThreeDRenderMode, error) 
 		}
 	}
 	return result, nil
-}
-
-// ThreeDNode 保存PDF三维节点覆盖，空透明度和可见性沿父节点继承
-// Matrix为空时保留原变换，非空时替换相对父节点的变换
-type ThreeDNode struct {
-	Name       string
-	Opacity    *float64
-	Visible    *bool
-	Matrix     *[12]float64
-	Dictionary Dictionary
 }
 
 // ReadThreeDNode 按PDF标准表312读取三维节点，不修改原始字典
@@ -1693,19 +1706,6 @@ func (r *Reader) WalkThreeDOverlay(ctx context.Context, page *Page, source Three
 		return err
 	}
 	return interpreter.form(stream)
-}
-
-// ThreeDCrossSection 保存世界坐标中的剖切面，Axis为初始法线轴索引
-// Rotation按XYZ顺序旋转，Axis对应分量不参与旋转，正侧几何被裁去
-type ThreeDCrossSection struct {
-	Center              [3]float64
-	Axis                int
-	Rotation            [3]float64
-	Opacity             float64
-	Color               [3]float64
-	IntersectionVisible bool
-	IntersectionColor   [3]float64
-	Dictionary          Dictionary
 }
 
 // ReadThreeDCrossSection 按PDF标准表311读取剖切参数，不执行三维绘制

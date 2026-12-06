@@ -87,6 +87,55 @@ type LinkRegion struct {
 	Quads [][4]Point
 }
 
+// EmbeddedFile 保存待写入附件，名称及说明使用UTF-8，MediaType为空时不写媒体类型
+// Data为原始文件字节，调用期间须保持不变；压缩不改变内容，不自动添加时间等元数据
+type EmbeddedFile struct {
+	Name        string
+	Description string
+	MediaType   string
+	Data        []byte
+}
+
+// AttachmentAction 按名称树原始键打开输出文档中的附件，不执行文件
+// NewWindow为空时沿用阅读器偏好，PDF标准仅对PDF附件定义窗口行为
+type AttachmentAction struct {
+	Key       string
+	NewWindow *bool
+}
+
+// rewriteObjectIdentity 区分共享字典、数组和流，避免展开重复对象
+type rewriteObjectIdentity struct {
+	kind    byte
+	pointer uintptr
+	length  int
+}
+
+// rewriteRefIdentity 区分源阅读器与间接对象引用，避免共享或循环大流重复展开
+type rewriteRefIdentity struct {
+	source *Reader
+	ref    Reference
+}
+
+// rewriteObjectCopy 将资源参数复制到独立输出对象，不保留源文件引用
+type rewriteObjectCopy struct {
+	ctx       context.Context
+	source    *Reader
+	objects   map[Reference]Object
+	number    *int64
+	copied    map[rewriteObjectIdentity]Reference
+	refCopied map[rewriteRefIdentity]Reference
+	pinned    map[rewriteObjectIdentity]Object
+}
+
+// TextReplacement 为连续文字对象指定整段原文，不改变绘制操作及字体编码
+// First为页面合并内容流中从零开始的BT序号，Count须大于零，不包含表单内部文字对象
+// Text使用UTF-8，允许为空；区段不得重叠、跨越已有内容标记边界，也不得位于已有ActualText内部或包含已有ActualText
+type TextReplacement struct {
+	First int
+	Count int
+	Text  string
+}
+
 // rewriteInformation 校验信息字典修改并隔离调用方的数据
 // 入参: ctx 取消上下文, changes 待修改字段
 // 返回: Dictionary 独立修改集, error 字段或取消错误
@@ -684,22 +733,6 @@ func (r LinkRegion) quadPoints(ctx context.Context) (Array, error) {
 	return result, nil
 }
 
-// EmbeddedFile 保存待写入附件，名称及说明使用UTF-8，MediaType为空时不写媒体类型
-// Data为原始文件字节，调用期间须保持不变；压缩不改变内容，不自动添加时间等元数据
-type EmbeddedFile struct {
-	Name        string
-	Description string
-	MediaType   string
-	Data        []byte
-}
-
-// AttachmentAction 按名称树原始键打开输出文档中的附件，不执行文件
-// NewWindow为空时沿用阅读器偏好，PDF标准仅对PDF附件定义窗口行为
-type AttachmentAction struct {
-	Key       string
-	NewWindow *bool
-}
-
 // appendRewriteObject 分配未被源文件及其他替换占用的对象编号
 // 入参: objects 输出对象, number 已分配最大编号, value 新对象
 // 返回: Reference 对象引用, error 编号越界错误
@@ -932,30 +965,6 @@ func rewriteFile(ctx context.Context, r *Reader, file FileSpecification, result 
 	return appendRewriteObject(result, number, spec)
 }
 
-// rewriteObjectIdentity 区分共享字典、数组和流，避免展开重复对象
-type rewriteObjectIdentity struct {
-	kind    byte
-	pointer uintptr
-	length  int
-}
-
-// rewriteRefIdentity 区分源阅读器与间接对象引用，避免共享或循环大流重复展开
-type rewriteRefIdentity struct {
-	source *Reader
-	ref    Reference
-}
-
-// rewriteObjectCopy 将资源参数复制到独立输出对象，不保留源文件引用
-type rewriteObjectCopy struct {
-	ctx       context.Context
-	source    *Reader
-	objects   map[Reference]Object
-	number    *int64
-	copied    map[rewriteObjectIdentity]Reference
-	refCopied map[rewriteRefIdentity]Reference
-	pinned    map[rewriteObjectIdentity]Object
-}
-
 // ensureMaps 惰性初始化引用与内联容器去重映射，保证值拷贝共享底层表
 func (c *rewriteObjectCopy) ensureMaps() {
 	if c.copied == nil {
@@ -1155,15 +1164,6 @@ func (c *rewriteObjectCopy) copyStream(stream *Stream, depth int) (*Stream, erro
 		return nil, err
 	}
 	return &Stream{Dictionary: dict, Data: bytes.Clone(stream.Data)}, c.ctx.Err()
-}
-
-// TextReplacement 为连续文字对象指定整段原文，不改变绘制操作及字体编码
-// First为页面合并内容流中从零开始的BT序号，Count须大于零，不包含表单内部文字对象
-// Text使用UTF-8，允许为空；区段不得重叠、跨越已有内容标记边界，也不得位于已有ActualText内部或包含已有ActualText
-type TextReplacement struct {
-	First int
-	Count int
-	Text  string
 }
 
 // CompactText 合并相邻且显式重设文字矩阵的文字对象，不跨越内容标记、裁剪模式及外部图形状态边界

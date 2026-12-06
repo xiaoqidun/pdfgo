@@ -71,6 +71,55 @@ type jpegOriginImage struct {
 	bounds image.Rectangle
 }
 
+// runLengthStreamReader 按需流式解码RunLengthDecode字节流，避免为巨幅图像分配完整解压缓冲
+type runLengthStreamReader struct {
+	ctx        context.Context
+	data       []byte
+	pos        int
+	literal    int
+	repeat     int
+	checkpoint int
+	value      byte
+	done       bool
+	warning    func(Diagnostic)
+}
+
+// packedCMYKAImage 保留十六位四色分量及独立透明度，供带内嵌遮罩的四色降采样使用
+type packedCMYKAImage struct {
+	data   []byte
+	rect   image.Rectangle
+	stride int
+}
+
+// packedDeviceNAImage 按行保留十六位专色分量及独立透明度，供带内嵌遮罩的专色降采样使用
+type packedDeviceNAImage struct {
+	data             []byte
+	rect             image.Rectangle
+	stride, channels int
+}
+
+// packedDeviceNASample 按需读取带独立透明度的十六位专色像素
+type packedDeviceNASample struct {
+	source *packedDeviceNAImage
+	x, y   int
+}
+
+// optimizationBufferLimit 限制图片压缩候选的缓冲大小，单位为字节
+const optimizationBufferLimit = 64 << 20
+
+// pngOptimizationChunk 引用已校验的原PNG块，不复制编码内容
+type pngOptimizationChunk struct {
+	kind string
+	data []byte
+}
+
+// pngIDATReader 顺序读取分散的IDAT内容，不合并完整压缩缓冲
+type pngIDATReader struct {
+	chunks []pngOptimizationChunk
+	index  int
+	offset int
+}
+
 // OptimizeImageResource 优化资源图片，有损模式允许无元数据不透明照片改用JPEG（调用方须更新格式声明，固定格式请用OptimizeImage），不修改输入且返回值只读
 // 入参: ctx 取消上下文, data 图片数据, options 压缩配置, size 像素需求
 // 返回: []byte 更小的图片数据, error 编码错误
@@ -1109,19 +1158,6 @@ func (j *jpegOriginImage) RGBA64At(x, y int) color.RGBA64 {
 	return imageRGBA64At(j.source, j.origin.X+x, j.origin.Y+y)
 }
 
-// runLengthStreamReader 按需流式解码RunLengthDecode字节流，避免为巨幅图像分配完整解压缓冲
-type runLengthStreamReader struct {
-	ctx        context.Context
-	data       []byte
-	pos        int
-	literal    int
-	repeat     int
-	checkpoint int
-	value      byte
-	done       bool
-	warning    func(Diagnostic)
-}
-
 // Read 从游程流解码下一批字节并响应取消
 // 入参: p 目标缓冲区
 // 返回: int 写入字节数, error 结束、格式或取消错误
@@ -1792,26 +1828,6 @@ func downsampleYCbCr(ctx context.Context, src *image.YCbCr, target image.Point, 
 		}
 	}
 	return out, ctx.Err()
-}
-
-// packedCMYKAImage 保留十六位四色分量及独立透明度，供带内嵌遮罩的四色降采样使用
-type packedCMYKAImage struct {
-	data   []byte
-	rect   image.Rectangle
-	stride int
-}
-
-// packedDeviceNAImage 按行保留十六位专色分量及独立透明度，供带内嵌遮罩的专色降采样使用
-type packedDeviceNAImage struct {
-	data             []byte
-	rect             image.Rectangle
-	stride, channels int
-}
-
-// packedDeviceNASample 按需读取带独立透明度的十六位专色像素
-type packedDeviceNASample struct {
-	source *packedDeviceNAImage
-	x, y   int
 }
 
 // ColorModel 返回非预乘颜色模型
@@ -3088,22 +3104,6 @@ func downsampleIndexedImage(ctx context.Context, src image.Image, palette *image
 		}
 	}
 	return out, hasAlpha, nil
-}
-
-// optimizationBufferLimit 限制图片压缩候选的缓冲大小，单位为字节
-const optimizationBufferLimit = 64 << 20
-
-// pngOptimizationChunk 引用已校验的原PNG块，不复制编码内容
-type pngOptimizationChunk struct {
-	kind string
-	data []byte
-}
-
-// pngIDATReader 顺序读取分散的IDAT内容，不合并完整压缩缓冲
-type pngIDATReader struct {
-	chunks []pngOptimizationChunk
-	index  int
-	offset int
 }
 
 // OptimizeImage 优化PNG/JPEG且仅采用更小结果（未知格式原样返回），无损保留像素与元数据，有损可按像素需求等比缩小（不放大，未知尺寸传零）并降精度/质量

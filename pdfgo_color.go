@@ -54,6 +54,90 @@ type graphicsColorSpace struct {
 	displaySpace ColorSpace
 }
 
+// defaultCMYKProfile 保存CC0公有领域CGATS TR 001印刷配置文件，用于未标定DeviceCMYK屏显
+// https://github.com/saucecontrol/Compact-ICC-Profiles
+//
+//go:embed assets/color/CGATS001Compat-v2-micro.icc
+var defaultCMYKProfile []byte
+
+// defaultCMYKSpace 延迟解析内置印刷CMYK色彩空间，未处理CMYK文档时不占用内存
+var defaultCMYKSpace = sync.OnceValue(func() *iccColorSpace {
+	space, err := NewICCColorSpace(defaultCMYKProfile)
+	if err != nil {
+		return nil
+	}
+	return space.profile
+})
+
+// ColorFunction 保存单输入单输出颜色函数，解析后可独立于阅读器并发求值
+type ColorFunction struct {
+	function *gradientFunction
+}
+
+// ColorConversion 保存RGB转设备四色的黑版生成及底色去除函数，空值采用恒等设备默认值
+type ColorConversion struct {
+	BlackGeneration   *ColorFunction
+	UndercolorRemoval *ColorFunction
+}
+
+// ColorConverter 保存颜色空间及转换参数的只读快照，可用于并发分量转换
+type ColorConverter struct {
+	destination, source ColorSpace
+	intent              Name
+	conversion          ColorConversion
+	same                bool
+	ready               bool
+}
+
+// iccInverseSpace 按需读取共享逆向标签，不影响源颜色或配置身份
+type iccInverseSpace struct {
+	once      sync.Once
+	tags      map[string][]byte
+	tagBytes  int64
+	initBytes int64
+	ready     atomic.Bool
+	lut       *iccLUTSpace
+	process   [4]*iccProcessElements
+	err       error
+}
+
+// iccPipeline 保存ICC.1的mAB、mBA曲线、矩阵和非均匀网格
+type iccPipeline struct {
+	a, b, m []iccToneCurve
+	matrix  []float64
+	grid    []int
+	values  []float64
+	input   int
+	output  int
+	reverse bool
+}
+
+// maxColorSpaceRemapNodes 限制单次颜色空间重映射允许访问的最大节点数，防止共享DAG指数展开
+const maxColorSpaceRemapNodes = 4096
+
+// colorRemapKey 标识单次重映射中可复用的间接颜色空间引用及设备色替换模式
+type colorRemapKey struct {
+	ref   Reference
+	remap bool
+}
+
+// iccAlternateKey 标识单次重映射中可复用的ICC备用颜色空间流及其替换模式
+type iccAlternateKey struct {
+	stream *Stream
+	count  int
+	remap  bool
+}
+
+// colorRemapState 保存单次颜色空间重映射的节点预算与中间缓存
+type colorRemapState struct {
+	nodes         int
+	cache         map[colorRemapKey]Object
+	defaults      map[Name]Object
+	iccValid      map[iccStreamKey]bool
+	iccV5         map[iccStreamKey]bool
+	iccAlternates map[iccAlternateKey]Object
+}
+
 // finiteFloat 判断浮点数是否为有限数值
 // 入参: v 浮点数
 // 返回: bool 是否有限
@@ -477,21 +561,6 @@ func (s *calRGBSpace) linearXYZ(a, b, c float64) [3]float64 {
 	return [3]float64{m[0]*a + m[3]*b + m[6]*c + s.offset[0], m[1]*a + m[4]*b + m[7]*c + s.offset[1], m[2]*a + m[5]*b + m[8]*c + s.offset[2]}
 }
 
-// defaultCMYKProfile 保存CC0公有领域CGATS TR 001印刷配置文件，用于未标定DeviceCMYK屏显
-// https://github.com/saucecontrol/Compact-ICC-Profiles
-//
-//go:embed assets/color/CGATS001Compat-v2-micro.icc
-var defaultCMYKProfile []byte
-
-// defaultCMYKSpace 延迟解析内置印刷CMYK色彩空间，未处理CMYK文档时不占用内存
-var defaultCMYKSpace = sync.OnceValue(func() *iccColorSpace {
-	space, err := NewICCColorSpace(defaultCMYKProfile)
-	if err != nil {
-		return nil
-	}
-	return space.profile
-})
-
 // DeviceCMYKToSRGB 按内置印刷配置文件将未标定CMYK分量转换为sRGB显示颜色
 // 入参: c 青色分量, m 品红分量, y 黄色分量, k 黑色分量，范围均为0至1
 // 返回: [3]float64 sRGB单位分量
@@ -508,17 +577,6 @@ func DeviceCMYKToSRGB(c, m, y, k float64) [3]float64 {
 		}
 	}
 	return [3]float64{1 - math.Min(1, values[0]+values[3]), 1 - math.Min(1, values[1]+values[3]), 1 - math.Min(1, values[2]+values[3])}
-}
-
-// ColorFunction 保存单输入单输出颜色函数，解析后可独立于阅读器并发求值
-type ColorFunction struct {
-	function *gradientFunction
-}
-
-// ColorConversion 保存RGB转设备四色的黑版生成及底色去除函数，空值采用恒等设备默认值
-type ColorConversion struct {
-	BlackGeneration   *ColorFunction
-	UndercolorRemoval *ColorFunction
 }
 
 // ReadColorFunction 解析类型0、2、3及4的单分量颜色函数，不截断负输出
@@ -1039,15 +1097,6 @@ func (c iccToneCurve) inverse(value float64) (float64, error) {
 	return value, nil
 }
 
-// ColorConverter 保存颜色空间及转换参数的只读快照，可用于并发分量转换
-type ColorConverter struct {
-	destination, source ColorSpace
-	intent              Name
-	conversion          ColorConversion
-	same                bool
-	ready               bool
-}
-
 // PrepareConversion 准备源空间到当前空间的转换，不近似配置文件或颜色函数
 // 入参: source 源空间, intent 渲染意图, conversion 设备转换函数
 // 返回: ColorConverter 只读转换器, error 无效空间
@@ -1222,18 +1271,6 @@ func (p *pageInterpreter) setDeviceColor(values []float64, name Name, fill bool)
 		p.state.style.Stroke = paint
 	}
 	return nil
-}
-
-// iccInverseSpace 按需读取共享逆向标签，不影响源颜色或配置身份
-type iccInverseSpace struct {
-	once      sync.Once
-	tags      map[string][]byte
-	tagBytes  int64
-	initBytes int64
-	ready     atomic.Bool
-	lut       *iccLUTSpace
-	process   [4]*iccProcessElements
-	err       error
 }
 
 // newICCInverse 保存逆向标签快照，不解码普通绘制用不到的查找表
@@ -1417,17 +1454,6 @@ func (s *iccInverseSpace) initialize() {
 			s.process[i] = transform
 		}
 	}
-}
-
-// iccPipeline 保存ICC.1的mAB、mBA曲线、矩阵和非均匀网格
-type iccPipeline struct {
-	a, b, m []iccToneCurve
-	matrix  []float64
-	grid    []int
-	values  []float64
-	input   int
-	output  int
-	reverse bool
 }
 
 // parseICCPipeline 解析ICC.1第10.12、10.13节的多阶段查找表并约束展开内存
@@ -1656,32 +1682,6 @@ func (s *iccPipeline) lookup(input [4]float64) [4]float64 {
 		}
 	}
 	return result
-}
-
-// maxColorSpaceRemapNodes 限制单次颜色空间重映射允许访问的最大节点数，防止共享DAG指数展开
-const maxColorSpaceRemapNodes = 4096
-
-// colorRemapKey 标识单次重映射中可复用的间接颜色空间引用及设备色替换模式
-type colorRemapKey struct {
-	ref   Reference
-	remap bool
-}
-
-// iccAlternateKey 标识单次重映射中可复用的ICC备用颜色空间流及其替换模式
-type iccAlternateKey struct {
-	stream *Stream
-	count  int
-	remap  bool
-}
-
-// colorRemapState 保存单次颜色空间重映射的节点预算与中间缓存
-type colorRemapState struct {
-	nodes         int
-	cache         map[colorRemapKey]Object
-	defaults      map[Name]Object
-	iccValid      map[iccStreamKey]bool
-	iccV5         map[iccStreamKey]bool
-	iccAlternates map[iccAlternateKey]Object
 }
 
 // cloneColorantDictionary 复制需重映射的属性字典，不改变共享资源

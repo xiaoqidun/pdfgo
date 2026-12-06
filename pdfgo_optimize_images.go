@@ -33,6 +33,30 @@ import (
 	baseimage "github.com/xiaoqidun/pdfgo/internal/base/image"
 )
 
+// imagePlacementKey 保存图片在局部坐标系中的线性变换分量
+type imagePlacementKey struct {
+	ref Reference
+	a   float64
+	b   float64
+	c   float64
+	d   float64
+}
+
+// cachedFormImages 缓存具有独立资源字典的表单内部图片变换及异常状态
+type cachedFormImages struct {
+	placements  []imagePlacementKey
+	unsafe      []Reference
+	opaqueError bool
+}
+
+// mediaActionWalker 遍历媒体片段、渲染方案、动作链及目录入口并向回调交付可达流对象
+type mediaActionWalker struct {
+	reader           *Reader
+	ctx              context.Context
+	resolveObjectRef func(Object) (Object, Reference, error)
+	onStream         func(*Stream, Reference, Dictionary) error
+}
+
 // pixelsWithinBudget 判断宽高像素数是否合法且不超过上限，避免整数乘法溢出
 // 入参: width 宽度, height 高度, limit 像素上限
 // 返回: bool 是否满足预算要求
@@ -56,22 +80,6 @@ func isFatalOptimizationReadError(ctx context.Context, err error) bool {
 	var readErr *ReadError
 	var security *objectSecurityError
 	return errors.As(err, &readErr) || errors.As(err, &security)
-}
-
-// imagePlacementKey 保存图片在局部坐标系中的线性变换分量
-type imagePlacementKey struct {
-	ref Reference
-	a   float64
-	b   float64
-	c   float64
-	d   float64
-}
-
-// cachedFormImages 缓存具有独立资源字典的表单内部图片变换及异常状态
-type cachedFormImages struct {
-	placements  []imagePlacementKey
-	unsafe      []Reference
-	opaqueError bool
 }
 
 // imageAllGray 检查图像所有像素是否均满足红绿蓝分量相等
@@ -2349,14 +2357,6 @@ func (r *Reader) resolveAnnotationPageResources(ctx context.Context, anObj Objec
 		nodeObj = pDict["Parent"]
 	}
 	return nil, ctx.Err()
-}
-
-// mediaActionWalker 遍历媒体片段、渲染方案、动作链及目录入口并向回调交付可达流对象
-type mediaActionWalker struct {
-	reader           *Reader
-	ctx              context.Context
-	resolveObjectRef func(Object) (Object, Reference, error)
-	onStream         func(*Stream, Reference, Dictionary) error
 }
 
 // walkMediaClip 递归展开媒体片段字典链并回调底层流对象

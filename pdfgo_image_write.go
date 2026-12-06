@@ -44,6 +44,9 @@ type lazyReplacementImage struct {
 	options     ImageWriteOptions
 }
 
+// imageCompressionWriters 复用默认级别的图像压缩缓冲，不保留图像或输出流
+var imageCompressionWriters sync.Pool
+
 // encodeReplacementImage 按需编码单个延迟替换图像并与原字典属性合并
 // 入参: ctx 取消上下文, item 延迟替换图像
 // 返回: *Stream 替换后的图像流, *Stream 可选软遮罩流, error 编码错误
@@ -1025,9 +1028,6 @@ func (r *Reader) prepareImageReplacements(ctx context.Context, images map[Refere
 	}
 	return lazy, nil
 }
-
-// imageCompressionWriters 复用默认级别的图像压缩缓冲，不保留图像或输出流
-var imageCompressionWriters sync.Pool
 
 // imageCompressor 取得独立的图像压缩器，每次使用后须归还
 // 入参: writer 压缩数据输出

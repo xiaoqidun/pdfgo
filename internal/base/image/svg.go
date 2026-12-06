@@ -218,7 +218,7 @@ func (t *svgTarget) Stroke(path gfxgo.Path, style gfxgo.StrokeStyle, matrix gfxg
 		return nil
 	}
 	totalMat := t.rootMat.Mul(matrix)
-	if !isUniformMatrix(totalMat) || style.Align != gfxgo.AlignCenter {
+	if !isUniformMatrix(totalMat) || style.Align != gfxgo.AlignCenter || (!style.PenMatrix.IsZero() && !style.PenMatrix.IsIdentity()) {
 		expanded, err := gfxgo.StrokePath(path, style)
 		if err != nil {
 			return nil
@@ -314,9 +314,9 @@ func (t *svgTarget) DrawImage(surface *gfxgo.Surface, dst gfxgo.Rect, matrix gfx
 }
 
 // DrawMask 导出Alpha掩码染色图像
-// 入参: mask 掩码表面, dst 局部目标矩形, matrix 局部变换, paint 填充着色器
+// 入参: mask 掩码表面, dst 局部目标矩形, matrix 局部变换, filter 重采样模式, paint 填充着色器
 // 返回: error 导出错误
-func (t *svgTarget) DrawMask(mask *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo.Matrix, paint gfxgo.Paint) error {
+func (t *svgTarget) DrawMask(mask *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo.Matrix, filter gfxgo.FilterMode, paint gfxgo.Paint) error {
 	if err := t.ctx.Err(); err != nil {
 		return err
 	}
@@ -372,14 +372,14 @@ func (t *svgTarget) DrawMask(mask *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo.M
 				t.maskURIs[key] = uri
 			}
 		}
-		t.emitImageElement(uri, dst, matrix, gfxgo.FilterAuto, 1)
+		t.emitImageElement(uri, dst, matrix, filter, 1)
 		return nil
 	}
 	var pb gfxgo.PathBuilder
 	pb.AddRect(dst)
 	rec := gfxgo.NewRecorder()
 	rec.SetMatrix(t.rootMat.Mul(matrix))
-	rec.DrawMask(mask, dst, paint)
+	rec.DrawMask(mask, dst, filter, paint)
 	return t.rasterizeSceneFallback(rec.Finish(), pb.Build().Transform(t.rootMat.Mul(matrix)).Bounds())
 }
 

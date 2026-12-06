@@ -106,6 +106,25 @@ type streamOptJob struct {
 	err              error
 }
 
+// embeddedFileSpecKeys 定义文件说明及EF字典中的规范文件键顺序
+var embeddedFileSpecKeys = [5]Name{"UF", "F", "DOS", "Mac", "Unix"}
+
+// optimizationWriters 复用最高无损级别的流编码缓冲，不保留输出流
+var optimizationWriters sync.Pool
+
+// defaultOptimizationWriters 复用默认级别的流编码缓冲，用于原始写出模式的新增或重写流
+var defaultOptimizationWriters sync.Pool
+
+// pageTreeDegree 定义平衡页面树各内部节点的最大分支度
+const pageTreeDegree = 64
+
+// balancedPageTree 保存平衡页面树重建产生的覆盖字典、移除节点与新增中间节点
+type balancedPageTree struct {
+	overrides map[Reference]Object
+	removed   map[Reference]bool
+	added     []Reference
+}
+
 // optimizeWorkers 按配置与运行平台计算并行工作协程数，WASM环境恒返回1
 // 入参: workers 用户指定的并发数，非正数时按处理器核数自动选择
 // 返回: int 有效工作协程数
@@ -2489,9 +2508,6 @@ func (s *standardSecurity) encryptBytes(data []byte, ref Reference, name Name) (
 	return result, nil
 }
 
-// embeddedFileSpecKeys 定义文件说明及EF字典中的规范文件键顺序
-var embeddedFileSpecKeys = [5]Name{"UF", "F", "DOS", "Mac", "Unix"}
-
 // fatalFilespecResolveError 过滤文件说明探测中可容忍的安全与非致命解析错误，保留致命读取与取消错误
 // 入参: ctx 取消上下文, err 非空解析错误
 // 返回: error 应向上传播的致命读取或取消错误，可容忍时返回空值
@@ -2580,12 +2596,6 @@ func isEmbeddedFileStream(ctx context.Context, stream *Stream, resolve func(Obje
 	return true, nil
 }
 
-// optimizationWriters 复用最高无损级别的流编码缓冲，不保留输出流
-var optimizationWriters sync.Pool
-
-// defaultOptimizationWriters 复用默认级别的流编码缓冲，用于原始写出模式的新增或重写流
-var defaultOptimizationWriters sync.Pool
-
 // optimizationCompressor 取得独占的高压缩级别编码器，每次使用后须归还
 // 入参: writer 压缩数据输出
 // 返回: *zlib.Writer 高压缩级别编码器
@@ -2626,16 +2636,6 @@ func releaseOptimizationCompressorLevel(writer *zlib.Writer, level int) {
 		return
 	}
 	optimizationWriters.Put(writer)
-}
-
-// pageTreeDegree 定义平衡页面树各内部节点的最大分支度
-const pageTreeDegree = 64
-
-// balancedPageTree 保存平衡页面树重建产生的覆盖字典、移除节点与新增中间节点
-type balancedPageTree struct {
-	overrides map[Reference]Object
-	removed   map[Reference]bool
-	added     []Reference
 }
 
 // buildBalancedPageTree 在页面树过宽过深时重建度为64的平衡Pages树并下推可继承属性，有外部引用或未知键时保守跳过

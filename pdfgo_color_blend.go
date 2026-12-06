@@ -24,6 +24,79 @@ import (
 	"sync/atomic"
 )
 
+// ColorantGroup 保存只读组混合空间和输出设备，过程色转换不改变原生专色身份
+type ColorantGroup struct {
+	Space  *ColorSpace
+	Device *ColorantDevice
+}
+
+// ColorantGroupCompositor 保存只读组合成参数，复用空间校验和通道布局
+type ColorantGroupCompositor struct {
+	components, targetComponents int
+	spots                        int
+	sameSpace                    bool
+	mode                         Name
+	converter                    ColorConverter
+}
+
+// ColorantPixel 保存非预乘过程色及专色，所有通道共用Alpha、Shape和Effect
+// Effect为不含初始背景的累计透明度，隔离组使用零透明度初值
+type ColorantPixel struct {
+	Values []float64
+	Alpha  float64
+	Shape  float64
+	Effect float64
+}
+
+// maxICCProcessElements 限制ICC多阶段处理变换的最大元素数
+const maxICCProcessElements = 64
+
+// maxICCProcessBudget 限制单次ICC多阶段处理变换求值的最大运算预算，防止高维CLUT或重复阶段耗尽CPU
+const maxICCProcessBudget = 4096
+
+// iccProcessElements 保存ICC浮点多阶段变换
+type iccProcessElements struct {
+	input, output, channels int
+	elements                []iccProcessElement
+}
+
+// iccProcessElement 保存曲线组、矩阵、查找表或扩展占位元素
+type iccProcessElement struct {
+	kind          string
+	input, output int
+	curves        []iccSegmentedCurve
+	values        []float64
+	grid          []int
+}
+
+// iccSegmentedCurve 保存覆盖整个浮点定义域的分段曲线
+type iccSegmentedCurve struct {
+	breaks   []float64
+	segments []iccCurveSegment
+}
+
+// iccCurveSegment 保存公式或采样段，采样起值取自前段
+type iccCurveSegment struct {
+	function              uint16
+	parameters, samples   []float64
+	lower, upper, initial float64
+}
+
+// ColorantProcess 保存完全原生的过程通道映射，不包含备用色或独立专色
+// 创建后可并发复用，不持有调用方浓度缓冲
+type ColorantProcess struct {
+	inputs     [4]int
+	components int
+	complement bool
+	alternate  bool
+}
+
+// TransferFunction 保存红、绿、蓝及灰度的传递函数，可独立于阅读器并发求值
+// 输入输出均按加色分量解释，空值表示恒等设备默认值
+type TransferFunction struct {
+	functions [4]*ColorFunction
+}
+
 // overprintComponent 移除兼容套印隐式非隔离组的背景贡献，保留未标记通道
 // 入参: backdrop 背景分量, alpha 背景透明度, white 无色料值
 // 返回: float64 供当前混合模式使用的组分量
@@ -325,30 +398,6 @@ func (s *ColorSpace) blend(backdrop, source [4]float64, mode Name) [4]float64 {
 		}
 	}
 	return result
-}
-
-// ColorantGroup 保存只读组混合空间和输出设备，过程色转换不改变原生专色身份
-type ColorantGroup struct {
-	Space  *ColorSpace
-	Device *ColorantDevice
-}
-
-// ColorantGroupCompositor 保存只读组合成参数，复用空间校验和通道布局
-type ColorantGroupCompositor struct {
-	components, targetComponents int
-	spots                        int
-	sameSpace                    bool
-	mode                         Name
-	converter                    ColorConverter
-}
-
-// ColorantPixel 保存非预乘过程色及专色，所有通道共用Alpha、Shape和Effect
-// Effect为不含初始背景的累计透明度，隔离组使用零透明度初值
-type ColorantPixel struct {
-	Values []float64
-	Alpha  float64
-	Shape  float64
-	Effect float64
 }
 
 // NewColorantGroup 建立组混合定义，不将设备专色转换为组过程色
@@ -782,27 +831,6 @@ func (g *ColorantGroup) sameDevice(source *ColorantGroup) bool {
 	return true
 }
 
-// maxICCProcessElements 限制ICC多阶段处理变换的最大元素数
-const maxICCProcessElements = 64
-
-// maxICCProcessBudget 限制单次ICC多阶段处理变换求值的最大运算预算，防止高维CLUT或重复阶段耗尽CPU
-const maxICCProcessBudget = 4096
-
-// iccProcessElements 保存ICC浮点多阶段变换
-type iccProcessElements struct {
-	input, output, channels int
-	elements                []iccProcessElement
-}
-
-// iccProcessElement 保存曲线组、矩阵、查找表或扩展占位元素
-type iccProcessElement struct {
-	kind          string
-	input, output int
-	curves        []iccSegmentedCurve
-	values        []float64
-	grid          []int
-}
-
 // parseICCProcessElements 按ICC.1第10.16节读取浮点多阶段变换
 // 入参: data 标签数据
 // 返回: *iccProcessElements 变换, error 格式或类型错误
@@ -1064,19 +1092,6 @@ func (e *iccProcessElement) lookup(input, output []float64) error {
 	return nil
 }
 
-// iccSegmentedCurve 保存覆盖整个浮点定义域的分段曲线
-type iccSegmentedCurve struct {
-	breaks   []float64
-	segments []iccCurveSegment
-}
-
-// iccCurveSegment 保存公式或采样段，采样起值取自前段
-type iccCurveSegment struct {
-	function              uint16
-	parameters, samples   []float64
-	lower, upper, initial float64
-}
-
 // parseICCSegmentedCurve 读取ICC浮点曲线和不递减断点
 // 入参: data 曲线数据
 // 返回: iccSegmentedCurve 曲线, error 格式错误
@@ -1185,15 +1200,6 @@ func (s *iccCurveSegment) evaluate(x float64) float64 {
 	default:
 		return p[0]*math.Pow(p[1], p[2]*x+p[3]) + p[4]
 	}
-}
-
-// ColorantProcess 保存完全原生的过程通道映射，不包含备用色或独立专色
-// 创建后可并发复用，不持有调用方浓度缓冲
-type ColorantProcess struct {
-	inputs     [4]int
-	components int
-	complement bool
-	alternate  bool
 }
 
 // PrepareProcess 编译无需备用变换的过程通道，不能等价映射时返回nil
@@ -1353,12 +1359,6 @@ func (p *ColorantProcess) Convert(tints []float64) ([4]float64, error) {
 		}
 	}
 	return values, nil
-}
-
-// TransferFunction 保存红、绿、蓝及灰度的传递函数，可独立于阅读器并发求值
-// 输入输出均按加色分量解释，空值表示恒等设备默认值
-type TransferFunction struct {
-	functions [4]*ColorFunction
 }
 
 // transferChannel 区分标准主色通道及非主色的灰度回退

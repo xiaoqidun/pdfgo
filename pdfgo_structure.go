@@ -77,6 +77,48 @@ type StructureParent struct {
 	MCID    int64
 }
 
+// maxOptionalContentSteps 限制单次可选内容可见性求值的最大步数
+const maxOptionalContentSteps = 65536
+
+// optionalContentKey 标识可选内容求值缓存与环路检测中的唯一对象
+type optionalContentKey struct {
+	ref    Reference
+	kind   uint8
+	ptr    uintptr
+	length int
+}
+
+// optionalContentDirectEntry 保存单次求值中直接对象的强引用与可见性结果
+type optionalContentDirectEntry struct {
+	keep    Object
+	visible bool
+}
+
+// optionalContentDictState 保存直接OCG字典的强引用与默认开关状态
+type optionalContentDictState struct {
+	dict Dictionary
+	on   bool
+}
+
+// optionalContentEvaluator 维护可选内容求值的缓存、环路与步数状态
+type optionalContentEvaluator struct {
+	reader          *Reader
+	ctx             context.Context
+	config          Dictionary
+	steps           int
+	refMemo         map[Reference]bool
+	directMemo      map[optionalContentKey]optionalContentDirectEntry
+	active          map[optionalContentKey]bool
+	intentsReady    bool
+	configIntentSet map[Name]bool
+	configIntentAll bool
+	stateReady      bool
+	baseState       bool
+	groupStates     map[Reference]bool
+	dictReady       bool
+	dictStates      map[uintptr]optionalContentDictState
+}
+
 // StructureContent 解析MCR或OBJR的内容容器及父树键，不展开父树或解码流
 // 入参: item 内容引用
 // 返回: StructureContent 内容容器, error 引用或父树键错误
@@ -752,48 +794,6 @@ func (r *Reader) structureItem(object, value Object, parent, page Reference) (St
 		return item, fmt.Errorf("missing structure object reference")
 	}
 	return item, nil
-}
-
-// maxOptionalContentSteps 限制单次可选内容可见性求值的最大步数
-const maxOptionalContentSteps = 65536
-
-// optionalContentKey 标识可选内容求值缓存与环路检测中的唯一对象
-type optionalContentKey struct {
-	ref    Reference
-	kind   uint8
-	ptr    uintptr
-	length int
-}
-
-// optionalContentDirectEntry 保存单次求值中直接对象的强引用与可见性结果
-type optionalContentDirectEntry struct {
-	keep    Object
-	visible bool
-}
-
-// optionalContentDictState 保存直接OCG字典的强引用与默认开关状态
-type optionalContentDictState struct {
-	dict Dictionary
-	on   bool
-}
-
-// optionalContentEvaluator 维护可选内容求值的缓存、环路与步数状态
-type optionalContentEvaluator struct {
-	reader          *Reader
-	ctx             context.Context
-	config          Dictionary
-	steps           int
-	refMemo         map[Reference]bool
-	directMemo      map[optionalContentKey]optionalContentDirectEntry
-	active          map[optionalContentKey]bool
-	intentsReady    bool
-	configIntentSet map[Name]bool
-	configIntentAll bool
-	stateReady      bool
-	baseState       bool
-	groupStates     map[Reference]bool
-	dictReady       bool
-	dictStates      map[uintptr]optionalContentDictState
 }
 
 // OptionalContentVisible 按文档默认配置判断可选内容的可见性，供固定版式输出使用

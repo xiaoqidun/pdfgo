@@ -44,6 +44,28 @@ type annotationCaptionText struct {
 	shaper  *annotationShaper
 }
 
+// annotationVerticalText 保存竖排外观的文字、定位和字段布局属性
+type annotationVerticalText struct {
+	letters   []annotationLetter
+	matrix    Matrix
+	font      Name
+	defaults  string
+	frame     Rectangle
+	clip      Rectangle
+	align     Integer
+	comb      int
+	multiline bool
+	choice    *ChoiceField
+	free      bool
+}
+
+// annotationVerticalColumn 保存同列原始字符及包含纵向原点偏移的字形边界
+type annotationVerticalColumn struct {
+	letters []annotationLetter
+	bounds  Rectangle
+	advance float64
+}
+
 // annotationChoiceVisibleLines 按可用跨度与步距截取列表可见项，避免隐藏项触发字体解析或整形
 // 入参: ctx 取消上下文, text 首个可见项起的文字, span 可用跨度, leading 单项步距
 // 返回: string 可见项文字, error 步距或取消错误
@@ -1409,28 +1431,6 @@ func writeAnnotationTextMatrix(content *strings.Builder, matrix Matrix, x, y flo
 	}
 	writeAnnotationOperation(content, "Tm", matrix[0], matrix[1], matrix[2], matrix[3], point.X, point.Y)
 	return nil
-}
-
-// annotationVerticalText 保存竖排外观的文字、定位和字段布局属性
-type annotationVerticalText struct {
-	letters   []annotationLetter
-	matrix    Matrix
-	font      Name
-	defaults  string
-	frame     Rectangle
-	clip      Rectangle
-	align     Integer
-	comb      int
-	multiline bool
-	choice    *ChoiceField
-	free      bool
-}
-
-// annotationVerticalColumn 保存同列原始字符及包含纵向原点偏移的字形边界
-type annotationVerticalColumn struct {
-	letters []annotationLetter
-	bounds  Rectangle
-	advance float64
 }
 
 // annotationVerticalBounds 按PDF纵向原点、字距及水平缩放计算字形边界与推进量

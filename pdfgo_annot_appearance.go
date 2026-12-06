@@ -38,6 +38,95 @@ type annotationBorder struct {
 	dash, color   Array
 }
 
+// annotationIconFit 保存按钮正常图标的缩放及对齐属性
+type annotationIconFit struct {
+	when Name
+	kind Name
+	x, y float64
+	full bool
+}
+
+// annotationCaptionSize 定义直线标题的缺省字号
+const annotationCaptionSize float64 = 12
+
+// annotationCaptionLeading 定义直线标题的缺省行距
+const annotationCaptionLeading = annotationCaptionSize * 1.2
+
+// annotationLineCaption 保存标题编码、度量和相对主线的布局
+type annotationLineCaption struct {
+	font          Object
+	lines         [][]annotationLetter
+	shaper        *annotationShaper
+	widths        []float64
+	rich          []annotationRichLine
+	resources     Dictionary
+	width, height float64
+	descent       float64
+	offset        [2]float64
+	top           bool
+}
+
+// annotationShapeCacheLimit 按字符与字形总数限制临时缓存，单个超限结果仅保留最近一次
+const annotationShapeCacheLimit = 1 << 16
+
+// annotationShapedText 保存整形文字的外观范围、默认状态和对齐方式
+type annotationShapedText struct {
+	text      string
+	matrix    Matrix
+	font      Name
+	defaults  string
+	frame     Rectangle
+	clip      Rectangle
+	align     Integer
+	multiline bool
+	free      bool
+	choice    *ChoiceField
+}
+
+// annotationShapeKey 按原文和段落方向区分整形结果
+type annotationShapeKey struct {
+	text string
+	rtl  bool
+}
+
+// annotationShaper 在单次外观生成中保留段落整形，并限量缓存断行与字形编码
+type annotationShaper struct {
+	ctx         context.Context
+	shape       TextShaper
+	font        *Font
+	cache       map[annotationShapeKey]*annotationShapedLine
+	entries     map[uint16]fontEncodedGlyph
+	cacheSize   int
+	input       string
+	paragraphs  []annotationShapedParagraph
+	widths      map[uint16]float64
+	resourceIDs []uint16
+	maxBytes    int
+}
+
+// annotationShapedParagraph 保存段落方向与完整整形结果，不随候选行缓存淘汰
+type annotationShapedParagraph struct {
+	line *annotationShapedLine
+	rtl  bool
+}
+
+// annotationShapedLine 保存不可变的整行字形与逻辑簇边界
+type annotationShapedLine struct {
+	runes    []rune
+	glyphs   []ShapedGlyph
+	clusters []annotationShapedCluster
+	advance  float64
+	words    int
+}
+
+// annotationShapedCluster 保存原文范围、视觉顺序和推进量
+type annotationShapedCluster struct {
+	start, end int
+	visual     int
+	advance    float64
+	words      int
+}
+
 // writeAnnotationOperation 以PDF十进制数字编码外观操作，避免科学计数法
 // 入参: content 外观内容, operator 操作符, values 数值
 func writeAnnotationOperation(content *strings.Builder, operator string, values ...float64) {
@@ -1046,14 +1135,6 @@ func (r *Reader) annotationAppearance(annotation Annotation, content string, res
 	return &Stream{Dictionary: Dictionary{"Subtype": Name("Form"), "BBox": bbox, "Resources": resources}, Data: []byte("/Opacity gs /Shape Do"), reader: r, cache: r.cache, hasWarning: r.warning != nil}, nil
 }
 
-// annotationIconFit 保存按钮正常图标的缩放及对齐属性
-type annotationIconFit struct {
-	when Name
-	kind Name
-	x, y float64
-	full bool
-}
-
 // writeAnnotationCircle 写入圆形闭合路径，不改变绘图样式
 // 入参: content 内容, x 横坐标, y 纵坐标, radius 半径
 func writeAnnotationCircle(content *strings.Builder, x, y, radius float64) {
@@ -1832,26 +1913,6 @@ func (r *Reader) writeFreeTextCallout(content *strings.Builder, annotation Annot
 	return r.writeAnnotationEndings(content, line, border, points, stroke)
 }
 
-// annotationCaptionSize 定义直线标题的缺省字号
-const annotationCaptionSize float64 = 12
-
-// annotationCaptionLeading 定义直线标题的缺省行距
-const annotationCaptionLeading = annotationCaptionSize * 1.2
-
-// annotationLineCaption 保存标题编码、度量和相对主线的布局
-type annotationLineCaption struct {
-	font          Object
-	lines         [][]annotationLetter
-	shaper        *annotationShaper
-	widths        []float64
-	rich          []annotationRichLine
-	resources     Dictionary
-	width, height float64
-	descent       float64
-	offset        [2]float64
-	top           bool
-}
-
 // lineAppearance 按引线端点、偏移和标题生成直线注解外观
 // 入参: ctx 取消上下文, page 所在页面, annotation 直线注解, warning 容错诊断
 // 返回: *Stream 外观流, error 属性、字体、排版、超限或取消错误
@@ -2320,67 +2381,6 @@ func (r *Reader) readRichLineCaption(ctx context.Context, page *Page, object Obj
 	}
 	caption.resources = resources
 	return caption, nil
-}
-
-// annotationShapeCacheLimit 按字符与字形总数限制临时缓存，单个超限结果仅保留最近一次
-const annotationShapeCacheLimit = 1 << 16
-
-// annotationShapedText 保存整形文字的外观范围、默认状态和对齐方式
-type annotationShapedText struct {
-	text      string
-	matrix    Matrix
-	font      Name
-	defaults  string
-	frame     Rectangle
-	clip      Rectangle
-	align     Integer
-	multiline bool
-	free      bool
-	choice    *ChoiceField
-}
-
-// annotationShapeKey 按原文和段落方向区分整形结果
-type annotationShapeKey struct {
-	text string
-	rtl  bool
-}
-
-// annotationShaper 在单次外观生成中保留段落整形，并限量缓存断行与字形编码
-type annotationShaper struct {
-	ctx         context.Context
-	shape       TextShaper
-	font        *Font
-	cache       map[annotationShapeKey]*annotationShapedLine
-	entries     map[uint16]fontEncodedGlyph
-	cacheSize   int
-	input       string
-	paragraphs  []annotationShapedParagraph
-	widths      map[uint16]float64
-	resourceIDs []uint16
-	maxBytes    int
-}
-
-// annotationShapedParagraph 保存段落方向与完整整形结果，不随候选行缓存淘汰
-type annotationShapedParagraph struct {
-	line *annotationShapedLine
-	rtl  bool
-}
-
-// annotationShapedLine 保存不可变的整行字形与逻辑簇边界
-type annotationShapedLine struct {
-	runes    []rune
-	glyphs   []ShapedGlyph
-	clusters []annotationShapedCluster
-	advance  float64
-	words    int
-}
-
-// annotationShapedCluster 保存原文范围、视觉顺序和推进量
-type annotationShapedCluster struct {
-	start, end int
-	visual     int
-	advance    float64
-	words      int
 }
 
 // annotationNeedsShaping 判断文字是否需要字形组合、上下文替换或双向排列

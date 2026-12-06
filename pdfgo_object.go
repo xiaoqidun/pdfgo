@@ -59,6 +59,27 @@ type Reference struct {
 	Generation int64
 }
 
+// ReferenceXObject 保存引用表单的目标文件、页面选择及文件标识
+// PageLabel不为nil时按文本页标签选择，否则使用从0开始的PageIndex
+type ReferenceXObject struct {
+	File      FileSpecification
+	PageIndex int64
+	PageLabel *string
+	ID        []String
+}
+
+// ReferenceResolver 由调用方提供目标页面，返回nil时使用代理内容
+// 目标阅读器由调用方维护，须在本次遍历及访问器回调结束前保持可用
+type ReferenceResolver func(context.Context, *Reader, ReferenceXObject) (*Page, error)
+
+// PageLabelRange 保存页标签区间的起始索引、编号格式、前缀及起始编号
+type PageLabelRange struct {
+	Start  int64
+	Style  Name
+	Prefix string
+	First  int64
+}
+
 // pdfObject 实现Object接口
 func (Boolean) pdfObject() {}
 
@@ -258,27 +279,6 @@ func hashObject(h hash.Hash, value Object, depth int) bool {
 	default:
 		return false
 	}
-}
-
-// ReferenceXObject 保存引用表单的目标文件、页面选择及文件标识
-// PageLabel不为nil时按文本页标签选择，否则使用从0开始的PageIndex
-type ReferenceXObject struct {
-	File      FileSpecification
-	PageIndex int64
-	PageLabel *string
-	ID        []String
-}
-
-// ReferenceResolver 由调用方提供目标页面，返回nil时使用代理内容
-// 目标阅读器由调用方维护，须在本次遍历及访问器回调结束前保持可用
-type ReferenceResolver func(context.Context, *Reader, ReferenceXObject) (*Page, error)
-
-// PageLabelRange 保存页标签区间的起始索引、编号格式、前缀及起始编号
-type PageLabelRange struct {
-	Start  int64
-	Style  Name
-	Prefix string
-	First  int64
 }
 
 // ReadReferenceXObject 读取引用表单的Ref字典，不访问目标文件

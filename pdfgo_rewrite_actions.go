@@ -29,6 +29,69 @@ import (
 	"unicode/utf8"
 )
 
+// MovieAnnotation 描述新增视频注解（Rect用默认用户空间，Title为UTF-8），同Movie指针复用资源且源数据在写出期间须可读
+// Activation接受nil（默认播放）、Boolean（false禁用点击）或Dictionary，其中引用须属当前文件；海报支持Boolean或图像流
+// 文件说明仅按结构化字段写出，忽略Dictionary且不自动补充时间与作者
+type MovieAnnotation struct {
+	Rect       Rectangle
+	Title      string
+	Movie      *Movie
+	Activation Object
+}
+
+// NavigationAction 描述导航或媒体播放动作，须且仅须指定一项，库不访问外部资源、不执行脚本或播放媒体
+// URI使用UTF-8或已转义地址并转为ASCII写出；External按结构化字段写出（忽略File.Dictionary），File.Name使用路径或URL
+// Sound音量零值为静音，写出期间源流及文件数据须保持可读；Rendition引用原有或新增屏幕注解
+// Movie指向原有或新增视频注解（未指定Annotation和Target时按Title查找，跨页播放须先跳转），Activation仅写出显式参数且引用须属当前文件
+type NavigationAction struct {
+	Destination *Destination
+	External    *ExternalGoToAction
+	Attachment  *AttachmentAction
+	Sound       *SoundAction
+	Movie       *MovieAction
+	Rendition   *RenditionAction
+	URI         string
+}
+
+// linkNavigation 保存链接目标替换或完整动作序列替换
+type linkNavigation struct {
+	destination    Array
+	action         Dictionary
+	replaceActions bool
+}
+
+// RenditionAction 描述媒体呈现操作，Annotation和Target分别引用原有或新增屏幕注解，须指定一项
+// Operation取0至4，依次表示播放并替换、停止、暂停、恢复、播放或恢复；0和4须提供Rendition
+// 呈现及片段按结构化字段写出，Dictionary不参与写出；参数中的引用须属于当前文件
+// 同一呈现、片段或文件指针复用输出资源，不读取外部文件，不执行播放或脚本
+type RenditionAction struct {
+	Annotation Reference
+	Target     *ScreenAnnotation
+	Operation  int
+	Rendition  *Rendition
+}
+
+// renditionOutput 保存呈现、片段及文件的写出状态，复用共享资源
+type renditionOutput struct {
+	reader     *Reader
+	copy       rewriteObjectCopy
+	renditions map[*Rendition]Reference
+	clips      map[*MediaClip]Reference
+	files      map[*FileSpecification]Reference
+}
+
+// ScreenAnnotation 描述媒体播放区域及点击动作，Rect使用默认用户空间，Title使用UTF-8文字
+// Appearance须为表单流，空值写出空白外观；嵌套引用按流所属Reader解析
+// Actions为空时不添加点击动作，不自动启动媒体，也不创建页面跳转
+// Hidden隐藏静态注解并关闭其鼠标交互，不禁止外部动作在该区域播放媒体
+type ScreenAnnotation struct {
+	Rect       Rectangle
+	Title      string
+	Appearance *Stream
+	Actions    []NavigationAction
+	Hidden     bool
+}
+
 // externalFileSpecification 生成外部文件说明，路径使用UTF-8字节及Unicode文件名
 // 入参: file 文件名称、文件系统及说明
 // 返回: Dictionary 文件说明, error 名称编码或内嵌文件错误
@@ -568,16 +631,6 @@ func (r *Reader) rewriteMovieActivation(ctx context.Context, dict Dictionary) (D
 	return result, ctx.Err()
 }
 
-// MovieAnnotation 描述新增视频注解（Rect用默认用户空间，Title为UTF-8），同Movie指针复用资源且源数据在写出期间须可读
-// Activation接受nil（默认播放）、Boolean（false禁用点击）或Dictionary，其中引用须属当前文件；海报支持Boolean或图像流
-// 文件说明仅按结构化字段写出，忽略Dictionary且不自动补充时间与作者
-type MovieAnnotation struct {
-	Rect       Rectangle
-	Title      string
-	Movie      *Movie
-	Activation Object
-}
-
 // movieAnnotationReplacements 按页追加视频注解，复用视频数据并隔离原注解数组
 // 入参: ctx 取消上下文, additions 页面及新增注解, result 已有替换对象
 // 返回: map[*MovieAnnotation]Reference 新增注解引用, error 页面、资源或取消错误
@@ -726,27 +779,6 @@ func (r *Reader) rewriteMovie(ctx context.Context, movie Movie, result map[Refer
 	}
 	dict["F"] = file
 	return appendRewriteObject(result, number, dict)
-}
-
-// NavigationAction 描述导航或媒体播放动作，须且仅须指定一项，库不访问外部资源、不执行脚本或播放媒体
-// URI使用UTF-8或已转义地址并转为ASCII写出；External按结构化字段写出（忽略File.Dictionary），File.Name使用路径或URL
-// Sound音量零值为静音，写出期间源流及文件数据须保持可读；Rendition引用原有或新增屏幕注解
-// Movie指向原有或新增视频注解（未指定Annotation和Target时按Title查找，跨页播放须先跳转），Activation仅写出显式参数且引用须属当前文件
-type NavigationAction struct {
-	Destination *Destination
-	External    *ExternalGoToAction
-	Attachment  *AttachmentAction
-	Sound       *SoundAction
-	Movie       *MovieAction
-	Rendition   *RenditionAction
-	URI         string
-}
-
-// linkNavigation 保存链接目标替换或完整动作序列替换
-type linkNavigation struct {
-	destination    Array
-	action         Dictionary
-	replaceActions bool
 }
 
 // navigationURI 校验URI并将非ASCII字节及非法URI字符转换为百分号编码
@@ -1120,26 +1152,6 @@ func (r *Reader) replaceDestination(dict Dictionary, destination Array) error {
 	return nil
 }
 
-// RenditionAction 描述媒体呈现操作，Annotation和Target分别引用原有或新增屏幕注解，须指定一项
-// Operation取0至4，依次表示播放并替换、停止、暂停、恢复、播放或恢复；0和4须提供Rendition
-// 呈现及片段按结构化字段写出，Dictionary不参与写出；参数中的引用须属于当前文件
-// 同一呈现、片段或文件指针复用输出资源，不读取外部文件，不执行播放或脚本
-type RenditionAction struct {
-	Annotation Reference
-	Target     *ScreenAnnotation
-	Operation  int
-	Rendition  *Rendition
-}
-
-// renditionOutput 保存呈现、片段及文件的写出状态，复用共享资源
-type renditionOutput struct {
-	reader     *Reader
-	copy       rewriteObjectCopy
-	renditions map[*Rendition]Reference
-	clips      map[*MediaClip]Reference
-	files      map[*FileSpecification]Reference
-}
-
 // renditionActions 校验屏幕归属并写出媒体动作及共享资源
 // 入参: ctx 取消上下文, options 替换配置, added 新增屏幕引用, result 已有替换对象
 // 返回: map[*RenditionAction]Dictionary 呈现动作, error 目标、媒体或取消错误
@@ -1420,18 +1432,6 @@ func (w *renditionOutput) header(kind, subtype Name, name string, parameters map
 		}
 	}
 	return dict, w.copy.ctx.Err()
-}
-
-// ScreenAnnotation 描述媒体播放区域及点击动作，Rect使用默认用户空间，Title使用UTF-8文字
-// Appearance须为表单流，空值写出空白外观；嵌套引用按流所属Reader解析
-// Actions为空时不添加点击动作，不自动启动媒体，也不创建页面跳转
-// Hidden隐藏静态注解并关闭其鼠标交互，不禁止外部动作在该区域播放媒体
-type ScreenAnnotation struct {
-	Rect       Rectangle
-	Title      string
-	Appearance *Stream
-	Actions    []NavigationAction
-	Hidden     bool
 }
 
 // screenAnnotationReplacements 追加屏幕注解并记录页面归属，不改变原注解顺序

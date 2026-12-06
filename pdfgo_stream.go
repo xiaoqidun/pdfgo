@@ -40,6 +40,133 @@ const defaultMaxStreamBytes int64 = 256 << 20
 // defaultMaxFilterChain 限制单个流默认最大过滤器链深度
 const defaultMaxFilterChain = 16
 
+// streamFilterAliases 保存内联图像的标准过滤器缩写
+var streamFilterAliases = map[Name]Name{
+	"AHx": "ASCIIHexDecode",
+	"A85": "ASCII85Decode",
+	"LZW": "LZWDecode",
+	"Fl":  "FlateDecode",
+	"RL":  "RunLengthDecode",
+	"CCF": "CCITTFaxDecode",
+	"DCT": "DCTDecode",
+}
+
+// flateReaderPool 复用zlib解码器，降低高频Flate流解压的堆分配
+var flateReaderPool sync.Pool
+
+// brotliReaderPool 复用标准窗口Brotli解码器，降低高频Brotli流解压的堆分配
+var brotliReaderPool sync.Pool
+
+// brotliLargeReaderPool 复用大窗口Brotli解码器，与标准窗口缓冲池隔离
+var brotliLargeReaderPool sync.Pool
+
+// emptyZlibStream 保存空数据的合法zlib流，用于在归还解码器时解除原输入引用
+var emptyZlibStream = []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
+
+// filterRefEntry 保存过滤器间接引用的只读解析结果或原始解析错误
+type filterRefEntry struct {
+	value Object
+	err   error
+}
+
+// Stream 保存流字典、未经解码的数据及间接对象引用
+// 多工作视图并发场景应通过Reader.DecodeStreamContext解码共享流
+type Stream struct {
+	Dictionary     Dictionary
+	Data           []byte
+	Reference      Reference
+	reader         *Reader
+	cache          *objectCache
+	filterRefs     map[Reference]filterRefEntry
+	maxStreamBytes int64
+	maxFilterChain int
+	hasWarning     bool
+	decrypted      bool
+	compressed     bool
+}
+
+// contextInput 在分块读取之间检查取消
+type contextInput struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+// brotliBitReader 按LSB优先读取Brotli比特流，用于元块头及压缩块边界预检
+type brotliBitReader struct {
+	data      []byte
+	bitPos    int64
+	totalBits int64
+}
+
+// brotliHuffman 保存Brotli规范霍夫曼表，用于预检跳过非末尾压缩块
+type brotliHuffman struct {
+	single    bool
+	singleSym uint16
+	maxLen    int
+	count     [16]int
+	firstCode [16]int
+	firstSym  [16]int
+	symbols   []uint16
+}
+
+// brotliSkipStatus 表示压缩元块预检跳过的状态结果
+type brotliSkipStatus uint8
+
+// brotliSkipDone 等常量表示压缩元块预检跳过的结果状态
+const (
+	brotliSkipDone brotliSkipStatus = iota
+	brotliSkipUnsupported
+	brotliSkipTruncated
+	brotliSkipCorrupt
+)
+
+// brotliCodeLenOrder 等常量表对应RFC 7932霍夫曼码长、块长、插入复制长度及大窗口距离上限定义
+var (
+	brotliCodeLenOrder     = [18]byte{1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	brotliCodeLenPrefixLen = [16]byte{2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4}
+	brotliCodeLenPrefixVal = [16]byte{0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5}
+	brotliBlockLenOffset   = [26]uint32{1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625}
+	brotliBlockLenExtra    = [26]uint{2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24}
+	brotliInsBase          = [24]uint32{0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594}
+	brotliInsExtra         = [24]uint{0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24}
+	brotliCopyBase         = [24]uint32{2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118}
+	brotliCopyExtra        = [24]uint{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24}
+	brotliCmdInsRange      = [11]uint8{0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16}
+	brotliCmdCopyRange     = [11]uint8{0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16}
+	brotliMaxDistSymBound  = [4]uint32{0, 4, 12, 28}
+	brotliMaxDistSymDiff   = [4]uint32{73, 126, 228, 424}
+)
+
+// 输出压缩模式：原始、无损和有损
+const (
+	CompressionUnchanged CompressionMode = iota
+	CompressionLossless
+	CompressionLossy
+)
+
+// 有损压缩预设：轻压、均衡和强压
+const (
+	CompressionLight CompressionLevel = iota
+	CompressionMedium
+	CompressionStrong
+)
+
+// CompressionMode 选择原始、无损或有损输出策略
+type CompressionMode uint8
+
+// CompressionLevel 选择轻压、均衡或强压，仅用于有损模式
+type CompressionLevel uint8
+
+// CompressionOptions 配置输出压缩，原始模式沿用现有输出策略，不额外优化
+// Quality为有损质量1至100，0按Level使用85、60或40
+// MaxDPI为图片降采样目标1至9600，0按Level使用不限、150或96，不改变页面尺寸
+type CompressionOptions struct {
+	Mode    CompressionMode  `json:"mode"`
+	Level   CompressionLevel `json:"level,omitempty"`
+	Quality int              `json:"quality,omitempty"`
+	MaxDPI  int              `json:"maxDPI,omitempty"`
+}
+
 // normalizeMaxStreamBytes 规范化流解压字节上限，零值取默认值，负值表示不限制
 // 入参: limit 配置的字节上限
 // 返回: int64 规范化上限
@@ -90,57 +217,6 @@ func effectiveStreamLimits(reader *Reader, stream *Stream) (int64, int) {
 		maxChain = 0
 	}
 	return maxBytes, maxChain
-}
-
-// streamFilterAliases 保存内联图像的标准过滤器缩写
-var streamFilterAliases = map[Name]Name{
-	"AHx": "ASCIIHexDecode",
-	"A85": "ASCII85Decode",
-	"LZW": "LZWDecode",
-	"Fl":  "FlateDecode",
-	"RL":  "RunLengthDecode",
-	"CCF": "CCITTFaxDecode",
-	"DCT": "DCTDecode",
-}
-
-// flateReaderPool 复用zlib解码器，降低高频Flate流解压的堆分配
-var flateReaderPool sync.Pool
-
-// brotliReaderPool 复用标准窗口Brotli解码器，降低高频Brotli流解压的堆分配
-var brotliReaderPool sync.Pool
-
-// brotliLargeReaderPool 复用大窗口Brotli解码器，与标准窗口缓冲池隔离
-var brotliLargeReaderPool sync.Pool
-
-// emptyZlibStream 保存空数据的合法zlib流，用于在归还解码器时解除原输入引用
-var emptyZlibStream = []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
-
-// filterRefEntry 保存过滤器间接引用的只读解析结果或原始解析错误
-type filterRefEntry struct {
-	value Object
-	err   error
-}
-
-// Stream 保存流字典、未经解码的数据及间接对象引用
-// 多工作视图并发场景应通过Reader.DecodeStreamContext解码共享流
-type Stream struct {
-	Dictionary     Dictionary
-	Data           []byte
-	Reference      Reference
-	reader         *Reader
-	cache          *objectCache
-	filterRefs     map[Reference]filterRefEntry
-	maxStreamBytes int64
-	maxFilterChain int
-	hasWarning     bool
-	decrypted      bool
-	compressed     bool
-}
-
-// contextInput 在分块读取之间检查取消
-type contextInput struct {
-	ctx    context.Context
-	reader io.Reader
 }
 
 // limitStreamReader 在有效字节上限小于最大有符号整数时包装超限探测读取器，避免加一溢出
@@ -793,52 +869,6 @@ func releaseZlibReader(reader io.ReadCloser) {
 		}
 	}
 }
-
-// brotliBitReader 按LSB优先读取Brotli比特流，用于元块头及压缩块边界预检
-type brotliBitReader struct {
-	data      []byte
-	bitPos    int64
-	totalBits int64
-}
-
-// brotliHuffman 保存Brotli规范霍夫曼表，用于预检跳过非末尾压缩块
-type brotliHuffman struct {
-	single    bool
-	singleSym uint16
-	maxLen    int
-	count     [16]int
-	firstCode [16]int
-	firstSym  [16]int
-	symbols   []uint16
-}
-
-// brotliSkipStatus 表示压缩元块预检跳过的状态结果
-type brotliSkipStatus uint8
-
-// brotliSkipDone 等常量表示压缩元块预检跳过的结果状态
-const (
-	brotliSkipDone brotliSkipStatus = iota
-	brotliSkipUnsupported
-	brotliSkipTruncated
-	brotliSkipCorrupt
-)
-
-// brotliCodeLenOrder 等常量表对应RFC 7932霍夫曼码长、块长、插入复制长度及大窗口距离上限定义
-var (
-	brotliCodeLenOrder     = [18]byte{1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15}
-	brotliCodeLenPrefixLen = [16]byte{2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4}
-	brotliCodeLenPrefixVal = [16]byte{0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5}
-	brotliBlockLenOffset   = [26]uint32{1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625}
-	brotliBlockLenExtra    = [26]uint{2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24}
-	brotliInsBase          = [24]uint32{0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594}
-	brotliInsExtra         = [24]uint{0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24}
-	brotliCopyBase         = [24]uint32{2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118}
-	brotliCopyExtra        = [24]uint{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24}
-	brotliCmdInsRange      = [11]uint8{0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16}
-	brotliCmdCopyRange     = [11]uint8{0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16}
-	brotliMaxDistSymBound  = [4]uint32{0, 4, 12, 28}
-	brotliMaxDistSymDiff   = [4]uint32{73, 126, 228, 424}
-)
 
 // readBits 从比特流中顺序读取指定位数的无符号整数
 // 入参: n 需读取的位数
@@ -2164,36 +2194,6 @@ func (r *contextInput) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	return r.reader.Read(p)
-}
-
-// 输出压缩模式：原始、无损和有损
-const (
-	CompressionUnchanged CompressionMode = iota
-	CompressionLossless
-	CompressionLossy
-)
-
-// 有损压缩预设：轻压、均衡和强压
-const (
-	CompressionLight CompressionLevel = iota
-	CompressionMedium
-	CompressionStrong
-)
-
-// CompressionMode 选择原始、无损或有损输出策略
-type CompressionMode uint8
-
-// CompressionLevel 选择轻压、均衡或强压，仅用于有损模式
-type CompressionLevel uint8
-
-// CompressionOptions 配置输出压缩，原始模式沿用现有输出策略，不额外优化
-// Quality为有损质量1至100，0按Level使用85、60或40
-// MaxDPI为图片降采样目标1至9600，0按Level使用不限、150或96，不改变页面尺寸
-type CompressionOptions struct {
-	Mode    CompressionMode  `json:"mode"`
-	Level   CompressionLevel `json:"level,omitempty"`
-	Quality int              `json:"quality,omitempty"`
-	MaxDPI  int              `json:"maxDPI,omitempty"`
 }
 
 // Validate 检查压缩档位、画质及精度范围

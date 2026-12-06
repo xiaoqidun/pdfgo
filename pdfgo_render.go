@@ -1097,6 +1097,10 @@ func (b *sceneBuilder) visitImage(mark ImageMark) error {
 	b.rec.Save()
 	b.rec.Concat(imgMat)
 	defer b.rec.Restore()
+	filter := gfxgo.FilterAuto
+	if mark.Image.Interpolate {
+		filter = gfxgo.FilterBilinear
+	}
 	if mark.Image.ImageMask {
 		if cached.mask == nil || mark.Style.Fill.None {
 			return nil
@@ -1106,18 +1110,14 @@ func (b *sceneBuilder) visitImage(mark ImageMark) error {
 			return err
 		}
 		if handled {
-			b.rec.DrawMask(cached.mask, dst, gpPaint)
+			b.rec.DrawMask(cached.mask, dst, filter, gpPaint)
 			return nil
 		}
-		b.rec.DrawMask(cached.mask, dst, gfxgo.Solid(pdfRGBAColor(mark.Style.Fill.RGB, mark.Style.Fill.Alpha)))
+		b.rec.DrawMask(cached.mask, dst, filter, gfxgo.Solid(pdfRGBAColor(mark.Style.Fill.RGB, mark.Style.Fill.Alpha)))
 		return nil
 	}
 	if cached.surf == nil {
 		return nil
-	}
-	filter := gfxgo.FilterAuto
-	if mark.Image.Interpolate {
-		filter = gfxgo.FilterBilinear
 	}
 	opacity := float32(clampUnit(mark.Style.Fill.Alpha))
 	if opacity <= 0 {
@@ -1302,16 +1302,11 @@ func (b *sceneBuilder) strokePathWithPaint(path gfxgo.Path, st Style, strokeMat 
 				style.Dashes = scaled
 				style.DashOffset *= scale
 			}
-		} else if inv, ok := sm.Invert(); ok {
-			localPath := path.Transform(inv)
+		} else {
 			if style.Width <= 0 {
 				style.Width = 0.5 / max(1e-3, sm.MaxScale())
 			}
-			expanded, err := gfxgo.StrokePath(localPath, style)
-			if err != nil || expanded.Empty() {
-				return nil
-			}
-			return b.fillPathWithPaint(expanded.Transform(sm), gfxgo.FillNonZero, paint)
+			style.PenMatrix = sm
 		}
 	} else if style.Width <= 0 {
 		style.Hairline = true
@@ -1494,7 +1489,6 @@ func (b *sceneBuilder) buildMeshPaint(g *MeshGradient, alpha float64) gfxgo.Pain
 		}
 	}
 	useFunc := g.UsesFunction()
-	sampler := g.NewSampler()
 	evalColor := func(vals []float64) gfxgo.Color {
 		if g.Space == nil {
 			return gfxgo.Transparent
@@ -1505,80 +1499,52 @@ func (b *sceneBuilder) buildMeshPaint(g *MeshGradient, alpha float64) gfxgo.Pain
 		}
 		return pdfRGBAColor(rgb, alpha)
 	}
-	evalSample := func(patchIdx int, u, v float64) gfxgo.Color {
-		vals, err := sampler.ValuesAt(patchIdx, u, v)
-		if err != nil || g.Space == nil {
-			return gfxgo.Transparent
-		}
-		return evalColor(vals[:g.Space.Components()])
-	}
-	if !useFunc {
-		for _, p := range g.Patches {
-			var mp gfxgo.MeshPatch
-			for u := 0; u < 4; u++ {
-				for v := 0; v < 4; v++ {
-					mp.Points[u][v] = gfxgo.Pt(p.Points[u][v].X, p.Points[u][v].Y)
-				}
+	for _, p := range g.Patches {
+		var mp gfxgo.MeshPatch
+		for u := 0; u < 4; u++ {
+			for v := 0; v < 4; v++ {
+				mp.Points[u][v] = gfxgo.Pt(p.Points[u][v].X, p.Points[u][v].Y)
 			}
+		}
+		if !useFunc {
 			mp.Colors[0][0] = evalColor(p.Colors[0])
 			mp.Colors[0][1] = evalColor(p.Colors[1])
 			mp.Colors[1][1] = evalColor(p.Colors[2])
 			mp.Colors[1][0] = evalColor(p.Colors[3])
-			spec.Patches = append(spec.Patches, mp)
 		}
-		for _, tr := range g.Triangles {
-			spec.Triangles = append(spec.Triangles, gfxgo.MeshTriangle{
-				A: gfxgo.MeshVertex{Pos: gfxgo.Pt(tr.Points[0].X, tr.Points[0].Y), Color: evalColor(tr.Colors[0])},
-				B: gfxgo.MeshVertex{Pos: gfxgo.Pt(tr.Points[1].X, tr.Points[1].Y), Color: evalColor(tr.Colors[1])},
-				C: gfxgo.MeshVertex{Pos: gfxgo.Pt(tr.Points[2].X, tr.Points[2].Y), Color: evalColor(tr.Colors[2])},
-			})
+		spec.Patches = append(spec.Patches, mp)
+	}
+	for _, tr := range g.Triangles {
+		mt := gfxgo.MeshTriangle{
+			A: gfxgo.MeshVertex{Pos: gfxgo.Pt(tr.Points[0].X, tr.Points[0].Y)},
+			B: gfxgo.MeshVertex{Pos: gfxgo.Pt(tr.Points[1].X, tr.Points[1].Y)},
+			C: gfxgo.MeshVertex{Pos: gfxgo.Pt(tr.Points[2].X, tr.Points[2].Y)},
 		}
-	} else {
-		const steps = 8
-		for pi, p := range g.Patches {
-			var grid [steps + 1][steps + 1]gfxgo.MeshVertex
-			for iu := 0; iu <= steps; iu++ {
-				u := float64(iu) / steps
-				for iv := 0; iv <= steps; iv++ {
-					v := float64(iv) / steps
-					pt := p.PointAt(u, v)
-					grid[iu][iv] = gfxgo.MeshVertex{
-						Pos:   gfxgo.Pt(pt.X, pt.Y),
-						Color: evalSample(pi, u, v),
-					}
-				}
+		if !useFunc {
+			mt.A.Color = evalColor(tr.Colors[0])
+			mt.B.Color = evalColor(tr.Colors[1])
+			mt.C.Color = evalColor(tr.Colors[2])
+		}
+		spec.Triangles = append(spec.Triangles, mt)
+	}
+	if useFunc {
+		sampler := g.NewSampler()
+		patchCount := len(g.Patches)
+		evalSample := func(idx int, u, v float64) gfxgo.Color {
+			vals, err := sampler.ValuesAt(idx, u, v)
+			if err != nil || g.Space == nil {
+				return gfxgo.Transparent
 			}
-			for iu := 0; iu < steps; iu++ {
-				for iv := 0; iv < steps; iv++ {
-					spec.Triangles = append(spec.Triangles,
-						gfxgo.MeshTriangle{A: grid[iu][iv], B: grid[iu+1][iv], C: grid[iu+1][iv+1]},
-						gfxgo.MeshTriangle{A: grid[iu][iv], B: grid[iu+1][iv+1], C: grid[iu][iv+1]},
-					)
-				}
+			return evalColor(vals[:g.Space.Components()])
+		}
+		if patchCount > 0 {
+			spec.SamplePatch = func(patchIdx int, u, v float64) gfxgo.Color {
+				return evalSample(patchIdx, u, v)
 			}
 		}
-		for ti, tr := range g.Triangles {
-			idx := len(g.Patches) + ti
-			const tSteps = 4
-			for i := 0; i < tSteps; i++ {
-				for j := 0; j < tSteps-i; j++ {
-					vtx := func(a, c int) gfxgo.MeshVertex {
-						u := float64(a) / tSteps
-						v := float64(c) / tSteps
-						w := 1 - u - v
-						px := w*tr.Points[0].X + u*tr.Points[1].X + v*tr.Points[2].X
-						py := w*tr.Points[0].Y + u*tr.Points[1].Y + v*tr.Points[2].Y
-						return gfxgo.MeshVertex{Pos: gfxgo.Pt(px, py), Color: evalSample(idx, u, v)}
-					}
-					v00 := vtx(i, j)
-					v10 := vtx(i+1, j)
-					v01 := vtx(i, j+1)
-					spec.Triangles = append(spec.Triangles, gfxgo.MeshTriangle{A: v00, B: v10, C: v01})
-					if i+j+1 < tSteps {
-						v11 := vtx(i+1, j+1)
-						spec.Triangles = append(spec.Triangles, gfxgo.MeshTriangle{A: v10, B: v11, C: v01})
-					}
-				}
+		if len(g.Triangles) > 0 {
+			spec.SampleTriangle = func(triIdx int, u, v float64) gfxgo.Color {
+				return evalSample(patchCount+triIdx, u, v)
 			}
 		}
 	}
@@ -1654,7 +1620,7 @@ func (b *sceneBuilder) buildSoftMask(sm *SoftMask) (*gfxgo.SoftMask, error) {
 	sub.resetTransientLayers()
 	mode := gfxgo.MaskAlpha
 	if sm.Subtype == "Luminosity" {
-		mode = gfxgo.MaskLuminosity
+		mode = gfxgo.MaskLuminosityBT601
 	}
 	backdrop := gfxgo.Transparent
 	if len(sm.Backdrop) > 0 && sm.ColorSpace != nil {
@@ -1782,19 +1748,14 @@ func (b *sceneBuilder) decodeImageSurface(img *Image, maskStream *Stream, reqSiz
 	if err != nil {
 		return nil, err
 	}
-	if decoded == nil {
+	if decoded == nil || decoded.Bounds().Empty() {
 		return nil, nil
 	}
 	res := &cachedImageSurface{}
 	if img.ImageMask {
-		bounds := decoded.Bounds()
-		w, h := bounds.Dx(), bounds.Dy()
-		maskSurf, serr := gfxgo.NewSurface(w, h, gfxgo.PixelAlpha8, gfxgo.SRGB())
+		maskSurf, serr := gfxgo.AlphaMaskFromImageContext(b.ctx, decoded, true)
 		if serr != nil {
 			return nil, serr
-		}
-		if ferr := fillAlphaMaskContext(b.ctx, maskSurf, decoded); ferr != nil {
-			return nil, ferr
 		}
 		res.mask = maskSurf
 	} else {
@@ -1810,280 +1771,20 @@ func (b *sceneBuilder) decodeImageSurface(img *Image, maskStream *Stream, reqSiz
 	return res, nil
 }
 
-// imageToSurfaceContext 零接口装箱将常见图像及deviceSampleImage高速转换为预乘RGBA8表面并响应取消
-// 入参: ctx 取消上下文, src 源图像
-// 返回: *gfxgo.Surface 预乘像素表面, error 转换或取消错误
+// imageToSurfaceContext 解包deviceSampleImage并委托gfxgo高速转换为Surface同时响应取消
+// 入参: ctx 取消Context, src 源图像
+// 返回: *gfxgo.Surface 像素表面, error 转换或取消错误
 func imageToSurfaceContext(ctx context.Context, src image.Image) (*gfxgo.Surface, error) {
 	if ds, ok := src.(*deviceSampleImage); ok && ds.mask == nil && ds.palette == nil && !ds.embedded {
 		return imageToSurfaceContext(ctx, ds.source)
 	}
-	if rgba, ok := src.(*image.RGBA); ok {
-		return gfxgo.SurfaceFromRGBA(rgba, gfxgo.SRGB())
-	}
-	b := src.Bounds()
-	w, h := b.Dx(), b.Dy()
-	if w <= 0 || h <= 0 {
-		return nil, nil
-	}
-	dst, err := gfxgo.NewSurface(w, h, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
-	if err != nil {
-		return nil, err
-	}
-	switch s := src.(type) {
-	case *image.NRGBA:
-		for y := 0; y < h; y++ {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
-			dRow := dst.Data[y*dst.Stride:]
-			for x := 0; x < w; x++ {
-				off := x * 4
-				a := uint32(sRow[off+3])
-				if a == 255 {
-					dRow[off] = sRow[off]
-					dRow[off+1] = sRow[off+1]
-					dRow[off+2] = sRow[off+2]
-					dRow[off+3] = 255
-				} else if a != 0 {
-					dRow[off] = uint8((uint32(sRow[off])*a + 127) / 255)
-					dRow[off+1] = uint8((uint32(sRow[off+1])*a + 127) / 255)
-					dRow[off+2] = uint8((uint32(sRow[off+2])*a + 127) / 255)
-					dRow[off+3] = uint8(a)
-				}
-			}
-		}
-	case *image.Gray:
-		for y := 0; y < h; y++ {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
-			dRow := dst.Data[y*dst.Stride:]
-			for x := 0; x < w; x++ {
-				v := sRow[x]
-				off := x * 4
-				dRow[off], dRow[off+1], dRow[off+2], dRow[off+3] = v, v, v, 255
-			}
-		}
-	case *image.Gray16:
-		for y := 0; y < h; y++ {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
-			dRow := dst.Data[y*dst.Stride:]
-			for x := 0; x < w; x++ {
-				v := sRow[x*2]
-				off := x * 4
-				dRow[off], dRow[off+1], dRow[off+2], dRow[off+3] = v, v, v, 255
-			}
-		}
-	case *image.YCbCr:
-		for y := 0; y < h; y++ {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			sy := b.Min.Y + y
-			dRow := dst.Data[y*dst.Stride:]
-			for x := 0; x < w; x++ {
-				sx := b.Min.X + x
-				yi := s.YOffset(sx, sy)
-				ci := s.COffset(sx, sy)
-				r, g, bl := color.YCbCrToRGB(s.Y[yi], s.Cb[ci], s.Cr[ci])
-				off := x * 4
-				dRow[off], dRow[off+1], dRow[off+2], dRow[off+3] = r, g, bl, 255
-			}
-		}
-	case *image.CMYK:
-		for y := 0; y < h; y++ {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
-			dRow := dst.Data[y*dst.Stride:]
-			for x := 0; x < w; x++ {
-				off := x * 4
-				r, g, bl := color.CMYKToRGB(sRow[off], sRow[off+1], sRow[off+2], sRow[off+3])
-				dRow[off], dRow[off+1], dRow[off+2], dRow[off+3] = r, g, bl, 255
-			}
-		}
-	case *image.Paletted:
-		var pal [256][4]uint8
-		for i, c := range s.Palette {
-			if i >= 256 {
-				break
-			}
-			r, g, bl, a := c.RGBA()
-			pal[i] = [4]uint8{uint8(r >> 8), uint8(g >> 8), uint8(bl >> 8), uint8(a >> 8)}
-		}
-		for y := 0; y < h; y++ {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
-			dRow := dst.Data[y*dst.Stride:]
-			for x := 0; x < w; x++ {
-				p := pal[sRow[x]]
-				off := x * 4
-				dRow[off], dRow[off+1], dRow[off+2], dRow[off+3] = p[0], p[1], p[2], p[3]
-			}
-		}
-	case interface{ NRGBA64At(int, int) color.NRGBA64 }:
-		for y := 0; y < h; y++ {
-			if y&15 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			sy := b.Min.Y + y
-			dRow := dst.Data[y*dst.Stride:]
-			for x := 0; x < w; x++ {
-				c := s.NRGBA64At(b.Min.X+x, sy)
-				a := uint32(c.A >> 8)
-				off := x * 4
-				if a == 255 {
-					dRow[off] = uint8(c.R >> 8)
-					dRow[off+1] = uint8(c.G >> 8)
-					dRow[off+2] = uint8(c.B >> 8)
-					dRow[off+3] = 255
-				} else if a != 0 {
-					dRow[off] = uint8(((uint32(c.R>>8) * a) + 127) / 255)
-					dRow[off+1] = uint8(((uint32(c.G>>8) * a) + 127) / 255)
-					dRow[off+2] = uint8(((uint32(c.B>>8) * a) + 127) / 255)
-					dRow[off+3] = uint8(a)
-				}
-			}
-		}
-	default:
-		for y := 0; y < h; y++ {
-			if y&15 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			sy := b.Min.Y + y
-			dRow := dst.Data[y*dst.Stride:]
-			for x := 0; x < w; x++ {
-				r, g, bl, a := src.At(b.Min.X+x, sy).RGBA()
-				off := x * 4
-				dRow[off] = uint8(r >> 8)
-				dRow[off+1] = uint8(g >> 8)
-				dRow[off+2] = uint8(bl >> 8)
-				dRow[off+3] = uint8(a >> 8)
-			}
-		}
-	}
-	return dst, nil
+	return gfxgo.SurfaceFromImageContext(ctx, src, gfxgo.SRGB())
 }
 
-// fillAlphaMaskContext 将模板遮罩图像高速转换为PixelAlpha8反相覆盖掩码并响应取消
-// 入参: ctx 取消上下文, dst 目标Alpha8表面, src 已解码的灰度或RGBA图像
-// 返回: error 取消错误
-func fillAlphaMaskContext(ctx context.Context, dst *gfxgo.Surface, src image.Image) error {
-	b := src.Bounds()
-	w, h := b.Dx(), b.Dy()
-	switch s := src.(type) {
-	case *image.Gray:
-		for y := 0; y < h; y++ {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
-			dRow := dst.Data[y*dst.Stride:]
-			for x := 0; x < w; x++ {
-				dRow[x] = 255 - sRow[x]
-			}
-		}
-	case *image.Gray16:
-		for y := 0; y < h; y++ {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
-			dRow := dst.Data[y*dst.Stride:]
-			for x := 0; x < w; x++ {
-				dRow[x] = 255 - sRow[x*2]
-			}
-		}
-	case *image.NRGBA:
-		for y := 0; y < h; y++ {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
-			dRow := dst.Data[y*dst.Stride:]
-			for x := 0; x < w; x++ {
-				off := x * 4
-				luma := uint8((19595*uint32(sRow[off]) + 38470*uint32(sRow[off+1]) + 7471*uint32(sRow[off+2]) + 32768) >> 16)
-				dRow[x] = 255 - luma
-			}
-		}
-	case *image.RGBA:
-		for y := 0; y < h; y++ {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
-			dRow := dst.Data[y*dst.Stride:]
-			for x := 0; x < w; x++ {
-				off := x * 4
-				luma := uint8((19595*uint32(sRow[off]) + 38470*uint32(sRow[off+1]) + 7471*uint32(sRow[off+2]) + 32768) >> 16)
-				dRow[x] = 255 - luma
-			}
-		}
-	case interface{ NRGBA64At(int, int) color.NRGBA64 }:
-		for y := 0; y < h; y++ {
-			if y&15 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			sy := b.Min.Y + y
-			dRow := dst.Data[y*dst.Stride:]
-			for x := 0; x < w; x++ {
-				c := s.NRGBA64At(b.Min.X+x, sy)
-				luma := uint8((19595*uint32(c.R) + 38470*uint32(c.G) + 7471*uint32(c.B) + 1<<23) >> 24)
-				dRow[x] = 255 - luma
-			}
-		}
-	default:
-		for y := 0; y < h; y++ {
-			if y&15 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			sy := b.Min.Y + y
-			dRow := dst.Data[y*dst.Stride:]
-			for x := 0; x < w; x++ {
-				r, g, bl, _ := src.At(b.Min.X+x, sy).RGBA()
-				luma := uint8((19595*r + 38470*g + 7471*bl + 1<<23) >> 24)
-				dRow[x] = 255 - luma
-			}
-		}
-	}
-	return nil
+// FilterMargin 返回零邻域半径，允许GFXGo在多核瓦片并发中直接执行传递函数点滤镜
+// 返回: int 邻域边距
+func (*pdfTransferFilter) FilterMargin() int {
+	return 0
 }
 
 // initLUT 预计算RGB三通道256项传递函数查找表，消除逐像素浮点求值开销

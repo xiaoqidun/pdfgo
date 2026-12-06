@@ -84,6 +84,19 @@ type cffFontMetrics struct {
 	widths                     map[uint16]float64
 }
 
+// ttfFontMetrics 保存内嵌TrueType的unitsPerEm与hmtx水平字宽表
+type ttfFontMetrics struct {
+	unitsPerEm  uint16
+	numHMetrics int
+	hmtx        []byte
+}
+
+// VerticalMetrics 保存千分之一字形单位的竖排纵向位移及相对于横排原点的位置
+type VerticalMetrics struct {
+	Advance float64
+	Origin  Point
+}
+
 // readType1FontMetrics 读取PFA或PFB的矩阵及字形索引，不执行字形指令
 // 入参: ctx 取消上下文, data 内嵌Type1程序
 // 返回: *type1FontMetrics 度量资源, error 结构或取消错误
@@ -956,13 +969,6 @@ func (m *cffFontMetrics) type2Width(ctx context.Context, data []byte, args *[]fl
 	return 0, false, fmt.Errorf("incomplete CFF glyph metrics")
 }
 
-// ttfFontMetrics 保存内嵌TrueType的unitsPerEm与hmtx水平字宽表
-type ttfFontMetrics struct {
-	unitsPerEm  uint16
-	numHMetrics int
-	hmtx        []byte
-}
-
 // readTTFFontMetrics 读取TrueType的head、hhea与hmtx表用于缺失Widths时的字宽回退
 // 入参: ctx 取消上下文, data 内嵌TrueType程序
 // 返回: *ttfFontMetrics 水平度量表, error 表缺失、截断或取消错误
@@ -1012,12 +1018,6 @@ func (m *ttfFontMetrics) glyphWidth(id uint16) float64 {
 	}
 	advance := binary.BigEndian.Uint16(m.hmtx[index*4 : index*4+2])
 	return float64(advance) * 1000 / float64(m.unitsPerEm)
-}
-
-// VerticalMetrics 保存千分之一字形单位的竖排纵向位移及相对于横排原点的位置
-type VerticalMetrics struct {
-	Advance float64
-	Origin  Point
 }
 
 // readVerticalMetricsContext 读取竖排度量并响应本次取消

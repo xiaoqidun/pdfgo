@@ -62,6 +62,139 @@ type annotationRichParagraph struct {
 	runs  []annotationRichRun
 }
 
+// maxAnnotationRichCSSParts 限制单次富文本CSS属性或列表切分的最大项数
+const maxAnnotationRichCSSParts = 4096
+
+// maxAnnotationRichFamilies 限制富文本单条样式允许声明的唯一字体家族数量上限
+const maxAnnotationRichFamilies = 64
+
+// 富文本装饰类型
+const (
+	annotationRichUnderline uint8 = 1 << iota
+	annotationRichStrike
+)
+
+// 富文本嵌套与装饰上限
+const (
+	maxAnnotationRichDepth           = 64
+	maxAnnotationRichDecorations     = 16
+	maxAnnotationRichDecorationSpans = 65536
+	maxAnnotationRichContentBytes    = 16 << 20
+)
+
+// annotationRichDecoration 保留声明元素的装饰样式，后代颜色和基线不改变祖先装饰
+type annotationRichDecoration struct {
+	parent *annotationRichDecoration
+	kind   uint8
+	size   *float64
+	color  *[3]float64
+	rise   float64
+	depth  int
+}
+
+// annotationRichDecorationSpan 保存一段装饰的局部坐标及来源
+type annotationRichDecorationSpan struct {
+	origin            *annotationRichDecoration
+	x, y, width, size float64
+}
+
+// annotationRichDecorations 合并同一来源的连续装饰，避免样式切换处出现接缝
+type annotationRichDecorations struct {
+	spans []annotationRichDecorationSpan
+	last  map[*annotationRichDecoration]int
+}
+
+// annotationRichFont 保存外观内的字体资源、家族属性及所需字符映射
+type annotationRichFont struct {
+	name    Name
+	font    *Font
+	family  string
+	weight  int
+	stretch int
+	italic  bool
+	letters map[rune]annotationLetter
+}
+
+// annotationRichFonts 在单次外观生成中选择和复用字体，不修改源资源
+type annotationRichFonts struct {
+	reader  *Reader
+	ctx     context.Context
+	fonts   Dictionary
+	entries []*annotationRichFont
+	wanted  map[rune]bool
+	base    *annotationRichFont
+}
+
+// annotationRichFontSelection 缓存同一样式的重复字符选字结果，字体资源增加时重新选择
+type annotationRichFontSelection struct {
+	source     *annotationRichFonts
+	style      *annotationRichStyle
+	generation int
+	cache      map[rune]*annotationRichFont
+}
+
+// annotationRichGlyphCapacity 限制单段字形缓冲的初始容量，超出后按需增长
+const annotationRichGlyphCapacity = 1 << 16
+
+// maxAnnotationRichLines 限制单次富文本排版允许生成的最大行数或列数
+const maxAnnotationRichLines = 65536
+
+// annotationRichGlyph 保存富文本字符及实际选用的字体和样式
+type annotationRichGlyph struct {
+	letter annotationLetter
+	font   *annotationRichFont
+	style  *annotationRichStyle
+}
+
+// annotationRichLine 保存排版行的范围、对齐及混合字体度量
+type annotationRichLine struct {
+	glyphs  []annotationRichGlyph
+	style   *annotationRichStyle
+	width   float64
+	ascent  float64
+	descent float64
+	advance float64
+}
+
+// annotationRichStyleKey 按影响选字的样式字段复用字体选择缓存
+type annotationRichStyleKey struct {
+	first   *annotationRichFamilyName
+	length  int
+	weight  int
+	stretch int
+	italic  int8
+}
+
+// annotationRichVertical 保存富文本竖排的字体、段落和外观坐标
+type annotationRichVertical struct {
+	glyphs     [][]annotationRichGlyph
+	paragraphs []annotationRichParagraph
+	state      graphicsState
+	defaults   string
+	matrix     Matrix
+	frame      Rectangle
+	clip       Rectangle
+	multiline  bool
+	comb       int
+	align      int
+	maxBytes   int
+	free       bool
+}
+
+// annotationRichColumn 保存混合字体列及其占用范围
+type annotationRichColumn struct {
+	glyphs  []annotationRichGlyph
+	style   *annotationRichStyle
+	bounds  Rectangle
+	advance float64
+}
+
+// annotationRichVerticalDecoration 保存竖排装饰的来源和范围
+type annotationRichVerticalDecoration struct {
+	origin             *annotationRichDecoration
+	x, y, height, size float64
+}
+
 // readAnnotationRich 读取PDF文本编码的富文本XML，保留段落和行内样式
 // 入参: ctx 取消上下文, object 富文本对象, defaults 默认样式字符串, align 默认对齐
 // 返回: []annotationRichParagraph 段落, error XML、样式、超限、引用或取消错误
@@ -282,9 +415,6 @@ func (r *Reader) readAnnotationRich(ctx context.Context, object Object, defaults
 	}
 	return paragraphs, ctx.Err()
 }
-
-// maxAnnotationRichCSSParts 限制单次富文本CSS属性或列表切分的最大项数
-const maxAnnotationRichCSSParts = 4096
 
 // annotationRichCSSStyle 将CSS声明应用到元素样式，inherit取父元素而非前一条声明
 // 入参: ctx 取消上下文, parent 父元素样式, style 当前元素样式, text CSS声明
@@ -653,9 +783,6 @@ func annotationRichWeight(value string) (int, error) {
 	return n, nil
 }
 
-// maxAnnotationRichFamilies 限制富文本单条样式允许声明的唯一字体家族数量上限
-const maxAnnotationRichFamilies = 64
-
 // annotationRichFamilies 解析有序字体名称列表，保留名称中的空格并去重限制数量
 // 入参: ctx 取消上下文, value 字体列表
 // 返回: []annotationRichFamilyName 字体名称, error 空名称、超限、引号或取消错误
@@ -734,30 +861,6 @@ func annotationRichColor(value string) ([3]float64, error) {
 	return color, nil
 }
 
-// 富文本装饰类型
-const (
-	annotationRichUnderline uint8 = 1 << iota
-	annotationRichStrike
-)
-
-// 富文本嵌套与装饰上限
-const (
-	maxAnnotationRichDepth           = 64
-	maxAnnotationRichDecorations     = 16
-	maxAnnotationRichDecorationSpans = 65536
-	maxAnnotationRichContentBytes    = 16 << 20
-)
-
-// annotationRichDecoration 保留声明元素的装饰样式，后代颜色和基线不改变祖先装饰
-type annotationRichDecoration struct {
-	parent *annotationRichDecoration
-	kind   uint8
-	size   *float64
-	color  *[3]float64
-	rise   float64
-	depth  int
-}
-
 // annotationRichContentLimit 计算富文本外观内容流的有效字节上限
 // 入参: reader 关联阅读器
 // 返回: int 内容流最大字节数
@@ -767,18 +870,6 @@ func annotationRichContentLimit(reader *Reader) int {
 		limit = int(maxBytes)
 	}
 	return limit
-}
-
-// annotationRichDecorationSpan 保存一段装饰的局部坐标及来源
-type annotationRichDecorationSpan struct {
-	origin            *annotationRichDecoration
-	x, y, width, size float64
-}
-
-// annotationRichDecorations 合并同一来源的连续装饰，避免样式切换处出现接缝
-type annotationRichDecorations struct {
-	spans []annotationRichDecorationSpan
-	last  map[*annotationRichDecoration]int
 }
 
 // annotationRichDecorated 判断排版文字是否需要装饰，普通文字不建立额外绘制状态
@@ -897,35 +988,6 @@ func (d *annotationRichDecorations) add(ctx context.Context, glyph annotationRic
 		d.last[d.spans[i].origin] = i
 	}
 	return nil
-}
-
-// annotationRichFont 保存外观内的字体资源、家族属性及所需字符映射
-type annotationRichFont struct {
-	name    Name
-	font    *Font
-	family  string
-	weight  int
-	stretch int
-	italic  bool
-	letters map[rune]annotationLetter
-}
-
-// annotationRichFonts 在单次外观生成中选择和复用字体，不修改源资源
-type annotationRichFonts struct {
-	reader  *Reader
-	ctx     context.Context
-	fonts   Dictionary
-	entries []*annotationRichFont
-	wanted  map[rune]bool
-	base    *annotationRichFont
-}
-
-// annotationRichFontSelection 缓存同一样式的重复字符选字结果，字体资源增加时重新选择
-type annotationRichFontSelection struct {
-	source     *annotationRichFonts
-	style      *annotationRichStyle
-	generation int
-	cache      map[rune]*annotationRichFont
 }
 
 // annotationRichStretchRank 为缺失宽度选择替代字体，窄类先向窄侧、宽类先向宽侧查找
@@ -1483,38 +1545,6 @@ func (s *annotationRichFonts) selectFont(style annotationRichStyle, covered func
 	return nil, nil
 }
 
-// annotationRichGlyphCapacity 限制单段字形缓冲的初始容量，超出后按需增长
-const annotationRichGlyphCapacity = 1 << 16
-
-// maxAnnotationRichLines 限制单次富文本排版允许生成的最大行数或列数
-const maxAnnotationRichLines = 65536
-
-// annotationRichGlyph 保存富文本字符及实际选用的字体和样式
-type annotationRichGlyph struct {
-	letter annotationLetter
-	font   *annotationRichFont
-	style  *annotationRichStyle
-}
-
-// annotationRichLine 保存排版行的范围、对齐及混合字体度量
-type annotationRichLine struct {
-	glyphs  []annotationRichGlyph
-	style   *annotationRichStyle
-	width   float64
-	ascent  float64
-	descent float64
-	advance float64
-}
-
-// annotationRichStyleKey 按影响选字的样式字段复用字体选择缓存
-type annotationRichStyleKey struct {
-	first   *annotationRichFamilyName
-	length  int
-	weight  int
-	stretch int
-	italic  int8
-}
-
 // annotationRichGlyphs 按富文本样式选择源编码，分格可保留零字号字符的位置
 // 入参: ctx 取消上下文, fonts 字体选择器, paragraphs 富文本, keepZero 是否保留零字号字符
 // 返回: [][]annotationRichGlyph 段落字符, error 字体、编码或布局错误
@@ -2028,36 +2058,6 @@ func (r *Reader) writeAnnotationRichText(ctx context.Context, annotation Annotat
 		return fmt.Errorf("%w: rich text appearance content limit exceeded", ErrStreamLimitExceeded)
 	}
 	return ctx.Err()
-}
-
-// annotationRichVertical 保存富文本竖排的字体、段落和外观坐标
-type annotationRichVertical struct {
-	glyphs     [][]annotationRichGlyph
-	paragraphs []annotationRichParagraph
-	state      graphicsState
-	defaults   string
-	matrix     Matrix
-	frame      Rectangle
-	clip       Rectangle
-	multiline  bool
-	comb       int
-	align      int
-	maxBytes   int
-	free       bool
-}
-
-// annotationRichColumn 保存混合字体列及其占用范围
-type annotationRichColumn struct {
-	glyphs  []annotationRichGlyph
-	style   *annotationRichStyle
-	bounds  Rectangle
-	advance float64
-}
-
-// annotationRichVerticalDecoration 保存竖排装饰的来源和范围
-type annotationRichVerticalDecoration struct {
-	origin             *annotationRichDecoration
-	x, y, height, size float64
 }
 
 // annotationRichVerticalBounds 计算原字体的竖排边界，横排字体按正立字框置入单元
