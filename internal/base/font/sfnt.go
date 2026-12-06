@@ -1045,7 +1045,7 @@ func (s *sfntFace) decodeCompositeGlyph(pb *gfxgo.PathBuilder, raw []byte, paren
 	return nil
 }
 
-// mulAffine 计算两个2x3仿射矩阵的乘积 a*b
+// mulAffine 计算两个2x3仿射矩阵的乘积a*b
 // 入参: a 外层矩阵, b 内层矩阵
 // 返回: [6]float64 组合矩阵
 func mulAffine(a, b [6]float64) [6]float64 {

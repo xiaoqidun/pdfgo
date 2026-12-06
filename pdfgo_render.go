@@ -71,14 +71,15 @@ type SVGOptions struct {
 // Renderer 提供复用页面索引与三级字体缓存的PDF多页渲染器
 // 实例需单Goroutine顺序使用，多核并行渲染请调用Fork克隆独立工作视图
 type Renderer struct {
-	reader  *Reader
-	owned   bool
-	opts    RenderOptions
-	fonts   *fontRegistry
-	mu      sync.Mutex
-	pages   []*Page
-	loaded  bool
-	scratch *image.RGBA
+	reader     *Reader
+	owned      bool
+	opts       RenderOptions
+	fonts      *fontRegistry
+	mu         sync.Mutex
+	pages      []*Page
+	loaded     bool
+	scratch    *image.RGBA
+	pngEncoder *gfxgo.PNGEncoder
 }
 
 // imageSurfaceKey 按流指针与对齐像素需求隔离图像表面缓存
@@ -159,6 +160,7 @@ func (r *Renderer) Close() error {
 	r.pages = nil
 	r.loaded = false
 	r.scratch = nil
+	r.pngEncoder = nil
 	return err
 }
 
@@ -270,7 +272,10 @@ func (r *Renderer) RenderPagePNG(ctx context.Context, index int, w io.Writer) er
 	if err != nil {
 		return err
 	}
-	return encodeRenderedPNG(ctx, w, img)
+	if r.pngEncoder == nil {
+		r.pngEncoder = gfxgo.NewPNGEncoder()
+	}
+	return encodeRenderedPNGWithEncoder(ctx, w, img, r.pngEncoder)
 }
 
 // RenderPageJPEG 将指定页码渲染并编码为白底JPEG写入输出流
@@ -382,14 +387,21 @@ func (r *Renderer) loadPages(ctx context.Context) error {
 	return nil
 }
 
-// encodeRenderedPNG 检查上下文取消后使用无损并行PNG编码器将渲染图像写入输出流
-// 入参: ctx 取消上下文, w 输出流, img 渲染图像
+// encodeRenderedPNG 检查Context取消后使用无损并行PNG编码器将渲染图像写入输出流
+// 入参: ctx 取消Context, w 输出流, img 渲染图像
 // 返回: error 取消或编码错误
 func encodeRenderedPNG(ctx context.Context, w io.Writer, img *image.RGBA) error {
+	return encodeRenderedPNGWithEncoder(ctx, w, img, nil)
+}
+
+// encodeRenderedPNGWithEncoder 使用可选持久化PNG编码器将渲染图像写入输出流
+// 入参: ctx 取消Context, w 输出流, img 渲染图像, enc 可复用PNG编码器
+// 返回: error 取消或编码错误
+func encodeRenderedPNGWithEncoder(ctx context.Context, w io.Writer, img *image.RGBA, enc *gfxgo.PNGEncoder) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return gfxgo.EncodePNGContext(ctx, w, img, gfxgo.PNGEncodeOptions{CompressionLevel: 5})
+	return gfxgo.EncodePNGContext(ctx, w, img, gfxgo.PNGEncodeOptions{CompressionLevel: 5, Encoder: enc})
 }
 
 // encodeRenderedJPEG 检查取消后将RGBA渲染图像合成到白底并编码为JPEG

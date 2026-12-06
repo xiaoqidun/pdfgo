@@ -465,6 +465,12 @@ func (r *Reader) readPatternColorSpaceContext(ctx context.Context, object Object
 	}, nil
 }
 
+// HasTransfer 返回蒙版是否定义了自定义传递函数
+// 返回: bool 存在自定义传递函数时为真
+func (m *SoftMask) HasTransfer() bool {
+	return m != nil && m.transfer != nil
+}
+
 // Transfer 将蒙版透明度或亮度映射到最终不透明度
 // 入参: value 蒙版采样值
 // 返回: float64 限定在零至一之间的不透明度, error 传递函数错误

@@ -21,7 +21,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/maphash"
 	"image"
 	"image/color"
 	"io"
@@ -2468,8 +2467,23 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 	}
 	var colors *imageColorCache
 	if target == nil && palette == nil && deviceN == nil && separation == nil && (profile != nil || calibrated != nil || lab != nil || i.ColorSpace == Name("DeviceCMYK")) && int64(bounds.Dx())*int64(bounds.Dy()) >= 4096 {
-		colors = &imageColorCache{seed: maphash.MakeSeed()}
+		colors = &imageColorCache{}
 	}
+	var fastICC *iccRGBFastLUT
+	var fastICC16 *iccRGBFastLUT
+	nrgbaSrc, _ := samples.(*image.NRGBA)
+	rgbaSrc, _ := samples.(*image.RGBA)
+	if target == nil && palette == nil && deviceN == nil && separation == nil && lab == nil && components == 3 && len(keys) == 0 && len(matte) == 0 && defaultDecode && profile != nil && !profile.lab {
+		if lut, ok := profile.rgbFastLUT(intent); ok {
+			fastICC16 = lut
+			if bounds.Min == (image.Point{}) && imageByteExact(samples) {
+				if _, isYCbCr := samples.(*image.YCbCr); !isYCbCr {
+					fastICC = lut
+				}
+			}
+		}
+	}
+	unitDirect := defaultDecode && len(keys) == 0 && len(matte) == 0 && palette == nil && lab == nil && (profile == nil || (!profile.lab && profile.ranges == nil))
 	for y := 0; y < bounds.Dy(); y++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -2481,6 +2495,127 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 			if err := prepareImageRows(ctx, mask, y, y+1); err != nil {
 				return nil, err
 			}
+		}
+		if fastICC != nil {
+			dx := bounds.Dx()
+			scaleDX := 0
+			var nrgbaRow, rgbaRow []byte
+			if nrgbaSrc != nil {
+				nrgbaRow = nrgbaSrc.Pix[nrgbaSrc.PixOffset(bounds.Min.X, bounds.Min.Y+y):]
+			} else if rgbaSrc != nil {
+				rgbaRow = rgbaSrc.Pix[rgbaSrc.PixOffset(bounds.Min.X, bounds.Min.Y+y):]
+			}
+			var outRow []byte
+			if scaleAcc == nil {
+				if encoder != nil {
+					outRow = out.Pix
+				} else {
+					outRow = out.Pix[out.PixOffset(bounds.Min.X, bounds.Min.Y+y):]
+				}
+			}
+			for x := 0; x < dx; x++ {
+				if scaleAcc != nil && x == xStarts[scaleDX+1] {
+					scaleDX++
+				}
+				if x&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				var sr, sg, sb uint8
+				alpha := uint16(65535)
+				if mask != nil {
+					alpha = imageRGBA64At(mask, x, y).R
+					if inverted {
+						alpha = 65535 - alpha
+					}
+				}
+				switch {
+				case nrgbaRow != nil:
+					off := x * 4
+					sr, sg, sb = nrgbaRow[off], nrgbaRow[off+1], nrgbaRow[off+2]
+					if embeddedMask != 0 {
+						alpha = uint16(nrgbaRow[off+3]) * 257
+					}
+				case rgbaRow != nil:
+					off := x * 4
+					ra := rgbaRow[off+3]
+					if ra == 255 {
+						sr, sg, sb = rgbaRow[off], rgbaRow[off+1], rgbaRow[off+2]
+					} else {
+						sp := imageNRGBA64At(samples, x, y)
+						sr, sg, sb = uint8(sp.R>>8), uint8(sp.G>>8), uint8(sp.B>>8)
+						if embeddedMask != 0 {
+							alpha = sp.A
+						}
+					}
+				default:
+					sp := imageNRGBA64At(samples, x, y)
+					sr, sg, sb = uint8(sp.R>>8), uint8(sp.G>>8), uint8(sp.B>>8)
+					if embeddedMask != 0 {
+						alpha = sp.A
+					}
+				}
+				pr, pg, pb := fastICC.evalRGB8(sr, sg, sb)
+				if scaleAcc != nil {
+					a := uint64(alpha)
+					scaleAcc[scaleDX][0] += uint64(pr) * a
+					scaleAcc[scaleDX][1] += uint64(pg) * a
+					scaleAcc[scaleDX][2] += uint64(pb) * a
+					scaleAcc[scaleDX][3] += a
+				} else {
+					off := x * 8
+					outRow[off] = uint8(pr >> 8)
+					outRow[off+1] = uint8(pr)
+					outRow[off+2] = uint8(pg >> 8)
+					outRow[off+3] = uint8(pg)
+					outRow[off+4] = uint8(pb >> 8)
+					outRow[off+5] = uint8(pb)
+					outRow[off+6] = uint8(alpha >> 8)
+					outRow[off+7] = uint8(alpha)
+				}
+			}
+			if scaleAcc != nil && y+1 == scaleY1 {
+				rowsCount := uint64(scaleY1 - scaleY0)
+				for sx := 0; sx < scaleTarget.X; sx++ {
+					sumA := scaleAcc[sx][3]
+					if sumA == 0 {
+						continue
+					}
+					count := uint64(xStarts[sx+1]-xStarts[sx]) * rowsCount
+					out.SetNRGBA64(sx, scaleDY, color.NRGBA64{
+						R: uint16((scaleAcc[sx][0] + sumA/2) / sumA),
+						G: uint16((scaleAcc[sx][1] + sumA/2) / sumA),
+						B: uint16((scaleAcc[sx][2] + sumA/2) / sumA),
+						A: uint16((sumA + count/2) / count),
+					})
+				}
+				scaleDY++
+				if scaleDY < scaleTarget.Y {
+					clear(scaleAcc)
+					scaleY0 = scaleY1
+					scaleY1 = int(int64(scaleDY+1) * int64(bounds.Dy()) / int64(scaleTarget.Y))
+				}
+			}
+			if encoder != nil {
+				if encoder.pixelBytes == 6 {
+					for start := 0; start < dx; start += 4096 {
+						if err := ctx.Err(); err != nil {
+							return nil, err
+						}
+						for x := start; x < min(start+4096, dx); x++ {
+							copy(encoder.row[x*6:x*6+6], out.Pix[x*8:x*8+6])
+						}
+					}
+				}
+				if err := encoder.writeRow(); err != nil {
+					return nil, err
+				}
+				if encoder.pixelBytes == 8 {
+					out.Pix = encoder.row
+				}
+			}
+			continue
 		}
 		scaleDX := 0
 		for x := 0; x < bounds.Dx(); x++ {
@@ -2565,30 +2700,33 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 			if components <= 4 {
 				copy(inputs, values[:components])
 			}
-			transparent := len(keys) != 0
-			for c := 0; c < components; c++ {
-				if transparent {
-					maxSample := maximum
-					if c < len(channelMaxima) {
-						maxSample = channelMaxima[c]
+			transparent := false
+			if !unitDirect {
+				transparent = len(keys) != 0
+				for c := 0; c < components; c++ {
+					if transparent {
+						maxSample := maximum
+						if c < len(channelMaxima) {
+							maxSample = channelMaxima[c]
+						}
+						sample := math.Round(inputs[c] * maxSample)
+						transparent = sample >= keys[c*2] && sample <= keys[c*2+1]
 					}
-					sample := math.Round(inputs[c] * maxSample)
-					transparent = sample >= keys[c*2] && sample <= keys[c*2+1]
-				}
-				inputs[c] = functionValue(inputs[c], ranges[c*2], ranges[c*2+1])
-				if palette == nil {
-					inputs[c] = math.Max(limits[c*2], math.Min(limits[c*2+1], inputs[c]))
-					if len(matte) != 0 {
-						if alpha == 0 {
-							inputs[c] = math.Max(limits[c*2], math.Min(limits[c*2+1], matte[c]))
-						} else {
-							inputs[c] = math.Max(limits[c*2], math.Min(limits[c*2+1], matte[c]+(inputs[c]-matte[c])*65535/float64(alpha)))
+					inputs[c] = functionValue(inputs[c], ranges[c*2], ranges[c*2+1])
+					if palette == nil {
+						inputs[c] = math.Max(limits[c*2], math.Min(limits[c*2+1], inputs[c]))
+						if len(matte) != 0 {
+							if alpha == 0 {
+								inputs[c] = math.Max(limits[c*2], math.Min(limits[c*2+1], matte[c]))
+							} else {
+								inputs[c] = math.Max(limits[c*2], math.Min(limits[c*2+1], matte[c]+(inputs[c]-matte[c])*65535/float64(alpha)))
+							}
 						}
 					}
 				}
+				copy(values[:], inputs)
 			}
-			copy(values[:], inputs)
-			if profile != nil {
+			if profile != nil && (!unitDirect || profile.ranges != nil) {
 				values = profile.normalize(values[:components])
 			}
 			if target != nil && len(target.Colorants) > 0 {
@@ -2683,6 +2821,9 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 				}
 			} else if lab != nil {
 				pixel = lab.color(values[0], values[1], values[2])
+			} else if fastICC16 != nil {
+				pr, pg, pb := fastICC16.evalRGB16(raw[0], raw[1], raw[2])
+				pixel = color.NRGBA64{R: pr, G: pg, B: pb, A: 65535}
 			} else {
 				converted, err := displaySpace.SRGB(values[:components], intent)
 				if err != nil {

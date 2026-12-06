@@ -842,6 +842,8 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 	gray, opaque := true, true
 	levels := (1 << uint(4+options.ImageQuality()*4/100)) - 1
 	quant := func(v uint8) uint8 { return uint8(((int(v)*levels + 127) / 255) * 255 / levels) }
+	fastAlphaScan := false
+	alphaStartY := b.Min.Y
 	for y := b.Min.Y; y < b.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -868,8 +870,36 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 				}
 			}
 		}
-		if reused && options.Mode != CompressionLossy && !gray && !opaque && len(palette) > 256 {
-			break
+		if reused && options.Mode != CompressionLossy && !gray && len(palette) > 256 {
+			if !opaque {
+				break
+			}
+			if writable != nil {
+				fastAlphaScan = true
+				alphaStartY = y + 1
+				break
+			}
+		}
+	}
+	if fastAlphaScan && opaque {
+		rowBytes := b.Dx() * 4
+		for y := alphaStartY; y < b.Max.Y && opaque; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			row := writable.Pix[writable.PixOffset(b.Min.X, y):][:rowBytes]
+			i := 0
+			for ; i+16 <= rowBytes; i += 16 {
+				if row[i+3]&row[i+7]&row[i+11]&row[i+15] != 255 {
+					opaque = false
+					break
+				}
+			}
+			for ; i < rowBytes && opaque; i += 4 {
+				if row[i+3] != 255 {
+					opaque = false
+				}
+			}
 		}
 	}
 	if allowColor && len(palette) <= 256 {
@@ -914,7 +944,7 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 			return nil, err
 		}
 	}
-	if allowColor {
+	if allowColor && !(allowGray && gray && opaque) {
 		if writable == nil {
 			pixels.(*pngCompactImage).opaque = opaque
 		}

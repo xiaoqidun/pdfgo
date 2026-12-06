@@ -176,6 +176,19 @@ type iccLUTSpace struct {
 	fromPCS    [3]*iccLUT
 }
 
+// iccRGBFastLUT 预计算8位3通道矩阵曲线ICC到16位sRGB的快速无分配变换表
+type iccRGBFastLUT struct {
+	rLin     [256]float64
+	gLin     [256]float64
+	bLin     [256]float64
+	curves   [3]iccToneCurve
+	offset   [3]float64
+	mat      [9]float64
+	absScale [3]float64
+	useAbs   bool
+	enc      *[8193]float32
+}
+
 // colorParseICCLimit 计算单次颜色空间解析允许累计驻留的ICC字节上限
 // 入参: r 文档阅读器
 // 返回: int64 驻留字节上限
@@ -1176,10 +1189,117 @@ func (s *iccColorSpace) color(values []float64, intent Name) ([3]float64, error)
 		return [3]float64{}, err
 	}
 	m := iccD50ToLinearSRGB
-	if !finiteFloat(m[0]*xyz[0]+m[1]*xyz[1]+m[2]*xyz[2]) || !finiteFloat(m[3]*xyz[0]+m[4]*xyz[1]+m[5]*xyz[2]) || !finiteFloat(m[6]*xyz[0]+m[7]*xyz[1]+m[8]*xyz[2]) {
+	lr := m[0]*xyz[0] + m[1]*xyz[1] + m[2]*xyz[2]
+	lg := m[3]*xyz[0] + m[4]*xyz[1] + m[5]*xyz[2]
+	lb := m[6]*xyz[0] + m[7]*xyz[1] + m[8]*xyz[2]
+	if !finiteFloat(lr) || !finiteFloat(lg) || !finiteFloat(lb) {
 		return [3]float64{}, fmt.Errorf("nonfinite ICC RGB value")
 	}
-	return iccXYZRGB(xyz), nil
+	table := iccSRGBEncodeTable()
+	return [3]float64{
+		iccSRGBEncode(table, lr),
+		iccSRGBEncode(table, lg),
+		iccSRGBEncode(table, lb),
+	}, nil
+}
+
+// rgbFastLUT 为3通道矩阵曲线型ICC构建8位精确查表变换器，加速图像逐行sRGB解码
+// 入参: intent PDF渲染意图
+// 返回: *iccRGBFastLUT 快速变换器, bool 是否满足矩阵曲线直通条件
+func (s *iccColorSpace) rgbFastLUT(intent Name) (*iccRGBFastLUT, bool) {
+	if s == nil || s.rgb == nil || s.lut != nil || s.alternate != nil || s.ranges != nil {
+		return nil, false
+	}
+	for _, proc := range s.toFloat {
+		if proc != nil {
+			return nil, false
+		}
+	}
+	legacy := intent
+	useAbs := false
+	if legacy == "AbsoluteColorimetric" {
+		legacy = "RelativeColorimetric"
+		useAbs = true
+		for _, scale := range s.absoluteScale {
+			if scale == 0 || !finiteFloat(scale) {
+				return nil, false
+			}
+		}
+	}
+	if _, err := iccIntentIndex(legacy); err != nil {
+		return nil, false
+	}
+	for _, v := range s.rgb.matrix.offset {
+		if !finiteFloat(v) {
+			return nil, false
+		}
+	}
+	for _, v := range s.rgb.matrix.matrix {
+		if !finiteFloat(v) {
+			return nil, false
+		}
+	}
+	f := &iccRGBFastLUT{
+		curves:   s.rgb.curves,
+		offset:   s.rgb.matrix.offset,
+		mat:      s.rgb.matrix.matrix,
+		absScale: s.absoluteScale,
+		useAbs:   useAbs,
+		enc:      iccSRGBEncodeTable(),
+	}
+	for i := 0; i < 256; i++ {
+		v := inv255FloatLUT[i]
+		vr := s.rgb.curves[0].evaluate(v)
+		vg := s.rgb.curves[1].evaluate(v)
+		vb := s.rgb.curves[2].evaluate(v)
+		if !finiteFloat(vr) || !finiteFloat(vg) || !finiteFloat(vb) {
+			return nil, false
+		}
+		f.rLin[i], f.gLin[i], f.bLin[i] = vr, vg, vb
+	}
+	return f, true
+}
+
+// evalRGB8 将单个8位RGB像素按与iccColorSpace.color等价的数学路径转换为16位sRGB
+// 入参: r 红色分量, g 绿色分量, b 蓝色分量
+// 返回: uint16 红16位, uint16 绿16位, uint16 蓝16位
+func (f *iccRGBFastLUT) evalRGB8(r, g, b uint8) (uint16, uint16, uint16) {
+	vr, vg, vb := f.rLin[r], f.gLin[g], f.bLin[b]
+	x := f.offset[0] + f.mat[0]*vr + f.mat[3]*vg + f.mat[6]*vb
+	y := f.offset[1] + f.mat[1]*vr + f.mat[4]*vg + f.mat[7]*vb
+	z := f.offset[2] + f.mat[2]*vr + f.mat[5]*vg + f.mat[8]*vb
+	if f.useAbs {
+		x *= f.absScale[0]
+		y *= f.absScale[1]
+		z *= f.absScale[2]
+	}
+	m := iccD50ToLinearSRGB
+	sr := iccSRGBEncode(f.enc, m[0]*x+m[1]*y+m[2]*z)
+	sg := iccSRGBEncode(f.enc, m[3]*x+m[4]*y+m[5]*z)
+	sb := iccSRGBEncode(f.enc, m[6]*x+m[7]*y+m[8]*z)
+	return uint16(math.Round(sr * 65535)), uint16(math.Round(sg * 65535)), uint16(math.Round(sb * 65535))
+}
+
+// evalRGB16 将单个16位RGB像素按与iccColorSpace.color比特等价的数学路径转换为16位sRGB
+// 入参: r 16位红分量, g 16位绿分量, b 16位蓝分量
+// 返回: uint16 红16位, uint16 绿16位, uint16 蓝16位
+func (f *iccRGBFastLUT) evalRGB16(r, g, b uint16) (uint16, uint16, uint16) {
+	vr := f.curves[0].evaluate(float64(r) / 65535)
+	vg := f.curves[1].evaluate(float64(g) / 65535)
+	vb := f.curves[2].evaluate(float64(b) / 65535)
+	x := f.offset[0] + f.mat[0]*vr + f.mat[3]*vg + f.mat[6]*vb
+	y := f.offset[1] + f.mat[1]*vr + f.mat[4]*vg + f.mat[7]*vb
+	z := f.offset[2] + f.mat[2]*vr + f.mat[5]*vg + f.mat[8]*vb
+	if f.useAbs {
+		x *= f.absScale[0]
+		y *= f.absScale[1]
+		z *= f.absScale[2]
+	}
+	m := iccD50ToLinearSRGB
+	sr := iccSRGBEncode(f.enc, m[0]*x+m[1]*y+m[2]*z)
+	sg := iccSRGBEncode(f.enc, m[3]*x+m[4]*y+m[5]*z)
+	sb := iccSRGBEncode(f.enc, m[6]*x+m[7]*y+m[8]*z)
+	return uint16(math.Round(sr * 65535)), uint16(math.Round(sg * 65535)), uint16(math.Round(sb * 65535))
 }
 
 // validateRGBGroupSpaceContext 在取消上下文内检查混合空间与sRGB的偏差是否在8位量化精度内

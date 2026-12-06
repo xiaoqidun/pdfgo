@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"hash/maphash"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -57,7 +56,6 @@ type imageColorEntry struct {
 
 // imageColorCache 在单次图像解码内固定保存4096项，不近似输入或保留颜色配置文件
 type imageColorCache struct {
-	seed    maphash.Seed
 	entries [4096]imageColorEntry
 }
 
@@ -210,12 +208,10 @@ func (c *imageColorCache) entry(values [4]uint16, alpha uint16) (*imageColorEntr
 		return nil, [5]uint16{}
 	}
 	key := [5]uint16{values[0], values[1], values[2], values[3], alpha}
-	packed := struct {
-		components uint64
-		alpha      uint16
-	}{uint64(values[0]) | uint64(values[1])<<16 | uint64(values[2])<<32 | uint64(values[3])<<48, alpha}
-	index := maphash.Comparable(c.seed, packed) % uint64(len(c.entries))
-	return &c.entries[index], key
+	h := (uint64(values[0]) | uint64(values[1])<<16 | uint64(values[2])<<32 | uint64(values[3])<<48) ^ (uint64(alpha) * 0x9e3779b97f4a7c15)
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	return &c.entries[(h>>52)&4095], key
 }
 
 // ColorantSpace 读取图像或索引基础空间的只读色料定义及独立专色变换

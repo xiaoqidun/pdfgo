@@ -55,7 +55,7 @@ type Destination struct {
 	Parameters Array
 }
 
-// textAnnotationIconSize 定义无AP便签注解的标准图标边长，textAnnotationMinRectSize 区分点状微框与显式小图标框
+// textAnnotationIconSize定义无AP便签注解的标准图标边长，textAnnotationMinRectSize区分点状微框与显式小图标框
 const (
 	textAnnotationIconSize    = 20.0
 	textAnnotationMinRectSize = 12.0
