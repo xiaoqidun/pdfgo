@@ -20,7 +20,6 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
-	"image/png"
 	"io"
 	"math"
 	"os"
@@ -30,9 +29,6 @@ import (
 	baseimage "github.com/xiaoqidun/pdfgo/internal/base/image"
 )
 
-// PageBox 定义渲染采用的PDF页面裁切边界框类型
-type PageBox uint8
-
 // 页面边界框类型枚举
 const (
 	BoxCrop PageBox = iota
@@ -41,6 +37,9 @@ const (
 	BoxTrim
 	BoxArt
 )
+
+// PageBox 定义渲染采用的PDF页面裁切边界框类型
+type PageBox uint8
 
 // RenderOptions 配置PDF页面光栅化渲染参数
 type RenderOptions struct {
@@ -72,13 +71,14 @@ type SVGOptions struct {
 // Renderer 提供复用页面索引与三级字体缓存的PDF多页渲染器
 // 实例需单Goroutine顺序使用，多核并行渲染请调用Fork克隆独立工作视图
 type Renderer struct {
-	reader *Reader
-	owned  bool
-	opts   RenderOptions
-	fonts  *fontRegistry
-	mu     sync.Mutex
-	pages  []*Page
-	loaded bool
+	reader  *Reader
+	owned   bool
+	opts    RenderOptions
+	fonts   *fontRegistry
+	mu      sync.Mutex
+	pages   []*Page
+	loaded  bool
+	scratch *image.RGBA
 }
 
 // imageSurfaceKey 按流指针与对齐像素需求隔离图像表面缓存
@@ -158,6 +158,7 @@ func (r *Renderer) Close() error {
 	r.owned = false
 	r.pages = nil
 	r.loaded = false
+	r.scratch = nil
 	return err
 }
 
@@ -261,7 +262,11 @@ func (r *Renderer) RenderPagePNG(ctx context.Context, index int, w io.Writer) er
 	if w == nil {
 		return fmt.Errorf("missing output writer")
 	}
-	img, err := r.RenderPage(ctx, index)
+	page, err := r.Page(ctx, index)
+	if err != nil {
+		return err
+	}
+	img, err := r.reader.renderPageImageIntoWithFonts(ctx, page, r.opts, r.fonts, &r.scratch)
 	if err != nil {
 		return err
 	}
@@ -275,7 +280,11 @@ func (r *Renderer) RenderPageJPEG(ctx context.Context, index int, w io.Writer, q
 	if w == nil {
 		return fmt.Errorf("missing output writer")
 	}
-	img, err := r.RenderPage(ctx, index)
+	page, err := r.Page(ctx, index)
+	if err != nil {
+		return err
+	}
+	img, err := r.reader.renderPageImageIntoWithFonts(ctx, page, r.opts, r.fonts, &r.scratch)
 	if err != nil {
 		return err
 	}
@@ -373,16 +382,14 @@ func (r *Renderer) loadPages(ctx context.Context) error {
 	return nil
 }
 
-// encodeRenderedPNG 检查上下文取消后将渲染图像编码为PNG
+// encodeRenderedPNG 检查上下文取消后使用无损并行PNG编码器将渲染图像写入输出流
 // 入参: ctx 取消上下文, w 输出流, img 渲染图像
 // 返回: error 取消或编码错误
 func encodeRenderedPNG(ctx context.Context, w io.Writer, img *image.RGBA) error {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return png.Encode(w, img)
+	return gfxgo.EncodePNGContext(ctx, w, img, gfxgo.PNGEncodeOptions{CompressionLevel: 5})
 }
 
 // encodeRenderedJPEG 检查取消后将RGBA渲染图像合成到白底并编码为JPEG
@@ -422,10 +429,17 @@ func flattenWhiteRGBA(img *image.RGBA) {
 	}
 }
 
-// renderPageImageWithFonts 复用字体注册表将页面光栅化为RGBA图像
+// renderPageImageWithFonts 复用字体注册表将页面光栅化为独立RGBA图像
 // 入参: ctx 取消上下文, page 页面, opts 渲染选项, fonts 字体注册表
 // 返回: *image.RGBA 像素图像, error 渲染错误
 func (r *Reader) renderPageImageWithFonts(ctx context.Context, page *Page, opts RenderOptions, fonts *fontRegistry) (*image.RGBA, error) {
+	return r.renderPageImageIntoWithFonts(ctx, page, opts, fonts, nil)
+}
+
+// renderPageImageIntoWithFonts 复用字体注册表并可选复用RGBA像素缓冲将页面光栅化
+// 入参: ctx 取消Context, page 页面, opts 渲染选项, fonts 字体注册表, scratch 可选可复用RGBA指针
+// 返回: *image.RGBA 像素图像, error 渲染错误
+func (r *Reader) renderPageImageIntoWithFonts(ctx context.Context, page *Page, opts RenderOptions, fonts *fontRegistry, scratch **image.RGBA) (*image.RGBA, error) {
 	if page == nil {
 		return nil, fmt.Errorf("nil page")
 	}
@@ -474,13 +488,28 @@ func (r *Reader) renderPageImageWithFonts(ctx context.Context, page *Page, opts 
 	if limits == (gfxgo.Limits{}) {
 		limits = gfxgo.DefaultLimits()
 	}
-	return gfxgo.RenderImage(ctx, scene, pxW, pxH, gfxgo.RenderOptions{
+	renderOpts := gfxgo.RenderOptions{
 		Transform:  xf,
 		Region:     opts.Region,
 		Background: &bg,
 		Workers:    opts.Workers,
 		Limits:     limits,
-	})
+	}
+	if scratch != nil && opts.Region == nil {
+		need := pxW * pxH * 4
+		if *scratch == nil || cap((*scratch).Pix) < need {
+			*scratch = image.NewRGBA(image.Rect(0, 0, pxW, pxH))
+		} else {
+			(*scratch).Rect = image.Rect(0, 0, pxW, pxH)
+			(*scratch).Stride = pxW * 4
+			(*scratch).Pix = (*scratch).Pix[:need]
+		}
+		if err := gfxgo.RenderInto(ctx, scene, *scratch, renderOpts); err != nil {
+			return nil, err
+		}
+		return *scratch, nil
+	}
+	return gfxgo.RenderImage(ctx, scene, pxW, pxH, renderOpts)
 }
 
 // renderPageSVGWithFonts 复用字体注册表将页面导出为矢量SVG
@@ -1753,7 +1782,7 @@ func (b *sceneBuilder) decodeImageSurface(img *Image, maskStream *Stream, reqSiz
 	}
 	res := &cachedImageSurface{}
 	if img.ImageMask {
-		maskSurf, serr := gfxgo.AlphaMaskFromImageContext(b.ctx, decoded, true)
+		maskSurf, serr := imageToAlphaMaskContext(b.ctx, decoded)
 		if serr != nil {
 			return nil, serr
 		}
@@ -1771,14 +1800,156 @@ func (b *sceneBuilder) decodeImageSurface(img *Image, maskStream *Stream, reqSiz
 	return res, nil
 }
 
-// imageToSurfaceContext 解包deviceSampleImage并委托gfxgo高速转换为Surface同时响应取消
+// imageToAlphaMaskContext 对1位打包图像直接展开为Alpha8掩码，其余委托gfxgo处理
+// 入参: ctx 取消Context, src 源图像
+// 返回: *gfxgo.Surface Alpha8掩码表面, error 转换或取消错误
+func imageToAlphaMaskContext(ctx context.Context, src image.Image) (*gfxgo.Surface, error) {
+	if ds, ok := src.(*deviceSampleImage); ok && ds.mask == nil && ds.palette == nil && !ds.embedded {
+		return imageToAlphaMaskContext(ctx, ds.source)
+	}
+	switch s := src.(type) {
+	case *packedGrayImage:
+		if s.depth == 1 {
+			return packed1ToAlphaMask(ctx, s, 255, 0)
+		}
+	case *mappedGrayImage:
+		if s.byteExact && s.source != nil && s.source.depth == 1 {
+			return packed1ToAlphaMask(ctx, s.source, uint8(255-(s.lookup[0]>>8)), uint8(255-(s.lookup[1]>>8)))
+		}
+	}
+	return gfxgo.AlphaMaskFromImageContext(ctx, src, true)
+}
+
+// packed1ToAlphaMask 将1位打包灰度图直接按位展开为gfxgo Alpha8掩码
+// 入参: ctx 取消Context, s 1位打包图像, a0 位0对应Alpha, a1 位1对应Alpha
+// 返回: *gfxgo.Surface Alpha8表面, error 错误信息
+func packed1ToAlphaMask(ctx context.Context, s *packedGrayImage, a0, a1 uint8) (*gfxgo.Surface, error) {
+	w, h := s.rect.Dx(), s.rect.Dy()
+	surf, err := gfxgo.NewSurface(w, h, gfxgo.PixelAlpha8, gfxgo.SRGB())
+	if err != nil {
+		return nil, err
+	}
+	for y := 0; y < h; y++ {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		srcRow := s.data[y*s.stride:]
+		dstRow := surf.Data[y*surf.Stride:]
+		fullBytes := w >> 3
+		for bi := 0; bi < fullBytes; bi++ {
+			bv := srcRow[bi]
+			di := bi << 3
+			if bv == 0 {
+				dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3], dstRow[di+4], dstRow[di+5], dstRow[di+6], dstRow[di+7] = a0, a0, a0, a0, a0, a0, a0, a0
+				continue
+			}
+			if bv == 0xFF {
+				dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3], dstRow[di+4], dstRow[di+5], dstRow[di+6], dstRow[di+7] = a1, a1, a1, a1, a1, a1, a1, a1
+				continue
+			}
+			for bit := 0; bit < 8; bit++ {
+				if (bv>>uint(7-bit))&1 == 0 {
+					dstRow[di+bit] = a0
+				} else {
+					dstRow[di+bit] = a1
+				}
+			}
+		}
+		for x := fullBytes << 3; x < w; x++ {
+			if (srcRow[x>>3]>>uint(7-(x&7)))&1 == 0 {
+				dstRow[x] = a0
+			} else {
+				dstRow[x] = a1
+			}
+		}
+	}
+	return surf, nil
+}
+
+// imageToSurfaceContext 解包deviceSampleImage并针对1位打包图像与标准图像高速转换为Surface同时响应取消
 // 入参: ctx 取消Context, src 源图像
 // 返回: *gfxgo.Surface 像素表面, error 转换或取消错误
 func imageToSurfaceContext(ctx context.Context, src image.Image) (*gfxgo.Surface, error) {
 	if ds, ok := src.(*deviceSampleImage); ok && ds.mask == nil && ds.palette == nil && !ds.embedded {
 		return imageToSurfaceContext(ctx, ds.source)
 	}
+	switch s := src.(type) {
+	case *packedGrayImage:
+		if s.depth == 1 {
+			return packed1ToSurface(ctx, s, 0, 255)
+		}
+	case *mappedGrayImage:
+		if s.byteExact && s.source != nil && s.source.depth == 1 {
+			return packed1ToSurface(ctx, s.source, uint8(s.lookup[0]>>8), uint8(s.lookup[1]>>8))
+		}
+	}
 	return gfxgo.SurfaceFromImageContext(ctx, src, gfxgo.SRGB())
+}
+
+// packed1ToSurface 将1位打包灰度图直接展开为gfxgo PixelRGBA8Premul表面
+// 入参: ctx 取消Context, s 1位打包图像, g0 位0灰度值, g1 位1灰度值
+// 返回: *gfxgo.Surface 像素表面, error 错误信息
+func packed1ToSurface(ctx context.Context, s *packedGrayImage, g0, g1 uint8) (*gfxgo.Surface, error) {
+	w, h := s.rect.Dx(), s.rect.Dy()
+	surf, err := gfxgo.NewSurface(w, h, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
+	if err != nil {
+		return nil, err
+	}
+	fullBytes := w >> 3
+	for y := 0; y < h; y++ {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		srcRow := s.data[y*s.stride:]
+		dstRow := surf.Data[y*surf.Stride:]
+		for bi := 0; bi < fullBytes; bi++ {
+			bv := srcRow[bi]
+			di := bi << 5
+			if bv == 0 {
+				dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = g0, g0, g0, 255
+				dstRow[di+4], dstRow[di+5], dstRow[di+6], dstRow[di+7] = g0, g0, g0, 255
+				dstRow[di+8], dstRow[di+9], dstRow[di+10], dstRow[di+11] = g0, g0, g0, 255
+				dstRow[di+12], dstRow[di+13], dstRow[di+14], dstRow[di+15] = g0, g0, g0, 255
+				dstRow[di+16], dstRow[di+17], dstRow[di+18], dstRow[di+19] = g0, g0, g0, 255
+				dstRow[di+20], dstRow[di+21], dstRow[di+22], dstRow[di+23] = g0, g0, g0, 255
+				dstRow[di+24], dstRow[di+25], dstRow[di+26], dstRow[di+27] = g0, g0, g0, 255
+				dstRow[di+28], dstRow[di+29], dstRow[di+30], dstRow[di+31] = g0, g0, g0, 255
+				continue
+			}
+			if bv == 0xFF {
+				dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = g1, g1, g1, 255
+				dstRow[di+4], dstRow[di+5], dstRow[di+6], dstRow[di+7] = g1, g1, g1, 255
+				dstRow[di+8], dstRow[di+9], dstRow[di+10], dstRow[di+11] = g1, g1, g1, 255
+				dstRow[di+12], dstRow[di+13], dstRow[di+14], dstRow[di+15] = g1, g1, g1, 255
+				dstRow[di+16], dstRow[di+17], dstRow[di+18], dstRow[di+19] = g1, g1, g1, 255
+				dstRow[di+20], dstRow[di+21], dstRow[di+22], dstRow[di+23] = g1, g1, g1, 255
+				dstRow[di+24], dstRow[di+25], dstRow[di+26], dstRow[di+27] = g1, g1, g1, 255
+				dstRow[di+28], dstRow[di+29], dstRow[di+30], dstRow[di+31] = g1, g1, g1, 255
+				continue
+			}
+			for bit := 0; bit < 8; bit++ {
+				v := g0
+				if (bv>>uint(7-bit))&1 != 0 {
+					v = g1
+				}
+				o := di + bit*4
+				dstRow[o], dstRow[o+1], dstRow[o+2], dstRow[o+3] = v, v, v, 255
+			}
+		}
+		for x := fullBytes << 3; x < w; x++ {
+			v := g0
+			if (srcRow[x>>3]>>uint(7-(x&7)))&1 != 0 {
+				v = g1
+			}
+			di := x * 4
+			dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = v, v, v, 255
+		}
+	}
+	return surf, nil
 }
 
 // FilterMargin 返回零邻域半径，允许GFXGo在多核瓦片并发中直接执行传递函数点滤镜

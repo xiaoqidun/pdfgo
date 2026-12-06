@@ -28,6 +28,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 // maxColorSpaceParseNodes 限制单次颜色空间解析允许访问的最大节点数，防止共享DAG指数展开
@@ -36,7 +37,40 @@ const maxColorSpaceParseNodes = 4096
 // maxColorProfileCacheEntries 限制单个Reader常驻缓存的ICC配置最大条数
 const maxColorProfileCacheEntries = 256
 
-// colorParseStateKey 作为上下文键传递单次颜色空间解析状态
+// maxCanonicalDigestNodes 限制颜色空间规范摘要允许遍历的最大对象节点数
+const maxCanonicalDigestNodes = 4096
+
+// maxCanonicalDigestBytes 限制颜色空间规范摘要允许参与SHA-256计算的最大总字节数
+const maxCanonicalDigestBytes int64 = 4 << 20
+
+// maxICCLUTBytes 限制单个ICC配置展开多维查找表与管线浮点网格的累计内存上限
+const maxICCLUTBytes int64 = 64 << 20
+
+// errICCSourceProfileClass 区分非源配置类别，不将设备链接或抽象变换替换为设备色
+var errICCSourceProfileClass = errors.New("invalid ICC source profile class")
+
+// iccD50ToLinearSRGB 保存D50白点经Bradford适应到D65并转线性sRGB的合并矩阵
+var iccD50ToLinearSRGB = [9]float64{
+	3.133782735081906, -1.616878091008565, -0.490623328209115,
+	-0.978761812801972, 1.916136685826815, 0.033441008074734,
+	0.071966941276779, -0.229027051584764, 1.405790510443146,
+}
+
+// iccSRGBEncodeTable 延迟初始化线性sRGB到sRGB编码查找表，避免逐像素幂运算
+var iccSRGBEncodeTable = sync.OnceValue(func() *[8193]float32 {
+	table := new([8193]float32)
+	for i := range table {
+		v := float64(i) / 8192
+		if v <= 0.0031308 {
+			table[i] = float32(12.92 * v)
+		} else {
+			table[i] = float32(1.055*math.Pow(v, 1/2.4) - 0.055)
+		}
+	}
+	return table
+})
+
+// colorParseStateKey 作为Context键传递单次颜色空间解析状态
 type colorParseStateKey struct{}
 
 // iccStreamKey 标识单次解析或重映射中按配置流与声明分量数组合的缓存条目
@@ -90,6 +124,7 @@ type iccToneCurve struct {
 	parameters []float64
 	function   uint16
 	direction  int8
+	lut8       *[256]float64
 }
 
 // iccColorSpace 统一灰度、RGB、CMYK与Lab配置文件的绘制颜色变换
@@ -111,13 +146,8 @@ type iccColorSpace struct {
 	alternateDigest    [32]byte
 	hasAlternateDigest bool
 	intent             Name
+	exactSRGB8State    uint32
 }
-
-// maxCanonicalDigestNodes 限制颜色空间规范摘要允许遍历的最大对象节点数
-const maxCanonicalDigestNodes = 4096
-
-// maxCanonicalDigestBytes 限制颜色空间规范摘要允许参与SHA-256计算的最大总字节数
-const maxCanonicalDigestBytes int64 = 4 << 20
 
 // canonicalMemoKey 标识内存中可共享复用的复合对象指针与长度
 type canonicalMemoKey struct {
@@ -125,30 +155,6 @@ type canonicalMemoKey struct {
 	ptr    uintptr
 	length int
 }
-
-// errICCSourceProfileClass 区分非源配置类别，不将设备链接或抽象变换替换为设备色
-var errICCSourceProfileClass = errors.New("invalid ICC source profile class")
-
-// iccD50ToLinearSRGB 保存D50白点经Bradford适应到D65并转线性sRGB的合并矩阵
-var iccD50ToLinearSRGB = [9]float64{
-	3.133782735081906, -1.616878091008565, -0.490623328209115,
-	-0.978761812801972, 1.916136685826815, 0.033441008074734,
-	0.071966941276779, -0.229027051584764, 1.405790510443146,
-}
-
-// iccSRGBEncodeTable 延迟初始化线性sRGB到sRGB编码查找表，避免逐像素幂运算
-var iccSRGBEncodeTable = sync.OnceValue(func() *[8193]float32 {
-	table := new([8193]float32)
-	for i := range table {
-		v := float64(i) / 8192
-		if v <= 0.0031308 {
-			table[i] = float32(12.92 * v)
-		} else {
-			table[i] = float32(1.055*math.Pow(v, 1/2.4) - 0.055)
-		}
-	}
-	return table
-})
 
 // iccLUT 保存ICC输入曲线、多维查找表及输出曲线
 type iccLUT struct {
@@ -169,9 +175,6 @@ type iccLUTSpace struct {
 	toPCS      [3]*iccLUT
 	fromPCS    [3]*iccLUT
 }
-
-// maxICCLUTBytes 限制单个ICC配置展开多维查找表与管线浮点网格的累计内存上限
-const maxICCLUTBytes int64 = 64 << 20
 
 // colorParseICCLimit 计算单次颜色空间解析允许累计驻留的ICC字节上限
 // 入参: r 文档阅读器
@@ -656,6 +659,7 @@ func iccCurve(data []byte, budget *int64) (iccToneCurve, error) {
 		if curve.evaluate(0) == curve.evaluate(1) {
 			curve.direction = 2
 		}
+		curve.initLUT8()
 		return curve, nil
 	}
 	if string(data[:4]) != "curv" {
@@ -670,7 +674,9 @@ func iccCurve(data []byte, budget *int64) (iccToneCurve, error) {
 		if gamma == 0 {
 			return iccToneCurve{}, fmt.Errorf("invalid ICC curve gamma")
 		}
-		return iccToneCurve{parameters: []float64{float64(gamma) / 256}}, nil
+		curve := iccToneCurve{parameters: []float64{float64(gamma) / 256}}
+		curve.initLUT8()
+		return curve, nil
 	}
 	if n > 1 && budget != nil {
 		if err := iccReserveBytes(budget, int64(n)*2); err != nil {
@@ -1222,6 +1228,70 @@ func (c iccToneCurve) parametric(x float64) float64 {
 	return y
 }
 
+// initLUT8 为参数曲线预计算256级精确8位查找表，消除8位图像逐像素math.Pow计算且保持0 ULP误差
+func (c *iccToneCurve) initLUT8() {
+	if len(c.parameters) == 0 {
+		return
+	}
+	var table [256]float64
+	for i := range table {
+		result := c.parametric(float64(i) / 255.0)
+		if !(result > 0) {
+			result = 0
+		} else if result > 1 {
+			result = 1
+		}
+		table[i] = result
+	}
+	c.lut8 = &table
+}
+
+// exactSRGB8 检查RGB矩阵曲线ICC配置是否与标准sRGB在8位量化下零误差完全等价
+// 返回: bool 是否可安全直通8位sRGB
+func (s *iccColorSpace) exactSRGB8() bool {
+	if s == nil || s.rgb == nil || s.alternate != nil || s.lut != nil {
+		return false
+	}
+	for _, pe := range s.toFloat {
+		if pe != nil {
+			return false
+		}
+	}
+	if cached := atomic.LoadUint32(&s.exactSRGB8State); cached != 0 {
+		return cached == 2
+	}
+	exact := true
+	check := func(r, g, b int) bool {
+		in := [3]float64{float64(r) / 255.0, float64(g) / 255.0, float64(b) / 255.0}
+		out, err := s.color(in[:], "RelativeColorimetric")
+		if err != nil {
+			return false
+		}
+		return int(math.Round(out[0]*255)) == r && int(math.Round(out[1]*255)) == g && int(math.Round(out[2]*255)) == b &&
+			math.Abs(out[0]-in[0]) <= 0.25/255 && math.Abs(out[1]-in[1]) <= 0.25/255 && math.Abs(out[2]-in[2]) <= 0.25/255
+	}
+	for i := 0; i < 256 && exact; i++ {
+		if !check(i, i, i) || !check(i, 0, 0) || !check(0, i, 0) || !check(0, 0, i) {
+			exact = false
+		}
+	}
+	for r := 0; r <= 255 && exact; r += 51 {
+		for g := 0; g <= 255 && exact; g += 51 {
+			for b := 0; b <= 255 && exact; b += 51 {
+				if !check(r, g, b) {
+					exact = false
+				}
+			}
+		}
+	}
+	state := uint32(1)
+	if exact {
+		state = 2
+	}
+	atomic.StoreUint32(&s.exactSRGB8State, state)
+	return exact
+}
+
 // evaluate 计算ICC曲线并将输入输出限制在标准单位区间
 // 入参: value 编码分量
 // 返回: float64 线性分量
@@ -1233,6 +1303,13 @@ func (c iccToneCurve) evaluate(value float64) float64 {
 		v = 1
 	}
 	if len(c.parameters) > 0 {
+		if c.lut8 != nil {
+			scaled := v * 255.0
+			idx := int(scaled + 0.5)
+			if uint(idx) < 256 && math.Abs(scaled-float64(idx)) < 1e-9 {
+				return c.lut8[idx]
+			}
+		}
 		result := c.parametric(v)
 		if !(result > 0) {
 			return 0

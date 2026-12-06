@@ -34,6 +34,9 @@ import (
 	baseimage "github.com/xiaoqidun/pdfgo/internal/base/image"
 )
 
+// optimizationBufferLimit 限制图片压缩候选的缓冲大小，单位为字节
+const optimizationBufferLimit = 64 << 20
+
 // optimizationBuffer 限制候选编码缓冲，超过上限时终止当前编码
 type optimizationBuffer struct {
 	buffer   *bytes.Buffer
@@ -103,9 +106,6 @@ type packedDeviceNASample struct {
 	source *packedDeviceNAImage
 	x, y   int
 }
-
-// optimizationBufferLimit 限制图片压缩候选的缓冲大小，单位为字节
-const optimizationBufferLimit = 64 << 20
 
 // pngOptimizationChunk 引用已校验的原PNG块，不复制编码内容
 type pngOptimizationChunk struct {
@@ -1753,78 +1753,77 @@ func downsampleYCbCr(ctx context.Context, src *image.YCbCr, target image.Point, 
 	case image.YCbCrSubsampleRatio410:
 		shiftX, shiftY = 2, 1
 	}
+	cx0s := make([]int, dstW)
+	cx1s := make([]int, dstW)
+	cBaseX := b.Min.X >> shiftX
+	cBaseY := b.Min.Y >> shiftY
+	for dx := 0; dx < dstW; dx++ {
+		cx0s[dx] = ((b.Min.X + xStarts[dx]) >> shiftX) - cBaseX
+		cx1s[dx] = ((b.Min.X + xStarts[dx+1] - 1) >> shiftX) - cBaseX
+	}
+	accY := make([]uint64, dstW)
+	accCb := make([]uint64, dstW)
+	accCr := make([]uint64, dstW)
 	for dy := 0; dy < dstH; dy++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		y0 := int(int64(dy) * int64(srcH) / int64(dstH))
 		y1 := int(int64(dy+1) * int64(srcH) / int64(dstH))
-		cy0 := (b.Min.Y + y0) >> shiftY
-		cy1 := (b.Min.Y + y1 - 1) >> shiftY
+		cy0 := ((b.Min.Y + y0) >> shiftY) - cBaseY
+		cy1 := ((b.Min.Y + y1 - 1) >> shiftY) - cBaseY
+		clear(accY)
+		clear(accCb)
+		clear(accCr)
+		for sy := y0; sy < y1; sy++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			yRow := src.Y[src.YOffset(b.Min.X, b.Min.Y+sy):]
+			for dx := 0; dx < dstW; dx++ {
+				x0, x1 := xStarts[dx], xStarts[dx+1]
+				var s uint64
+				for _, v := range yRow[x0:x1] {
+					s += uint64(v)
+				}
+				accY[dx] += s
+			}
+		}
+		for cy := cy0; cy <= cy1; cy++ {
+			rowOff := cy * src.CStride
+			cbRow := src.Cb[rowOff:]
+			crRow := src.Cr[rowOff:]
+			for dx := 0; dx < dstW; dx++ {
+				c0, c1 := cx0s[dx], cx1s[dx]+1
+				var sb, sr uint64
+				for i := c0; i < c1; i++ {
+					sb += uint64(cbRow[i])
+					sr += uint64(crRow[i])
+				}
+				accCb[dx] += sb
+				accCr[dx] += sr
+			}
+		}
+		yRows := uint64(y1 - y0)
+		cRows := uint64(cy1 - cy0 + 1)
 		outRow := out.Pix[dy*out.Stride:]
 		for dx := 0; dx < dstW; dx++ {
-			if dx&255 == 255 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			x0, x1 := xStarts[dx], xStarts[dx+1]
-			var sumY uint64
-			for sy := y0; sy < y1; sy++ {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				rowOff := src.YOffset(b.Min.X+x0, b.Min.Y+sy)
-				for i, v := range src.Y[rowOff : rowOff+(x1-x0)] {
-					if i&255 == 255 {
-						if err := ctx.Err(); err != nil {
-							return nil, err
-						}
-					}
-					sumY += uint64(v)
-				}
-			}
-			yCount := uint64(x1-x0) * uint64(y1-y0)
-			avgY := uint8((sumY + yCount/2) / yCount)
-			cx0 := (b.Min.X + x0) >> shiftX
-			cx1 := (b.Min.X + x1 - 1) >> shiftX
-			var sumCb, sumCr uint64
-			for cy := cy0; cy <= cy1; cy++ {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				cRow := (cy-(b.Min.Y>>shiftY))*src.CStride + (cx0 - (b.Min.X >> shiftX))
-				n := cx1 - cx0 + 1
-				for i, v := range src.Cb[cRow : cRow+n] {
-					if i&255 == 255 {
-						if err := ctx.Err(); err != nil {
-							return nil, err
-						}
-					}
-					sumCb += uint64(v)
-				}
-				for i, v := range src.Cr[cRow : cRow+n] {
-					if i&255 == 255 {
-						if err := ctx.Err(); err != nil {
-							return nil, err
-						}
-					}
-					sumCr += uint64(v)
-				}
-			}
-			cCount := uint64(cx1-cx0+1) * uint64(cy1-cy0+1)
-			avgCb := uint8((sumCb + cCount/2) / cCount)
-			avgCr := uint8((sumCr + cCount/2) / cCount)
+			yCount := uint64(xStarts[dx+1]-xStarts[dx]) * yRows
+			avgY := uint8((accY[dx] + yCount/2) / yCount)
+			cCount := uint64(cx1s[dx]-cx0s[dx]+1) * cRows
+			avgCb := uint8((accCb[dx] + cCount/2) / cCount)
+			avgCr := uint8((accCr[dx] + cCount/2) / cCount)
 			var r, g, bl uint8
 			if convertRGB {
 				r, g, bl = color.YCbCrToRGB(avgY, avgCb, avgCr)
 			} else {
 				r, g, bl = avgY, avgCb, avgCr
 			}
-			outRow[dx*4] = r
-			outRow[dx*4+1] = g
-			outRow[dx*4+2] = bl
-			outRow[dx*4+3] = 255
+			di := dx * 4
+			outRow[di] = r
+			outRow[di+1] = g
+			outRow[di+2] = bl
+			outRow[di+3] = 255
 		}
 	}
 	return out, ctx.Err()
@@ -1932,36 +1931,28 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 		}
 		xStarts := downsampleBounds(srcW, dstW)
 		out := image.NewGray(rect)
+		acc := make([]uint64, dstW)
 		for dy := 0; dy < dstH; dy++ {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
-			outRow := out.Pix[dy*out.Stride:]
-			for dx := 0; dx < dstW; dx++ {
-				if dx&255 == 255 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				x0, x1 := xStarts[dx], xStarts[dx+1]
-				var sum uint64
-				for sy := y0; sy < y1; sy++ {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					off := s.PixOffset(b.Min.X+x0, b.Min.Y+sy)
-					for i, v := range s.Pix[off : off+(x1-x0)] {
-						if i&255 == 255 {
-							if err := ctx.Err(); err != nil {
-								return nil, err
-							}
-						}
+			clear(acc)
+			for sy := y0; sy < y1; sy++ {
+				row := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+sy):]
+				for dx := 0; dx < dstW; dx++ {
+					var sum uint64
+					for _, v := range row[xStarts[dx]:xStarts[dx+1]] {
 						sum += uint64(v)
 					}
+					acc[dx] += sum
 				}
-				count := uint64(x1-x0) * uint64(y1-y0)
-				outRow[dx] = uint8((sum + count/2) / count)
+			}
+			rows := uint64(y1 - y0)
+			outRow := out.Pix[dy*out.Stride:]
+			for dx := 0; dx < dstW; dx++ {
+				count := uint64(xStarts[dx+1]-xStarts[dx]) * rows
+				outRow[dx] = uint8((acc[dx] + count/2) / count)
 			}
 		}
 		return out, nil
@@ -2011,52 +2002,34 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 		xStarts := downsampleBounds(srcW, dstW)
 		out := image.NewGray(rect)
 		maximum := uint64(1)<<s.depth - 1
+		acc := make([]uint64, dstW)
 		for dy := 0; dy < dstH; dy++ {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
-			outRow := out.Pix[dy*out.Stride:]
-			for dx := 0; dx < dstW; dx++ {
-				if dx&255 == 255 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
+			clear(acc)
+			for sy := y0; sy < y1; sy++ {
+				line := s.data[sy*s.stride:]
+				if s.depth == 1 {
+					for dx := 0; dx < dstW; dx++ {
+						acc[dx] += countBitsRange(line, xStarts[dx], xStarts[dx+1])
 					}
-				}
-				x0, x1 := xStarts[dx], xStarts[dx+1]
-				var sum uint64
-				for sy := y0; sy < y1; sy++ {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					line := s.data[sy*s.stride:]
-					if s.depth == 1 {
-						for start := x0; start < x1; {
-							if start != x0 {
-								if err := ctx.Err(); err != nil {
-									return nil, err
-								}
-							}
-							end := x1
-							if x1-start > 2048 {
-								end = start + 2048
-							}
-							sum += countBitsRange(line, start, end)
-							start = end
-						}
-					} else {
-						for sx := x0; sx < x1; sx++ {
-							if (sx-x0)&255 == 255 {
-								if err := ctx.Err(); err != nil {
-									return nil, err
-								}
-							}
+				} else {
+					for dx := 0; dx < dstW; dx++ {
+						var sum uint64
+						for sx := xStarts[dx]; sx < xStarts[dx+1]; sx++ {
 							sum += uint64(packedSample(line, int64(sx), s.depth))
 						}
+						acc[dx] += sum
 					}
 				}
-				denom := uint64(x1-x0) * uint64(y1-y0) * maximum
-				outRow[dx] = uint8((sum*255 + denom/2) / denom)
+			}
+			rows := uint64(y1 - y0)
+			outRow := out.Pix[dy*out.Stride:]
+			for dx := 0; dx < dstW; dx++ {
+				denom := uint64(xStarts[dx+1]-xStarts[dx]) * rows * maximum
+				outRow[dx] = uint8((acc[dx]*255 + denom/2) / denom)
 			}
 		}
 		return out, nil

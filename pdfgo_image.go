@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -32,6 +33,9 @@ import (
 	"github.com/xiaoqidun/jbig2"
 	baseimage "github.com/xiaoqidun/pdfgo/internal/base/image"
 )
+
+// jbig2GlobalsCacheBudget 限制JBIG2全局字典共享缓存的总字节上限
+const jbig2GlobalsCacheBudget int64 = 32 << 20
 
 // jbig2FileHeader 为顺序组织且页数未知的JBIG2文件头
 var jbig2FileHeader = []byte{0x97, 0x4a, 0x42, 0x32, 0x0d, 0x0a, 0x1a, 0x0a, 3}
@@ -56,9 +60,6 @@ type Image struct {
 	reader              *Reader
 	effectiveColorSpace bool
 }
-
-// jbig2GlobalsCacheBudget 限制JBIG2全局字典共享缓存的总字节上限
-const jbig2GlobalsCacheBudget int64 = 32 << 20
 
 // jbig2GlobalsEntry 保存单个JBIG2全局字典缓存项及其LRU链表节点
 type jbig2GlobalsEntry struct {
@@ -1472,9 +1473,25 @@ func (i *Image) decodeSamplesRowsContext(ctx context.Context, size image.Point, 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		result, err = decoder.Decode()
+		result, err = decoder.DecodeNative()
 		if err != nil {
 			return nil, wrapJBIG2Error(err)
+		}
+		if jbImg, ok := result.(*jbig2.Image); ok {
+			buf := jbImg.Data()
+			idx := 0
+			for ; idx+8 <= len(buf); idx += 8 {
+				binary.LittleEndian.PutUint64(buf[idx:], ^binary.LittleEndian.Uint64(buf[idx:]))
+			}
+			for ; idx < len(buf); idx++ {
+				buf[idx] = ^buf[idx]
+			}
+			result = &packedGrayImage{
+				data:   buf,
+				rect:   image.Rect(0, 0, int(jbImg.Width()), int(jbImg.Height())),
+				stride: int(jbImg.Stride()),
+				depth:  1,
+			}
 		}
 		bounds := result.Bounds()
 		if i.Warning != nil && (bounds.Dx() != i.Width || bounds.Dy() != i.Height) {
@@ -2249,7 +2266,7 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 	if mask != nil {
 		mask.bounds = bounds
 	}
-	if target == nil && calibrated == nil && lab == nil && profile == nil && separation == nil && deviceN == nil && components != 4 && len(keys) == 0 && len(matte) == 0 && defaultDecode {
+	if target == nil && calibrated == nil && lab == nil && (profile == nil || (components == 3 && intent != "AbsoluteColorimetric" && profile.exactSRGB8())) && separation == nil && deviceN == nil && components != 4 && len(keys) == 0 && len(matte) == 0 && defaultDecode {
 		byteExact := imageByteExact(samples)
 		if mask != nil {
 			byteExact = byteExact && imageByteExact(mask)
@@ -2384,7 +2401,9 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 					return nil, fmt.Errorf("invalid CMYK image samples")
 				}
 			}
-			target.view = &imageComponentView{source: samples, mask: mask, channels: components, ranges: ranges, keys: keys, matte: matte, inverted: inverted, embedded: embeddedMask != 0, maximum: imageSampleMaximum(bits), maxima: channelMaxima}
+			view := &imageComponentView{source: samples, mask: mask, channels: components, ranges: ranges, keys: keys, matte: matte, inverted: inverted, embedded: embeddedMask != 0, maximum: imageSampleMaximum(bits), maxima: channelMaxima}
+			view.initFastPath()
+			target.view = view
 			return nil, nil
 		}
 		alphaRequired := false
@@ -2926,44 +2945,171 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 	inv := src.inverted
 	skipZeroByte := isPacked1Mask && bitA0 == 0
 	skipFullByte := isPacked1Mask && bitA1 == 0
+	acc := make([][4]uint64, dstW)
 	for dy := 0; dy < dstH; dy++ {
 		if err := ctx.Err(); err != nil {
 			return nil, true, err
 		}
 		y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
-		row8 := out.Pix[dy*out.Stride:]
-		for dx := 0; dx < dstW; dx++ {
-			if dx&255 == 255 {
+		clear(acc)
+		if isGrayMask {
+			for sy := y0; sy < y1; sy++ {
 				if err := ctx.Err(); err != nil {
 					return nil, true, err
 				}
-			}
-			x0, x1 := xStarts[dx], xStarts[dx+1]
-			var sumR, sumG, sumB, sumA uint64
-			if isGrayMask {
-				for sy := y0; sy < y1; sy++ {
-					mRow := maskGray.Pix[maskGray.PixOffset(b.Min.X, b.Min.Y+sy):]
-					for sx := x0; sx < x1; sx++ {
-						a := uint64(mRow[sx])
-						if inv {
-							a = 255 - a
+				mRow := maskGray.Pix[maskGray.PixOffset(b.Min.X, b.Min.Y+sy):]
+				switch {
+				case ycbcrSrc != nil:
+					py := b.Min.Y + sy
+					yOff := ycbcrSrc.YOffset(b.Min.X, py)
+					cOff := ycbcrSrc.COffset(b.Min.X, py)
+					yRow := ycbcrSrc.Y[yOff:]
+					cbRow := ycbcrSrc.Cb[cOff:]
+					crRow := ycbcrSrc.Cr[cOff:]
+					shiftX := uint(0)
+					switch ycbcrSrc.SubsampleRatio {
+					case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+						shiftX = 1
+					case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+						shiftX = 2
+					}
+					cBaseX := b.Min.X >> shiftX
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						var sR, sG, sB, sA uint64
+						for sx := x0; sx < x1; sx++ {
+							a := uint64(mRow[sx])
+							if inv {
+								a = 255 - a
+							}
+							if a == 0 {
+								continue
+							}
+							ci := ((b.Min.X + sx) >> shiftX) - cBaseX
+							r, g, bl := color.YCbCrToRGB(yRow[sx], cbRow[ci], crRow[ci])
+							sR += uint64(r) * a
+							sG += uint64(g) * a
+							sB += uint64(bl) * a
+							sA += a
 						}
-						if a == 0 {
-							continue
+						acc[dx][0] += sR
+						acc[dx][1] += sG
+						acc[dx][2] += sB
+						acc[dx][3] += sA
+					}
+				case nrgbaSrc != nil:
+					sRow := nrgbaSrc.Pix[nrgbaSrc.PixOffset(b.Min.X, b.Min.Y+sy):]
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						var sR, sG, sB, sA uint64
+						for sx := x0; sx < x1; sx++ {
+							a := uint64(mRow[sx])
+							if inv {
+								a = 255 - a
+							}
+							if a == 0 {
+								continue
+							}
+							off := sx * 4
+							sR += uint64(sRow[off]) * a
+							sG += uint64(sRow[off+1]) * a
+							sB += uint64(sRow[off+2]) * a
+							sA += a
 						}
-						r, g, bl, effA := samplePixel(sx, sy, a)
-						if effA == 0 {
-							continue
+						acc[dx][0] += sR
+						acc[dx][1] += sG
+						acc[dx][2] += sB
+						acc[dx][3] += sA
+					}
+				case graySrc != nil:
+					sRow := graySrc.Pix[graySrc.PixOffset(b.Min.X, b.Min.Y+sy):]
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						var sV, sA uint64
+						for sx := x0; sx < x1; sx++ {
+							a := uint64(mRow[sx])
+							if inv {
+								a = 255 - a
+							}
+							if a == 0 {
+								continue
+							}
+							sV += uint64(sRow[sx]) * a
+							sA += a
 						}
-						sumR += r * effA
-						sumG += g * effA
-						sumB += bl * effA
-						sumA += effA
+						acc[dx][0] += sV
+						acc[dx][1] += sV
+						acc[dx][2] += sV
+						acc[dx][3] += sA
+					}
+				case smallW > 0:
+					lutRow := smallLUT[smallYMap[sy]:]
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						var sR, sG, sB, sA uint64
+						for sx := x0; sx < x1; sx++ {
+							a := uint64(mRow[sx])
+							if inv {
+								a = 255 - a
+							}
+							if a == 0 {
+								continue
+							}
+							c := lutRow[smallXMap[sx]]
+							effA := a
+							if c[3] != 255 {
+								effA = uint64(uint16(uint32(c[3])*257*uint32(a)*257/65535) >> 8)
+								if effA == 0 {
+									continue
+								}
+							}
+							sR += uint64(c[0]) * effA
+							sG += uint64(c[1]) * effA
+							sB += uint64(c[2]) * effA
+							sA += effA
+						}
+						acc[dx][0] += sR
+						acc[dx][1] += sG
+						acc[dx][2] += sB
+						acc[dx][3] += sA
+					}
+				default:
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						var sR, sG, sB, sA uint64
+						for sx := x0; sx < x1; sx++ {
+							a := uint64(mRow[sx])
+							if inv {
+								a = 255 - a
+							}
+							if a == 0 {
+								continue
+							}
+							r, g, bl, effA := samplePixel(sx, sy, a)
+							if effA == 0 {
+								continue
+							}
+							sR += r * effA
+							sG += g * effA
+							sB += bl * effA
+							sA += effA
+						}
+						acc[dx][0] += sR
+						acc[dx][1] += sG
+						acc[dx][2] += sB
+						acc[dx][3] += sA
 					}
 				}
-			} else {
-				for sy := y0; sy < y1; sy++ {
-					mRow := maskPacked.data[sy*maskPacked.stride:]
+			}
+		} else {
+			for sy := y0; sy < y1; sy++ {
+				if err := ctx.Err(); err != nil {
+					return nil, true, err
+				}
+				mRow := maskPacked.data[sy*maskPacked.stride:]
+				for dx := 0; dx < dstW; dx++ {
+					x0, x1 := xStarts[dx], xStarts[dx+1]
+					var sR, sG, sB, sA uint64
 					for sx := x0; sx < x1; {
 						if sx&7 == 0 && sx+8 <= x1 {
 							bv := mRow[sx>>3]
@@ -2981,24 +3127,34 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 						if a != 0 {
 							r, g, bl, effA := samplePixel(sx, sy, a)
 							if effA != 0 {
-								sumR += r * effA
-								sumG += g * effA
-								sumB += bl * effA
-								sumA += effA
+								sR += r * effA
+								sG += g * effA
+								sB += bl * effA
+								sA += effA
 							}
 						}
 						sx++
 					}
+					acc[dx][0] += sR
+					acc[dx][1] += sG
+					acc[dx][2] += sB
+					acc[dx][3] += sA
 				}
 			}
+		}
+		rows := uint64(y1 - y0)
+		row8 := out.Pix[dy*out.Stride:]
+		for dx := 0; dx < dstW; dx++ {
+			sumA := acc[dx][3]
 			if sumA == 0 {
 				continue
 			}
-			count := uint64(x1-x0) * uint64(y1-y0)
-			row8[dx*4] = uint8((sumR + sumA/2) / sumA)
-			row8[dx*4+1] = uint8((sumG + sumA/2) / sumA)
-			row8[dx*4+2] = uint8((sumB + sumA/2) / sumA)
-			row8[dx*4+3] = uint8((sumA + count/2) / count)
+			count := uint64(xStarts[dx+1]-xStarts[dx]) * rows
+			di := dx * 4
+			row8[di] = uint8((acc[dx][0] + sumA/2) / sumA)
+			row8[di+1] = uint8((acc[dx][1] + sumA/2) / sumA)
+			row8[di+2] = uint8((acc[dx][2] + sumA/2) / sumA)
+			row8[di+3] = uint8((sumA + count/2) / count)
 		}
 	}
 	return out, true, nil

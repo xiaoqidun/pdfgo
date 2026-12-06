@@ -36,6 +36,18 @@ import (
 	"golang.org/x/image/draw"
 )
 
+// jpxRowMemoryLimit 设置条带样本与小波重建缓冲的估算内存目标
+const jpxRowMemoryLimit = 8 << 20
+
+// inv255FloatLUT 预计算8位整数样本归一化到[0,1]区间的浮点查找表
+var inv255FloatLUT = func() [256]float64 {
+	var t [256]float64
+	for i := range t {
+		t[i] = float64(i) / 255.0
+	}
+	return t
+}()
+
 // imageColorEntry 保存完全相同输入分量和背景还原透明度的颜色，包含色键透明度但不叠加遮罩
 type imageColorEntry struct {
 	key   [5]uint16
@@ -68,16 +80,25 @@ type ImageComponents struct {
 
 // imageComponentView 在独立原始样本上应用设备色映射，不展开整幅十六位缓冲
 type imageComponentView struct {
-	source   image.Image
-	mask     *imageResample
-	channels int
-	ranges   []float64
-	keys     []float64
-	matte    []float64
-	inverted bool
-	embedded bool
-	maximum  float64
-	maxima   []float64
+	source      image.Image
+	mask        *imageResample
+	channels    int
+	ranges      []float64
+	keys        []float64
+	matte       []float64
+	inverted    bool
+	embedded    bool
+	maximum     float64
+	maxima      []float64
+	fastSimple  bool
+	srcNRGBA    *image.NRGBA
+	srcGray     *image.Gray
+	srcYCbCr    *image.YCbCr
+	srcNRGBA64  *image.NRGBA64
+	srcPacked1  *packedGrayImage
+	maskGray    *image.Gray
+	maskPacked1 *packedGrayImage
+	maskDirect  bool
 }
 
 // imageComponentSample 保留超过四色的原始图像分量
@@ -152,9 +173,6 @@ type catmullRomDistrib struct {
 	spans    []catmullRomSpan
 	contribs []catmullRomContrib
 }
-
-// jpxRowMemoryLimit 设置条带样本与小波重建缓冲的估算内存目标
-const jpxRowMemoryLimit = 8 << 20
 
 // imageRowContext 管理一次图像导出使用的区域解码器
 type imageRowContext struct {
@@ -572,10 +590,165 @@ func (i *Image) DecodeComponentsViewContext(ctx context.Context) (*ImageComponen
 	return result, nil
 }
 
+// SampleRow 批量采样指定坐标序列的非预乘颜色分量及透明度，消除跨包逐像素调用与边界重检开销
+// 入参: coords 像素坐标序列, dstValues 目标颜色分量切片, dstAlpha 目标透明度切片
+func (i *ImageComponents) SampleRow(coords [][2]int, dstValues [][4]float64, dstAlpha []float64) {
+	if i == nil {
+		return
+	}
+	n := min(len(coords), min(len(dstValues), len(dstAlpha)))
+	if i.view != nil {
+		b := i.Rect
+		for k := 0; k < n; k++ {
+			x, y := coords[k][0], coords[k][1]
+			if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
+				dstValues[k] = [4]float64{}
+				dstAlpha[k] = 0
+				continue
+			}
+			dstValues[k], dstAlpha[k] = i.view.valuesAt(x, y)
+		}
+		return
+	}
+	for k := 0; k < n; k++ {
+		dstValues[k], dstAlpha[k] = i.ValuesAt(coords[k][0], coords[k][1])
+	}
+}
+
+// initFastPath 预解析底层具体像素与遮罩类型，为无色键、无哑光且默认Decode的视图启用零断言快路径
+func (s *imageComponentView) initFastPath() {
+	if len(s.keys) != 0 || len(s.matte) != 0 || s.channels > 3 {
+		return
+	}
+	for c := 0; c < s.channels; c++ {
+		if s.ranges[2*c] != 0 || s.ranges[2*c+1] != 1 {
+			return
+		}
+	}
+	switch src := s.source.(type) {
+	case *image.NRGBA:
+		s.srcNRGBA = src
+		s.fastSimple = true
+	case *image.Gray:
+		s.srcGray = src
+		s.fastSimple = true
+	case *image.YCbCr:
+		s.srcYCbCr = src
+		s.fastSimple = true
+	case *image.NRGBA64:
+		s.srcNRGBA64 = src
+		s.fastSimple = true
+	case *packedGrayImage:
+		if src.depth == 1 {
+			s.srcPacked1 = src
+			s.fastSimple = true
+		}
+	}
+	if s.mask != nil && s.mask.source.Bounds() == s.mask.bounds {
+		switch ms := s.mask.source.(type) {
+		case *image.Gray:
+			s.maskGray = ms
+			s.maskDirect = true
+		case *packedGrayImage:
+			if ms.depth == 1 {
+				s.maskPacked1 = ms
+				s.maskDirect = true
+			}
+		}
+	}
+}
+
 // valuesAt 应用Decode、色键与遮罩，保留与完整分量缓冲相同的十六位舍入
 // 入参: x 横坐标, y 纵坐标
 // 返回: [4]float64 原生非预乘颜色, float64 透明度
 func (s *imageComponentView) valuesAt(x, y int) ([4]float64, float64) {
+	if s.fastSimple {
+		var values [4]float64
+		a := 1.0
+		if s.mask != nil {
+			if s.maskDirect {
+				if s.maskGray != nil {
+					mv := s.maskGray.Pix[s.maskGray.PixOffset(x, y)]
+					if s.inverted {
+						mv = 255 - mv
+					}
+					a = inv255FloatLUT[mv]
+				} else {
+					sb := s.maskPacked1.rect
+					line := s.maskPacked1.data[(y-sb.Min.Y)*s.maskPacked1.stride:]
+					sx := x - sb.Min.X
+					bit := (line[sx>>3] >> uint(7-(sx&7))) & 1
+					if s.inverted {
+						bit ^= 1
+					}
+					if bit == 0 {
+						a = 0
+					}
+				}
+			} else {
+				mv := imageRGBA64At(s.mask, x, y).R
+				if s.inverted {
+					mv = 65535 - mv
+				}
+				a = float64(mv) / 65535
+			}
+		}
+		switch {
+		case s.srcNRGBA != nil:
+			off := s.srcNRGBA.PixOffset(x, y)
+			pix := s.srcNRGBA.Pix
+			values[0] = inv255FloatLUT[pix[off]]
+			if s.channels > 1 {
+				values[1] = inv255FloatLUT[pix[off+1]]
+				values[2] = inv255FloatLUT[pix[off+2]]
+			}
+			if s.embedded {
+				a = inv255FloatLUT[pix[off+3]]
+			}
+			return values, a
+		case s.srcGray != nil:
+			v := inv255FloatLUT[s.srcGray.Pix[s.srcGray.PixOffset(x, y)]]
+			values[0] = v
+			if s.channels > 1 {
+				values[1], values[2] = v, v
+			}
+			return values, a
+		case s.srcYCbCr != nil:
+			r, g, b := color.YCbCrToRGB(
+				s.srcYCbCr.Y[s.srcYCbCr.YOffset(x, y)],
+				s.srcYCbCr.Cb[s.srcYCbCr.COffset(x, y)],
+				s.srcYCbCr.Cr[s.srcYCbCr.COffset(x, y)],
+			)
+			values[0] = inv255FloatLUT[r]
+			if s.channels > 1 {
+				values[1] = inv255FloatLUT[g]
+				values[2] = inv255FloatLUT[b]
+			}
+			return values, a
+		case s.srcNRGBA64 != nil:
+			off := s.srcNRGBA64.PixOffset(x, y)
+			pix := s.srcNRGBA64.Pix
+			values[0] = float64(uint16(pix[off])<<8|uint16(pix[off+1])) / 65535
+			if s.channels > 1 {
+				values[1] = float64(uint16(pix[off+2])<<8|uint16(pix[off+3])) / 65535
+				values[2] = float64(uint16(pix[off+4])<<8|uint16(pix[off+5])) / 65535
+			}
+			if s.embedded {
+				a = float64(uint16(pix[off+6])<<8|uint16(pix[off+7])) / 65535
+			}
+			return values, a
+		case s.srcPacked1 != nil:
+			sb := s.srcPacked1.rect
+			line := s.srcPacked1.data[(y-sb.Min.Y)*s.srcPacked1.stride:]
+			sx := x - sb.Min.X
+			v := float64((line[sx>>3] >> uint(7-(sx&7))) & 1)
+			values[0] = v
+			if s.channels > 1 {
+				values[1], values[2] = v, v
+			}
+			return values, a
+		}
+	}
 	var values [4]float64
 	alpha := uint16(65535)
 	if s.mask != nil {
