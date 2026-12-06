@@ -24,17 +24,6 @@ import (
 	"slices"
 )
 
-// JPEGAdobeMarker 构建四通道CMYK或YCCK的Adobe APP14标记
-// 入参: transform 是否采用YCCK颜色变换
-// 返回: []byte 16字节APP14标记段
-func JPEGAdobeMarker(transform bool) []byte {
-	marker := []byte{0xff, 0xee, 0, 14, 'A', 'd', 'o', 'b', 'e', 0, 100, 0, 0, 0, 0, 0}
-	if transform {
-		marker[15] = 2
-	}
-	return marker
-}
-
 // jpegHuffman 保存规范霍夫曼表及反向编码
 type jpegHuffman struct {
 	counts [16]byte
@@ -73,6 +62,20 @@ type jpegScan struct {
 	restart int
 	blocks  []int
 	tables  [8]jpegHuffman
+}
+
+// jpegQualityComponent 关联顺序JPEG分量与量化表
+type jpegQualityComponent struct{ id, table byte }
+
+// JPEGAdobeMarker 构建四通道CMYK或YCCK的Adobe APP14标记
+// 入参: transform 是否采用YCCK颜色变换
+// 返回: []byte 16字节APP14标记段
+func JPEGAdobeMarker(transform bool) []byte {
+	marker := []byte{0xff, 0xee, 0, 14, 'A', 'd', 'o', 'b', 'e', 0, 100, 0, 0, 0, 0, 0}
+	if transform {
+		marker[15] = 2
+	}
+	return marker
 }
 
 // OptimizeJPEG 在不改变量化、尺寸与元数据下优化单扫描顺序霍夫曼JPEG熵编码（其余或无收益返回原数据），结果可能共享输入内存须只读，取消或损坏返回错误
@@ -167,6 +170,50 @@ func OptimizeJPEG(ctx context.Context, data []byte) ([]byte, error) {
 	pos += copy(result[pos:], data[scan.sos:scan.start])
 	copy(result[pos+entropy:], data[end:])
 	return result, nil
+}
+
+// JPEGQualitySufficient 判断单扫描灰度或标准YCbCr的JPEG量化是否已达目标以避免重复有损编码
+// 入参: ctx 取消上下文, data JPEG数据, quality 目标画质
+// 返回: bool 无需继续量化, error 扫描头或取消错误
+func JPEGQualitySufficient(ctx context.Context, data []byte, quality int) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	scan, err := readJPEGScan(ctx, data)
+	if err != nil || scan == nil {
+		return false, err
+	}
+	tables, components, ok := jpegQualityTables(ctx, data[:scan.sos])
+	if !ok || len(components) != 1 && len(components) != 3 {
+		return false, ctx.Err()
+	}
+	var encoded bytes.Buffer
+	if err := jpeg.Encode(&encoded, image.NewYCbCr(image.Rect(0, 0, 1, 1), image.YCbCrSubsampleRatio420), &jpeg.Options{Quality: quality}); err != nil {
+		return false, err
+	}
+	target, _, ok := jpegQualityTables(ctx, encoded.Bytes())
+	if !ok {
+		return false, ctx.Err()
+	}
+	var ids byte
+	for _, component := range components {
+		table := 0
+		if len(components) == 3 {
+			if component.id < 1 || component.id > 3 || ids&(1<<component.id) != 0 {
+				return false, nil
+			}
+			ids |= 1 << component.id
+			if component.id != 1 {
+				table = 1
+			}
+		}
+		for index, value := range tables[component.table] {
+			if value == 0 || target[table][index] == 0 || value < target[table][index] {
+				return false, nil
+			}
+		}
+	}
+	return true, ctx.Err()
 }
 
 // readJPEGScan 读取可优化的扫描头，其他合法JPEG编码留给原始字节直通
@@ -645,53 +692,6 @@ func (w *jpegBitWriter) flush() {
 		w.put((1<<(8-w.n))-1, 8-w.n)
 	}
 	w.bits = 0
-}
-
-// jpegQualityComponent 关联顺序JPEG分量与量化表
-type jpegQualityComponent struct{ id, table byte }
-
-// JPEGQualitySufficient 判断单扫描灰度或标准YCbCr的JPEG量化是否已达目标以避免重复有损编码
-// 入参: ctx 取消上下文, data JPEG数据, quality 目标画质
-// 返回: bool 无需继续量化, error 扫描头或取消错误
-func JPEGQualitySufficient(ctx context.Context, data []byte, quality int) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	scan, err := readJPEGScan(ctx, data)
-	if err != nil || scan == nil {
-		return false, err
-	}
-	tables, components, ok := jpegQualityTables(ctx, data[:scan.sos])
-	if !ok || len(components) != 1 && len(components) != 3 {
-		return false, ctx.Err()
-	}
-	var encoded bytes.Buffer
-	if err := jpeg.Encode(&encoded, image.NewYCbCr(image.Rect(0, 0, 1, 1), image.YCbCrSubsampleRatio420), &jpeg.Options{Quality: quality}); err != nil {
-		return false, err
-	}
-	target, _, ok := jpegQualityTables(ctx, encoded.Bytes())
-	if !ok {
-		return false, ctx.Err()
-	}
-	var ids byte
-	for _, component := range components {
-		table := 0
-		if len(components) == 3 {
-			if component.id < 1 || component.id > 3 || ids&(1<<component.id) != 0 {
-				return false, nil
-			}
-			ids |= 1 << component.id
-			if component.id != 1 {
-				table = 1
-			}
-		}
-		for index, value := range tables[component.table] {
-			if value == 0 || target[table][index] == 0 || value < target[table][index] {
-				return false, nil
-			}
-		}
-	}
-	return true, ctx.Err()
 }
 
 // jpegQualityTables 读取扫描前的量化表与基线分量，保留表内原始顺序

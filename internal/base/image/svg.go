@@ -309,7 +309,8 @@ func (t *svgTarget) DrawImage(surface *gfxgo.Surface, dst gfxgo.Rect, matrix gfx
 	if err != nil {
 		return err
 	}
-	return t.emitImageElement(uri, dst, matrix, filter, opacity)
+	t.emitImageElement(uri, dst, matrix, filter, opacity)
+	return nil
 }
 
 // DrawMask 导出Alpha掩码染色图像
@@ -371,7 +372,8 @@ func (t *svgTarget) DrawMask(mask *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo.M
 				t.maskURIs[key] = uri
 			}
 		}
-		return t.emitImageElement(uri, dst, matrix, gfxgo.FilterAuto, 1)
+		t.emitImageElement(uri, dst, matrix, gfxgo.FilterAuto, 1)
+		return nil
 	}
 	var pb gfxgo.PathBuilder
 	pb.AddRect(dst)
@@ -537,8 +539,7 @@ func (c svgCtxWriter) Write(p []byte) (int, error) {
 
 // emitImageElement 向SVG主体输出带变换、透明度与采样提示的内联image元素
 // 入参: uri 图像Data URI, dst 局部目标矩形, matrix 局部变换, filter 采样模式, opacity 不透明度
-// 返回: error 导出错误
-func (t *svgTarget) emitImageElement(uri string, dst gfxgo.Rect, matrix gfxgo.Matrix, filter gfxgo.FilterMode, opacity float32) error {
+func (t *svgTarget) emitImageElement(uri string, dst gfxgo.Rect, matrix gfxgo.Matrix, filter gfxgo.FilterMode, opacity float32) {
 	totalMat := t.rootMat.Mul(matrix)
 	t.body.WriteString(`<image x="`)
 	t.writeNum(&t.body, dst.Min.X)
@@ -565,7 +566,6 @@ func (t *svgTarget) emitImageElement(uri string, dst gfxgo.Rect, matrix gfxgo.Ma
 	t.body.WriteString(` href="`)
 	t.body.WriteString(uri)
 	t.body.WriteString(`"/>`)
-	return nil
 }
 
 // allocID 分配全局唯一的SVG元素ID

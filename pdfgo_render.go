@@ -426,8 +426,8 @@ func flattenWhiteRGBA(img *image.RGBA) {
 // 入参: ctx 取消上下文, page 页面, opts 渲染选项, fonts 字体注册表
 // 返回: *image.RGBA 像素图像, error 渲染错误
 func (r *Reader) renderPageImageWithFonts(ctx context.Context, page *Page, opts RenderOptions, fonts *fontRegistry) (*image.RGBA, error) {
-	if r == nil || page == nil {
-		return nil, fmt.Errorf("nil reader or page")
+	if page == nil {
+		return nil, fmt.Errorf("nil page")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -487,7 +487,7 @@ func (r *Reader) renderPageImageWithFonts(ctx context.Context, page *Page, opts 
 // 入参: ctx 取消上下文, page 页面, w 输出流, opts SVG选项, fonts 字体注册表
 // 返回: error 导出错误
 func (r *Reader) renderPageSVGWithFonts(ctx context.Context, page *Page, w io.Writer, opts SVGOptions, fonts *fontRegistry) error {
-	if r == nil || page == nil || w == nil {
+	if page == nil || w == nil {
 		return fmt.Errorf("invalid SVG render arguments")
 	}
 	if ctx == nil {

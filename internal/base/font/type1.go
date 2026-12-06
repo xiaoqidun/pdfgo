@@ -676,9 +676,8 @@ func (vm *type1VM) exec(code []byte, depth int) (bool, error) {
 			}
 			esc := code[pc]
 			pc++
-			done, err := vm.execEscape(esc)
-			if err != nil || done {
-				return done, err
+			if vm.execEscape(esc) {
+				return true, nil
 			}
 		default:
 			vm.n = 0
@@ -689,8 +688,8 @@ func (vm *type1VM) exec(code []byte, depth int) (bool, error) {
 
 // execEscape 执行Type1 12前缀转义指令
 // 入参: esc 转义码
-// 返回: bool 是否终止字形, error 执行错误
-func (vm *type1VM) execEscape(esc byte) (bool, error) {
+// 返回: bool 是否终止字形
+func (vm *type1VM) execEscape(esc byte) bool {
 	switch esc {
 	case 0, 1, 2:
 		vm.n = 0
@@ -700,10 +699,10 @@ func (vm *type1VM) execEscape(esc byte) (bool, error) {
 			bchar, achar := int(vm.stack[3]), int(vm.stack[4])
 			vm.n = 0
 			vm.runSeac(asb, adx, ady, bchar, achar)
-			return true, nil
+			return true
 		}
 		vm.n = 0
-		return true, nil
+		return true
 	case 7:
 		if vm.n >= 4 {
 			vm.sbx, vm.sby = vm.stack[0], vm.stack[1]
@@ -713,7 +712,7 @@ func (vm *type1VM) execEscape(esc byte) (bool, error) {
 		}
 		vm.n = 0
 		if vm.widthOnly {
-			return true, nil
+			return true
 		}
 	case 12:
 		if vm.n >= 2 {
@@ -727,7 +726,7 @@ func (vm *type1VM) execEscape(esc byte) (bool, error) {
 	case 16:
 		if vm.n < 2 {
 			vm.n = 0
-			return false, nil
+			return false
 		}
 		other := int(vm.stack[vm.n-1])
 		nArgs := int(vm.stack[vm.n-2])
@@ -789,7 +788,7 @@ func (vm *type1VM) execEscape(esc byte) (bool, error) {
 		}
 		vm.n = 0
 	}
-	return false, nil
+	return false
 }
 
 // runSeac 合成Type1标准编码复合字形

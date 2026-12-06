@@ -977,7 +977,7 @@ func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
 			if vm.widthOnly {
 				return true, nil
 			}
-			if vm.n >= 4 && vm.seacDepth == 0 && vm.prog != nil {
+			if vm.n >= 4 && vm.seacDepth == 0 {
 				adx, ady := vm.stack[0], vm.stack[1]
 				bchar, achar := int(vm.stack[2]), int(vm.stack[3])
 				vm.n = 0
@@ -991,9 +991,7 @@ func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
 			}
 			esc := code[pc]
 			pc++
-			if err := vm.execEscape(esc); err != nil {
-				return false, err
-			}
+			vm.execEscape(esc)
 		default:
 			vm.n = 0
 		}
@@ -1046,8 +1044,7 @@ func (vm *type2VM) runSeac(adx, ady float64, bchar, achar int) {
 
 // execEscape 执行Type2 12前缀转义操作符（含flex与算术指令）
 // 入参: esc 转义操作码
-// 返回: error 执行错误
-func (vm *type2VM) execEscape(esc byte) error {
+func (vm *type2VM) execEscape(esc byte) {
 	switch esc {
 	case 0:
 		vm.takeWidth(false, 0)
@@ -1226,5 +1223,4 @@ func (vm *type2VM) execEscape(esc byte) error {
 			}
 		}
 	}
-	return nil
 }

@@ -443,7 +443,7 @@ func (d *Document) WriteTo(ctx context.Context, w io.Writer) (int64, error) {
 // 入参: size 字号(pt)
 // 返回: float64 上行高度
 func (f *DocumentFont) Ascent(size float64) float64 {
-	if f == nil || size <= 0 {
+	if size <= 0 {
 		return 0
 	}
 	if f.standard {
@@ -456,7 +456,7 @@ func (f *DocumentFont) Ascent(size float64) float64 {
 // 入参: size 字号(pt)
 // 返回: float64 下行深度
 func (f *DocumentFont) Descent(size float64) float64 {
-	if f == nil || size <= 0 {
+	if size <= 0 {
 		return 0
 	}
 	if f.standard {
@@ -469,7 +469,7 @@ func (f *DocumentFont) Descent(size float64) float64 {
 // 入参: size 字号(pt), text UTF-8文本
 // 返回: float64 文本宽度
 func (f *DocumentFont) MeasureText(size float64, text string) float64 {
-	if f == nil || size <= 0 || text == "" {
+	if size <= 0 || text == "" {
 		return 0
 	}
 	if f.standard {
