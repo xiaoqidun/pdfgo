@@ -466,6 +466,26 @@ func ParseDate(value string) (time.Time, error) {
 	return date, nil
 }
 
+// FormatDate 按ISO 32000-1日期语法将时间格式化为标准PDF日期字符串
+// 入参: value 待格式化时间（零值返回空字符串）
+// 返回: string PDF日期字符串
+func FormatDate(value time.Time) string {
+	if value.IsZero() {
+		return ""
+	}
+	_, offset := value.Zone()
+	base := "D:" + value.Format("20060102150405")
+	if offset == 0 {
+		return base + "Z"
+	}
+	sign := '+'
+	if offset < 0 {
+		sign = '-'
+		offset = -offset
+	}
+	return fmt.Sprintf("%s%c%02d'%02d'", base, sign, offset/3600, (offset%3600)/60)
+}
+
 // pdfDocCharacters 保存PDFDocEncoding中不同于同值Unicode码点的映射，零值表示未定义
 var pdfDocCharacters = map[byte]rune{
 	0x18: 0x02d8, 0x19: 0x02c7, 0x1a: 0x02c6, 0x1b: 0x02d9,

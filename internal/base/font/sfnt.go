@@ -34,25 +34,65 @@ const (
 	ttMaxComponents = 1024
 )
 
+// macPostNames 保存Macintosh标准258个post字形名称
+var macPostNames = [...]string{
+	".notdef", ".null", "nonmarkingreturn", "space", "exclam", "quotedbl", "numbersign", "dollar",
+	"percent", "ampersand", "quotesingle", "parenleft", "parenright", "asterisk", "plus", "comma",
+	"hyphen", "period", "slash", "zero", "one", "two", "three", "four", "five", "six", "seven",
+	"eight", "nine", "colon", "semicolon", "less", "equal", "greater", "question", "at", "A", "B",
+	"C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U",
+	"V", "W", "X", "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum", "underscore",
+	"grave", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
+	"r", "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar", "braceright", "asciitilde",
+	"Adieresis", "Aring", "Ccedilla", "Eacute", "Ntilde", "Odieresis", "Udieresis", "aacute",
+	"agrave", "acircumflex", "adieresis", "atilde", "aring", "ccedilla", "eacute", "egrave",
+	"ecircumflex", "edieresis", "iacute", "igrave", "icircumflex", "idieresis", "ntilde", "oacute",
+	"ograve", "ocircumflex", "odieresis", "otilde", "uacute", "ugrave", "ucircumflex", "udieresis",
+	"dagger", "degree", "cent", "sterling", "section", "bullet", "paragraph", "germandbls",
+	"registered", "copyright", "trademark", "acute", "dieresis", "notequal", "AE", "Oslash",
+	"infinity", "plusminus", "lessequal", "greaterequal", "yen", "mu", "partialdiff", "summation",
+	"product", "pi", "integral", "ordfeminine", "ordmasculine", "Omega", "ae", "oslash",
+	"questiondown", "exclamdown", "logicalnot", "radical", "florin", "approxequal", "Delta",
+	"guillemotleft", "guillemotright", "ellipsis", "nonbreakingspace", "Agrave", "Atilde", "Otilde",
+	"OE", "oe", "endash", "emdash", "quotedblleft", "quotedblright", "quoteleft", "quoteright",
+	"divide", "lozenge", "ydieresis", "Ydieresis", "fraction", "currency", "guilsinglleft",
+	"guilsinglright", "fi", "fl", "daggerdbl", "periodcentered", "quotesinglbase", "quotedblbase",
+	"perthousand", "Acircumflex", "Ecircumflex", "Aacute", "Edieresis", "Egrave", "Iacute",
+	"Icircumflex", "Idieresis", "Igrave", "Oacute", "Ocircumflex", "apple", "Ograve", "Uacute",
+	"Ucircumflex", "Ugrave", "dotlessi", "circumflex", "tilde", "macron", "breve", "dotaccent",
+	"ring", "cedilla", "hungarumlaut", "ogonek", "caron", "Lslash", "lslash", "Scaron", "scaron",
+	"Zcaron", "zcaron", "brokenbar", "Eth", "eth", "Yacute", "yacute", "Thorn", "thorn", "minus",
+	"multiply", "onesuperior", "twosuperior", "threesuperior", "onehalf", "onequarter",
+	"threequarters", "franc", "Gbreve", "gbreve", "Idotaccent", "Scedilla", "scedilla", "Cacute",
+	"cacute", "Ccaron", "ccaron", "dcroat",
+}
+
 // sfntFace 保存解析后的TrueType/OpenType字体表及查找结构
 type sfntFace struct {
-	tables        map[string][]byte
-	unitsPerEm    uint16
-	numGlyphs     int
-	numHMetrics   int
-	indexToLocFmt int16
-	glyf          []byte
-	loca          []uint32
-	hmtx          []byte
-	cmap          []byte
-	cmapSymbolic  bool
-	postNames     map[string]uint16
+	unitsPerEm   uint16
+	numGlyphs    int
+	numHMetrics  int
+	glyf         []byte
+	loca         []uint32
+	hmtx         []byte
+	cmap         []byte
+	cmapSymbolic bool
+	postNames    map[string]uint16
 }
 
 // ttPoint 保存TrueType轮廓原始点及是否在曲线上标志
 type ttPoint struct {
 	x, y    float64
 	onCurve bool
+}
+
+// ttBudget 限制TrueType复合字形递归深度和总点数，使用栈数组避免简单字形堆分配
+type ttBudget struct {
+	points     int
+	contours   int
+	components int
+	active     [ttMaxDepth]uint16
+	activeLen  int
 }
 
 // FileCount 读取SFNT或TTC中的字体数量
@@ -81,46 +121,35 @@ func FileCount(data []byte) (int, error) {
 // 入参: data 字体字节, index 零起始集合索引
 // 返回: map[string][]byte 表名到表字节映射, error 格式错误
 func FileTables(data []byte, index int) (map[string][]byte, error) {
+	tables, _, err := fileTablesAndTag(data, index)
+	return tables, err
+}
+
+// ExtractSingleSFNT 从SFNT或TTC/OTC集合中提取单个可独立嵌入PDF的SFNT字体字节
+// 入参: data 源SFNT或TTC/OTC字节, faceIndex 集合索引
+// 返回: []byte 单字体SFNT字节, error 格式或索引错误
+func ExtractSingleSFNT(data []byte, faceIndex int) ([]byte, error) {
 	if len(data) < 12 {
 		return nil, fmt.Errorf("truncated SFNT header")
 	}
-	offset := 0
-	if string(data[:4]) == "ttcf" {
-		count, err := FileCount(data)
-		if err != nil {
-			return nil, err
+	if string(data[:4]) != "ttcf" {
+		if faceIndex != 0 {
+			return nil, fmt.Errorf("non-collection font index out of range")
 		}
-		if index < 0 || index >= count {
-			return nil, fmt.Errorf("font collection index out of range")
+		sfntTag := string(data[:4])
+		if sfntTag != "\x00\x01\x00\x00" && sfntTag != "OTTO" && sfntTag != "true" {
+			return nil, fmt.Errorf("invalid SFNT signature")
 		}
-		off := binary.BigEndian.Uint32(data[12+index*4:])
-		if uint64(off)+12 > uint64(len(data)) {
-			return nil, fmt.Errorf("invalid TTC face offset")
-		}
-		offset = int(off)
-	} else if index != 0 {
-		return nil, fmt.Errorf("non-collection font index out of range")
+		return data, nil
 	}
-	sfntTag := string(data[offset : offset+4])
-	if sfntTag != "\x00\x01\x00\x00" && sfntTag != "OTTO" && sfntTag != "true" {
-		return nil, fmt.Errorf("invalid SFNT signature")
+	tables, sfntTag, err := fileTablesAndTag(data, faceIndex)
+	if err != nil {
+		return nil, err
 	}
-	numTables := int(binary.BigEndian.Uint16(data[offset+4:]))
-	if numTables == 0 || numTables > 4096 || offset+12+numTables*16 > len(data) {
-		return nil, fmt.Errorf("invalid SFNT table directory")
+	if len(tables) == 0 {
+		return nil, fmt.Errorf("empty SFNT table directory")
 	}
-	tables := make(map[string][]byte, numTables)
-	for i := 0; i < numTables; i++ {
-		rec := offset + 12 + i*16
-		tag := string(data[rec : rec+4])
-		tOff := uint64(binary.BigEndian.Uint32(data[rec+8:]))
-		tLen := uint64(binary.BigEndian.Uint32(data[rec+12:]))
-		if tOff > uint64(len(data)) || tLen > uint64(len(data))-tOff {
-			continue
-		}
-		tables[tag] = data[tOff : tOff+tLen]
-	}
-	return tables, nil
+	return assembleSFNT(tables, sfntTag), nil
 }
 
 // ReadFaces 读取SFNT或TTC中全部字体面的元数据（不解析字形轮廓）
@@ -140,6 +169,154 @@ func ReadFaces(data []byte) ([]FaceInfo, error) {
 		faces = append(faces, extractFaceInfo(tables, i))
 	}
 	return faces, nil
+}
+
+// SubsetTTF 裁剪TrueType字体仅保留指定字形及其复合组件依赖，并保持原GID不变供PDF嵌入
+// 入参: data 源TTF或TTC字节, faceIndex 集合索引, gids 需要保留的字形编号集合
+// 返回: []byte 独立TTF子集字节, error 裁剪错误
+func SubsetTTF(data []byte, faceIndex int, gids []uint16) ([]byte, error) {
+	tables, err := FileTables(data, faceIndex)
+	if err != nil {
+		return nil, err
+	}
+	head, maxp, locaRaw, glyf := tables["head"], tables["maxp"], tables["loca"], tables["glyf"]
+	if len(head) < 54 || len(maxp) < 6 || len(locaRaw) == 0 || len(glyf) == 0 {
+		return nil, fmt.Errorf("missing required TrueType tables for subsetting")
+	}
+	numGlyphs := int(binary.BigEndian.Uint16(maxp[4:]))
+	locaFmt := int16(binary.BigEndian.Uint16(head[50:]))
+	loca := parseLoca(locaRaw, numGlyphs, locaFmt, len(glyf))
+	keep := make(map[uint16]bool, len(gids)+1)
+	keep[0] = true
+	var queue []uint16
+	addGID := func(g uint16) {
+		if int(g) < numGlyphs && !keep[g] {
+			keep[g] = true
+			queue = append(queue, g)
+		}
+	}
+	queue = append(queue, 0)
+	for _, g := range gids {
+		addGID(g)
+	}
+	for len(queue) > 0 {
+		g := queue[0]
+		queue = queue[1:]
+		if int(g)+1 >= len(loca) {
+			continue
+		}
+		st, ed := loca[g], loca[g+1]
+		if ed <= st || uint64(ed) > uint64(len(glyf)) || ed-st < 10 {
+			continue
+		}
+		raw := glyf[st:ed]
+		if int16(binary.BigEndian.Uint16(raw[:2])) >= 0 {
+			continue
+		}
+		for pos := 10; pos+4 <= len(raw); {
+			flags := binary.BigEndian.Uint16(raw[pos:])
+			sub := binary.BigEndian.Uint16(raw[pos+2:])
+			addGID(sub)
+			pos += 4
+			if flags&0x0001 != 0 {
+				pos += 4
+			} else {
+				pos += 2
+			}
+			switch {
+			case flags&0x0008 != 0:
+				pos += 2
+			case flags&0x0040 != 0:
+				pos += 4
+			case flags&0x0080 != 0:
+				pos += 8
+			}
+			if flags&0x0020 == 0 {
+				break
+			}
+		}
+	}
+	var newGlyf bytes.Buffer
+	newOffsets := make([]uint32, numGlyphs+1)
+	for g := 0; g < numGlyphs; g++ {
+		newOffsets[g] = uint32(newGlyf.Len())
+		if keep[uint16(g)] && g+1 < len(loca) {
+			st, ed := loca[g], loca[g+1]
+			if ed > st && uint64(ed) <= uint64(len(glyf)) {
+				newGlyf.Write(glyf[st:ed])
+				for newGlyf.Len()%4 != 0 {
+					newGlyf.WriteByte(0)
+				}
+			}
+		}
+	}
+	newOffsets[numGlyphs] = uint32(newGlyf.Len())
+	if newGlyf.Len() == 0 {
+		newGlyf.Write([]byte{0, 0, 0, 0})
+	}
+	newHead := bytes.Clone(head)
+	newLoca := make([]byte, (numGlyphs+1)*4)
+	for i, off := range newOffsets {
+		binary.BigEndian.PutUint32(newLoca[i*4:], off)
+	}
+	binary.BigEndian.PutUint16(newHead[50:], 1)
+	outTables := make(map[string][]byte)
+	for _, tag := range []string{"cvt ", "fpgm", "prep", "hhea", "hmtx", "maxp", "OS/2", "name", "post", "cmap"} {
+		if t, ok := tables[tag]; ok && len(t) > 0 {
+			outTables[tag] = t
+		}
+	}
+	outTables["head"] = newHead
+	outTables["loca"] = newLoca
+	outTables["glyf"] = newGlyf.Bytes()
+	return assembleSFNT(outTables, 0x00010000), nil
+}
+
+// fileTablesAndTag 提取SFNT或TTC指定索引字体的全部表切片及子字体签名
+// 入参: data 字体字节, index 零起始集合索引
+// 返回: map[string][]byte 表名到表字节映射, uint32 子字体签名, error 格式错误
+func fileTablesAndTag(data []byte, index int) (map[string][]byte, uint32, error) {
+	if len(data) < 12 {
+		return nil, 0, fmt.Errorf("truncated SFNT header")
+	}
+	offset := 0
+	if string(data[:4]) == "ttcf" {
+		count, err := FileCount(data)
+		if err != nil {
+			return nil, 0, err
+		}
+		if index < 0 || index >= count {
+			return nil, 0, fmt.Errorf("font collection index out of range")
+		}
+		off := binary.BigEndian.Uint32(data[12+index*4:])
+		if uint64(off)+12 > uint64(len(data)) {
+			return nil, 0, fmt.Errorf("invalid TTC face offset")
+		}
+		offset = int(off)
+	} else if index != 0 {
+		return nil, 0, fmt.Errorf("non-collection font index out of range")
+	}
+	sfntTagStr := string(data[offset : offset+4])
+	if sfntTagStr != "\x00\x01\x00\x00" && sfntTagStr != "OTTO" && sfntTagStr != "true" {
+		return nil, 0, fmt.Errorf("invalid SFNT signature")
+	}
+	sfntTag := binary.BigEndian.Uint32(data[offset:])
+	numTables := int(binary.BigEndian.Uint16(data[offset+4:]))
+	if numTables == 0 || numTables > 4096 || uint64(offset)+12+uint64(numTables)*16 > uint64(len(data)) {
+		return nil, 0, fmt.Errorf("invalid SFNT table directory")
+	}
+	tables := make(map[string][]byte, numTables)
+	for i := 0; i < numTables; i++ {
+		rec := offset + 12 + i*16
+		tag := string(data[rec : rec+4])
+		tOff := uint64(binary.BigEndian.Uint32(data[rec+8:]))
+		tLen := uint64(binary.BigEndian.Uint32(data[rec+12:]))
+		if tOff > uint64(len(data)) || tLen > uint64(len(data))-tOff {
+			continue
+		}
+		tables[tag] = data[tOff : tOff+tLen]
+	}
+	return tables, sfntTag, nil
 }
 
 // extractFaceInfo 从name/head/OS2表中提取字体名称和样式属性
@@ -313,12 +490,10 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 		numHMetrics = int(binary.BigEndian.Uint16(hhea[34:]))
 	}
 	sf := &sfntFace{
-		tables:        tables,
-		unitsPerEm:    unitsPerEm,
-		numGlyphs:     numGlyphs,
-		numHMetrics:   numHMetrics,
-		indexToLocFmt: indexToLocFmt,
-		hmtx:          tables["hmtx"],
+		unitsPerEm:  unitsPerEm,
+		numGlyphs:   numGlyphs,
+		numHMetrics: numHMetrics,
+		hmtx:        tables["hmtx"],
 	}
 	if cmap := tables["cmap"]; len(cmap) >= 4 {
 		sf.cmap, sf.cmapSymbolic = selectCmapSubtable(cmap)
@@ -372,12 +547,8 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 		}
 		sf.numGlyphs = numGlyphs
 	}
-	loca, err := parseLoca(locaRaw, numGlyphs, indexToLocFmt, len(glyf))
-	if err != nil {
-		return nil, err
-	}
 	sf.glyf = glyf
-	sf.loca = loca
+	sf.loca = parseLoca(locaRaw, numGlyphs, indexToLocFmt, len(glyf))
 	inv := 1.0 / float64(unitsPerEm)
 	return &Face{
 		Kind:       KindTrueType,
@@ -396,8 +567,8 @@ func parseSFNTFace(data []byte, index int) (*Face, error) {
 
 // parseLoca 解析TrueType loca偏移表并钳制到glyf长度边界内
 // 入参: locaRaw loca表字节, numGlyphs 字形数, format 偏移格式, glyfLen glyf表字节长度
-// 返回: []uint32 字形偏移数组, error 格式错误
-func parseLoca(locaRaw []byte, numGlyphs int, format int16, glyfLen int) ([]uint32, error) {
+// 返回: []uint32 字形偏移数组
+func parseLoca(locaRaw []byte, numGlyphs int, format int16, glyfLen int) []uint32 {
 	need := numGlyphs + 1
 	loca := make([]uint32, need)
 	if format == 0 {
@@ -407,12 +578,12 @@ func parseLoca(locaRaw []byte, numGlyphs int, format int16, glyfLen int) ([]uint
 		}
 		for i := 0; i < need; i++ {
 			off := uint32(binary.BigEndian.Uint16(locaRaw[i*2:])) * 2
-			if int(off) > glyfLen {
+			if uint64(off) > uint64(glyfLen) {
 				off = uint32(glyfLen)
 			}
 			loca[i] = off
 		}
-		return loca, nil
+		return loca
 	}
 	if len(locaRaw) < need*4 {
 		need = len(locaRaw) / 4
@@ -420,12 +591,12 @@ func parseLoca(locaRaw []byte, numGlyphs int, format int16, glyfLen int) ([]uint
 	}
 	for i := 0; i < need; i++ {
 		off := binary.BigEndian.Uint32(locaRaw[i*4:])
-		if int(off) > glyfLen {
+		if uint64(off) > uint64(glyfLen) {
 			off = uint32(glyfLen)
 		}
 		loca[i] = off
 	}
-	return loca, nil
+	return loca
 }
 
 // selectCmapSubtable 按优先级挑选最佳Unicode或符号cmap子表
@@ -446,11 +617,11 @@ func selectCmapSubtable(cmap []byte) ([]byte, bool) {
 		rec := 4 + i*8
 		platform := binary.BigEndian.Uint16(cmap[rec:])
 		encoding := binary.BigEndian.Uint16(cmap[rec+2:])
-		offset := int(binary.BigEndian.Uint32(cmap[rec+4:]))
-		if offset < 0 || offset+2 > len(cmap) {
+		off := binary.BigEndian.Uint32(cmap[rec+4:])
+		if uint64(off)+2 > uint64(len(cmap)) {
 			continue
 		}
-		sub := cmap[offset:]
+		sub := cmap[off:]
 		format := binary.BigEndian.Uint16(sub[:2])
 		if format != 0 && format != 4 && format != 6 && format != 12 {
 			continue
@@ -574,11 +745,12 @@ func lookupCmapSubtable(sub []byte, code uint32) (uint16, bool) {
 		if len(sub) < 16 {
 			return 0, false
 		}
-		numGroups := int(binary.BigEndian.Uint32(sub[12:]))
-		if 16+numGroups*12 > len(sub) {
-			numGroups = (len(sub) - 16) / 12
+		numGroups := uint64(binary.BigEndian.Uint32(sub[12:]))
+		maxGroups := uint64(len(sub)-16) / 12
+		if numGroups > maxGroups {
+			numGroups = maxGroups
 		}
-		lo, hi := 0, numGroups-1
+		lo, hi := 0, int(numGroups)-1
 		for lo <= hi {
 			mid := (lo + hi) >> 1
 			off := 16 + mid*12
@@ -637,15 +809,6 @@ func (s *sfntFace) outline(gid uint16, mat [6]float64) (gfxgo.Path, error) {
 	return pb.Build(), nil
 }
 
-// ttBudget 限制TrueType复合字形递归深度和总点数，使用栈数组避免简单字形堆分配
-type ttBudget struct {
-	points     int
-	contours   int
-	components int
-	active     [ttMaxDepth]uint16
-	activeLen  int
-}
-
 // hasActive 判断字形编号是否已在当前递归调用链中
 // 入参: gid 字形编号
 // 返回: bool 是否存在循环引用
@@ -670,7 +833,7 @@ func (s *sfntFace) appendGlyph(pb *gfxgo.PathBuilder, gid uint16, compMat, fontM
 	}
 	start := s.loca[gid]
 	end := s.loca[gid+1]
-	if end <= start || int(end) > len(s.glyf) || end-start < 10 {
+	if end <= start || uint64(end) > uint64(len(s.glyf)) || end-start < 10 {
 		return nil
 	}
 	raw := s.glyf[start:end]
@@ -1014,114 +1177,10 @@ func parsePostNames(post []byte, numGlyphs int) map[string]uint16 {
 	return m
 }
 
-// SubsetTTF 裁剪TrueType字体仅保留指定字形及其复合组件依赖，并保持原GID不变供PDF嵌入
-// 入参: data 源TTF或TTC字节, faceIndex 集合索引, gids 需要保留的字形编号集合
-// 返回: []byte 独立TTF子集字节, error 裁剪错误
-func SubsetTTF(data []byte, faceIndex int, gids []uint16) ([]byte, error) {
-	tables, err := FileTables(data, faceIndex)
-	if err != nil {
-		return nil, err
-	}
-	head, maxp, locaRaw, glyf := tables["head"], tables["maxp"], tables["loca"], tables["glyf"]
-	if len(head) < 54 || len(maxp) < 6 || len(locaRaw) == 0 || len(glyf) == 0 {
-		return nil, fmt.Errorf("missing required TrueType tables for subsetting")
-	}
-	numGlyphs := int(binary.BigEndian.Uint16(maxp[4:]))
-	locaFmt := int16(binary.BigEndian.Uint16(head[50:]))
-	loca, err := parseLoca(locaRaw, numGlyphs, locaFmt, len(glyf))
-	if err != nil {
-		return nil, err
-	}
-	keep := make(map[uint16]bool, len(gids)+1)
-	keep[0] = true
-	var queue []uint16
-	addGID := func(g uint16) {
-		if int(g) < numGlyphs && !keep[g] {
-			keep[g] = true
-			queue = append(queue, g)
-		}
-	}
-	queue = append(queue, 0)
-	for _, g := range gids {
-		addGID(g)
-	}
-	for len(queue) > 0 {
-		g := queue[0]
-		queue = queue[1:]
-		if int(g)+1 >= len(loca) {
-			continue
-		}
-		st, ed := loca[g], loca[g+1]
-		if ed <= st || int(ed) > len(glyf) || ed-st < 10 {
-			continue
-		}
-		raw := glyf[st:ed]
-		if int16(binary.BigEndian.Uint16(raw[:2])) >= 0 {
-			continue
-		}
-		for pos := 10; pos+4 <= len(raw); {
-			flags := binary.BigEndian.Uint16(raw[pos:])
-			sub := binary.BigEndian.Uint16(raw[pos+2:])
-			addGID(sub)
-			pos += 4
-			if flags&0x0001 != 0 {
-				pos += 4
-			} else {
-				pos += 2
-			}
-			switch {
-			case flags&0x0008 != 0:
-				pos += 2
-			case flags&0x0040 != 0:
-				pos += 4
-			case flags&0x0080 != 0:
-				pos += 8
-			}
-			if flags&0x0020 == 0 {
-				break
-			}
-		}
-	}
-	var newGlyf bytes.Buffer
-	newOffsets := make([]uint32, numGlyphs+1)
-	for g := 0; g < numGlyphs; g++ {
-		newOffsets[g] = uint32(newGlyf.Len())
-		if keep[uint16(g)] && g+1 < len(loca) {
-			st, ed := loca[g], loca[g+1]
-			if ed > st && int(ed) <= len(glyf) {
-				newGlyf.Write(glyf[st:ed])
-				for newGlyf.Len()%4 != 0 {
-					newGlyf.WriteByte(0)
-				}
-			}
-		}
-	}
-	newOffsets[numGlyphs] = uint32(newGlyf.Len())
-	if newGlyf.Len() == 0 {
-		newGlyf.Write([]byte{0, 0, 0, 0})
-	}
-	newHead := bytes.Clone(head)
-	newLoca := make([]byte, (numGlyphs+1)*4)
-	for i, off := range newOffsets {
-		binary.BigEndian.PutUint32(newLoca[i*4:], off)
-	}
-	binary.BigEndian.PutUint16(newHead[50:], 1)
-	outTables := make(map[string][]byte)
-	for _, tag := range []string{"cvt ", "fpgm", "prep", "hhea", "hmtx", "maxp", "OS/2", "name", "post", "cmap"} {
-		if t, ok := tables[tag]; ok && len(t) > 0 {
-			outTables[tag] = bytes.Clone(t)
-		}
-	}
-	outTables["head"] = newHead
-	outTables["loca"] = newLoca
-	outTables["glyf"] = newGlyf.Bytes()
-	return assembleSFNT(outTables), nil
-}
-
-// assembleSFNT 将表集合打包为标准TrueType字节流并回填表与整文件校验和
-// 入参: tables 表名到表数据映射
+// assembleSFNT 将表集合打包为标准SFNT字节流并回填表与整文件校验和
+// 入参: tables 表名到表数据映射, sfntTag 4字节SFNT签名
 // 返回: []byte 标准SFNT字节流
-func assembleSFNT(tables map[string][]byte) []byte {
+func assembleSFNT(tables map[string][]byte, sfntTag uint32) []byte {
 	tags := make([]string, 0, len(tables))
 	for tag := range tables {
 		tags = append(tags, tag)
@@ -1165,7 +1224,7 @@ func assembleSFNT(tables map[string][]byte) []byte {
 		}
 	}
 	out := make([]byte, headerLen+body.Len())
-	binary.BigEndian.PutUint32(out[0:4], 0x00010000)
+	binary.BigEndian.PutUint32(out[0:4], sfntTag)
 	binary.BigEndian.PutUint16(out[4:6], uint16(numTables))
 	binary.BigEndian.PutUint16(out[6:8], searchRange)
 	binary.BigEndian.PutUint16(out[8:10], entrySelector)
@@ -1202,39 +1261,6 @@ func sfntChecksum(data []byte) uint32 {
 		sum += v
 	}
 	return sum
-}
-
-// macPostNames 保存Macintosh标准258个post字形名称
-var macPostNames = [...]string{
-	".notdef", ".null", "nonmarkingreturn", "space", "exclam", "quotedbl", "numbersign", "dollar",
-	"percent", "ampersand", "quotesingle", "parenleft", "parenright", "asterisk", "plus", "comma",
-	"hyphen", "period", "slash", "zero", "one", "two", "three", "four", "five", "six", "seven",
-	"eight", "nine", "colon", "semicolon", "less", "equal", "greater", "question", "at", "A", "B",
-	"C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U",
-	"V", "W", "X", "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum", "underscore",
-	"grave", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
-	"r", "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar", "braceright", "asciitilde",
-	"Adieresis", "Aring", "Ccedilla", "Eacute", "Ntilde", "Odieresis", "Udieresis", "aacute",
-	"agrave", "acircumflex", "adieresis", "atilde", "aring", "ccedilla", "eacute", "egrave",
-	"ecircumflex", "edieresis", "iacute", "igrave", "icircumflex", "idieresis", "ntilde", "oacute",
-	"ograve", "ocircumflex", "odieresis", "otilde", "uacute", "ugrave", "ucircumflex", "udieresis",
-	"dagger", "degree", "cent", "sterling", "section", "bullet", "paragraph", "germandbls",
-	"registered", "copyright", "trademark", "acute", "dieresis", "notequal", "AE", "Oslash",
-	"infinity", "plusminus", "lessequal", "greaterequal", "yen", "mu", "partialdiff", "summation",
-	"product", "pi", "integral", "ordfeminine", "ordmasculine", "Omega", "ae", "oslash",
-	"questiondown", "exclamdown", "logicalnot", "radical", "florin", "approxequal", "Delta",
-	"guillemotleft", "guillemotright", "ellipsis", "nonbreakingspace", "Agrave", "Atilde", "Otilde",
-	"OE", "oe", "endash", "emdash", "quotedblleft", "quotedblright", "quoteleft", "quoteright",
-	"divide", "lozenge", "ydieresis", "Ydieresis", "fraction", "currency", "guilsinglleft",
-	"guilsinglright", "fi", "fl", "daggerdbl", "periodcentered", "quotesinglbase", "quotedblbase",
-	"perthousand", "Acircumflex", "Ecircumflex", "Aacute", "Edieresis", "Egrave", "Iacute",
-	"Icircumflex", "Idieresis", "Igrave", "Oacute", "Ocircumflex", "apple", "Ograve", "Uacute",
-	"Ucircumflex", "Ugrave", "dotlessi", "circumflex", "tilde", "macron", "breve", "dotaccent",
-	"ring", "cedilla", "hungarumlaut", "ogonek", "caron", "Lslash", "lslash", "Scaron", "scaron",
-	"Zcaron", "zcaron", "brokenbar", "Eth", "eth", "Yacute", "yacute", "Thorn", "thorn", "minus",
-	"multiply", "onesuperior", "twosuperior", "threesuperior", "onehalf", "onequarter",
-	"threequarters", "franc", "Gbreve", "gbreve", "Idotaccent", "Scedilla", "scedilla", "Cacute",
-	"cacute", "Ccaron", "ccaron", "dcroat",
 }
 
 // runeToGlyphName 返回常用ASCII字符对应的PostScript字形名称

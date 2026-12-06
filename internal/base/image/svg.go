@@ -49,6 +49,18 @@ type SVGOptions struct {
 	FallbackDPI float64
 }
 
+// svgMaskKey 按掩码表面ID与染色RGBA值唯一标识可复用的掩码Data URI
+type svgMaskKey struct {
+	id   uint64
+	rgba uint32
+}
+
+// svgCtxWriter 在PNG编码写入分块时检查上下文取消
+type svgCtxWriter struct {
+	ctx context.Context
+	w   io.Writer
+}
+
 // svgTarget 实现gfxgo.Target将绘图指令序列化为SVG元素与defs定义
 type svgTarget struct {
 	ctx         context.Context
@@ -61,6 +73,7 @@ type svgTarget struct {
 	body        bytes.Buffer
 	idGen       *int
 	imageURIs   map[uint64]string
+	maskURIs    map[svgMaskKey]string
 	layerStack  []bool
 	tagStack    []bool
 }
@@ -97,6 +110,7 @@ func ExportSVG(ctx context.Context, scene *gfxgo.Scene, w io.Writer, opts SVGOpt
 		fallbackDPI: dpi,
 		idGen:       &idGen,
 		imageURIs:   make(map[uint64]string),
+		maskURIs:    make(map[svgMaskKey]string),
 	}
 	if opts.Background != nil && opts.Background.A > 0 {
 		t.body.WriteString(`<rect width="`)
@@ -220,14 +234,12 @@ func (t *svgTarget) Stroke(path gfxgo.Path, style gfxgo.StrokeStyle, matrix gfxg
 	if style.Hairline || strokeW <= 0 {
 		strokeW = 1
 	}
-	if needsRasterFallback(paint) {
-		expanded, err := gfxgo.StrokePath(path, style)
-		if err != nil {
-			return nil
-		}
-		return t.rasterizeFillFallback(expanded.Transform(totalMat), gfxgo.FillNonZero, totalMat, paint)
+	var strokeVal string
+	var strokeOp float64
+	ok := !needsRasterFallback(paint)
+	if ok {
+		strokeVal, strokeOp, ok = t.encodePaint(paint, totalMat)
 	}
-	strokeVal, strokeOp, ok := t.encodePaint(paint, totalMat)
 	if !ok {
 		expanded, err := gfxgo.StrokePath(path, style)
 		if err != nil {
@@ -297,33 +309,7 @@ func (t *svgTarget) DrawImage(surface *gfxgo.Surface, dst gfxgo.Rect, matrix gfx
 	if err != nil {
 		return err
 	}
-	totalMat := t.rootMat.Mul(matrix)
-	t.body.WriteString(`<image x="`)
-	t.writeNum(&t.body, dst.Min.X)
-	t.body.WriteString(`" y="`)
-	t.writeNum(&t.body, dst.Min.Y)
-	t.body.WriteString(`" width="`)
-	t.writeNum(&t.body, dst.Width())
-	t.body.WriteString(`" height="`)
-	t.writeNum(&t.body, dst.Height())
-	t.body.WriteString(`" preserveAspectRatio="none"`)
-	if !totalMat.IsIdentity() {
-		t.body.WriteString(` transform="`)
-		t.writeMatrixAttr(&t.body, totalMat)
-		t.body.WriteByte('"')
-	}
-	if opacity < 1 {
-		t.body.WriteString(` opacity="`)
-		t.writeNum(&t.body, float64(opacity))
-		t.body.WriteByte('"')
-	}
-	if filter == gfxgo.FilterNearest {
-		t.body.WriteString(` image-rendering="pixelated"`)
-	}
-	t.body.WriteString(` href="`)
-	t.body.WriteString(uri)
-	t.body.WriteString(`"/>`)
-	return nil
+	return t.emitImageElement(uri, dst, matrix, filter, opacity)
 }
 
 // DrawMask 导出Alpha掩码染色图像
@@ -337,38 +323,55 @@ func (t *svgTarget) DrawMask(mask *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo.M
 		return nil
 	}
 	if paint.Kind == gfxgo.PaintSolid {
-		rgba := image.NewNRGBA(image.Rect(0, 0, mask.Width, mask.Height))
 		r8 := clampByte(paint.Color.R)
 		g8 := clampByte(paint.Color.G)
 		b8 := clampByte(paint.Color.B)
-		baseA := clamp01(float64(paint.Color.A))
-		isAlpha8 := mask.Format == gfxgo.PixelAlpha8
-		for y := 0; y < mask.Height; y++ {
-			dstRow := rgba.Pix[y*rgba.Stride:]
-			srcRow := mask.Data[y*mask.Stride:]
-			for x := 0; x < mask.Width; x++ {
-				var a uint8
-				if isAlpha8 {
-					if baseA >= 1 {
-						a = srcRow[x]
-					} else {
-						a = uint8(math.Round(float64(srcRow[x]) * baseA))
+		a8 := clampByte(paint.Color.A)
+		key := svgMaskKey{id: mask.ID, rgba: uint32(r8)<<24 | uint32(g8)<<16 | uint32(b8)<<8 | uint32(a8)}
+		uri := ""
+		if mask.ID != 0 {
+			uri = t.maskURIs[key]
+		}
+		if uri == "" {
+			rgba := image.NewNRGBA(image.Rect(0, 0, mask.Width, mask.Height))
+			baseA := clamp01(float64(paint.Color.A))
+			isAlpha8 := mask.Format == gfxgo.PixelAlpha8
+			for y := 0; y < mask.Height; y++ {
+				if y&31 == 0 {
+					if err := t.ctx.Err(); err != nil {
+						return err
 					}
-				} else {
-					a = uint8(math.Round(clamp01(float64(mask.PixelPremulAt(x, y).A)*baseA) * 255))
 				}
-				off := x * 4
-				dstRow[off] = r8
-				dstRow[off+1] = g8
-				dstRow[off+2] = b8
-				dstRow[off+3] = a
+				dstRow := rgba.Pix[y*rgba.Stride:]
+				srcRow := mask.Data[y*mask.Stride:]
+				for x := 0; x < mask.Width; x++ {
+					var a uint8
+					if isAlpha8 {
+						if baseA >= 1 {
+							a = srcRow[x]
+						} else {
+							a = uint8(math.Round(float64(srcRow[x]) * baseA))
+						}
+					} else {
+						a = uint8(math.Round(clamp01(float64(mask.PixelPremulAt(x, y).A)*baseA) * 255))
+					}
+					off := x * 4
+					dstRow[off] = r8
+					dstRow[off+1] = g8
+					dstRow[off+2] = b8
+					dstRow[off+3] = a
+				}
+			}
+			var err error
+			uri, err = encodeImagePNGDataURI(t.ctx, rgba)
+			if err != nil {
+				return err
+			}
+			if mask.ID != 0 {
+				t.maskURIs[key] = uri
 			}
 		}
-		surf, err := gfxgo.SurfaceFromImage(rgba, gfxgo.SRGB())
-		if err != nil {
-			return err
-		}
-		return t.DrawImage(surf, dst, matrix, gfxgo.FilterAuto, 1)
+		return t.emitImageElement(uri, dst, matrix, gfxgo.FilterAuto, 1)
 	}
 	var pb gfxgo.PathBuilder
 	pb.AddRect(dst)
@@ -522,6 +525,49 @@ func (t *svgTarget) PopTag() error {
 	return nil
 }
 
+// Write 检查上下文取消后将编码块写入底层输出流
+// 入参: p 待写字节切片
+// 返回: int 已写字节数, error 写入或取消错误
+func (c svgCtxWriter) Write(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.w.Write(p)
+}
+
+// emitImageElement 向SVG主体输出带变换、透明度与采样提示的内联image元素
+// 入参: uri 图像Data URI, dst 局部目标矩形, matrix 局部变换, filter 采样模式, opacity 不透明度
+// 返回: error 导出错误
+func (t *svgTarget) emitImageElement(uri string, dst gfxgo.Rect, matrix gfxgo.Matrix, filter gfxgo.FilterMode, opacity float32) error {
+	totalMat := t.rootMat.Mul(matrix)
+	t.body.WriteString(`<image x="`)
+	t.writeNum(&t.body, dst.Min.X)
+	t.body.WriteString(`" y="`)
+	t.writeNum(&t.body, dst.Min.Y)
+	t.body.WriteString(`" width="`)
+	t.writeNum(&t.body, dst.Width())
+	t.body.WriteString(`" height="`)
+	t.writeNum(&t.body, dst.Height())
+	t.body.WriteString(`" preserveAspectRatio="none"`)
+	if !totalMat.IsIdentity() {
+		t.body.WriteString(` transform="`)
+		t.writeMatrixAttr(&t.body, totalMat)
+		t.body.WriteByte('"')
+	}
+	if opacity < 1 {
+		t.body.WriteString(` opacity="`)
+		t.writeNum(&t.body, float64(opacity))
+		t.body.WriteByte('"')
+	}
+	if filter == gfxgo.FilterNearest {
+		t.body.WriteString(` image-rendering="pixelated"`)
+	}
+	t.body.WriteString(` href="`)
+	t.body.WriteString(uri)
+	t.body.WriteString(`"/>`)
+	return nil
+}
+
 // allocID 分配全局唯一的SVG元素ID
 // 入参: prefix 名称前缀
 // 返回: string 唯一ID
@@ -539,7 +585,7 @@ func (t *svgTarget) surfaceDataURI(surf *gfxgo.Surface) (string, error) {
 			return uri, nil
 		}
 	}
-	uri, err := encodeSurfacePNGDataURI(surf)
+	uri, err := encodeSurfacePNGDataURI(t.ctx, surf)
 	if err != nil {
 		return "", err
 	}
@@ -578,6 +624,7 @@ func (t *svgTarget) defineSoftMask(sm *gfxgo.SoftMask, layerMat gfxgo.Matrix) (s
 			fallbackDPI: t.fallbackDPI,
 			idGen:       t.idGen,
 			imageURIs:   t.imageURIs,
+			maskURIs:    t.maskURIs,
 		}
 		if sm.Backdrop.A > 0 {
 			sub.body.WriteString(`<rect width="`)
@@ -598,25 +645,35 @@ func (t *svgTarget) defineSoftMask(sm *gfxgo.SoftMask, layerMat gfxgo.Matrix) (s
 		t.defs.Write(sub.defs.Bytes())
 		t.defs.Write(sub.body.Bytes())
 	} else {
-		var rec gfxgo.Recorder
-		rec.SetMatrix(gfxgo.Identity())
+		rec := gfxgo.NewRecorder()
 		var pb gfxgo.PathBuilder
-		pb.AddRect(gfxgo.RectXYWH(0, 0, t.width, t.height))
+		if inv, ok := layerMat.Invert(); ok {
+			pb.AddRect(gfxgo.RectXYWH(0, 0, t.width, t.height).Transform(inv))
+		} else {
+			pb.AddRect(gfxgo.RectXYWH(0, 0, t.width, t.height))
+		}
 		rec.PushLayer(gfxgo.LayerSpec{Mask: sm})
 		rec.Fill(pb.Build(), gfxgo.FillNonZero, gfxgo.Solid(gfxgo.White))
 		rec.PopLayer()
-		img, err := gfxgo.RenderImage(t.ctx, rec.Finish(), int(math.Ceil(t.width)), int(math.Ceil(t.height)), gfxgo.RenderOptions{})
-		if err == nil && img != nil {
-			if surf, serr := gfxgo.SurfaceFromRGBA(img, gfxgo.SRGB()); serr == nil {
-				if uri, uerr := encodeSurfacePNGDataURI(surf); uerr == nil {
-					t.defs.WriteString(`<image width="`)
-					t.writeNum(&t.defs, t.width)
-					t.defs.WriteString(`" height="`)
-					t.writeNum(&t.defs, t.height)
-					t.defs.WriteString(`" href="`)
-					t.defs.WriteString(uri)
-					t.defs.WriteString(`"/>`)
+		img, err := gfxgo.RenderImage(t.ctx, rec.Finish(), max(1, int(math.Ceil(t.width))), max(1, int(math.Ceil(t.height))), gfxgo.RenderOptions{Transform: layerMat})
+		if err != nil {
+			if t.ctx.Err() != nil {
+				return "", t.ctx.Err()
+			}
+		} else if img != nil {
+			uri, uerr := encodeImagePNGDataURI(t.ctx, img)
+			if uerr != nil {
+				if t.ctx.Err() != nil {
+					return "", t.ctx.Err()
 				}
+			} else {
+				t.defs.WriteString(`<image width="`)
+				t.writeNum(&t.defs, t.width)
+				t.defs.WriteString(`" height="`)
+				t.writeNum(&t.defs, t.height)
+				t.defs.WriteString(`" href="`)
+				t.defs.WriteString(uri)
+				t.defs.WriteString(`"/>`)
 			}
 		}
 	}
@@ -782,6 +839,7 @@ func (t *svgTarget) definePattern(pat *gfxgo.PatternSpec, totalMat gfxgo.Matrix)
 		fallbackDPI: t.fallbackDPI,
 		idGen:       t.idGen,
 		imageURIs:   t.imageURIs,
+		maskURIs:    t.maskURIs,
 	}
 	if pat.Scene != nil {
 		if err := pat.Scene.Play(t.ctx, sub); err != nil {
@@ -860,11 +918,7 @@ func (t *svgTarget) rasterizeSceneFallback(scene *gfxgo.Scene, bounds gfxgo.Rect
 	if err != nil {
 		return err
 	}
-	surf, err := gfxgo.SurfaceFromRGBA(img, gfxgo.SRGB())
-	if err != nil {
-		return err
-	}
-	uri, err := encodeSurfacePNGDataURI(surf)
+	uri, err := encodeImagePNGDataURI(t.ctx, img)
 	if err != nil {
 		return err
 	}
@@ -920,14 +974,24 @@ func (t *svgTarget) writeMatrixAttr(buf *bytes.Buffer, m gfxgo.Matrix) {
 	buf.WriteByte(')')
 }
 
-// encodeSurfacePNGDataURI 使用高速PNG压缩流式编码base64 Data URI
-// 入参: surf 像素表面
-// 返回: string Data URI字符串, error 编码错误
-func encodeSurfacePNGDataURI(surf *gfxgo.Surface) (string, error) {
+// encodeSurfacePNGDataURI 使用高速PNG压缩流式编码base64 Data URI并响应取消
+// 入参: ctx 取消上下文, surf 像素表面
+// 返回: string Data URI字符串, error 编码或取消错误
+func encodeSurfacePNGDataURI(ctx context.Context, surf *gfxgo.Surface) (string, error) {
+	return encodeImagePNGDataURI(ctx, surf.ToImage())
+}
+
+// encodeImagePNGDataURI 将标准图像高速流式编码为PNG base64 Data URI并响应取消
+// 入参: ctx 取消上下文, img 源图像
+// 返回: string Data URI字符串, error 编码或取消错误
+func encodeImagePNGDataURI(ctx context.Context, img image.Image) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	var out bytes.Buffer
 	out.WriteString("data:image/png;base64,")
-	enc := base64.NewEncoder(base64.StdEncoding, &out)
-	if err := fastPNGEncoder.Encode(enc, surf.ToImage()); err != nil {
+	enc := base64.NewEncoder(base64.StdEncoding, svgCtxWriter{ctx: ctx, w: &out})
+	if err := fastPNGEncoder.Encode(enc, img); err != nil {
 		_ = enc.Close()
 		return "", err
 	}
@@ -952,16 +1016,24 @@ func needsRasterFallback(paint gfxgo.Paint) bool {
 	return false
 }
 
+// hexColorBytes 将非预乘颜色编码为7字节#rrggbb数组，避免堆分配
+// 入参: c 颜色值
+// 返回: [7]byte 十六进制字节数组
+func hexColorBytes(c gfxgo.Color) [7]byte {
+	r, g, b := clampByte(c.R), clampByte(c.G), clampByte(c.B)
+	return [7]byte{
+		'#',
+		svgHexDigits[r>>4], svgHexDigits[r&0x0F],
+		svgHexDigits[g>>4], svgHexDigits[g&0x0F],
+		svgHexDigits[b>>4], svgHexDigits[b&0x0F],
+	}
+}
+
 // writeHexColor 将颜色以零分配方式写入#rrggbb并返回不透明度
 // 入参: buf 输出缓冲, c 颜色值
 // 返回: float64 不透明度[0,1]
 func writeHexColor(buf *bytes.Buffer, c gfxgo.Color) float64 {
-	r, g, b := clampByte(c.R), clampByte(c.G), clampByte(c.B)
-	var hex [7]byte
-	hex[0] = '#'
-	hex[1], hex[2] = svgHexDigits[r>>4], svgHexDigits[r&0x0F]
-	hex[3], hex[4] = svgHexDigits[g>>4], svgHexDigits[g&0x0F]
-	hex[5], hex[6] = svgHexDigits[b>>4], svgHexDigits[b&0x0F]
+	hex := hexColorBytes(c)
 	buf.Write(hex[:])
 	return clamp01(float64(c.A))
 }
@@ -970,12 +1042,7 @@ func writeHexColor(buf *bytes.Buffer, c gfxgo.Color) float64 {
 // 入参: c 颜色值
 // 返回: string 十六进制颜色字符串
 func formatHexColor(c gfxgo.Color) string {
-	r, g, b := clampByte(c.R), clampByte(c.G), clampByte(c.B)
-	var hex [7]byte
-	hex[0] = '#'
-	hex[1], hex[2] = svgHexDigits[r>>4], svgHexDigits[r&0x0F]
-	hex[3], hex[4] = svgHexDigits[g>>4], svgHexDigits[g&0x0F]
-	hex[5], hex[6] = svgHexDigits[b>>4], svgHexDigits[b&0x0F]
+	hex := hexColorBytes(c)
 	return string(hex[:])
 }
 

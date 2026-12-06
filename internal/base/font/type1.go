@@ -25,14 +25,60 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 )
 
+// type1StandardEncoding 保存Adobe Standard Encoding 256字节到字形名称映射
+var type1StandardEncoding = func() [256]string {
+	var names [256]string
+	copy(names[32:127], cffStandardStrings[1:96])
+	for code, name := range map[byte]string{
+		161: "exclamdown", 162: "cent", 163: "sterling", 164: "fraction", 165: "yen", 166: "florin",
+		167: "section", 168: "currency", 169: "quotesingle", 170: "quotedblleft", 171: "guillemotleft",
+		172: "guilsinglleft", 173: "guilsinglright", 174: "fi", 175: "fl", 177: "endash", 178: "dagger",
+		179: "daggerdbl", 180: "periodcentered", 182: "paragraph", 183: "bullet", 184: "quotesinglbase",
+		185: "quotedblbase", 186: "quotedblright", 187: "guillemotright", 188: "ellipsis",
+		189: "perthousand", 191: "questiondown", 193: "grave", 194: "acute", 195: "circumflex",
+		196: "tilde", 197: "macron", 198: "breve", 199: "dotaccent", 200: "dieresis", 202: "ring",
+		203: "cedilla", 205: "hungarumlaut", 206: "ogonek", 207: "caron", 208: "emdash", 225: "AE",
+		227: "ordfeminine", 232: "Lslash", 233: "Oslash", 234: "OE", 235: "ordmasculine", 241: "ae",
+		245: "dotlessi", 248: "lslash", 249: "oslash", 250: "oe", 251: "germandbls",
+	} {
+		names[code] = name
+	}
+	return names
+}()
+
 // type1Program 保存解密后的Type1字形字节码与子程序
 type type1Program struct {
 	name       string
 	fontMatrix [6]float64
 	glyphs     [][]byte
-	names      []string
 	nameToGID  map[string]uint16
 	subrs      [][]byte
+}
+
+// t1Scanner 读取Type1 PostScript词项和定长二进制块
+type t1Scanner struct {
+	data []byte
+	pos  int
+}
+
+// type1VM 执行Type1字形字节码（含Flex与seac）
+type type1VM struct {
+	prog       *type1Program
+	mat        [6]float64
+	pb         gfxgo.PathBuilder
+	stack      [64]float64
+	n          int
+	psStack    []float64
+	flexMode   bool
+	flexPoints [][2]float64
+	x, y       float64
+	sbx, sby   float64
+	width      float64
+	hasWidth   bool
+	widthOnly  bool
+	open       bool
+	steps      int
+	seacDepth  int
 }
 
 // parseType1Face 解析PFA/PFB格式Type1字体并构造Face
@@ -187,13 +233,11 @@ func parseType1Program(data []byte) (*type1Program, error) {
 		name:       fontName,
 		fontMatrix: mat,
 		glyphs:     make([][]byte, len(rawGlyphs)),
-		names:      make([]string, len(rawGlyphs)),
 		nameToGID:  make(map[string]uint16, len(rawGlyphs)),
 		subrs:      subrs,
 	}
 	for i, g := range rawGlyphs {
 		prog.glyphs[i] = t1CharString(g.raw, lenIV)
-		prog.names[i] = g.name
 		if _, exists := prog.nameToGID[g.name]; !exists {
 			prog.nameToGID[g.name] = uint16(i)
 		}
@@ -217,14 +261,14 @@ func flattenPFB(data []byte) []byte {
 		if pos+6 > len(data) || (kind != 1 && kind != 2) {
 			break
 		}
-		n := int(binary.LittleEndian.Uint32(data[pos+2:]))
+		n := uint64(binary.LittleEndian.Uint32(data[pos+2:]))
 		pos += 6
-		if n < 0 || pos+n > len(data) {
+		if n > uint64(len(data)-pos) {
 			out.Write(data[pos:])
 			break
 		}
-		out.Write(data[pos : pos+n])
-		pos += n
+		out.Write(data[pos : pos+int(n)])
+		pos += int(n)
 	}
 	if out.Len() == 0 {
 		return data
@@ -337,12 +381,6 @@ func t1BinStart(tok string) bool {
 	return tok == "RD" || tok == "-|"
 }
 
-// t1Scanner 读取Type1 PostScript词项和定长二进制块
-type t1Scanner struct {
-	data []byte
-	pos  int
-}
-
 // next 读取下一个PostScript词项
 // 返回: string 词项
 func (s *t1Scanner) next() string {
@@ -418,7 +456,7 @@ func (s *t1Scanner) binary(length int) ([]byte, error) {
 	} else {
 		s.pos++
 	}
-	if s.pos+length > len(s.data) {
+	if length < 0 || length > len(s.data)-s.pos {
 		return nil, fmt.Errorf("truncated Type1 binary block")
 	}
 	out := s.data[s.pos : s.pos+length]
@@ -453,26 +491,6 @@ func (p *type1Program) outline(gid uint16, mat [6]float64) (gfxgo.Path, error) {
 		vm.pb.Close()
 	}
 	return vm.pb.Build(), nil
-}
-
-// type1VM 执行Type1字形字节码（含Flex与seac）
-type type1VM struct {
-	prog       *type1Program
-	mat        [6]float64
-	pb         gfxgo.PathBuilder
-	stack      [64]float64
-	n          int
-	psStack    []float64
-	flexMode   bool
-	flexPoints [][2]float64
-	x, y       float64
-	sbx, sby   float64
-	width      float64
-	hasWidth   bool
-	widthOnly  bool
-	open       bool
-	steps      int
-	seacDepth  int
 }
 
 // push 压入操作数到Type1栈
@@ -805,24 +823,3 @@ func (vm *type1VM) runSeac(asb, adx, ady float64, bchar, achar int) {
 		}
 	}
 }
-
-// type1StandardEncoding 保存Adobe Standard Encoding 256字节到字形名称映射
-var type1StandardEncoding = func() [256]string {
-	var names [256]string
-	copy(names[32:127], cffStandardStrings[1:96])
-	for code, name := range map[byte]string{
-		161: "exclamdown", 162: "cent", 163: "sterling", 164: "fraction", 165: "yen", 166: "florin",
-		167: "section", 168: "currency", 169: "quotesingle", 170: "quotedblleft", 171: "guillemotleft",
-		172: "guilsinglleft", 173: "guilsinglright", 174: "fi", 175: "fl", 177: "endash", 178: "dagger",
-		179: "daggerdbl", 180: "periodcentered", 182: "paragraph", 183: "bullet", 184: "quotesinglbase",
-		185: "quotedblbase", 186: "quotedblright", 187: "guillemotright", 188: "ellipsis",
-		189: "perthousand", 191: "questiondown", 193: "grave", 194: "acute", 195: "circumflex",
-		196: "tilde", 197: "macron", 198: "breve", 199: "dotaccent", 200: "dieresis", 202: "ring",
-		203: "cedilla", 205: "hungarumlaut", 206: "ogonek", 207: "caron", 208: "emdash", 225: "AE",
-		227: "ordfeminine", 232: "Lslash", 233: "Oslash", 234: "OE", 235: "ordmasculine", 241: "ae",
-		245: "dotlessi", 248: "lslash", 249: "oslash", 250: "oe", 251: "germandbls",
-	} {
-		names[code] = name
-	}
-	return names
-}()

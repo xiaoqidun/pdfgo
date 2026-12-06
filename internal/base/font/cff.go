@@ -23,6 +23,88 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 )
 
+// cffExpertCharset 保存CFF专家字符集SID表
+var cffExpertCharset = [...]uint16{
+	0, 1, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 13, 14, 15, 99,
+	239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 27, 28, 249, 250, 251, 252,
+	253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 109, 110,
+	267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282,
+	283, 284, 285, 286, 287, 288, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298,
+	299, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312, 313, 314,
+	315, 316, 317, 318, 158, 155, 163, 319, 320, 321, 322, 323, 324, 325, 326, 150,
+	164, 169, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339, 340,
+	341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356,
+	357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372,
+	373, 374, 375, 376, 377, 378,
+}
+
+// cffExpertSubsetCharset 保存CFF专家子集字符集SID表
+var cffExpertSubsetCharset = [...]uint16{
+	0, 1, 231, 232, 235, 236, 237, 238, 13, 14, 15, 99, 239, 240, 241, 242,
+	243, 244, 245, 246, 247, 248, 27, 28, 249, 250, 251, 253, 254, 255, 256, 257,
+	258, 259, 260, 261, 262, 263, 264, 265, 266, 109, 110, 267, 268, 269, 270, 272,
+	300, 301, 302, 305, 314, 315, 158, 155, 163, 320, 321, 322, 323, 324, 325, 326,
+	150, 164, 169, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339,
+	340, 341, 342, 343, 344, 345, 346,
+}
+
+// cffStandardStrings 保存CFF规范391个预定义标准字符串
+var cffStandardStrings = [...]string{
+	".notdef", "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand",
+	"quoteright", "parenleft", "parenright", "asterisk", "plus", "comma", "hyphen", "period",
+	"slash", "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+	"colon", "semicolon", "less", "equal", "greater", "question", "at", "A", "B", "C", "D", "E",
+	"F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W",
+	"X", "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum", "underscore",
+	"quoteleft", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
+	"q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar", "braceright",
+	"asciitilde", "exclamdown", "cent", "sterling", "fraction", "yen", "florin", "section",
+	"currency", "quotesingle", "quotedblleft", "guillemotleft", "guilsinglleft", "guilsinglright",
+	"fi", "fl", "endash", "dagger", "daggerdbl", "periodcentered", "paragraph", "bullet",
+	"quotesinglbase", "quotedblbase", "quotedblright", "guillemotright", "ellipsis", "perthousand",
+	"questiondown", "grave", "acute", "circumflex", "tilde", "macron", "breve", "dotaccent",
+	"dieresis", "ring", "cedilla", "hungarumlaut", "ogonek", "caron", "emdash", "AE",
+	"ordfeminine", "Lslash", "Oslash", "OE", "ordmasculine", "ae", "dotlessi", "lslash", "oslash",
+	"oe", "germandbls", "onesuperior", "logicalnot", "mu", "trademark", "Eth", "onehalf",
+	"plusminus", "Thorn", "onequarter", "divide", "brokenbar", "degree", "thorn",
+	"threequarters", "twosuperior", "registered", "minus", "eth", "multiply", "threesuperior",
+	"copyright", "Aacute", "Acircumflex", "Adieresis", "Agrave", "Aring", "Atilde", "Ccedilla",
+	"Eacute", "Ecircumflex", "Edieresis", "Egrave", "Iacute", "Icircumflex", "Idieresis",
+	"Igrave", "Ntilde", "Oacute", "Ocircumflex", "Odieresis", "Ograve", "Otilde", "Scaron",
+	"Uacute", "Ucircumflex", "Udieresis", "Ugrave", "Yacute", "Ydieresis", "Zcaron", "aacute",
+	"acircumflex", "adieresis", "agrave", "aring", "atilde", "ccedilla", "eacute", "ecircumflex",
+	"edieresis", "egrave", "iacute", "icircumflex", "idieresis", "igrave", "ntilde", "oacute",
+	"ocircumflex", "odieresis", "ograve", "otilde", "scaron", "uacute", "ucircumflex",
+	"udieresis", "ugrave", "yacute", "ydieresis", "zcaron", "exclamsmall", "Hungarumlautsmall",
+	"dollaroldstyle", "dollarsuperior", "ampersandsmall", "Acutesmall", "parenleftsuperior",
+	"parenrightsuperior", "twodotenleader", "onedotenleader", "zerooldstyle", "oneoldstyle",
+	"twooldstyle", "threeoldstyle", "fouroldstyle", "fiveoldstyle", "sixoldstyle",
+	"sevenoldstyle", "eightoldstyle", "nineoldstyle", "commasuperior", "threequartersemdash",
+	"periodsuperior", "questionsmall", "asuperior", "bsuperior", "centsuperior", "dsuperior",
+	"esuperior", "isuperior", "lsuperior", "msuperior", "nsuperior", "osuperior", "rsuperior",
+	"ssuperior", "tsuperior", "ff", "ffi", "ffl", "parenleftinferior", "parenrightinferior",
+	"Circumflexsmall", "hyphensuperior", "Gravesmall", "Asmall", "Bsmall", "Csmall", "Dsmall",
+	"Esmall", "Fsmall", "Gsmall", "Hsmall", "Ismall", "Jsmall", "Ksmall", "Lsmall", "Msmall",
+	"Nsmall", "Osmall", "Psmall", "Qsmall", "Rsmall", "Ssmall", "Tsmall", "Usmall", "Vsmall",
+	"Wsmall", "Xsmall", "Ysmall", "Zsmall", "colonmonetary", "onefitted", "rupiah", "Tildesmall",
+	"exclamdownsmall", "centoldstyle", "Lslashsmall", "Scaronsmall", "Zcaronsmall",
+	"Dieresissmall", "Brevesmall", "Caronsmall", "Dotaccentsmall", "Macronsmall", "figuredash",
+	"hypheninferior", "Ogoneksmall", "Ringsmall", "Cedillasmall", "questiondownsmall",
+	"oneeighth", "threeeighths", "fiveeighths", "seveneighths", "onethird", "twothirds",
+	"zerosuperior", "foursuperior", "fivesuperior", "sixsuperior", "sevensuperior",
+	"eightsuperior", "ninesuperior", "zeroinferior", "oneinferior", "twoinferior",
+	"threeinferior", "fourinferior", "fiveinferior", "sixinferior", "seveninferior",
+	"eightinferior", "nineinferior", "centinferior", "dollarinferior", "periodinferior",
+	"commainferior", "Agravesmall", "Aacutesmall", "Acircumflexsmall", "Atildesmall",
+	"Adieresissmall", "Aringsmall", "AEsmall", "Ccedillasmall", "Egravesmall", "Eacutesmall",
+	"Ecircumflexsmall", "Edieresissmall", "Igravesmall", "Iacutesmall", "Icircumflexsmall",
+	"Idieresissmall", "Ethsmall", "Ntildesmall", "Ogravesmall", "Oacutesmall", "Ocircumflexsmall",
+	"Otildesmall", "Odieresissmall", "OEsmall", "Oslashsmall", "Ugravesmall", "Uacutesmall",
+	"Ucircumflexsmall", "Udieresissmall", "Yacutesmall", "Thornsmall", "Ydieresissmall",
+	"001.000", "001.001", "001.002", "001.003", "Black", "Bold", "Book", "Light", "Medium",
+	"Regular", "Roman", "Semibold",
+}
+
 // cffPrivate 保存CFF私有字典的字宽基准及局部子程序
 type cffPrivate struct {
 	defaultWidth float64
@@ -50,6 +132,27 @@ type cffProgram struct {
 	fdSelect    []uint8
 	nameToGID   map[string]uint16
 	cidToGID    map[uint16]uint16
+}
+
+// type2VM 执行CFF Type2字形字节码并构建gfxgo.Path
+type type2VM struct {
+	prog        *cffProgram
+	localSubrs  [][]byte
+	globalSubrs [][]byte
+	mat         [6]float64
+	pb          gfxgo.PathBuilder
+	stack       [64]float64
+	n           int
+	transient   [32]float64
+	x, y        float64
+	open        bool
+	hasWidth    bool
+	stems       int
+	width       float64
+	nominal     float64
+	widthOnly   bool
+	steps       int
+	seacDepth   int
 }
 
 // parseBareCFFFace 解析裸CFF字体程序并构造Face
@@ -202,7 +305,7 @@ func loadCFFPrivate(data []byte, dict map[int][]float64) cffPrivate {
 	}
 	size := int(vals[0])
 	off := int(vals[1])
-	if size <= 0 || off < 0 || off+size > len(data) {
+	if size <= 0 || off < 0 || off > len(data) || size > len(data)-off {
 		return priv
 	}
 	pdict, err := parseCFFDict(data[off : off+size])
@@ -215,7 +318,7 @@ func loadCFFPrivate(data []byte, dict map[int][]float64) cffPrivate {
 	if v := pdict[21]; len(v) > 0 {
 		priv.nominalWidth = v[0]
 	}
-	if subrOff, ok := cffDictInt(pdict, 19); ok && subrOff > 0 && off+subrOff < len(data) {
+	if subrOff, ok := cffDictInt(pdict, 19); ok && subrOff > 0 && subrOff < len(data)-off {
 		if subrs, _, err := readCFFIndex(data, off+subrOff); err == nil {
 			priv.localSubrs = subrs
 		}
@@ -227,44 +330,45 @@ func loadCFFPrivate(data []byte, dict map[int][]float64) cffPrivate {
 // 入参: data CFF字节, offset 起始偏移
 // 返回: [][]byte 条目切片, int 结束偏移, error 格式错误
 func readCFFIndex(data []byte, offset int) ([][]byte, int, error) {
-	if offset < 0 || offset+2 > len(data) {
+	if offset < 0 || offset > len(data)-2 {
 		return nil, 0, fmt.Errorf("truncated CFF index")
 	}
 	count := int(binary.BigEndian.Uint16(data[offset:]))
 	if count == 0 {
 		return nil, offset + 2, nil
 	}
-	if offset+3 > len(data) {
+	if offset > len(data)-3 {
 		return nil, 0, fmt.Errorf("truncated CFF index offSize")
 	}
 	offSize := int(data[offset+2])
 	if offSize < 1 || offSize > 4 {
 		return nil, 0, fmt.Errorf("invalid CFF offSize")
 	}
-	offTableEnd := offset + 3 + (count+1)*offSize
-	if offTableEnd > len(data) {
+	offTableEnd := uint64(offset) + 3 + uint64(count+1)*uint64(offSize)
+	if offTableEnd > uint64(len(data)) {
 		return nil, 0, fmt.Errorf("truncated CFF index offsets")
 	}
-	readOff := func(i int) int {
+	readOff := func(i int) uint64 {
 		pos := offset + 3 + i*offSize
-		v := 0
+		var v uint64
 		for k := 0; k < offSize; k++ {
-			v = (v << 8) | int(data[pos+k])
+			v = (v << 8) | uint64(data[pos+k])
 		}
 		return v
 	}
-	base := offTableEnd - 1
+	base := int(offTableEnd) - 1
+	avail := uint64(len(data) - base)
 	items := make([][]byte, count)
 	prev := readOff(0)
 	for i := 0; i < count; i++ {
 		next := readOff(i + 1)
-		if prev < 1 || next < prev || base+next > len(data) {
+		if prev < 1 || next < prev || next > avail {
 			return nil, 0, fmt.Errorf("invalid CFF index entry bounds")
 		}
-		items[i] = data[base+prev : base+next]
+		items[i] = data[uint64(base)+prev : uint64(base)+next]
 		prev = next
 	}
-	return items, base + prev, nil
+	return items, base + int(prev), nil
 }
 
 // parseCFFDict 解码CFF DICT键值对
@@ -549,27 +653,6 @@ func (p *cffProgram) outline(gid uint16, baseMat [6]float64) (gfxgo.Path, error)
 		vm.pb.Close()
 	}
 	return vm.pb.Build(), nil
-}
-
-// type2VM 执行CFF Type2字形字节码并构建gfxgo.Path
-type type2VM struct {
-	prog        *cffProgram
-	localSubrs  [][]byte
-	globalSubrs [][]byte
-	mat         [6]float64
-	pb          gfxgo.PathBuilder
-	stack       [64]float64
-	n           int
-	transient   [32]float64
-	x, y        float64
-	open        bool
-	hasWidth    bool
-	stems       int
-	width       float64
-	nominal     float64
-	widthOnly   bool
-	steps       int
-	seacDepth   int
 }
 
 // subrBias 返回CFF子程序索引偏置量
@@ -1144,86 +1227,4 @@ func (vm *type2VM) execEscape(esc byte) error {
 		}
 	}
 	return nil
-}
-
-// cffExpertCharset 保存CFF专家字符集SID表
-var cffExpertCharset = [...]uint16{
-	0, 1, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 13, 14, 15, 99,
-	239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 27, 28, 249, 250, 251, 252,
-	253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 109, 110,
-	267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282,
-	283, 284, 285, 286, 287, 288, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298,
-	299, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312, 313, 314,
-	315, 316, 317, 318, 158, 155, 163, 319, 320, 321, 322, 323, 324, 325, 326, 150,
-	164, 169, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339, 340,
-	341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356,
-	357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372,
-	373, 374, 375, 376, 377, 378,
-}
-
-// cffExpertSubsetCharset 保存CFF专家子集字符集SID表
-var cffExpertSubsetCharset = [...]uint16{
-	0, 1, 231, 232, 235, 236, 237, 238, 13, 14, 15, 99, 239, 240, 241, 242,
-	243, 244, 245, 246, 247, 248, 27, 28, 249, 250, 251, 253, 254, 255, 256, 257,
-	258, 259, 260, 261, 262, 263, 264, 265, 266, 109, 110, 267, 268, 269, 270, 272,
-	300, 301, 302, 305, 314, 315, 158, 155, 163, 320, 321, 322, 323, 324, 325, 326,
-	150, 164, 169, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339,
-	340, 341, 342, 343, 344, 345, 346,
-}
-
-// cffStandardStrings 保存CFF规范391个预定义标准字符串
-var cffStandardStrings = [...]string{
-	".notdef", "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand",
-	"quoteright", "parenleft", "parenright", "asterisk", "plus", "comma", "hyphen", "period",
-	"slash", "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
-	"colon", "semicolon", "less", "equal", "greater", "question", "at", "A", "B", "C", "D", "E",
-	"F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W",
-	"X", "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum", "underscore",
-	"quoteleft", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
-	"q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar", "braceright",
-	"asciitilde", "exclamdown", "cent", "sterling", "fraction", "yen", "florin", "section",
-	"currency", "quotesingle", "quotedblleft", "guillemotleft", "guilsinglleft", "guilsinglright",
-	"fi", "fl", "endash", "dagger", "daggerdbl", "periodcentered", "paragraph", "bullet",
-	"quotesinglbase", "quotedblbase", "quotedblright", "guillemotright", "ellipsis", "perthousand",
-	"questiondown", "grave", "acute", "circumflex", "tilde", "macron", "breve", "dotaccent",
-	"dieresis", "ring", "cedilla", "hungarumlaut", "ogonek", "caron", "emdash", "AE",
-	"ordfeminine", "Lslash", "Oslash", "OE", "ordmasculine", "ae", "dotlessi", "lslash", "oslash",
-	"oe", "germandbls", "onesuperior", "logicalnot", "mu", "trademark", "Eth", "onehalf",
-	"plusminus", "Thorn", "onequarter", "divide", "brokenbar", "degree", "thorn",
-	"threequarters", "twosuperior", "registered", "minus", "eth", "multiply", "threesuperior",
-	"copyright", "Aacute", "Acircumflex", "Adieresis", "Agrave", "Aring", "Atilde", "Ccedilla",
-	"Eacute", "Ecircumflex", "Edieresis", "Egrave", "Iacute", "Icircumflex", "Idieresis",
-	"Igrave", "Ntilde", "Oacute", "Ocircumflex", "Odieresis", "Ograve", "Otilde", "Scaron",
-	"Uacute", "Ucircumflex", "Udieresis", "Ugrave", "Yacute", "Ydieresis", "Zcaron", "aacute",
-	"acircumflex", "adieresis", "agrave", "aring", "atilde", "ccedilla", "eacute", "ecircumflex",
-	"edieresis", "egrave", "iacute", "icircumflex", "idieresis", "igrave", "ntilde", "oacute",
-	"ocircumflex", "odieresis", "ograve", "otilde", "scaron", "uacute", "ucircumflex",
-	"udieresis", "ugrave", "yacute", "ydieresis", "zcaron", "exclamsmall", "Hungarumlautsmall",
-	"dollaroldstyle", "dollarsuperior", "ampersandsmall", "Acutesmall", "parenleftsuperior",
-	"parenrightsuperior", "twodotenleader", "onedotenleader", "zerooldstyle", "oneoldstyle",
-	"twooldstyle", "threeoldstyle", "fouroldstyle", "fiveoldstyle", "sixoldstyle",
-	"sevenoldstyle", "eightoldstyle", "nineoldstyle", "commasuperior", "threequartersemdash",
-	"periodsuperior", "questionsmall", "asuperior", "bsuperior", "centsuperior", "dsuperior",
-	"esuperior", "isuperior", "lsuperior", "msuperior", "nsuperior", "osuperior", "rsuperior",
-	"ssuperior", "tsuperior", "ff", "ffi", "ffl", "parenleftinferior", "parenrightinferior",
-	"Circumflexsmall", "hyphensuperior", "Gravesmall", "Asmall", "Bsmall", "Csmall", "Dsmall",
-	"Esmall", "Fsmall", "Gsmall", "Hsmall", "Ismall", "Jsmall", "Ksmall", "Lsmall", "Msmall",
-	"Nsmall", "Osmall", "Psmall", "Qsmall", "Rsmall", "Ssmall", "Tsmall", "Usmall", "Vsmall",
-	"Wsmall", "Xsmall", "Ysmall", "Zsmall", "colonmonetary", "onefitted", "rupiah", "Tildesmall",
-	"exclamdownsmall", "centoldstyle", "Lslashsmall", "Scaronsmall", "Zcaronsmall",
-	"Dieresissmall", "Brevesmall", "Caronsmall", "Dotaccentsmall", "Macronsmall", "figuredash",
-	"hypheninferior", "Ogoneksmall", "Ringsmall", "Cedillasmall", "questiondownsmall",
-	"oneeighth", "threeeighths", "fiveeighths", "seveneighths", "onethird", "twothirds",
-	"zerosuperior", "foursuperior", "fivesuperior", "sixsuperior", "sevensuperior",
-	"eightsuperior", "ninesuperior", "zeroinferior", "oneinferior", "twoinferior",
-	"threeinferior", "fourinferior", "fiveinferior", "sixinferior", "seveninferior",
-	"eightinferior", "nineinferior", "centinferior", "dollarinferior", "periodinferior",
-	"commainferior", "Agravesmall", "Aacutesmall", "Acircumflexsmall", "Atildesmall",
-	"Adieresissmall", "Aringsmall", "AEsmall", "Ccedillasmall", "Egravesmall", "Eacutesmall",
-	"Ecircumflexsmall", "Edieresissmall", "Igravesmall", "Iacutesmall", "Icircumflexsmall",
-	"Idieresissmall", "Ethsmall", "Ntildesmall", "Ogravesmall", "Oacutesmall", "Ocircumflexsmall",
-	"Otildesmall", "Odieresissmall", "OEsmall", "Oslashsmall", "Ugravesmall", "Uacutesmall",
-	"Ucircumflexsmall", "Udieresissmall", "Yacutesmall", "Thornsmall", "Ydieresissmall",
-	"001.000", "001.001", "001.002", "001.003", "Black", "Bold", "Book", "Light", "Medium",
-	"Regular", "Roman", "Semibold",
 }

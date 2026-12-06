@@ -1107,8 +1107,10 @@ func (p *objectParser) inlineImage(ctx context.Context, resolve func(Object) (Ob
 	if err != nil {
 		return nil, err
 	}
-	if len(filters) != 0 && (filters[0] == Name("ASCIIHexDecode") || filters[0] == Name("ASCII85Decode")) && p.data[sep] == '\r' && p.pos < len(p.data) && p.data[p.pos] == '\n' {
-		p.pos++
+	if len(filters) != 0 && p.data[sep] == '\r' && p.pos < len(p.data) && p.data[p.pos] == '\n' {
+		if filters[0] == Name("ASCIIHexDecode") || filters[0] == Name("ASCII85Decode") || (filters[0] == Name("DCTDecode") && p.pos+2 < len(p.data) && p.data[p.pos+1] == 0xff && p.data[p.pos+2] == 0xd8) {
+			p.pos++
+		}
 	}
 	data := p.data[p.pos:]
 	length := 0

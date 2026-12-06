@@ -17,6 +17,7 @@ package pdfgo
 import (
 	"io/fs"
 	"sync"
+	"unicode"
 
 	"github.com/xiaoqidun/gfxgo"
 	basefont "github.com/xiaoqidun/pdfgo/internal/base/font"
@@ -79,9 +80,6 @@ func newFontRegistry(opts FontOptions) *fontRegistry {
 // 入参: f PDF字体
 // 返回: *resolvedFontFace 解析结果，无可用字体时返回nil
 func (reg *fontRegistry) resolve(f *Font) *resolvedFontFace {
-	if f == nil {
-		return nil
-	}
 	reg.mu.RLock()
 	if res, ok := reg.faces[f]; ok {
 		reg.mu.RUnlock()
@@ -115,72 +113,88 @@ func (reg *fontRegistry) resolve(f *Font) *resolvedFontFace {
 // 入参: f PDF字体, g 解码后的字形
 // 返回: gfxgo.Path 轮廓路径, bool 是否有可见轮廓
 func (rf *resolvedFontFace) outline(f *Font, g Glyph) (gfxgo.Path, bool) {
+	gid, ok := rf.resolveGlyphID(f, g)
+	if !ok {
+		return gfxgo.Path{}, false
+	}
+	p, hasOutline, err := rf.face.Outline(gid)
+	if err != nil || !hasOutline {
+		return gfxgo.Path{}, false
+	}
+	return p, true
+}
+
+// resolveGlyphID 精确解析字形在目标字体面中的GID，避免无轮廓空白字形误穿透到字符码兜底
+// 入参: f PDF字体, g 解码后的字形
+// 返回: uint16 字形编号, bool 是否匹配到确定字形
+func (rf *resolvedFontFace) resolveGlyphID(f *Font, g Glyph) (uint16, bool) {
 	if rf.embedded {
 		if g.HasID {
-			if p, ok, err := rf.face.Outline(g.ID); err == nil && ok {
-				return p, true
-			}
+			return g.ID, true
 		}
 		if g.Name != "" {
-			if p, ok, err := rf.face.OutlineByName(g.Name); err == nil && ok {
-				return p, true
+			if gid, ok := rf.face.GlyphByName(g.Name); ok {
+				return gid, true
 			}
 		}
 		if f.composite {
 			if gid, ok := rf.face.GlyphByCID(g.CID); ok {
-				if p, ok, err := rf.face.Outline(gid); err == nil && ok {
-					return p, true
-				}
+				return gid, true
 			}
 		}
 		if g.Text != "" {
 			for _, r := range g.Text {
 				if gid, ok := rf.face.GlyphID(r); ok {
-					if p, ok, err := rf.face.Outline(gid); err == nil && ok {
-						return p, true
-					}
+					return gid, true
+				}
+				if unicode.IsSpace(r) {
+					return 0, false
 				}
 				break
 			}
 		}
-		if g.Code <= 0xFFFF {
-			if p, ok, err := rf.face.Outline(uint16(g.Code)); err == nil && ok {
-				return p, true
-			}
+		if g.Name == "space" || g.Name == "nbspace" || g.Code == 0x20 || g.Code == 0xA0 {
+			return 0, false
 		}
-		return gfxgo.Path{}, false
+		if g.Code <= 0xFFFF && int(g.Code) < rf.face.NumGlyphs() {
+			return uint16(g.Code), true
+		}
+		return 0, false
 	}
 	if g.Text != "" {
 		for _, r := range g.Text {
+			if unicode.IsSpace(r) {
+				return 0, false
+			}
 			if gid, ok := rf.face.GlyphID(r); ok {
-				if p, ok, err := rf.face.Outline(gid); err == nil && ok {
-					return p, true
-				}
+				return gid, true
 			}
 			break
 		}
 	}
 	if g.Name != "" {
-		if p, ok, err := rf.face.OutlineByName(g.Name); err == nil && ok {
-			return p, true
+		if g.Name == "space" || g.Name == "nbspace" {
+			return 0, false
+		}
+		if gid, ok := rf.face.GlyphByName(g.Name); ok {
+			return gid, true
 		}
 		if mapped, ok := glyphNameUnicode(g.Name); ok {
 			for _, r := range mapped {
+				if unicode.IsSpace(r) {
+					return 0, false
+				}
 				if gid, ok := rf.face.GlyphID(r); ok {
-					if p, ok, err := rf.face.Outline(gid); err == nil && ok {
-						return p, true
-					}
+					return gid, true
 				}
 				break
 			}
 		}
 	}
-	if g.Code >= 32 && g.Code <= 0xFFFF {
+	if g.Code > 32 && g.Code <= 0xFFFF {
 		if gid, ok := rf.face.GlyphID(rune(g.Code)); ok {
-			if p, ok, err := rf.face.Outline(gid); err == nil && ok {
-				return p, true
-			}
+			return gid, true
 		}
 	}
-	return gfxgo.Path{}, false
+	return 0, false
 }

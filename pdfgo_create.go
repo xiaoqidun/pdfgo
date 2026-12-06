@@ -15,9 +15,7 @@
 package pdfgo
 
 import (
-	"bufio"
 	"bytes"
-	"compress/zlib"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -27,6 +25,7 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,12 +42,14 @@ const (
 	PageLetterHeight = 792.0
 )
 
-// DocumentOptions 配置新建PDF文档的压缩、字体查找与图像编码策略
+// DocumentOptions 配置新建PDF文档的压缩、交叉引用、字体查找与图像编码策略
 type DocumentOptions struct {
-	Compress     *bool
-	Fonts        FontOptions
-	TextShaper   TextShaper
-	ImageOptions ImageWriteOptions
+	Compress         *bool
+	CompressionLevel int
+	LegacyXRef       bool
+	Fonts            FontOptions
+	TextShaper       TextShaper
+	ImageOptions     ImageWriteOptions
 }
 
 // DocumentFont 表示已注册到Document的可复用字体句柄
@@ -58,30 +59,41 @@ type DocumentFont struct {
 	standard   bool
 	baseName   string
 	face       *basefont.Face
-	usedGIDs   map[uint16]rune
+	usedText   map[uint16]string
 	usedWidths map[uint16]float64
 	pdfFont    *Font
 }
 
 // Document 管理从零构建的PDF文档页面、字体、图像资源并流式写出PDF 1.7
 type Document struct {
-	opts      DocumentOptions
-	compress  bool
-	info      DocumentInfo
-	resolver  *basefont.Resolver
-	pages     []*PageBuilder
-	fonts     []*DocumentFont
-	stdFonts  map[string]*DocumentFont
-	images    []*docImageEntry
-	imageByID map[image.Image]*docImageEntry
-	extStates []*docExtState
-	gsByKey   map[docExtStateKey]Name
+	opts       DocumentOptions
+	compress   bool
+	info       DocumentInfo
+	resolver   *basefont.Resolver
+	pages      []*PageBuilder
+	fonts      []*DocumentFont
+	stdFonts   map[string]*DocumentFont
+	images     []*docImageEntry
+	imageByID  map[image.Image]*docImageEntry
+	jpegByHash map[[32]byte]*docImageEntry
+	extStates  []*docExtState
+	gsByKey    map[docExtStateKey]Name
 }
 
-// docImageEntry 记录文档内共享复用的图像资源
+// docImageEntry 记录文档内共享复用的位图或直通JPEG图像资源
 type docImageEntry struct {
 	resName Name
 	img     image.Image
+	jpeg    *docJPEGImage
+}
+
+// docJPEGImage 保存经校验可零重编码直通嵌入的JPEG图像载荷与元信息
+type docJPEGImage struct {
+	data       []byte
+	width      int
+	height     int
+	colorSpace Name
+	invertCMYK bool
 }
 
 // docExtStateKey 唯一标识透明度与混合模式扩展图形状态
@@ -97,20 +109,28 @@ type docExtState struct {
 	key  docExtStateKey
 }
 
+// pageBuilderState 保存PageBuilder图形状态栈中的透明度与混合模式快照
+type pageBuilderState struct {
+	fillA   float64
+	strokeA float64
+	blend   Name
+}
+
 // PageBuilder 提供单页PDF矢量、图像、文本绘制能力（原点左下角、Y轴向上、单位pt）
 type PageBuilder struct {
-	doc      *Document
-	width    float64
-	height   float64
-	cropBox  *Rectangle
-	rotation int
-	buf      bytes.Buffer
-	fonts    map[Name]*DocumentFont
-	images   map[Name]*docImageEntry
-	gs       map[Name]bool
-	fillA    float64
-	strokeA  float64
-	blend    Name
+	doc        *Document
+	width      float64
+	height     float64
+	cropBox    *Rectangle
+	rotation   int
+	buf        bytes.Buffer
+	fonts      map[Name]*DocumentFont
+	images     map[Name]*docImageEntry
+	gs         map[Name]bool
+	fillA      float64
+	strokeA    float64
+	blend      Name
+	stateStack []pageBuilderState
 }
 
 // NewDocument 创建新的空白PDF文档构建器
@@ -133,12 +153,13 @@ func NewDocument(opts DocumentOptions) *Document {
 		}
 	}
 	return &Document{
-		opts:      opts,
-		compress:  compress,
-		resolver:  basefont.NewResolver(iopts),
-		stdFonts:  make(map[string]*DocumentFont),
-		imageByID: make(map[image.Image]*docImageEntry),
-		gsByKey:   make(map[docExtStateKey]Name),
+		opts:       opts,
+		compress:   compress,
+		resolver:   basefont.NewResolver(iopts),
+		stdFonts:   make(map[string]*DocumentFont),
+		imageByID:  make(map[image.Image]*docImageEntry),
+		jpegByHash: make(map[[32]byte]*docImageEntry),
+		gsByKey:    make(map[docExtStateKey]Name),
 	}
 }
 
@@ -183,9 +204,6 @@ func (d *Document) AddPage(width, height float64) *PageBuilder {
 // 入参: name 标准字体名（如Helvetica、Times-Roman、Courier、Symbol、ZapfDingbats）
 // 返回: *DocumentFont 字体句柄, error 不支持的名称错误
 func (d *Document) AddStandardFont(name string) (*DocumentFont, error) {
-	if d == nil {
-		return nil, fmt.Errorf("nil document")
-	}
 	table, err := coreFonts()
 	if err != nil {
 		return nil, err
@@ -223,15 +241,7 @@ func (d *Document) AddFont(data []byte) (*DocumentFont, error) {
 // 入参: data 字体或集合字节, faceIndex 零起始集合索引
 // 返回: *DocumentFont 字体句柄, error 解析错误
 func (d *Document) AddFontFace(data []byte, faceIndex int) (*DocumentFont, error) {
-	if d == nil {
-		return nil, fmt.Errorf("nil document")
-	}
-	cloned := bytes.Clone(data)
-	face, err := basefont.Parse(cloned, faceIndex)
-	if err != nil {
-		return nil, err
-	}
-	return d.registerParsedFace(face)
+	return d.addFontFace(bytes.Clone(data), faceIndex)
 }
 
 // AddFontFile 从本地文件路径加载并注册嵌入字体
@@ -242,7 +252,7 @@ func (d *Document) AddFontFile(path string) (*DocumentFont, error) {
 	if err != nil {
 		return nil, err
 	}
-	return d.AddFontFace(data, 0)
+	return d.addFontFace(data, 0)
 }
 
 // AddFontFS 从fs.FS文件系统加载并注册嵌入字体
@@ -256,16 +266,13 @@ func (d *Document) AddFontFS(fsys fs.FS, name string) (*DocumentFont, error) {
 	if err != nil {
 		return nil, err
 	}
-	return d.AddFontFace(data, 0)
+	return d.addFontFace(data, 0)
 }
 
 // FindFont 按名称与样式从外部目录、fs.FS、回调或系统字体查找并注册嵌入字体
 // 入参: query 字体查询条件
 // 返回: *DocumentFont 字体句柄, error 未找到或解析错误
 func (d *Document) FindFont(query FontQuery) (*DocumentFont, error) {
-	if d == nil {
-		return nil, fmt.Errorf("nil document")
-	}
 	face := d.resolver.Resolve(basefont.Query{Name: query.Name, Bold: query.Bold, Italic: query.Italic})
 	if face == nil {
 		return nil, fmt.Errorf("font %q not found", query.Name)
@@ -273,55 +280,239 @@ func (d *Document) FindFont(query FontQuery) (*DocumentFont, error) {
 	return d.registerParsedFace(face)
 }
 
-// registerParsedFace 将已解析的矢量字体面登记为文档可嵌入字体
-// 入参: face 矢量字体面
-// 返回: *DocumentFont 字体句柄, error 不支持格式错误
-func (d *Document) registerParsedFace(face *basefont.Face) (*DocumentFont, error) {
-	if face.Kind != basefont.KindTrueType && face.Kind != basefont.KindOpenTypeCFF {
-		return nil, fmt.Errorf("embedding requires TrueType or OpenType font")
+// WriteTo 基于流式写出器将当前构建的PDF 1.7文档序列化写入目标输出流
+// 入参: ctx 取消上下文, w 输出流
+// 返回: int64 写入字节总数, error 写出或取消错误
+func (d *Document) WriteTo(ctx context.Context, w io.Writer) (int64, error) {
+	if w == nil {
+		return 0, fmt.Errorf("missing output writer")
 	}
-	psName := sanitizePSFontName(face.Info.PostScriptName)
-	if psName == "" {
-		psName = sanitizePSFontName(face.Info.FullName)
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if psName == "" {
-		psName = "Font" + strconv.Itoa(len(d.fonts)+1)
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
-	resName := Name("F" + strconv.Itoa(len(d.fonts)+1))
-	df := &DocumentFont{
-		doc:        d,
-		resName:    resName,
-		baseName:   psName,
-		face:       face,
-		usedGIDs:   make(map[uint16]rune),
-		usedWidths: make(map[uint16]float64),
-		pdfFont: &Font{
-			Name:    psName,
-			Program: face.Data,
-		},
+	if len(d.pages) == 0 {
+		return 0, fmt.Errorf("document has no pages")
 	}
-	d.fonts = append(d.fonts, df)
-	return df, nil
-}
-
-// sanitizePSFontName 清洗PostScript字体名为PDF名称允许的ASCII可见字符
-// 入参: name 原始字体名
-// 返回: string 合法PDF名称文本
-func sanitizePSFontName(name string) string {
-	var b strings.Builder
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if c > 0x20 && c < 0x7F && c != '/' && c != '(' && c != ')' && c != '<' && c != '>' && c != '[' && c != ']' && c != '{' && c != '}' && c != '%' && c != '#' {
-			b.WriteByte(c)
+	compress := d.compress
+	sw, err := NewStreamWriter(ctx, w, StreamWriterOptions{
+		PageCount:        len(d.pages),
+		Compress:         &compress,
+		CompressionLevel: d.opts.CompressionLevel,
+		LegacyXRef:       d.opts.LegacyXRef,
+	})
+	if err != nil {
+		return 0, err
+	}
+	gsRefs := make(map[Name]Reference, len(d.extStates))
+	for _, gs := range d.extStates {
+		ref := sw.AllocRef()
+		dict := Dictionary{
+			"Type": Name("ExtGState"),
+			"ca":   Real(float64(gs.key.fillAlpha) / 1000.0),
+			"CA":   Real(float64(gs.key.strokeAlpha) / 1000.0),
+			"BM":   gs.key.blendMode,
+		}
+		if err := sw.WriteObject(ref, dict); err != nil {
+			return sw.BytesWritten(), err
+		}
+		gsRefs[gs.name] = ref
+	}
+	imgRefs := make(map[Name]Reference, len(d.images))
+	for _, entry := range d.images {
+		if err := ctx.Err(); err != nil {
+			return sw.BytesWritten(), err
+		}
+		if entry.jpeg != nil {
+			imRef := sw.AllocRef()
+			dict := Dictionary{
+				"Type":             Name("XObject"),
+				"Subtype":          Name("Image"),
+				"Width":            Integer(entry.jpeg.width),
+				"Height":           Integer(entry.jpeg.height),
+				"ColorSpace":       entry.jpeg.colorSpace,
+				"BitsPerComponent": Integer(8),
+				"Filter":           Name("DCTDecode"),
+			}
+			if entry.jpeg.invertCMYK {
+				dict["Decode"] = Array{Integer(1), Integer(0), Integer(1), Integer(0), Integer(1), Integer(0), Integer(1), Integer(0)}
+			}
+			if err := sw.WritePreencodedStream(imRef, dict, entry.jpeg.data); err != nil {
+				return sw.BytesWritten(), err
+			}
+			imgRefs[entry.resName] = imRef
+			continue
+		}
+		stream, smask, err := encodePDFImage(ctx, entry.img, d.opts.ImageOptions)
+		if err != nil {
+			return sw.BytesWritten(), err
+		}
+		if smask != nil {
+			smRef := sw.AllocRef()
+			if err := sw.WritePreencodedStream(smRef, smask.Dictionary, smask.Data); err != nil {
+				return sw.BytesWritten(), err
+			}
+			stream.Dictionary["SMask"] = smRef
+		}
+		imRef := sw.AllocRef()
+		if err := sw.WritePreencodedStream(imRef, stream.Dictionary, stream.Data); err != nil {
+			return sw.BytesWritten(), err
+		}
+		imgRefs[entry.resName] = imRef
+	}
+	usedFonts := make(map[Name]bool, len(d.fonts))
+	for _, page := range d.pages {
+		for name := range page.fonts {
+			usedFonts[name] = true
 		}
 	}
-	return b.String()
+	fontRefs := make(map[Name]Reference, len(usedFonts))
+	for _, f := range d.fonts {
+		if !usedFonts[f.resName] {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return sw.BytesWritten(), err
+		}
+		ref, err := d.writeFont(sw, f)
+		if err != nil {
+			return sw.BytesWritten(), err
+		}
+		fontRefs[f.resName] = ref
+	}
+	for i, page := range d.pages {
+		if err := ctx.Err(); err != nil {
+			return sw.BytesWritten(), err
+		}
+		contentRef := sw.AllocRef()
+		if err := sw.WriteStream(contentRef, Dictionary{}, page.buf.Bytes(), d.compress); err != nil {
+			return sw.BytesWritten(), err
+		}
+		resources := Dictionary{}
+		if len(page.fonts) > 0 {
+			fd := Dictionary{}
+			for name := range page.fonts {
+				fd[name] = fontRefs[name]
+			}
+			resources["Font"] = fd
+		}
+		if len(page.images) > 0 {
+			xd := Dictionary{}
+			for name := range page.images {
+				xd[name] = imgRefs[name]
+			}
+			resources["XObject"] = xd
+		}
+		if len(page.gs) > 0 {
+			gd := Dictionary{}
+			for name := range page.gs {
+				gd[name] = gsRefs[name]
+			}
+			resources["ExtGState"] = gd
+		}
+		pageDict := Dictionary{
+			"Type":      Name("Page"),
+			"Parent":    sw.PageParent(i),
+			"MediaBox":  Array{Real(0), Real(0), Real(page.width), Real(page.height)},
+			"Resources": resources,
+			"Contents":  contentRef,
+		}
+		if page.cropBox != nil {
+			pageDict["CropBox"] = Array{Real(page.cropBox.XMin), Real(page.cropBox.YMin), Real(page.cropBox.XMax), Real(page.cropBox.YMax)}
+		}
+		if page.rotation != 0 {
+			pageDict["Rotate"] = Integer(page.rotation)
+		}
+		if err := sw.WriteObject(sw.PageRef(i), pageDict); err != nil {
+			return sw.BytesWritten(), err
+		}
+	}
+	infoDict, err := buildDocumentInfoDict(d.info)
+	if err != nil {
+		return sw.BytesWritten(), err
+	}
+	if err := sw.Finish(Dictionary{}, infoDict); err != nil {
+		return sw.BytesWritten(), err
+	}
+	return sw.BytesWritten(), nil
 }
 
-// SetRotation 设置页面顺时针旋转角度（须为90的倍数）
+// Ascent 返回字体在指定字号下的上行高度（单位pt）
+// 入参: size 字号(pt)
+// 返回: float64 上行高度
+func (f *DocumentFont) Ascent(size float64) float64 {
+	if f == nil || size <= 0 {
+		return 0
+	}
+	if f.standard {
+		return size * 0.72
+	}
+	return f.face.Ascent() * size / 1000
+}
+
+// Descent 返回字体在指定字号下的下行深度（通常为负值，单位pt）
+// 入参: size 字号(pt)
+// 返回: float64 下行深度
+func (f *DocumentFont) Descent(size float64) float64 {
+	if f == nil || size <= 0 {
+		return 0
+	}
+	if f.standard {
+		return -size * 0.22
+	}
+	return f.face.Descent() * size / 1000
+}
+
+// MeasureText 测量单行UTF-8文本在指定字号下的水平排版宽度（单位pt）
+// 入参: size 字号(pt), text UTF-8文本
+// 返回: float64 文本宽度
+func (f *DocumentFont) MeasureText(size float64, text string) float64 {
+	if f == nil || size <= 0 || text == "" {
+		return 0
+	}
+	if f.standard {
+		table, err := coreFonts()
+		var core *coreFontMetrics
+		if err == nil {
+			core = table[f.baseName]
+		}
+		var total float64
+		for _, r := range text {
+			w := 500.0
+			if core != nil {
+				if name := coreWinAnsiGlyphName(r); name != "" {
+					if cw, ok := core.widths[name]; ok {
+						w = cw
+					}
+				}
+			}
+			total += w
+		}
+		return total * size / 1000
+	}
+	if f.doc.opts.TextShaper != nil {
+		if shaped, err := f.doc.opts.TextShaper(context.Background(), f.pdfFont, text, false); err == nil && len(shaped) > 0 {
+			var total float64
+			for _, g := range shaped {
+				total += g.Advance
+			}
+			return total * size / 1000
+		}
+	}
+	var total float64
+	for _, r := range text {
+		gid, _ := f.face.GlyphID(r)
+		total += f.face.Advance(gid)
+	}
+	return total * size / 1000
+}
+
+// SetRotation 设置页面顺时针旋转角度（自动规范化为0、90、180或270度）
 // 入参: degrees 旋转角度
 func (p *PageBuilder) SetRotation(degrees int) {
-	p.rotation = ((degrees % 360) + 360) % 360
+	p.rotation = (((degrees % 360) + 360) % 360) / 90 * 90
 }
 
 // SetCropBox 设置页面裁切框
@@ -333,11 +524,21 @@ func (p *PageBuilder) SetCropBox(box Rectangle) {
 
 // Save 保存当前图形状态（q）
 func (p *PageBuilder) Save() {
+	p.stateStack = append(p.stateStack, pageBuilderState{
+		fillA:   p.fillA,
+		strokeA: p.strokeA,
+		blend:   p.blend,
+	})
 	p.buf.WriteString("q\n")
 }
 
 // Restore 恢复先前保存的图形状态（Q）
 func (p *PageBuilder) Restore() {
+	if n := len(p.stateStack); n > 0 {
+		st := p.stateStack[n-1]
+		p.stateStack = p.stateStack[:n-1]
+		p.fillA, p.strokeA, p.blend = st.fillA, st.strokeA, st.blend
+	}
 	p.buf.WriteString("Q\n")
 }
 
@@ -346,6 +547,20 @@ func (p *PageBuilder) Restore() {
 func (p *PageBuilder) Concat(m Matrix) {
 	p.writeNums(m[0], m[1], m[2], m[3], m[4], m[5])
 	p.buf.WriteString(" cm\n")
+}
+
+// SetFillGray 设置填充灰度颜色（0黑到1白）
+// 入参: g 灰度分量
+func (p *PageBuilder) SetFillGray(g float64) {
+	p.writeNum(clampUnit(g))
+	p.buf.WriteString(" g\n")
+}
+
+// SetStrokeGray 设置描边灰度颜色（0黑到1白）
+// 入参: g 灰度分量
+func (p *PageBuilder) SetStrokeGray(g float64) {
+	p.writeNum(clampUnit(g))
+	p.buf.WriteString(" G\n")
 }
 
 // SetFillRGB 设置填充RGB颜色（分量范围0到1）
@@ -362,9 +577,26 @@ func (p *PageBuilder) SetStrokeRGB(r, g, b float64) {
 	p.buf.WriteString(" RG\n")
 }
 
+// SetFillCMYK 设置填充CMYK印刷颜色（分量范围0到1）
+// 入参: c 青, m 品红, y 黄, k 黑
+func (p *PageBuilder) SetFillCMYK(c, m, y, k float64) {
+	p.writeNums(clampUnit(c), clampUnit(m), clampUnit(y), clampUnit(k))
+	p.buf.WriteString(" k\n")
+}
+
+// SetStrokeCMYK 设置描边CMYK印刷颜色（分量范围0到1）
+// 入参: c 青, m 品红, y 黄, k 黑
+func (p *PageBuilder) SetStrokeCMYK(c, m, y, k float64) {
+	p.writeNums(clampUnit(c), clampUnit(m), clampUnit(y), clampUnit(k))
+	p.buf.WriteString(" K\n")
+}
+
 // SetFillColor 使用标准color.Color设置填充色及不透明度
 // 入参: c 颜色值
 func (p *PageBuilder) SetFillColor(c color.Color) {
+	if c == nil {
+		return
+	}
 	n := color.NRGBAModel.Convert(c).(color.NRGBA)
 	p.SetFillRGB(float64(n.R)/255, float64(n.G)/255, float64(n.B)/255)
 	if a := float64(n.A) / 255; a != p.fillA {
@@ -375,6 +607,9 @@ func (p *PageBuilder) SetFillColor(c color.Color) {
 // SetStrokeColor 使用标准color.Color设置描边色及不透明度
 // 入参: c 颜色值
 func (p *PageBuilder) SetStrokeColor(c color.Color) {
+	if c == nil {
+		return
+	}
 	n := color.NRGBAModel.Convert(c).(color.NRGBA)
 	p.SetStrokeRGB(float64(n.R)/255, float64(n.G)/255, float64(n.B)/255)
 	if a := float64(n.A) / 255; a != p.strokeA {
@@ -398,25 +633,6 @@ func (p *PageBuilder) SetBlendMode(mode Name) {
 	}
 	p.blend = mode
 	p.applyExtState()
-}
-
-// applyExtState 按当前透明度与混合模式登记并输出gs指令
-func (p *PageBuilder) applyExtState() {
-	key := docExtStateKey{
-		fillAlpha:   int(math.Round(p.fillA * 1000)),
-		strokeAlpha: int(math.Round(p.strokeA * 1000)),
-		blendMode:   p.blend,
-	}
-	name, ok := p.doc.gsByKey[key]
-	if !ok {
-		name = Name("GS" + strconv.Itoa(len(p.doc.extStates)+1))
-		p.doc.gsByKey[key] = name
-		p.doc.extStates = append(p.doc.extStates, &docExtState{name: name, key: key})
-	}
-	p.gs[name] = true
-	p.buf.WriteByte('/')
-	p.buf.WriteString(string(name))
-	p.buf.WriteString(" gs\n")
 }
 
 // SetLineWidth 设置描边线宽（单位pt）
@@ -559,34 +775,53 @@ func (p *PageBuilder) DrawLine(x1, y1, x2, y2 float64) {
 	p.Stroke()
 }
 
-// DrawPath 绘制pdfgo.Path矢量路径
+// DrawPath 绘制pdfgo.Path矢量路径（支持M/L/Q/B/C/Z操作符）
 // 入参: path 路径对象, fill 是否填充, stroke 是否描边
 func (p *PageBuilder) DrawPath(path Path, fill, stroke bool) {
-	if !fill && !stroke {
+	if len(path.Segments) == 0 || (!fill && !stroke) {
 		return
 	}
+	var curX, curY, startX, startY float64
 	for _, seg := range path.Segments {
 		switch seg.Operator {
 		case "M":
 			if len(seg.Points) >= 1 {
-				p.MoveTo(seg.Points[0].X, seg.Points[0].Y)
+				curX, curY = seg.Points[0].X, seg.Points[0].Y
+				startX, startY = curX, curY
+				p.MoveTo(curX, curY)
 			}
 		case "L":
 			if len(seg.Points) >= 1 {
-				p.LineTo(seg.Points[0].X, seg.Points[0].Y)
+				curX, curY = seg.Points[0].X, seg.Points[0].Y
+				p.LineTo(curX, curY)
+			}
+		case "Q":
+			if len(seg.Points) >= 2 {
+				cx, cy := seg.Points[0].X, seg.Points[0].Y
+				ex, ey := seg.Points[1].X, seg.Points[1].Y
+				c1x := curX + (cx-curX)*2/3
+				c1y := curY + (cy-curY)*2/3
+				c2x := ex + (cx-ex)*2/3
+				c2y := ey + (cy-ey)*2/3
+				p.CurveTo(c1x, c1y, c2x, c2y, ex, ey)
+				curX, curY = ex, ey
 			}
 		case "B":
 			if len(seg.Points) >= 3 {
 				p.CurveTo(seg.Points[0].X, seg.Points[0].Y, seg.Points[1].X, seg.Points[1].Y, seg.Points[2].X, seg.Points[2].Y)
+				curX, curY = seg.Points[2].X, seg.Points[2].Y
 			}
 		case "C":
 			if len(seg.Points) >= 3 {
 				p.CurveTo(seg.Points[0].X, seg.Points[0].Y, seg.Points[1].X, seg.Points[1].Y, seg.Points[2].X, seg.Points[2].Y)
+				curX, curY = seg.Points[2].X, seg.Points[2].Y
 			} else {
 				p.ClosePath()
+				curX, curY = startX, startY
 			}
 		case "Z":
 			p.ClosePath()
+			curX, curY = startX, startY
 		}
 	}
 	switch {
@@ -609,21 +844,67 @@ func (p *PageBuilder) DrawImage(img image.Image, x, y, w, h float64) {
 	if img == nil || w <= 0 || h <= 0 {
 		return
 	}
-	entry, ok := p.doc.imageByID[img]
-	if !ok {
+	var entry *docImageEntry
+	comparable := reflect.TypeOf(img).Comparable()
+	if comparable {
+		entry = p.doc.imageByID[img]
+	}
+	if entry == nil {
 		entry = &docImageEntry{
 			resName: Name("Im" + strconv.Itoa(len(p.doc.images)+1)),
 			img:     img,
 		}
 		p.doc.images = append(p.doc.images, entry)
-		p.doc.imageByID[img] = entry
+		if comparable {
+			p.doc.imageByID[img] = entry
+		}
 	}
-	p.images[entry.resName] = entry
-	p.buf.WriteString("q ")
-	p.writeNums(w, 0, 0, h, x, y)
-	p.buf.WriteString(" cm /")
-	p.buf.WriteString(string(entry.resName))
-	p.buf.WriteString(" Do Q\n")
+	p.emitImageDo(entry, x, y, w, h)
+}
+
+// DrawImageJPEG 零重编码直通嵌入原始JPEG图像数据并按内容摘要去重（支持灰度、RGB及CMYK）
+// 入参: data 原始JPEG字节, x 左下X, y 左下Y, w 显示宽度, h 显示高度
+// 返回: error JPEG格式或尺寸错误
+func (p *PageBuilder) DrawImageJPEG(data []byte, x, y, w, h float64) error {
+	if len(data) == 0 || w <= 0 || h <= 0 {
+		return fmt.Errorf("invalid JPEG image draw arguments")
+	}
+	sum := sha256.Sum256(data)
+	entry := p.doc.jpegByHash[sum]
+	if entry == nil {
+		frame, _, tagged, err := jpegColorInfoContext(context.Background(), data)
+		if err != nil {
+			return err
+		}
+		if frame.width <= 0 || frame.height <= 0 {
+			return fmt.Errorf("invalid JPEG image dimensions")
+		}
+		var cs Name
+		switch frame.components {
+		case 1:
+			cs = "DeviceGray"
+		case 3:
+			cs = "DeviceRGB"
+		case 4:
+			cs = "DeviceCMYK"
+		default:
+			return fmt.Errorf("unsupported JPEG component count %d", frame.components)
+		}
+		entry = &docImageEntry{
+			resName: Name("Im" + strconv.Itoa(len(p.doc.images)+1)),
+			jpeg: &docJPEGImage{
+				data:       bytes.Clone(data),
+				width:      frame.width,
+				height:     frame.height,
+				colorSpace: cs,
+				invertCMYK: frame.components == 4 && tagged,
+			},
+		}
+		p.doc.images = append(p.doc.images, entry)
+		p.doc.jpegByHash[sum] = entry
+	}
+	p.emitImageDo(entry, x, y, w, h)
+	return nil
 }
 
 // DrawText 在基线坐标(x, y)以指定字体与字号绘制单行文本
@@ -642,7 +923,7 @@ func (p *PageBuilder) DrawText(font *DocumentFont, size, x, y float64, text stri
 		p.buf.WriteString(" Tf 1 0 0 1 ")
 		p.writeNums(x, y)
 		p.buf.WriteString(" Tm ")
-		writePDFStringLiteral(&p.buf, encoded)
+		p.buf.Write(AppendString(p.buf.AvailableBuffer(), encoded))
 		p.buf.WriteString(" Tj ET\n")
 		return
 	}
@@ -654,21 +935,23 @@ func (p *PageBuilder) DrawText(font *DocumentFont, size, x, y float64, text stri
 			p.buf.WriteByte(' ')
 			p.writeNum(size)
 			p.buf.WriteString(" Tf\n")
-			curX := x
-			for _, g := range shaped {
-				var r rune
+			for i, g := range shaped {
+				clusterText := ""
 				if g.Cluster >= 0 && g.Cluster < len(runes) {
-					r = runes[g.Cluster]
+					end := g.Cluster + 1
+					if i+1 < len(shaped) && shaped[i+1].Cluster > g.Cluster && shaped[i+1].Cluster <= len(runes) {
+						end = shaped[i+1].Cluster
+					}
+					clusterText = string(runes[g.Cluster:end])
 				}
-				font.recordGlyph(g.ID, r, g.Width)
-				gx := curX + g.X*size/1000
+				font.recordGlyphText(g.ID, clusterText, g.Width)
+				gx := x + g.X*size/1000
 				gy := y + g.Y*size/1000
 				p.buf.WriteString("1 0 0 1 ")
 				p.writeNums(gx, gy)
 				p.buf.WriteString(" Tm <")
-				p.writeHexUint16(g.ID)
+				writeHexUint16(&p.buf, g.ID)
 				p.buf.WriteString("> Tj\n")
-				curX += g.Advance * size / 1000
 			}
 			p.buf.WriteString("ET\n")
 			return
@@ -683,8 +966,8 @@ func (p *PageBuilder) DrawText(font *DocumentFont, size, x, y float64, text stri
 	p.buf.WriteString(" Tm <")
 	for _, r := range text {
 		gid, _ := font.face.GlyphID(r)
-		font.recordGlyph(gid, r, font.face.Advance(gid))
-		p.writeHexUint16(gid)
+		font.recordGlyphText(gid, string(r), font.face.Advance(gid))
+		writeHexUint16(&p.buf, gid)
 	}
 	p.buf.WriteString("> Tj ET\n")
 }
@@ -693,239 +976,57 @@ func (p *PageBuilder) DrawText(font *DocumentFont, size, x, y float64, text stri
 // 入参: font 文档字体句柄, size 字号(pt), text UTF-8文本
 // 返回: float64 文本宽度
 func (p *PageBuilder) MeasureText(font *DocumentFont, size float64, text string) float64 {
-	if font == nil || size <= 0 || text == "" {
-		return 0
-	}
-	if font.standard {
-		table, err := coreFonts()
-		var core *coreFontMetrics
-		if err == nil {
-			core = table[font.baseName]
-		}
-		var total float64
-		for _, r := range text {
-			w := 500.0
-			if core != nil {
-				if name := coreWinAnsiGlyphName(r); name != "" {
-					if cw, ok := core.widths[name]; ok {
-						w = cw
-					}
-				}
-			}
-			total += w
-		}
-		return total * size / 1000
-	}
-	if p.doc.opts.TextShaper != nil {
-		if shaped, err := p.doc.opts.TextShaper(context.Background(), font.pdfFont, text, false); err == nil && len(shaped) > 0 {
-			var total float64
-			for _, g := range shaped {
-				total += g.Advance
-			}
-			return total * size / 1000
-		}
-	}
-	var total float64
-	for _, r := range text {
-		gid, _ := font.face.GlyphID(r)
-		total += font.face.Advance(gid)
-	}
-	return total * size / 1000
+	return font.MeasureText(size, text)
 }
 
-// recordGlyph 记录嵌入字体使用到的GID、Unicode与宽度以便子集化与ToUnicode生成
-// 入参: gid 字形编号, r Unicode码点, width 千分之一EM字宽
-func (f *DocumentFont) recordGlyph(gid uint16, r rune, width float64) {
-	if _, ok := f.usedGIDs[gid]; !ok && r > 0 {
-		f.usedGIDs[gid] = r
-	} else if _, ok := f.usedGIDs[gid]; !ok {
-		f.usedGIDs[gid] = 0
+// addFontFace 解析已独立持有的字体字节并登记为嵌入字体
+// 入参: data 独立字体字节, faceIndex 零起始集合索引
+// 返回: *DocumentFont 字体句柄, error 解析错误
+func (d *Document) addFontFace(data []byte, faceIndex int) (*DocumentFont, error) {
+	face, err := basefont.Parse(data, faceIndex)
+	if err != nil {
+		return nil, err
 	}
-	if width <= 0 && f.face != nil {
-		width = f.face.Advance(gid)
-	}
-	f.usedWidths[gid] = width
+	return d.registerParsedFace(face)
 }
 
-// writeNum 向内容流写入精简浮点数
-// 入参: v 浮点数
-func (p *PageBuilder) writeNum(v float64) {
-	writePDFReal(&p.buf, v)
+// registerParsedFace 将已解析的矢量字体面登记为文档可嵌入字体
+// 入参: face 矢量字体面
+// 返回: *DocumentFont 字体句柄, error 不支持格式错误
+func (d *Document) registerParsedFace(face *basefont.Face) (*DocumentFont, error) {
+	if face.Kind != basefont.KindTrueType && face.Kind != basefont.KindOpenTypeCFF {
+		return nil, fmt.Errorf("embedding requires TrueType or OpenType font")
+	}
+	psName := sanitizePSFontName(face.Info.PostScriptName)
+	if psName == "" {
+		psName = sanitizePSFontName(face.Info.FullName)
+	}
+	if psName == "" {
+		psName = "Font" + strconv.Itoa(len(d.fonts)+1)
+	}
+	resName := Name("F" + strconv.Itoa(len(d.fonts)+1))
+	df := &DocumentFont{
+		doc:        d,
+		resName:    resName,
+		baseName:   psName,
+		face:       face,
+		usedText:   make(map[uint16]string),
+		usedWidths: make(map[uint16]float64),
+		pdfFont: &Font{
+			Name:    psName,
+			Program: face.Data,
+		},
+	}
+	d.fonts = append(d.fonts, df)
+	return df, nil
 }
 
-// writeNums 向内容流以空格分隔写入多个浮点数
-// 入参: vals 浮点数列表
-func (p *PageBuilder) writeNums(vals ...float64) {
-	for i, v := range vals {
-		if i > 0 {
-			p.buf.WriteByte(' ')
-		}
-		writePDFReal(&p.buf, v)
-	}
-}
-
-// writeHexUint16 将16位字形编号编码为4位大写十六进制写入内容流
-// 入参: v 16位整数
-func (p *PageBuilder) writeHexUint16(v uint16) {
-	const digits = "0123456789ABCDEF"
-	p.buf.WriteByte(digits[(v>>12)&0xF])
-	p.buf.WriteByte(digits[(v>>8)&0xF])
-	p.buf.WriteByte(digits[(v>>4)&0xF])
-	p.buf.WriteByte(digits[v&0xF])
-}
-
-// WriteTo 将当前构建的完整PDF 1.7文档序列化写入目标输出流
-// 入参: ctx 取消上下文, w 输出流
-// 返回: int64 写入字节总数, error 写出或取消错误
-func (d *Document) WriteTo(ctx context.Context, w io.Writer) (int64, error) {
-	if d == nil || w == nil {
-		return 0, fmt.Errorf("invalid PDF write arguments")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	if len(d.pages) == 0 {
-		return 0, fmt.Errorf("document has no pages")
-	}
-	pw := newPDFWriter(ctx, w, d.compress)
-	if err := pw.writeHeader(); err != nil {
-		return pw.written, err
-	}
-	catalogRef := pw.allocRef()
-	pagesRef := pw.allocRef()
-	gsRefs := make(map[Name]Reference, len(d.extStates))
-	for _, gs := range d.extStates {
-		dict := Dictionary{
-			"Type": Name("ExtGState"),
-			"ca":   Real(float64(gs.key.fillAlpha) / 1000.0),
-			"CA":   Real(float64(gs.key.strokeAlpha) / 1000.0),
-			"BM":   gs.key.blendMode,
-		}
-		ref, err := pw.writeIndirect(dict)
-		if err != nil {
-			return pw.written, err
-		}
-		gsRefs[gs.name] = ref
-	}
-	imgRefs := make(map[Name]Reference, len(d.images))
-	for _, entry := range d.images {
-		if err := ctx.Err(); err != nil {
-			return pw.written, err
-		}
-		stream, smask, err := encodePDFImage(ctx, entry.img, d.opts.ImageOptions)
-		if err != nil {
-			return pw.written, err
-		}
-		if smask != nil {
-			smRef, err := pw.writeStream(smask.Dictionary, smask.Data, false)
-			if err != nil {
-				return pw.written, err
-			}
-			stream.Dictionary["SMask"] = smRef
-		}
-		imRef, err := pw.writeStream(stream.Dictionary, stream.Data, false)
-		if err != nil {
-			return pw.written, err
-		}
-		imgRefs[entry.resName] = imRef
-	}
-	fontRefs := make(map[Name]Reference, len(d.fonts))
-	for _, f := range d.fonts {
-		if err := ctx.Err(); err != nil {
-			return pw.written, err
-		}
-		ref, err := d.writeFont(pw, f)
-		if err != nil {
-			return pw.written, err
-		}
-		fontRefs[f.resName] = ref
-	}
-	pageRefs := make(Array, 0, len(d.pages))
-	for _, page := range d.pages {
-		if err := ctx.Err(); err != nil {
-			return pw.written, err
-		}
-		contentRef, err := pw.writeStream(Dictionary{}, page.buf.Bytes(), d.compress)
-		if err != nil {
-			return pw.written, err
-		}
-		resources := Dictionary{}
-		if len(page.fonts) > 0 {
-			fd := Dictionary{}
-			for name := range page.fonts {
-				fd[name] = fontRefs[name]
-			}
-			resources["Font"] = fd
-		}
-		if len(page.images) > 0 {
-			xd := Dictionary{}
-			for name := range page.images {
-				xd[name] = imgRefs[name]
-			}
-			resources["XObject"] = xd
-		}
-		if len(page.gs) > 0 {
-			gd := Dictionary{}
-			for name := range page.gs {
-				gd[name] = gsRefs[name]
-			}
-			resources["ExtGState"] = gd
-		}
-		pageDict := Dictionary{
-			"Type":      Name("Page"),
-			"Parent":    pagesRef,
-			"MediaBox":  Array{Real(0), Real(0), Real(page.width), Real(page.height)},
-			"Resources": resources,
-			"Contents":  contentRef,
-		}
-		if page.cropBox != nil {
-			pageDict["CropBox"] = Array{Real(page.cropBox.XMin), Real(page.cropBox.YMin), Real(page.cropBox.XMax), Real(page.cropBox.YMax)}
-		}
-		if page.rotation != 0 {
-			pageDict["Rotate"] = Integer(page.rotation)
-		}
-		pRef, err := pw.writeIndirect(pageDict)
-		if err != nil {
-			return pw.written, err
-		}
-		pageRefs = append(pageRefs, pRef)
-	}
-	if err := pw.writeIndirectAt(pagesRef, Dictionary{
-		"Type":  Name("Pages"),
-		"Kids":  pageRefs,
-		"Count": Integer(len(pageRefs)),
-	}); err != nil {
-		return pw.written, err
-	}
-	if err := pw.writeIndirectAt(catalogRef, Dictionary{
-		"Type":  Name("Catalog"),
-		"Pages": pagesRef,
-	}); err != nil {
-		return pw.written, err
-	}
-	var infoRef Reference
-	if infoDict, err := buildDocumentInfoDict(d.info); err != nil {
-		return pw.written, err
-	} else if len(infoDict) > 0 {
-		infoRef, err = pw.writeIndirect(infoDict)
-		if err != nil {
-			return pw.written, err
-		}
-	}
-	if err := pw.writeXRefAndTrailer(catalogRef, infoRef); err != nil {
-		return pw.written, err
-	}
-	return pw.written, nil
-}
-
-// writeFont 将标准字体或子集嵌入字体对象写入PDF流
-// 入参: pw PDF写出器, f 文档字体句柄
+// writeFont 将标准字体或子集嵌入字体对象写入流式PDF写出器
+// 入参: sw 流式PDF写出器, f 文档字体句柄
 // 返回: Reference 字体对象引用, error 写出错误
-func (d *Document) writeFont(pw *pdfWriter, f *DocumentFont) (Reference, error) {
+func (d *Document) writeFont(sw *StreamWriter, f *DocumentFont) (Reference, error) {
 	if f.standard {
+		ref := sw.AllocRef()
 		dict := Dictionary{
 			"Type":     Name("Font"),
 			"Subtype":  Name("Type1"),
@@ -934,11 +1035,14 @@ func (d *Document) writeFont(pw *pdfWriter, f *DocumentFont) (Reference, error) 
 		if f.baseName != "Symbol" && f.baseName != "ZapfDingbats" {
 			dict["Encoding"] = Name("WinAnsiEncoding")
 		}
-		return pw.writeIndirect(dict)
+		if err := sw.WriteObject(ref, dict); err != nil {
+			return Reference{}, err
+		}
+		return ref, nil
 	}
-	gids := make([]uint16, 0, len(f.usedGIDs)+1)
+	gids := make([]uint16, 0, len(f.usedText)+1)
 	gids = append(gids, 0)
-	for gid := range f.usedGIDs {
+	for gid := range f.usedText {
 		if gid != 0 {
 			gids = append(gids, gid)
 		}
@@ -955,22 +1059,29 @@ func (d *Document) writeFont(pw *pdfWriter, f *DocumentFont) (Reference, error) 
 		fontFileKey = "FontFile2"
 		sub, err := basefont.SubsetTTF(f.face.Data, f.face.FaceIndex, gids)
 		if err != nil {
-			fontData = f.face.Data
-		} else {
-			fontData = sub
+			sub, err = basefont.ExtractSingleSFNT(f.face.Data, f.face.FaceIndex)
+			if err != nil {
+				return Reference{}, err
+			}
 		}
+		fontData = sub
 		fontFileDict = Dictionary{"Length1": Integer(len(fontData))}
 	} else {
 		cidSubtype = "CIDFontType0"
 		fontFileKey = "FontFile3"
-		fontData = f.face.Data
+		single, err := basefont.ExtractSingleSFNT(f.face.Data, f.face.FaceIndex)
+		if err != nil {
+			return Reference{}, err
+		}
+		fontData = single
 		fontFileDict = Dictionary{"Subtype": Name("OpenType")}
 	}
-	fontStreamRef, err := pw.writeStream(fontFileDict, fontData, d.compress)
-	if err != nil {
+	fontStreamRef := sw.AllocRef()
+	if err := sw.WriteStream(fontStreamRef, fontFileDict, fontData, d.compress); err != nil {
 		return Reference{}, err
 	}
 	bbox := f.face.BBox()
+	descRef := sw.AllocRef()
 	descDict := Dictionary{
 		"Type":        Name("FontDescriptor"),
 		"FontName":    baseFontName,
@@ -983,11 +1094,11 @@ func (d *Document) writeFont(pw *pdfWriter, f *DocumentFont) (Reference, error) 
 		"StemV":       Integer(80),
 		fontFileKey:   fontStreamRef,
 	}
-	descRef, err := pw.writeIndirect(descDict)
-	if err != nil {
+	if err := sw.WriteObject(descRef, descDict); err != nil {
 		return Reference{}, err
 	}
 	wArray := buildCIDWidthArray(gids, f.usedWidths, f.face)
+	cidRef := sw.AllocRef()
 	cidDict := Dictionary{
 		"Type":     Name("Font"),
 		"Subtype":  cidSubtype,
@@ -1006,22 +1117,98 @@ func (d *Document) writeFont(pw *pdfWriter, f *DocumentFont) (Reference, error) 
 	if cidSubtype == "CIDFontType2" {
 		cidDict["CIDToGIDMap"] = Name("Identity")
 	}
-	cidRef, err := pw.writeIndirect(cidDict)
-	if err != nil {
+	if err := sw.WriteObject(cidRef, cidDict); err != nil {
 		return Reference{}, err
 	}
-	toUnicodeRef, err := pw.writeStream(Dictionary{}, buildToUnicodeCMap(gids, f.usedGIDs), d.compress)
-	if err != nil {
+	toUnicodeRef := sw.AllocRef()
+	if err := sw.WriteStream(toUnicodeRef, Dictionary{}, buildToUnicodeCMap(gids, f.usedText), d.compress); err != nil {
 		return Reference{}, err
 	}
-	return pw.writeIndirect(Dictionary{
+	type0Ref := sw.AllocRef()
+	if err := sw.WriteObject(type0Ref, Dictionary{
 		"Type":            Name("Font"),
 		"Subtype":         Name("Type0"),
 		"BaseFont":        baseFontName,
 		"Encoding":        Name("Identity-H"),
 		"DescendantFonts": Array{cidRef},
 		"ToUnicode":       toUnicodeRef,
-	})
+	}); err != nil {
+		return Reference{}, err
+	}
+	return type0Ref, nil
+}
+
+// recordGlyphText 记录嵌入字体使用到的GID、Unicode文本与宽度以便子集化与ToUnicode生成
+// 入参: gid 字形编号, text 对应Unicode文本, width 千分之一EM字宽
+func (f *DocumentFont) recordGlyphText(gid uint16, text string, width float64) {
+	if prev, ok := f.usedText[gid]; !ok || (prev == "" && text != "") {
+		f.usedText[gid] = text
+	}
+	if width <= 0 {
+		width = f.face.Advance(gid)
+	}
+	f.usedWidths[gid] = width
+}
+
+// applyExtState 按当前透明度与混合模式登记并输出gs指令
+func (p *PageBuilder) applyExtState() {
+	key := docExtStateKey{
+		fillAlpha:   int(math.Round(p.fillA * 1000)),
+		strokeAlpha: int(math.Round(p.strokeA * 1000)),
+		blendMode:   p.blend,
+	}
+	name, ok := p.doc.gsByKey[key]
+	if !ok {
+		name = Name("GS" + strconv.Itoa(len(p.doc.extStates)+1))
+		p.doc.gsByKey[key] = name
+		p.doc.extStates = append(p.doc.extStates, &docExtState{name: name, key: key})
+	}
+	p.gs[name] = true
+	p.buf.WriteByte('/')
+	p.buf.WriteString(string(name))
+	p.buf.WriteString(" gs\n")
+}
+
+// emitImageDo 登记页面图像资源并写出图像定位与Do绘制指令
+// 入参: entry 图像资源项, x 左下X, y 左下Y, w 宽度, h 高度
+func (p *PageBuilder) emitImageDo(entry *docImageEntry, x, y, w, h float64) {
+	p.images[entry.resName] = entry
+	p.buf.WriteString("q ")
+	p.writeNums(w, 0, 0, h, x, y)
+	p.buf.WriteString(" cm /")
+	p.buf.WriteString(string(entry.resName))
+	p.buf.WriteString(" Do Q\n")
+}
+
+// writeNum 向内容流写入精简浮点数
+// 入参: v 浮点数
+func (p *PageBuilder) writeNum(v float64) {
+	p.buf.Write(AppendNumber(p.buf.AvailableBuffer(), v, 4))
+}
+
+// writeNums 向内容流以空格分隔写入多个浮点数
+// 入参: vals 浮点数列表
+func (p *PageBuilder) writeNums(vals ...float64) {
+	for i, v := range vals {
+		if i > 0 {
+			p.buf.WriteByte(' ')
+		}
+		p.buf.Write(AppendNumber(p.buf.AvailableBuffer(), v, 4))
+	}
+}
+
+// sanitizePSFontName 清洗PostScript字体名为PDF名称允许的ASCII可见字符
+// 入参: name 原始字体名
+// 返回: string 合法PDF名称文本
+func sanitizePSFontName(name string) string {
+	var b strings.Builder
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c > 0x20 && c < 0x7F && c != '/' && c != '(' && c != ')' && c != '<' && c != '>' && c != '[' && c != ']' && c != '{' && c != '}' && c != '%' && c != '#' {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 // subsetTag 按字体名与字形集合生成确定性6位大写子集前缀
@@ -1071,17 +1258,17 @@ func buildCIDWidthArray(gids []uint16, widths map[uint16]float64, face *basefont
 }
 
 // buildToUnicodeCMap 生成标准PDF ToUnicode CMap字节流以支持文本复制与提取
-// 入参: gids 已排序GID列表, runes GID到Unicode映射
+// 入参: gids 已排序GID列表, texts GID到Unicode文本映射
 // 返回: []byte CMap字节流
-func buildToUnicodeCMap(gids []uint16, runes map[uint16]rune) []byte {
+func buildToUnicodeCMap(gids []uint16, texts map[uint16]string) []byte {
 	type pair struct {
-		gid uint16
-		r   rune
+		gid  uint16
+		text string
 	}
 	var pairs []pair
 	for _, g := range gids {
-		if r := runes[g]; r > 0 {
-			pairs = append(pairs, pair{gid: g, r: r})
+		if text := texts[g]; text != "" {
+			pairs = append(pairs, pair{gid: g, text: text})
 		}
 	}
 	var buf bytes.Buffer
@@ -1098,10 +1285,10 @@ func buildToUnicodeCMap(gids []uint16, runes map[uint16]rune) []byte {
 		buf.WriteString(" beginbfchar\n")
 		for _, item := range pairs[i:end] {
 			buf.WriteByte('<')
-			writeHexUint16Buf(&buf, item.gid)
+			writeHexUint16(&buf, item.gid)
 			buf.WriteString("> <")
-			for _, u := range utf16.Encode([]rune{item.r}) {
-				writeHexUint16Buf(&buf, u)
+			for _, u := range utf16.Encode([]rune(item.text)) {
+				writeHexUint16(&buf, u)
 			}
 			buf.WriteString(">\n")
 		}
@@ -1111,11 +1298,14 @@ func buildToUnicodeCMap(gids []uint16, runes map[uint16]rune) []byte {
 	return buf.Bytes()
 }
 
-// writeHexUint16Buf 将16位无符号整数以4位大写十六进制写入缓冲
+// writeHexUint16 将16位无符号整数以4位大写十六进制零分配写入缓冲
 // 入参: buf 目标缓冲, v 16位整数
-func writeHexUint16Buf(buf *bytes.Buffer, v uint16) {
+func writeHexUint16(buf *bytes.Buffer, v uint16) {
 	const digits = "0123456789ABCDEF"
-	buf.Write([]byte{digits[(v>>12)&0xF], digits[(v>>8)&0xF], digits[(v>>4)&0xF], digits[v&0xF]})
+	buf.WriteByte(digits[(v>>12)&0xF])
+	buf.WriteByte(digits[(v>>8)&0xF])
+	buf.WriteByte(digits[(v>>4)&0xF])
+	buf.WriteByte(digits[v&0xF])
 }
 
 // buildDocumentInfoDict 将DocumentInfo编码为PDF Info字典
@@ -1163,269 +1353,6 @@ func buildDocumentInfoDict(info DocumentInfo) (Dictionary, error) {
 		}
 	}
 	return dict, nil
-}
-
-// pdfWriter 提供复用压缩器与临时缓冲的PDF 1.7底层流式写出器
-type pdfWriter struct {
-	ctx      context.Context
-	bw       *bufio.Writer
-	written  int64
-	compress bool
-	offsets  []int64
-	scratch  bytes.Buffer
-	zbuf     bytes.Buffer
-	zw       *zlib.Writer
-}
-
-// newPDFWriter 创建底层PDF写出器
-// 入参: ctx 取消上下文, w 输出流, compress 是否压缩流
-// 返回: *pdfWriter 写出器
-func newPDFWriter(ctx context.Context, w io.Writer, compress bool) *pdfWriter {
-	return &pdfWriter{
-		ctx:      ctx,
-		bw:       bufio.NewWriterSize(w, 64<<10),
-		compress: compress,
-		offsets:  []int64{0},
-	}
-}
-
-// allocRef 预分配一个间接对象编号
-// 返回: Reference 对象引用
-func (w *pdfWriter) allocRef() Reference {
-	num := int64(len(w.offsets))
-	w.offsets = append(w.offsets, 0)
-	return Reference{Number: num, Generation: 0}
-}
-
-// writeRaw 写入原始字节并累计总偏移
-// 入参: data 字节切片
-// 返回: error 写入错误
-func (w *pdfWriter) writeRaw(data []byte) error {
-	if err := w.ctx.Err(); err != nil {
-		return err
-	}
-	n, err := w.bw.Write(data)
-	w.written += int64(n)
-	return err
-}
-
-// writeHeader 写入PDF 1.7标准文件头及二进制标记注释
-// 返回: error 写入错误
-func (w *pdfWriter) writeHeader() error {
-	return w.writeRaw([]byte("%PDF-1.7\n%\xE2\xE3\xCF\xD3\n"))
-}
-
-// writeIndirect 分配新编号并写出单个间接对象
-// 入参: obj PDF对象
-// 返回: Reference 对象引用, error 写入错误
-func (w *pdfWriter) writeIndirect(obj Object) (Reference, error) {
-	ref := w.allocRef()
-	if err := w.writeIndirectAt(ref, obj); err != nil {
-		return Reference{}, err
-	}
-	return ref, nil
-}
-
-// writeIndirectAt 在预分配编号处写出间接对象
-// 入参: ref 预分配引用, obj PDF对象
-// 返回: error 写入错误
-func (w *pdfWriter) writeIndirectAt(ref Reference, obj Object) error {
-	w.offsets[ref.Number] = w.written
-	w.scratch.Reset()
-	w.scratch.WriteString(strconv.FormatInt(ref.Number, 10))
-	w.scratch.WriteByte(' ')
-	w.scratch.WriteString(strconv.FormatInt(ref.Generation, 10))
-	w.scratch.WriteString(" obj\n")
-	writePDFObject(&w.scratch, obj)
-	w.scratch.WriteString("\nendobj\n")
-	return w.writeRaw(w.scratch.Bytes())
-}
-
-// writeStream 写出PDF流对象，复用zlib压缩缓冲按需FlateDecode压缩
-// 入参: dict 流字典, data 流负载字节, compress 是否执行zlib压缩
-// 返回: Reference 流对象引用, error 写入错误
-func (w *pdfWriter) writeStream(dict Dictionary, data []byte, compress bool) (Reference, error) {
-	ref := w.allocRef()
-	w.offsets[ref.Number] = w.written
-	payload := data
-	outDict := make(Dictionary, len(dict)+2)
-	for k, v := range dict {
-		outDict[k] = v
-	}
-	if compress && len(data) > 0 && outDict["Filter"] == nil {
-		w.zbuf.Reset()
-		if w.zw == nil {
-			w.zw = zlib.NewWriter(&w.zbuf)
-		} else {
-			w.zw.Reset(&w.zbuf)
-		}
-		_, err := w.zw.Write(data)
-		cerr := w.zw.Close()
-		if err == nil && cerr == nil && w.zbuf.Len() < len(data) {
-			payload = w.zbuf.Bytes()
-			outDict["Filter"] = Name("FlateDecode")
-		}
-	}
-	outDict["Length"] = Integer(len(payload))
-	w.scratch.Reset()
-	w.scratch.WriteString(strconv.FormatInt(ref.Number, 10))
-	w.scratch.WriteByte(' ')
-	w.scratch.WriteString(strconv.FormatInt(ref.Generation, 10))
-	w.scratch.WriteString(" obj\n")
-	writePDFObject(&w.scratch, outDict)
-	w.scratch.WriteString("\nstream\n")
-	if err := w.writeRaw(w.scratch.Bytes()); err != nil {
-		return Reference{}, err
-	}
-	if err := w.writeRaw(payload); err != nil {
-		return Reference{}, err
-	}
-	if err := w.writeRaw([]byte("\nendstream\nendobj\n")); err != nil {
-		return Reference{}, err
-	}
-	return ref, nil
-}
-
-// writeXRefAndTrailer 写出标准交叉引用表、Trailer与EOF标记并刷新缓冲
-// 入参: catalogRef 文档目录引用, infoRef 可选元信息引用
-// 返回: error 写入错误
-func (w *pdfWriter) writeXRefAndTrailer(catalogRef, infoRef Reference) error {
-	xrefPos := w.written
-	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "xref\n0 %d\n0000000000 65535 f \n", len(w.offsets))
-	for i := 1; i < len(w.offsets); i++ {
-		fmt.Fprintf(&buf, "%010d 00000 n \n", w.offsets[i])
-	}
-	trailer := Dictionary{
-		"Size": Integer(len(w.offsets)),
-		"Root": catalogRef,
-	}
-	if infoRef.Number > 0 {
-		trailer["Info"] = infoRef
-	}
-	buf.WriteString("trailer\n")
-	writePDFObject(&buf, trailer)
-	fmt.Fprintf(&buf, "\nstartxref\n%d\n%%%%EOF\n", xrefPos)
-	if err := w.writeRaw(buf.Bytes()); err != nil {
-		return err
-	}
-	return w.bw.Flush()
-}
-
-// writePDFObject 将任意pdfgo.Object序列化为标准PDF语法字节
-// 入参: buf 目标缓冲, obj PDF对象
-func writePDFObject(buf *bytes.Buffer, obj Object) {
-	switch v := obj.(type) {
-	case nil:
-		buf.WriteString("null")
-	case Boolean:
-		if v {
-			buf.WriteString("true")
-		} else {
-			buf.WriteString("false")
-		}
-	case Integer:
-		buf.WriteString(strconv.FormatInt(int64(v), 10))
-	case Real:
-		writePDFReal(buf, float64(v))
-	case Name:
-		writePDFName(buf, string(v))
-	case String:
-		writePDFStringLiteral(buf, v)
-	case Reference:
-		fmt.Fprintf(buf, "%d %d R", v.Number, v.Generation)
-	case Array:
-		buf.WriteByte('[')
-		for i, item := range v {
-			if i > 0 {
-				buf.WriteByte(' ')
-			}
-			writePDFObject(buf, item)
-		}
-		buf.WriteByte(']')
-	case Dictionary:
-		keys := make([]string, 0, len(v))
-		for k := range v {
-			keys = append(keys, string(k))
-		}
-		sort.Strings(keys)
-		buf.WriteString("<<")
-		for _, k := range keys {
-			writePDFName(buf, k)
-			buf.WriteByte(' ')
-			writePDFObject(buf, v[Name(k)])
-		}
-		buf.WriteString(">>")
-	}
-}
-
-// writePDFName 按PDF规范转义并写入名称对象
-// 入参: buf 目标缓冲, name 名称文本
-func writePDFName(buf *bytes.Buffer, name string) {
-	buf.WriteByte('/')
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if c <= 0x20 || c >= 0x7F || c == '#' || c == '/' || c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '%' {
-			fmt.Fprintf(buf, "#%02X", c)
-		} else {
-			buf.WriteByte(c)
-		}
-	}
-}
-
-// writePDFStringLiteral 将字节串零分配写入PDF字符串字面量或大写十六进制串
-// 入参: buf 目标缓冲, data 原始字节
-func writePDFStringLiteral(buf *bytes.Buffer, data []byte) {
-	hasBinary := false
-	for _, b := range data {
-		if b < 0x20 || b >= 0x7F {
-			hasBinary = true
-			break
-		}
-	}
-	if hasBinary {
-		const digits = "0123456789ABCDEF"
-		buf.Grow(len(data)*2 + 2)
-		buf.WriteByte('<')
-		for _, b := range data {
-			buf.WriteByte(digits[b>>4])
-			buf.WriteByte(digits[b&0x0F])
-		}
-		buf.WriteByte('>')
-		return
-	}
-	buf.WriteByte('(')
-	for _, b := range data {
-		if b == '(' || b == ')' || b == '\\' {
-			buf.WriteByte('\\')
-		}
-		buf.WriteByte(b)
-	}
-	buf.WriteByte(')')
-}
-
-// writePDFReal 以零分配栈缓冲写出紧凑十进制PDF实数
-// 入参: buf 目标缓冲, v 浮点值
-func writePDFReal(buf *bytes.Buffer, v float64) {
-	if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) < 1e-9 {
-		buf.WriteByte('0')
-		return
-	}
-	var tmp [32]byte
-	b := strconv.AppendFloat(tmp[:0], v, 'f', 4, 64)
-	if bytes.IndexByte(b, '.') >= 0 {
-		for len(b) > 0 && b[len(b)-1] == '0' {
-			b = b[:len(b)-1]
-		}
-		if len(b) > 0 && b[len(b)-1] == '.' {
-			b = b[:len(b)-1]
-		}
-	}
-	if len(b) == 0 || (len(b) == 2 && b[0] == '-' && b[1] == '0') {
-		buf.WriteByte('0')
-		return
-	}
-	buf.Write(b)
 }
 
 // encodeWinAnsiBytes 将UTF-8文本编码为WinAnsi单字节序列供Core14标准字体使用

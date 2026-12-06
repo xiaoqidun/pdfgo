@@ -2771,6 +2771,13 @@ func downsamplePremultipliedImage(ctx context.Context, src *deviceSampleImage, t
 	} else {
 		out16 = image.NewNRGBA64(rect)
 	}
+	if out8 != nil && !src.embedded && src.mask != nil && src.mask.source.Bounds() == b {
+		if fast, handled, err := downsamplePremultipliedMask8(ctx, src, out8, xStarts, b, srcH, dstW, dstH); err != nil {
+			return nil, err
+		} else if handled {
+			return fast, ctx.Err()
+		}
+	}
 	for dy := 0; dy < dstH; dy++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -2819,6 +2826,182 @@ func downsamplePremultipliedImage(ctx context.Context, src *deviceSampleImage, t
 		return out8, ctx.Err()
 	}
 	return out16, ctx.Err()
+}
+
+// downsamplePremultipliedMask8 为8位精确且含同尺寸灰度或1位紧凑遮罩的图像提供零装箱预乘降采样快路径
+// 入参: ctx 取消上下文, src 设备样本源图像, out 目标8位非预乘图像, xStarts 列区间起止表, b 源边界, srcH 源高, dstW 目标宽, dstH 目标高
+// 返回: image.Image 输出图像, bool 是否命中快路径, error 取消错误
+func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, out *image.NRGBA, xStarts []int, b image.Rectangle, srcH, dstW, dstH int) (image.Image, bool, error) {
+	maskGray, isGrayMask := src.mask.source.(*image.Gray)
+	var maskPacked *packedGrayImage
+	var bitA0, bitA1 uint64
+	isPacked1Mask := false
+	switch ms := src.mask.source.(type) {
+	case *packedGrayImage:
+		if ms.depth == 1 {
+			maskPacked = ms
+			isPacked1Mask = true
+			bitA0, bitA1 = 0, 255
+		}
+	case *mappedGrayImage:
+		if ms.byteExact && ms.source != nil && ms.source.depth == 1 {
+			maskPacked = ms.source
+			isPacked1Mask = true
+			bitA0 = uint64(ms.lookup[0] >> 8)
+			bitA1 = uint64(ms.lookup[1] >> 8)
+		}
+	}
+	if !isGrayMask && !isPacked1Mask {
+		return nil, false, nil
+	}
+	if isPacked1Mask && src.inverted {
+		bitA0, bitA1 = 255-bitA0, 255-bitA1
+	}
+	srcW := b.Dx()
+	var ycbcrSrc *image.YCbCr
+	var nrgbaSrc *image.NRGBA
+	var graySrc *image.Gray
+	var smallLUT [][4]uint8
+	var smallW int
+	var smallXMap, smallYMap []int
+	if src.palette == nil {
+		if ys, ok := src.source.(*image.YCbCr); ok && ys.Bounds() == b {
+			ycbcrSrc = ys
+		} else if ns, ok := src.source.(*image.NRGBA); ok && ns.Bounds() == b {
+			nrgbaSrc = ns
+		} else if gs, ok := src.source.(*image.Gray); ok && gs.Bounds() == b {
+			graySrc = gs
+		}
+	}
+	if ycbcrSrc == nil && nrgbaSrc == nil && graySrc == nil {
+		if rs, ok := src.source.(*imageResample); ok && !rs.interpolate {
+			ob := rs.source.Bounds()
+			ow, oh := ob.Dx(), ob.Dy()
+			if ow > 0 && oh > 0 && ow*oh <= 256 {
+				smallW = ow
+				smallLUT = make([][4]uint8, ow*oh)
+				for oy := 0; oy < oh; oy++ {
+					for ox := 0; ox < ow; ox++ {
+						p := src.combineAlpha(imageNRGBA64At(rs.source, ob.Min.X+ox, ob.Min.Y+oy), 65535)
+						smallLUT[oy*ow+ox] = [4]uint8{uint8(p.R >> 8), uint8(p.G >> 8), uint8(p.B >> 8), uint8(p.A >> 8)}
+					}
+				}
+				smallXMap = make([]int, srcW)
+				for sx := 0; sx < srcW; sx++ {
+					v := int(math.Floor((float64(sx) + 0.5) * float64(ow) / float64(srcW)))
+					smallXMap[sx] = min(ow-1, max(0, v))
+				}
+				smallYMap = make([]int, srcH)
+				for sy := 0; sy < srcH; sy++ {
+					v := int(math.Floor((float64(sy) + 0.5) * float64(oh) / float64(srcH)))
+					smallYMap[sy] = min(oh-1, max(0, v)) * ow
+				}
+			}
+		}
+	}
+	samplePixel := func(sx, sy int, maskA uint64) (uint64, uint64, uint64, uint64) {
+		switch {
+		case ycbcrSrc != nil:
+			px, py := b.Min.X+sx, b.Min.Y+sy
+			r, g, bl := color.YCbCrToRGB(ycbcrSrc.Y[ycbcrSrc.YOffset(px, py)], ycbcrSrc.Cb[ycbcrSrc.COffset(px, py)], ycbcrSrc.Cr[ycbcrSrc.COffset(px, py)])
+			return uint64(r), uint64(g), uint64(bl), maskA
+		case nrgbaSrc != nil:
+			off := nrgbaSrc.PixOffset(b.Min.X+sx, b.Min.Y+sy)
+			return uint64(nrgbaSrc.Pix[off]), uint64(nrgbaSrc.Pix[off+1]), uint64(nrgbaSrc.Pix[off+2]), maskA
+		case graySrc != nil:
+			v := uint64(graySrc.Pix[graySrc.PixOffset(b.Min.X+sx, b.Min.Y+sy)])
+			return v, v, v, maskA
+		case smallW > 0:
+			c := smallLUT[smallYMap[sy]+smallXMap[sx]]
+			a := maskA
+			if c[3] != 255 {
+				a = uint64(uint16(uint32(c[3])*257*uint32(maskA)*257/65535) >> 8)
+			}
+			return uint64(c[0]), uint64(c[1]), uint64(c[2]), a
+		default:
+			p := src.NRGBA64At(b.Min.X+sx, b.Min.Y+sy)
+			return uint64(p.R >> 8), uint64(p.G >> 8), uint64(p.B >> 8), uint64(p.A >> 8)
+		}
+	}
+	inv := src.inverted
+	skipZeroByte := isPacked1Mask && bitA0 == 0
+	skipFullByte := isPacked1Mask && bitA1 == 0
+	for dy := 0; dy < dstH; dy++ {
+		if err := ctx.Err(); err != nil {
+			return nil, true, err
+		}
+		y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
+		row8 := out.Pix[dy*out.Stride:]
+		for dx := 0; dx < dstW; dx++ {
+			if dx&255 == 255 {
+				if err := ctx.Err(); err != nil {
+					return nil, true, err
+				}
+			}
+			x0, x1 := xStarts[dx], xStarts[dx+1]
+			var sumR, sumG, sumB, sumA uint64
+			if isGrayMask {
+				for sy := y0; sy < y1; sy++ {
+					mRow := maskGray.Pix[maskGray.PixOffset(b.Min.X, b.Min.Y+sy):]
+					for sx := x0; sx < x1; sx++ {
+						a := uint64(mRow[sx])
+						if inv {
+							a = 255 - a
+						}
+						if a == 0 {
+							continue
+						}
+						r, g, bl, effA := samplePixel(sx, sy, a)
+						if effA == 0 {
+							continue
+						}
+						sumR += r * effA
+						sumG += g * effA
+						sumB += bl * effA
+						sumA += effA
+					}
+				}
+			} else {
+				for sy := y0; sy < y1; sy++ {
+					mRow := maskPacked.data[sy*maskPacked.stride:]
+					for sx := x0; sx < x1; {
+						if sx&7 == 0 && sx+8 <= x1 {
+							bv := mRow[sx>>3]
+							if (skipZeroByte && bv == 0) || (skipFullByte && bv == 0xFF) {
+								sx += 8
+								continue
+							}
+						}
+						var a uint64
+						if (mRow[sx>>3]>>uint(7-(sx&7)))&1 == 0 {
+							a = bitA0
+						} else {
+							a = bitA1
+						}
+						if a != 0 {
+							r, g, bl, effA := samplePixel(sx, sy, a)
+							if effA != 0 {
+								sumR += r * effA
+								sumG += g * effA
+								sumB += bl * effA
+								sumA += effA
+							}
+						}
+						sx++
+					}
+				}
+			}
+			if sumA == 0 {
+				continue
+			}
+			count := uint64(x1-x0) * uint64(y1-y0)
+			row8[dx*4] = uint8((sumR + sumA/2) / sumA)
+			row8[dx*4+1] = uint8((sumG + sumA/2) / sumA)
+			row8[dx*4+2] = uint8((sumB + sumA/2) / sumA)
+			row8[dx*4+3] = uint8((sumA + count/2) / count)
+		}
+	}
+	return out, true, nil
 }
 
 // paletteContext 在取消上下文内解析索引色查找表，保留原始索引样本供Decode和色键遮罩使用

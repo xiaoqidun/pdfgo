@@ -26,6 +26,108 @@ import (
 	"sync"
 )
 
+// nameReplacer 移除字体名称匹配时忽略的分隔符与括号
+var nameReplacer = strings.NewReplacer(" ", "", "-", "", "_", "", ",", "", "(", "", ")", "", "（", "", "）", "", ".", "")
+
+// getSystemEntries 按需惰性构建全局只读系统字体元数据索引
+var getSystemEntries = sync.OnceValue(func() []candidateEntry {
+	if !CanLoadSystemFonts() {
+		return nil
+	}
+	var entries []candidateEntry
+	seen := make(map[string]bool)
+	for _, dir := range systemFontDirs() {
+		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !isFontFileName(p) || seen[p] {
+				return nil
+			}
+			seen[p] = true
+			entries = append(entries, indexFilePath(p)...)
+			return nil
+		})
+	}
+	return entries
+})
+
+// builtinRules 保存PDF Core 14、常见西文及中文公文字体跨平台规范化映射规则
+var builtinRules = []matchRule{
+	{
+		keys:  []string{"helvetica", "arial", "arialmt", "helveticaneue"},
+		names: []string{"helvetica", "arial", "liberationsans", "nimbussans", "dejavusans", "notosans"},
+		files: []string{"arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf", "liberationsans*", "nimbussans*", "dejavusans*"},
+	},
+	{
+		keys:  []string{"times", "timesroman", "timesnewroman", "timesnewromanps", "timesnewromanpsmt"},
+		names: []string{"timesnewroman", "times", "liberationserif", "nimbusroman", "dejavuserif", "notoserif"},
+		files: []string{"times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf", "liberationserif*", "nimbusroman*", "dejavuserif*"},
+	},
+	{
+		keys:  []string{"courier", "couriernew", "couriernewps"},
+		names: []string{"couriernew", "courier", "liberationmono", "nimbusmonops", "dejavusansmono", "consolas"},
+		files: []string{"cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf", "liberationmono*", "dejavusansmono*"},
+	},
+	{
+		keys:  []string{"symbol"},
+		names: []string{"symbol", "segoeuisymbol", "applesymbols", "standardsymbolsps", "dejavusans"},
+		files: []string{"symbol.ttf", "seguisym.ttf", "standardsymbolsps*"},
+	},
+	{
+		keys:  []string{"zapfdingbats", "dingbats"},
+		names: []string{"zapfdingbats", "segoeuisymbol", "wingdings", "d050000l", "dejavusans"},
+		files: []string{"seguisym.ttf", "wingding.ttf", "d050000l*"},
+	},
+	{
+		keys:  []string{"simsun", "nsimsun", "宋体", "新宋体", "stsong", "stsonglight", "adobesongstd", "songti", "fzss", "方正书宋", "书宋", "song"},
+		names: []string{"simsun", "nsimsun", "宋体", "新宋体", "stsong", "songtisc", "notoserifcjksc", "sourcehanserifsc", "arplumingcn"},
+		files: []string{"simsun.ttc", "simsun.ttf", "stsong.ttf", "notoserifcjk*"},
+	},
+	{
+		keys:  []string{"simhei", "黑体", "stheiti", "heiti", "adobeheitistd", "fzht", "方正黑体"},
+		names: []string{"simhei", "黑体", "stheiti", "heitisc", "microsoftyahei", "pingfangsc", "notosanscjksc", "wenquanyizenhei"},
+		files: []string{"simhei.ttf", "stxihei.ttf", "msyh.ttc", "notosanscjk*"},
+	},
+	{
+		keys:  []string{"kaiti", "simkai", "楷体", "stkaiti", "adobekaitistd", "fzkt", "方正楷体"},
+		names: []string{"kaiti", "simkai", "楷体", "stkaiti", "kaitisc", "arplukaicn"},
+		files: []string{"simkai.ttf", "kaiti.ttf", "stkaiti.ttf"},
+	},
+	{
+		keys:  []string{"fangsong", "simfang", "仿宋", "stfangsong", "adobefangsongstd", "fzfs", "方正仿宋"},
+		names: []string{"fangsong", "simfang", "仿宋", "stfangsong", "fangsonggb2312"},
+		files: []string{"simfang.ttf", "fangsong.ttf", "stfangso.ttf"},
+	},
+	{
+		keys:  []string{"microsoftyahei", "微软雅黑", "yahei", "msyh"},
+		names: []string{"microsoftyahei", "微软雅黑", "pingfangsc", "notosanscjksc", "simhei"},
+		files: []string{"msyh.ttc", "msyhbd.ttc", "msyh.ttf"},
+	},
+	{
+		keys:  []string{"小标宋", "方正小标宋", "xiaobiaosong", "fzxiaobiaosong", "fzxbs"},
+		names: []string{"fzxiaobiaosongb05s", "fzxiaobiaosongb05", "方正小标宋简体", "小标宋体", "simsun", "stsong"},
+		files: []string{"fzxbsjw.ttf", "fzxbs*", "simsun.ttc"},
+	},
+	{
+		keys:  []string{"dengxian", "等线"},
+		names: []string{"dengxian", "等线", "microsoftyahei", "simhei"},
+		files: []string{"deng.ttf", "dengb.ttf", "dengl.ttf"},
+	},
+	{
+		keys:  []string{"calibri"},
+		names: []string{"calibri", "carlito", "arial", "liberationsans"},
+		files: []string{"calibri.ttf", "calibrib.ttf", "carlito*"},
+	},
+	{
+		keys:  []string{"cambria"},
+		names: []string{"cambria", "caladea", "timesnewroman", "liberationserif"},
+		files: []string{"cambria.ttc", "cambriab.ttf", "caladea*"},
+	},
+	{
+		keys:  []string{"msung", "msunglight", "mingliu", "pmingliu", "细明体", "新细明体"},
+		names: []string{"mingliu", "pmingliu", "simsun", "notoserifcjktc"},
+		files: []string{"mingliu.ttc", "simsun.ttc"},
+	},
+}
+
 // Query 描述字体查找条件
 type Query struct {
 	Name   string
@@ -123,13 +225,10 @@ func ParseStyleFromName(name string) (bold, italic bool) {
 // 入参: q 字体查询条件
 // 返回: *Face 匹配到的字体面，未找到返回nil
 func (r *Resolver) Resolve(q Query) *Face {
-	if r == nil {
-		return nil
-	}
 	q.Name = StripSubsetPrefix(strings.TrimSpace(q.Name))
-	if !q.Bold && !q.Italic {
-		q.Bold, q.Italic = ParseStyleFromName(q.Name)
-	}
+	inferredBold, inferredItalic := ParseStyleFromName(q.Name)
+	q.Bold = q.Bold || inferredBold
+	q.Italic = q.Italic || inferredItalic
 	r.mu.RLock()
 	if face, ok := r.queryCache[q]; ok {
 		r.mu.RUnlock()
@@ -164,9 +263,6 @@ func (r *Resolver) Resolve(q Query) *Face {
 // Fallback 返回当前可用来源中的通用兜底字体面（优先外部再系统）
 // 返回: *Face 兜底字体面，无可用字体时返回nil
 func (r *Resolver) Fallback() *Face {
-	if r == nil {
-		return nil
-	}
 	r.mu.RLock()
 	if r.fbChecked {
 		f := r.fallback
@@ -262,26 +358,6 @@ func (r *Resolver) loadCandidate(entry candidateEntry) *Face {
 	r.mu.Unlock()
 	return face
 }
-
-// getSystemEntries 按需惰性构建全局只读系统字体元数据索引
-var getSystemEntries = sync.OnceValue(func() []candidateEntry {
-	if !CanLoadSystemFonts() {
-		return nil
-	}
-	var entries []candidateEntry
-	seen := make(map[string]bool)
-	for _, dir := range systemFontDirs() {
-		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !isFontFileName(p) || seen[p] {
-				return nil
-			}
-			seen[p] = true
-			entries = append(entries, indexFilePath(p)...)
-			return nil
-		})
-	}
-	return entries
-})
 
 // systemFontDirs 返回当前操作系统的标准系统字体目录列表
 // 返回: []string 目录路径列表
@@ -500,9 +576,6 @@ func makeCandidate(p string, fsys fs.FS, info FaceInfo) candidateEntry {
 	}
 }
 
-// nameReplacer 移除字体名称匹配时忽略的分隔符与括号
-var nameReplacer = strings.NewReplacer(" ", "", "-", "", "_", "", ",", "", "(", "", ")", "", "（", "", "）", "", ".", "")
-
 // normalizeFontName 将字体名规范化为小写无分隔符字符串
 // 入参: name 原始名称
 // 返回: string 规范化名称
@@ -604,88 +677,9 @@ func expandAliases(norm, baseNorm string) (map[string]bool, []string) {
 			continue
 		}
 		for _, n := range rule.names {
-			names[normalizeFontName(n)] = true
+			names[n] = true
 		}
 		files = append(files, rule.files...)
 	}
 	return names, files
-}
-
-// builtinRules 保存PDF Core 14、常见西文及中文公文字体跨平台映射规则
-var builtinRules = []matchRule{
-	{
-		keys:  []string{"helvetica", "arial", "arialmt", "helveticaneue"},
-		names: []string{"Helvetica", "Arial", "Liberation Sans", "Nimbus Sans", "DejaVu Sans", "Noto Sans"},
-		files: []string{"arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf", "liberationsans*", "nimbussans*", "dejavusans*"},
-	},
-	{
-		keys:  []string{"times", "timesroman", "timesnewroman", "timesnewromanps", "timesnewromanpsmt"},
-		names: []string{"Times New Roman", "Times", "Liberation Serif", "Nimbus Roman", "DejaVu Serif", "Noto Serif"},
-		files: []string{"times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf", "liberationserif*", "nimbusroman*", "dejavuserif*"},
-	},
-	{
-		keys:  []string{"courier", "couriernew", "couriernewps"},
-		names: []string{"Courier New", "Courier", "Liberation Mono", "Nimbus Mono PS", "DejaVu Sans Mono", "Consolas"},
-		files: []string{"cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf", "liberationmono*", "dejavusansmono*"},
-	},
-	{
-		keys:  []string{"symbol"},
-		names: []string{"Symbol", "Segoe UI Symbol", "Apple Symbols", "Standard Symbols PS", "DejaVu Sans"},
-		files: []string{"symbol.ttf", "seguisym.ttf", "standardsymbolsps*"},
-	},
-	{
-		keys:  []string{"zapfdingbats", "dingbats"},
-		names: []string{"Zapf Dingbats", "Segoe UI Symbol", "Wingdings", "D050000L", "DejaVu Sans"},
-		files: []string{"seguisym.ttf", "wingding.ttf", "d050000l*"},
-	},
-	{
-		keys:  []string{"simsun", "nsimsun", "宋体", "新宋体", "stsong", "stsonglight", "adobesongstd", "songti", "fzss", "方正书宋", "书宋", "song"},
-		names: []string{"SimSun", "NSimSun", "宋体", "新宋体", "STSong", "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", "AR PL UMing CN"},
-		files: []string{"simsun.ttc", "simsun.ttf", "stsong.ttf", "notoserifcjk*"},
-	},
-	{
-		keys:  []string{"simhei", "黑体", "stheiti", "heiti", "adobeheitistd", "fzht", "方正黑体"},
-		names: []string{"SimHei", "黑体", "STHeiti", "Heiti SC", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "WenQuanYi Zen Hei"},
-		files: []string{"simhei.ttf", "stxihei.ttf", "msyh.ttc", "notosanscjk*"},
-	},
-	{
-		keys:  []string{"kaiti", "simkai", "楷体", "stkaiti", "adobekaitistd", "fzkt", "方正楷体"},
-		names: []string{"KaiTi", "SimKai", "楷体", "STKaiti", "Kaiti SC", "AR PL UKai CN"},
-		files: []string{"simkai.ttf", "kaiti.ttf", "stkaiti.ttf"},
-	},
-	{
-		keys:  []string{"fangsong", "simfang", "仿宋", "stfangsong", "adobefangsongstd", "fzfs", "方正仿宋"},
-		names: []string{"FangSong", "SimFang", "仿宋", "STFangsong", "FangSong_GB2312"},
-		files: []string{"simfang.ttf", "fangsong.ttf", "stfangso.ttf"},
-	},
-	{
-		keys:  []string{"microsoftyahei", "微软雅黑", "yahei", "msyh"},
-		names: []string{"Microsoft YaHei", "微软雅黑", "PingFang SC", "Noto Sans CJK SC", "SimHei"},
-		files: []string{"msyh.ttc", "msyhbd.ttc", "msyh.ttf"},
-	},
-	{
-		keys:  []string{"小标宋", "方正小标宋", "xiaobiaosong", "fzxiaobiaosong", "fzxbs"},
-		names: []string{"FZXiaoBiaoSong-B05S", "FZXiaoBiaoSong-B05", "方正小标宋简体", "小标宋体", "SimSun", "STSong"},
-		files: []string{"fzxbsjw.ttf", "fzxbs*", "simsun.ttc"},
-	},
-	{
-		keys:  []string{"dengxian", "等线"},
-		names: []string{"DengXian", "等线", "Microsoft YaHei", "SimHei"},
-		files: []string{"deng.ttf", "dengb.ttf", "dengl.ttf"},
-	},
-	{
-		keys:  []string{"calibri"},
-		names: []string{"Calibri", "Carlito", "Arial", "Liberation Sans"},
-		files: []string{"calibri.ttf", "calibrib.ttf", "carlito*"},
-	},
-	{
-		keys:  []string{"cambria"},
-		names: []string{"Cambria", "Caladea", "Times New Roman", "Liberation Serif"},
-		files: []string{"cambria.ttc", "cambriab.ttf", "caladea*"},
-	},
-	{
-		keys:  []string{"msung", "msunglight", "mingliu", "pmingliu", "细明体", "新细明体"},
-		names: []string{"MingLiU", "PMingLiU", "SimSun", "Noto Serif CJK TC"},
-		files: []string{"mingliu.ttc", "simsun.ttc"},
-	},
 }
