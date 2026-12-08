@@ -33,6 +33,7 @@ import (
 
 	"github.com/andybalholm/brotli"
 	"github.com/xiaoqidun/gfxgo"
+	"github.com/xiaoqidun/j2kgo"
 	baseimage "github.com/xiaoqidun/pdfgo/internal/base/image"
 )
 
@@ -41,9 +42,6 @@ const optimizationBufferLimit = 64 << 20
 
 // pngBufferPoolMaxWidth 限制跨调用池化保留的PNG编码缓冲对应的最大图像宽度
 const pngBufferPoolMaxWidth = 8192
-
-// pngEncoderBufferPool 跨调用复用符合尺寸上限的标准库PNG编码缓冲
-var pngEncoderBufferPool sync.Pool
 
 // optimizationBuffer 限制候选编码缓冲，超过上限时终止当前编码
 type optimizationBuffer struct {
@@ -60,43 +58,6 @@ type pngOptimizationBuffers struct {
 
 // innerWorkersCtxKey 在Context中传递图像缩放与编解码内层并发度上限
 type innerWorkersCtxKey struct{}
-
-// withInnerWorkers 将内层并发度上限绑定到Context，防止外层并行时过度订阅
-// 入参: ctx 父级Context, workers 内层并发度上限
-// 返回: context.Context 携带内层并发度的Context
-func withInnerWorkers(ctx context.Context, workers int) context.Context {
-	if ctx == nil || workers <= 0 {
-		return ctx
-	}
-	return context.WithValue(ctx, innerWorkersCtxKey{}, workers)
-}
-
-// innerWorkersFromContext 从Context读取内层并发度上限，未设置时返回0
-// 入参: ctx Context
-// 返回: int 并发度上限或0
-func innerWorkersFromContext(ctx context.Context) int {
-	if ctx == nil {
-		return 0
-	}
-	if n, ok := ctx.Value(innerWorkersCtxKey{}).(int); ok && n > 0 {
-		return n
-	}
-	return 0
-}
-
-// palEntryNRGBA 安全将调色板颜色项转换为8位color.NRGBA
-// 入参: entry 调色板颜色项
-// 返回: color.NRGBA 8位非预乘颜色
-func palEntryNRGBA(entry color.Color) color.NRGBA {
-	if entry == nil {
-		return color.NRGBA{}
-	}
-	if c, ok := entry.(color.NRGBA); ok {
-		return c
-	}
-	s := imageNRGBASample(entry)
-	return color.NRGBA{R: uint8(s.R >> 8), G: uint8(s.G >> 8), B: uint8(s.B >> 8), A: uint8(s.A >> 8)}
-}
 
 // jpegOriginImage 将非零起点图像平移至原点，规避标准库JPEG分块步进溢出
 type jpegOriginImage struct {
@@ -151,6 +112,31 @@ type pngIDATReader struct {
 	offset int
 }
 
+// jpxPlaneSampler 为JPEG2000分量平面提供按行批量读取与缓存的归一化采样器
+type jpxPlaneSampler struct {
+	plane   *j2kgo.Component
+	bounds  image.Rectangle
+	palette []uint16
+	yStep   int64
+	yBase   int64
+	y0      int64
+	firstX  int
+	bias    int64
+	maximum uint64
+	prec    uint8
+	rawBuf  []int64
+	valBuf  []uint16
+	row16   []uint16
+	xMap    []int
+	lastPY  int
+}
+
+// pngEncoderBufferPool 跨调用复用符合尺寸上限的标准库PNG编码缓冲
+var pngEncoderBufferPool sync.Pool
+
+// pngOptGfxEncoder 跨调用并发安全复用gfxgo无损PNG编码器，消除重复分配DEFLATE工作缓冲
+var pngOptGfxEncoder = gfxgo.NewPNGEncoder()
+
 // OptimizeImageResource 优化资源图片，有损模式允许无元数据不透明照片改用JPEG（调用方须更新格式声明，固定格式请用OptimizeImage），不修改输入且返回值只读
 // 入参: ctx 取消上下文, data 图片数据, options 压缩配置, size 像素需求
 // 返回: []byte 更小的图片数据, error 编码错误
@@ -197,6 +183,43 @@ func EncodePNGWithOptions(ctx context.Context, writer io.Writer, source image.Im
 // 返回: []byte 图片编码, error 参数、编码或取消错误
 func EncodeImageResource(ctx context.Context, source image.Image, options CompressionOptions) ([]byte, error) {
 	return encodeImage(ctx, source, options, true)
+}
+
+// withInnerWorkers 将内层并发度上限绑定到Context，防止外层并行时过度订阅
+// 入参: ctx 父级Context, workers 内层并发度上限
+// 返回: context.Context 携带内层并发度的Context
+func withInnerWorkers(ctx context.Context, workers int) context.Context {
+	if ctx == nil || workers <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, innerWorkersCtxKey{}, workers)
+}
+
+// innerWorkersFromContext 从Context读取内层并发度上限，未设置时返回0
+// 入参: ctx Context
+// 返回: int 并发度上限或0
+func innerWorkersFromContext(ctx context.Context) int {
+	if ctx == nil {
+		return 0
+	}
+	if n, ok := ctx.Value(innerWorkersCtxKey{}).(int); ok && n > 0 {
+		return n
+	}
+	return 0
+}
+
+// palEntryNRGBA 安全将调色板颜色项转换为8位color.NRGBA
+// 入参: entry 调色板颜色项
+// 返回: color.NRGBA 8位非预乘颜色
+func palEntryNRGBA(entry color.Color) color.NRGBA {
+	if entry == nil {
+		return color.NRGBA{}
+	}
+	if c, ok := entry.(color.NRGBA); ok {
+		return c
+	}
+	s := imageNRGBASample(entry)
+	return color.NRGBA{R: uint8(s.R >> 8), G: uint8(s.G >> 8), B: uint8(s.B >> 8), A: uint8(s.A >> 8)}
 }
 
 // encodeImage 直接基于内存像素生成最优图像编码，避免先编再解的冗余PNG回路
@@ -1148,7 +1171,11 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 		if err != nil {
 			return nil, err
 		}
-		best, err = compactPNGImage(ctx, trueColor, best, &buffers, opaque)
+		if !allowGray && gray {
+			best, err = compactPNGImageRGB(ctx, trueColor, best, opaque)
+		} else {
+			best, err = compactPNGImage(ctx, trueColor, best, &buffers, opaque)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1530,7 +1557,74 @@ func compactPNGPrecision(ctx context.Context, img image.Image) (image.Image, boo
 	return result, false, ctx.Err()
 }
 
-// compactPNGImage 限制PNG候选体积，真彩图优先走gfxgo高速编码，其余标准图像命中image/png零分配快路径
+// compactPNGImageRGB 在禁止降格灰度时使用gfxgo流式编码器强制输出真彩RGB或RGBA PNG
+// 入参: ctx 取消Context, img 标准真彩图像, best 已有候选, knownOpaque 是否已知全不透明
+// 返回: []byte 更小的编码, error 编码或取消错误
+func compactPNGImageRGB(ctx context.Context, img image.Image, best []byte, knownOpaque bool) ([]byte, error) {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	var out bytes.Buffer
+	maxLen := optimizationBufferLimit
+	if len(best) > 0 {
+		maxLen = min(len(best), optimizationBufferLimit)
+	}
+	limit := &optimizationBuffer{buffer: &out, limit: maxLen}
+	enc, err := gfxgo.NewPNGStreamEncoder(limit, gfxgo.PNGStreamOptions{
+		Width:            w,
+		Height:           h,
+		Opaque:           knownOpaque,
+		Gray:             false,
+		CompressionLevel: 9,
+		Encoder:          pngOptGfxEncoder,
+	})
+	if err != nil {
+		if limit.exceeded {
+			if len(best) == 0 {
+				return nil, io.ErrShortBuffer
+			}
+			return best, ctx.Err()
+		}
+		return nil, err
+	}
+	var writeErr error
+	switch src := img.(type) {
+	case *image.NRGBA:
+		writeErr = enc.WriteRGBARows(ctx, src.Pix[src.PixOffset(b.Min.X, b.Min.Y):], src.Stride, h, false)
+	case *image.RGBA:
+		writeErr = enc.WriteRGBARows(ctx, src.Pix[src.PixOffset(b.Min.X, b.Min.Y):], src.Stride, h, true)
+	default:
+		rowBuf := make([]byte, w*4)
+		for y := 0; y < h && writeErr == nil; y++ {
+			for x := 0; x < w; x++ {
+				c := imageNRGBAAt(img, b.Min.X+x, b.Min.Y+y)
+				off := x * 4
+				rowBuf[off], rowBuf[off+1], rowBuf[off+2], rowBuf[off+3] = c.R, c.G, c.B, c.A
+			}
+			writeErr = enc.WriteRGBARows(ctx, rowBuf, w*4, 1, false)
+		}
+	}
+	closeErr := enc.Close()
+	if writeErr != nil {
+		err = writeErr
+	} else {
+		err = closeErr
+	}
+	if err != nil {
+		if limit.exceeded {
+			if len(best) == 0 {
+				return nil, io.ErrShortBuffer
+			}
+			return best, ctx.Err()
+		}
+		return nil, err
+	}
+	if len(best) == 0 || out.Len() < len(best) {
+		best = out.Bytes()
+	}
+	return best, ctx.Err()
+}
+
+// compactPNGImage 限制PNG候选体积，全面优先走gfxgo高速编码，极小调色板与16位图保留标准库紧凑位深编码
 // 入参: ctx 取消Context, img 标准图像, best 已有候选, buffers 池化编码缓冲, knownOpaque 是否已知全不透明
 // 返回: []byte 更小的编码, error 编码或取消错误
 func compactPNGImage(ctx context.Context, img image.Image, best []byte, buffers *pngOptimizationBuffers, knownOpaque bool) ([]byte, error) {
@@ -1542,16 +1636,23 @@ func compactPNGImage(ctx context.Context, img image.Image, best []byte, buffers 
 	limit := &optimizationBuffer{buffer: &out, limit: maxLen}
 	var err error
 	useFastPNG := false
-	switch img.(type) {
-	case *image.NRGBA, *image.RGBA:
-		b := img.Bounds()
-		useFastPNG = int64(b.Dx())*int64(b.Dy()) >= 65536
+	switch src := img.(type) {
+	case *image.NRGBA, *image.RGBA, *image.Gray:
+		useFastPNG = true
+	case *image.Paletted:
+		useFastPNG = len(src.Palette) > 16 && len(src.Palette) <= 256
 	}
 	if useFastPNG {
+		b := img.Bounds()
+		workers := innerWorkersFromContext(ctx)
+		if workers <= 0 && int64(b.Dx())*int64(b.Dy()) < 65536 {
+			workers = 1
+		}
 		err = gfxgo.EncodePNGContext(ctx, limit, img, gfxgo.PNGEncodeOptions{
 			CompressionLevel: 9,
-			Workers:          innerWorkersFromContext(ctx),
+			Workers:          workers,
 			KnownOpaque:      knownOpaque,
+			Encoder:          pngOptGfxEncoder,
 		})
 	} else {
 		encoder := png.Encoder{CompressionLevel: png.BestCompression, BufferPool: buffers}
@@ -2263,6 +2364,8 @@ func downsampleYCbCr(ctx context.Context, src *image.YCbCr, target image.Point, 
 	accY := make([]uint64, dstW)
 	accCb := make([]uint64, dstW)
 	accCr := make([]uint64, dstW)
+	yOrigin := src.YOffset(b.Min.X, b.Min.Y)
+	cOrigin := src.COffset(b.Min.X, b.Min.Y)
 	for dy := 0; dy < dstH; dy++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -2278,7 +2381,7 @@ func downsampleYCbCr(ctx context.Context, src *image.YCbCr, target image.Point, 
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			yRow := src.Y[src.YOffset(b.Min.X, b.Min.Y+sy):]
+			yRow := src.Y[yOrigin+sy*src.YStride:]
 			for dx := 0; dx < dstW; dx++ {
 				x0, x1 := xStarts[dx], xStarts[dx+1]
 				var s uint64
@@ -2289,7 +2392,7 @@ func downsampleYCbCr(ctx context.Context, src *image.YCbCr, target image.Point, 
 			}
 		}
 		for cy := cy0; cy <= cy1; cy++ {
-			rowOff := cy * src.CStride
+			rowOff := cOrigin + cy*src.CStride
 			cbRow := src.Cb[rowOff:]
 			crRow := src.Cr[rowOff:]
 			for dx := 0; dx < dstW; dx++ {
@@ -2644,13 +2747,26 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 						}
 						pos := off + sx*4
 						a := uint64(s.Pix[pos+3])
-						sumR += uint64(s.Pix[pos]) * a
-						sumG += uint64(s.Pix[pos+1]) * a
-						sumB += uint64(s.Pix[pos+2]) * a
+						if premultiplied {
+							sumR += uint64(s.Pix[pos])
+							sumG += uint64(s.Pix[pos+1])
+							sumB += uint64(s.Pix[pos+2])
+						} else {
+							sumR += uint64(s.Pix[pos]) * a
+							sumG += uint64(s.Pix[pos+1]) * a
+							sumB += uint64(s.Pix[pos+2]) * a
+						}
 						sumA += a
 					}
 				}
 				count := uint64(x1-x0) * uint64(y1-y0)
+				if premultiplied {
+					outRow[dx*4] = uint8((sumR + count/2) / count)
+					outRow[dx*4+1] = uint8((sumG + count/2) / count)
+					outRow[dx*4+2] = uint8((sumB + count/2) / count)
+					outRow[dx*4+3] = uint8((sumA + count/2) / count)
+					continue
+				}
 				if sumA == 0 {
 					continue
 				}
@@ -2830,6 +2946,186 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 			}
 		}
 		return out, nil
+	case *image.CMYK:
+		if _, _, err := imageCompositeBufferSize(dstW, dstH, 4, maxBytes); err != nil {
+			return nil, err
+		}
+		xStarts := downsampleBounds(srcW, dstW)
+		out := image.NewCMYK(rect)
+		for dy := 0; dy < dstH; dy++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
+			outRow := out.Pix[dy*out.Stride:]
+			for dx := 0; dx < dstW; dx++ {
+				if dx&255 == 255 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				x0, x1 := xStarts[dx], xStarts[dx+1]
+				var sum [4]uint64
+				for sy := y0; sy < y1; sy++ {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					off := s.PixOffset(b.Min.X+x0, b.Min.Y+sy)
+					for sx := 0; sx < x1-x0; sx++ {
+						if sx&255 == 255 {
+							if err := ctx.Err(); err != nil {
+								return nil, err
+							}
+						}
+						pos := off + sx*4
+						sum[0] += uint64(s.Pix[pos])
+						sum[1] += uint64(s.Pix[pos+1])
+						sum[2] += uint64(s.Pix[pos+2])
+						sum[3] += uint64(s.Pix[pos+3])
+					}
+				}
+				count := uint64(x1-x0) * uint64(y1-y0)
+				outRow[dx*4] = uint8((sum[0] + count/2) / count)
+				outRow[dx*4+1] = uint8((sum[1] + count/2) / count)
+				outRow[dx*4+2] = uint8((sum[2] + count/2) / count)
+				outRow[dx*4+3] = uint8((sum[3] + count/2) / count)
+			}
+		}
+		return out, nil
+	case *packedCMYKAImage:
+		outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, 10, maxBytes)
+		if err != nil {
+			return nil, err
+		}
+		xStarts := downsampleBounds(srcW, dstW)
+		out := &packedCMYKAImage{data: make([]byte, outBytes), rect: rect, stride: outStride}
+		for dy := 0; dy < dstH; dy++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
+			outRow := out.data[dy*out.stride:]
+			for dx := 0; dx < dstW; dx++ {
+				if dx&255 == 255 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				x0, x1 := xStarts[dx], xStarts[dx+1]
+				var sum [4]uint64
+				var sumA uint64
+				for sy := y0; sy < y1; sy++ {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					for sx := x0; sx < x1; sx++ {
+						if (sx-x0)&255 == 255 {
+							if err := ctx.Err(); err != nil {
+								return nil, err
+							}
+						}
+						sample := s.sample(b.Min.X+sx, b.Min.Y+sy)
+						a := uint64(sample.alpha)
+						if premultiplied {
+							for c := 0; c < 4; c++ {
+								sum[c] += uint64(sample.values[c])
+							}
+						} else {
+							for c := 0; c < 4; c++ {
+								sum[c] += uint64(sample.values[c]) * a
+							}
+						}
+						sumA += a
+					}
+				}
+				count := uint64(x1-x0) * uint64(y1-y0)
+				off := dx * 10
+				if premultiplied {
+					for c := 0; c < 4; c++ {
+						binary.BigEndian.PutUint16(outRow[off+c*2:], uint16((sum[c]+count/2)/count))
+					}
+					binary.BigEndian.PutUint16(outRow[off+8:], uint16((sumA+count/2)/count))
+					continue
+				}
+				if sumA == 0 {
+					continue
+				}
+				for c := 0; c < 4; c++ {
+					binary.BigEndian.PutUint16(outRow[off+c*2:], uint16(min(65535, (sum[c]+sumA/2)/sumA)))
+				}
+				binary.BigEndian.PutUint16(outRow[off+8:], uint16((sumA+count/2)/count))
+			}
+		}
+		return out, nil
+	case *packedDeviceNAImage:
+		if s.channels <= 0 || s.channels > int(^uint(0)>>1)/2-1 {
+			return nil, fmt.Errorf("image sample size exceeds platform buffer range")
+		}
+		outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, (s.channels+1)*2, maxBytes)
+		if err != nil {
+			return nil, err
+		}
+		xStarts := downsampleBounds(srcW, dstW)
+		out := &packedDeviceNAImage{data: make([]byte, outBytes), rect: rect, stride: outStride, channels: s.channels}
+		sum := make([]uint64, s.channels)
+		for dy := 0; dy < dstH; dy++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
+			outRow := out.data[dy*out.stride:]
+			for dx := 0; dx < dstW; dx++ {
+				if dx&255 == 255 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				x0, x1 := xStarts[dx], xStarts[dx+1]
+				clear(sum)
+				var sumA uint64
+				for sy := y0; sy < y1; sy++ {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					for sx := x0; sx < x1; sx++ {
+						if (sx-x0)&255 == 255 {
+							if err := ctx.Err(); err != nil {
+								return nil, err
+							}
+						}
+						sample := packedDeviceNASample{source: s, x: b.Min.X + sx, y: b.Min.Y + sy}
+						a := uint64(sample.component(s.channels))
+						if premultiplied {
+							for c := 0; c < s.channels; c++ {
+								sum[c] += uint64(sample.component(c))
+							}
+						} else {
+							for c := 0; c < s.channels; c++ {
+								sum[c] += uint64(sample.component(c)) * a
+							}
+						}
+						sumA += a
+					}
+				}
+				count := uint64(x1-x0) * uint64(y1-y0)
+				off := dx * (s.channels + 1) * 2
+				if premultiplied {
+					for c := 0; c < s.channels; c++ {
+						binary.BigEndian.PutUint16(outRow[off+c*2:], uint16((sum[c]+count/2)/count))
+					}
+					binary.BigEndian.PutUint16(outRow[off+s.channels*2:], uint16((sumA+count/2)/count))
+					continue
+				}
+				if sumA == 0 {
+					continue
+				}
+				for c := 0; c < s.channels; c++ {
+					binary.BigEndian.PutUint16(outRow[off+c*2:], uint16(min(65535, (sum[c]+sumA/2)/sumA)))
+				}
+				binary.BigEndian.PutUint16(outRow[off+s.channels*2:], uint16((sumA+count/2)/count))
+			}
+		}
+		return out, nil
 	case *jpxSampleImage:
 		return downsampleJPXImage(ctx, s, target, premultiplied, maxBytes)
 	default:
@@ -2863,13 +3159,28 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 						}
 						p := imageNRGBA64At(src, b.Min.X+sx, b.Min.Y+sy)
 						a := uint64(p.A)
-						sumR += uint64(p.R) * a
-						sumG += uint64(p.G) * a
-						sumB += uint64(p.B) * a
+						if premultiplied {
+							sumR += uint64(p.R)
+							sumG += uint64(p.G)
+							sumB += uint64(p.B)
+						} else {
+							sumR += uint64(p.R) * a
+							sumG += uint64(p.G) * a
+							sumB += uint64(p.B) * a
+						}
 						sumA += a
 					}
 				}
 				count := uint64(x1-x0) * uint64(y1-y0)
+				if premultiplied {
+					out.SetNRGBA64(dx, dy, color.NRGBA64{
+						R: uint16((sumR + count/2) / count),
+						G: uint16((sumG + count/2) / count),
+						B: uint16((sumB + count/2) / count),
+						A: uint16((sumA + count/2) / count),
+					})
+					continue
+				}
 				if sumA == 0 {
 					continue
 				}
@@ -2885,7 +3196,160 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 	}
 }
 
-// downsampleJPXImage 对已解码的JPEG2000分量图像执行盒式降采样，保留原始颜色通道及预乘语义
+// newJPXPlaneSampler 为指定通道构造可按行批量读取并复用行缓冲的平面采样器
+// 入参: s JPEG2000样本图, chIndex 输出通道索引, b 源图像边界
+// 返回: *jpxPlaneSampler 平面采样器
+func newJPXPlaneSampler(s *jpxSampleImage, chIndex int, b image.Rectangle) *jpxPlaneSampler {
+	var palette []uint16
+	compIdx := chIndex
+	if len(s.mapping) != 0 {
+		palette = s.mapping[chIndex].palette
+		compIdx = s.mapping[chIndex].component
+	}
+	plane := s.planes[compIdx]
+	spec, pb := plane.Info(), s.planeBounds(compIdx)
+	srcW := b.Dx()
+	xStep, yStep := int64(spec.XStep), int64(spec.YStep)
+	xBase := (s.x0 + xStep - 1) / xStep
+	yBase := (s.y0 + yStep - 1) / yStep
+	var bias int64
+	if spec.Signed {
+		bias = int64(1) << (spec.Precision - 1)
+	}
+	mapX := func(x int) int {
+		sx := x
+		if xStep != 1 {
+			sx = int((int64(x)+s.x0)/xStep - xBase)
+		}
+		return min(pb.Dx()-1, max(0, sx))
+	}
+	firstX := mapX(b.Min.X)
+	lastX := mapX(b.Min.X + srcW - 1)
+	span := max(1, lastX-firstX+1)
+	ps := &jpxPlaneSampler{
+		plane:   plane,
+		bounds:  pb,
+		palette: palette,
+		yStep:   yStep,
+		yBase:   yBase,
+		y0:      s.y0,
+		firstX:  firstX,
+		bias:    bias,
+		maximum: uint64(1)<<spec.Precision - 1,
+		prec:    uint8(spec.Precision),
+		rawBuf:  make([]int64, span),
+		row16:   make([]uint16, srcW),
+		lastPY:  -1,
+	}
+	if xStep != 1 || span != srcW {
+		ps.valBuf = make([]uint16, span)
+		ps.xMap = make([]int, srcW)
+		for sx := 0; sx < srcW; sx++ {
+			ps.xMap[sx] = mapX(b.Min.X+sx) - firstX
+		}
+	}
+	return ps
+}
+
+// readRow 批量读取并归一化指定源行的16位样本切片，相邻重复采样行直接复用缓存
+// 入参: y 源行纵坐标
+// 返回: []uint16 长度为源宽度的16位归一化样本行, error 读取错误
+func (p *jpxPlaneSampler) readRow(y int) ([]uint16, error) {
+	py := y
+	if p.yStep != 1 {
+		py = int((int64(y)+p.y0)/p.yStep - p.yBase)
+	}
+	py = min(p.bounds.Dy()-1, max(0, py))
+	if py == p.lastPY {
+		return p.row16, nil
+	}
+	if err := p.plane.ReadSamples(p.rawBuf, p.bounds.Min.X+p.firstX, p.bounds.Min.Y+py); err != nil {
+		return nil, err
+	}
+	dst := p.row16
+	if p.xMap != nil {
+		dst = p.valBuf
+	}
+	bias, maximum := p.bias, p.maximum
+	if p.palette != nil {
+		pal := p.palette
+		maxIdx := uint64(len(pal) - 1)
+		for i, v := range p.rawBuf {
+			raw := v + bias
+			if raw < 0 {
+				raw = 0
+			}
+			dst[i] = pal[min(uint64(raw), maxIdx)]
+		}
+	} else {
+		switch p.prec {
+		case 1:
+			for i, v := range p.rawBuf {
+				raw := v + bias
+				if raw <= 0 {
+					dst[i] = 0
+				} else {
+					dst[i] = 65535
+				}
+			}
+		case 2:
+			for i, v := range p.rawBuf {
+				raw := v + bias
+				if raw <= 0 {
+					dst[i] = 0
+				} else {
+					dst[i] = uint16(min(uint64(raw), 3) * 21845)
+				}
+			}
+		case 4:
+			for i, v := range p.rawBuf {
+				raw := v + bias
+				if raw <= 0 {
+					dst[i] = 0
+				} else {
+					dst[i] = uint16(min(uint64(raw), 15) * 4369)
+				}
+			}
+		case 8:
+			for i, v := range p.rawBuf {
+				raw := v + bias
+				if raw <= 0 {
+					dst[i] = 0
+				} else {
+					dst[i] = uint16(min(uint64(raw), 255) * 257)
+				}
+			}
+		case 16:
+			for i, v := range p.rawBuf {
+				raw := v + bias
+				if raw <= 0 {
+					dst[i] = 0
+				} else {
+					dst[i] = uint16(min(uint64(raw), 65535))
+				}
+			}
+		default:
+			half := maximum / 2
+			for i, v := range p.rawBuf {
+				raw := v + bias
+				if raw <= 0 {
+					dst[i] = 0
+				} else {
+					dst[i] = uint16((min(uint64(raw), maximum)*65535 + half) / maximum)
+				}
+			}
+		}
+	}
+	if p.xMap != nil {
+		for sx, idx := range p.xMap {
+			p.row16[sx] = dst[idx]
+		}
+	}
+	p.lastPY = py
+	return p.row16, nil
+}
+
+// downsampleJPXImage 对已解码的JPEG2000分量图像按平面批量行读取执行盒式降采样，保留原始颜色通道及预乘语义
 // 入参: ctx 取消上下文, s JPEG2000样本图, target 目标尺寸, premultiplied 内嵌透明是否已预乘, maxBytes 流解压字节上限
 // 返回: image.Image 降采样后的样本图, error 缓冲、超限或取消错误
 func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Point, premultiplied bool, maxBytes int64) (image.Image, error) {
@@ -2897,6 +3361,14 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 	dstW, dstH := target.X, target.Y
 	rect := image.Rect(0, 0, dstW, dstH)
 	channels := len(s.channels)
+	samplers := make([]*jpxPlaneSampler, channels)
+	for c, idx := range s.channels {
+		samplers[c] = newJPXPlaneSampler(s, idx, b)
+	}
+	var alphaSampler *jpxPlaneSampler
+	if s.alpha >= 0 {
+		alphaSampler = newJPXPlaneSampler(s, s.alpha, b)
+	}
 	if channels > 4 {
 		if s.alpha >= 0 {
 			if channels >= int(^uint(0)>>1)/2 {
@@ -2908,50 +3380,64 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 			}
 			xStarts := downsampleBounds(srcW, dstW)
 			out := &packedDeviceNAImage{data: make([]byte, outBytes), rect: rect, stride: outStride, channels: channels}
-			sum := make([]uint64, channels)
+			acc := make([]uint64, dstW*channels)
+			accA := make([]uint64, dstW)
+			chRows := make([][]uint16, channels)
 			for dy := 0; dy < dstH; dy++ {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
 				y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
+				clear(acc)
+				clear(accA)
+				for sy := y0; sy < y1; sy++ {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					py := b.Min.Y + sy
+					aRow, err := alphaSampler.readRow(py)
+					if err != nil {
+						return nil, err
+					}
+					for c := 0; c < channels; c++ {
+						chRows[c], err = samplers[c].readRow(py)
+						if err != nil {
+							return nil, err
+						}
+					}
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						base := dx * channels
+						var sA uint64
+						if premultiplied {
+							for sx := x0; sx < x1; sx++ {
+								sA += uint64(aRow[sx])
+								for c := 0; c < channels; c++ {
+									acc[base+c] += uint64(chRows[c][sx])
+								}
+							}
+						} else {
+							for sx := x0; sx < x1; sx++ {
+								a := uint64(aRow[sx])
+								sA += a
+								for c := 0; c < channels; c++ {
+									acc[base+c] += uint64(chRows[c][sx]) * a
+								}
+							}
+						}
+						accA[dx] += sA
+					}
+				}
+				rowsCount := uint64(y1 - y0)
 				outRow := out.data[dy*out.stride:]
 				for dx := 0; dx < dstW; dx++ {
-					if dx&255 == 255 {
-						if err := ctx.Err(); err != nil {
-							return nil, err
-						}
-					}
-					x0, x1 := xStarts[dx], xStarts[dx+1]
-					clear(sum)
-					var sumA uint64
-					for sy := y0; sy < y1; sy++ {
-						if err := ctx.Err(); err != nil {
-							return nil, err
-						}
-						for sx := x0; sx < x1; sx++ {
-							if (sx-x0)&255 == 255 {
-								if err := ctx.Err(); err != nil {
-									return nil, err
-								}
-							}
-							a := uint64(s.sample(s.alpha, b.Min.X+sx, b.Min.Y+sy))
-							if premultiplied {
-								for c, idx := range s.channels {
-									sum[c] += uint64(s.sample(idx, b.Min.X+sx, b.Min.Y+sy))
-								}
-							} else {
-								for c, idx := range s.channels {
-									sum[c] += uint64(s.sample(idx, b.Min.X+sx, b.Min.Y+sy)) * a
-								}
-							}
-							sumA += a
-						}
-					}
-					count := uint64(x1-x0) * uint64(y1-y0)
+					count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
 					base := dx * (channels + 1) * 2
+					accBase := dx * channels
+					sumA := accA[dx]
 					if premultiplied {
 						for c := 0; c < channels; c++ {
-							binary.BigEndian.PutUint16(outRow[base+c*2:], uint16((sum[c]+count/2)/count))
+							binary.BigEndian.PutUint16(outRow[base+c*2:], uint16((acc[accBase+c]+count/2)/count))
 						}
 						binary.BigEndian.PutUint16(outRow[base+channels*2:], uint16((sumA+count/2)/count))
 						continue
@@ -2960,7 +3446,7 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 						continue
 					}
 					for c := 0; c < channels; c++ {
-						binary.BigEndian.PutUint16(outRow[base+c*2:], uint16(min(65535, (sum[c]+sumA/2)/sumA)))
+						binary.BigEndian.PutUint16(outRow[base+c*2:], uint16(min(65535, (acc[accBase+c]+sumA/2)/sumA)))
 					}
 					binary.BigEndian.PutUint16(outRow[base+channels*2:], uint16((sumA+count/2)/count))
 				}
@@ -2976,39 +3462,44 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 		}
 		xStarts := downsampleBounds(srcW, dstW)
 		out := &packedDeviceNImage{data: make([]byte, outBytes), rect: rect, stride: outStride, depth: 16, channels: channels}
-		sum := make([]uint64, channels)
+		acc := make([]uint64, dstW*channels)
+		chRows := make([][]uint16, channels)
 		for dy := 0; dy < dstH; dy++ {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
+			clear(acc)
+			for sy := y0; sy < y1; sy++ {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				py := b.Min.Y + sy
+				for c := 0; c < channels; c++ {
+					chRows[c], err = samplers[c].readRow(py)
+					if err != nil {
+						return nil, err
+					}
+				}
+				for dx := 0; dx < dstW; dx++ {
+					x0, x1 := xStarts[dx], xStarts[dx+1]
+					base := dx * channels
+					for c := 0; c < channels; c++ {
+						var sum uint64
+						for _, v := range chRows[c][x0:x1] {
+							sum += uint64(v)
+						}
+						acc[base+c] += sum
+					}
+				}
+			}
+			rowsCount := uint64(y1 - y0)
 			outRow := out.data[dy*out.stride:]
 			for dx := 0; dx < dstW; dx++ {
-				if dx&255 == 255 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				x0, x1 := xStarts[dx], xStarts[dx+1]
-				clear(sum)
-				for sy := y0; sy < y1; sy++ {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					for sx := x0; sx < x1; sx++ {
-						if (sx-x0)&255 == 255 {
-							if err := ctx.Err(); err != nil {
-								return nil, err
-							}
-						}
-						for c, idx := range s.channels {
-							sum[c] += uint64(s.sample(idx, b.Min.X+sx, b.Min.Y+sy))
-						}
-					}
-				}
-				count := uint64(x1-x0) * uint64(y1-y0)
+				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
+				accBase := dx * channels
 				for c := 0; c < channels; c++ {
-					binary.BigEndian.PutUint16(outRow[(dx*channels+c)*2:], uint16((sum[c]+count/2)/count))
+					binary.BigEndian.PutUint16(outRow[(dx*channels+c)*2:], uint16((acc[accBase+c]+count/2)/count))
 				}
 			}
 		}
@@ -3022,50 +3513,74 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 			}
 			xStarts := downsampleBounds(srcW, dstW)
 			out := &packedCMYKAImage{data: make([]byte, outBytes), rect: rect, stride: outStride}
+			acc := make([][5]uint64, dstW)
 			for dy := 0; dy < dstH; dy++ {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
 				y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
+				clear(acc)
+				for sy := y0; sy < y1; sy++ {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					py := b.Min.Y + sy
+					r0, err := samplers[0].readRow(py)
+					if err != nil {
+						return nil, err
+					}
+					r1, err := samplers[1].readRow(py)
+					if err != nil {
+						return nil, err
+					}
+					r2, err := samplers[2].readRow(py)
+					if err != nil {
+						return nil, err
+					}
+					r3, err := samplers[3].readRow(py)
+					if err != nil {
+						return nil, err
+					}
+					aRow, err := alphaSampler.readRow(py)
+					if err != nil {
+						return nil, err
+					}
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						var s0, s1, s2, s3, sA uint64
+						if premultiplied {
+							for sx := x0; sx < x1; sx++ {
+								s0 += uint64(r0[sx])
+								s1 += uint64(r1[sx])
+								s2 += uint64(r2[sx])
+								s3 += uint64(r3[sx])
+								sA += uint64(aRow[sx])
+							}
+						} else {
+							for sx := x0; sx < x1; sx++ {
+								a := uint64(aRow[sx])
+								s0 += uint64(r0[sx]) * a
+								s1 += uint64(r1[sx]) * a
+								s2 += uint64(r2[sx]) * a
+								s3 += uint64(r3[sx]) * a
+								sA += a
+							}
+						}
+						acc[dx][0] += s0
+						acc[dx][1] += s1
+						acc[dx][2] += s2
+						acc[dx][3] += s3
+						acc[dx][4] += sA
+					}
+				}
+				rowsCount := uint64(y1 - y0)
 				outRow := out.data[dy*out.stride:]
 				for dx := 0; dx < dstW; dx++ {
-					if dx&255 == 255 {
-						if err := ctx.Err(); err != nil {
-							return nil, err
-						}
-					}
-					x0, x1 := xStarts[dx], xStarts[dx+1]
-					var sum [4]uint64
-					var sumA uint64
-					for sy := y0; sy < y1; sy++ {
-						if err := ctx.Err(); err != nil {
-							return nil, err
-						}
-						for sx := x0; sx < x1; sx++ {
-							if (sx-x0)&255 == 255 {
-								if err := ctx.Err(); err != nil {
-									return nil, err
-								}
-							}
-							p := s.pixel(b.Min.X+sx, b.Min.Y+sy)
-							if premultiplied {
-								for c := 0; c < 4; c++ {
-									sum[c] += uint64(p.values[c])
-								}
-								sumA += uint64(p.alpha)
-							} else {
-								a := uint64(p.alpha)
-								for c := 0; c < 4; c++ {
-									sum[c] += uint64(p.values[c]) * a
-								}
-								sumA += a
-							}
-						}
-					}
-					count := uint64(x1-x0) * uint64(y1-y0)
+					count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
+					sumA := acc[dx][4]
 					if premultiplied {
 						for c := 0; c < 4; c++ {
-							binary.BigEndian.PutUint16(outRow[dx*10+c*2:], uint16((sum[c]+count/2)/count))
+							binary.BigEndian.PutUint16(outRow[dx*10+c*2:], uint16((acc[dx][c]+count/2)/count))
 						}
 						binary.BigEndian.PutUint16(outRow[dx*10+8:], uint16((sumA+count/2)/count))
 						continue
@@ -3074,7 +3589,7 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 						continue
 					}
 					for c := 0; c < 4; c++ {
-						binary.BigEndian.PutUint16(outRow[dx*10+c*2:], uint16(min(65535, (sum[c]+sumA/2)/sumA)))
+						binary.BigEndian.PutUint16(outRow[dx*10+c*2:], uint16(min(65535, (acc[dx][c]+sumA/2)/sumA)))
 					}
 					binary.BigEndian.PutUint16(outRow[dx*10+8:], uint16((sumA+count/2)/count))
 				}
@@ -3087,121 +3602,147 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 		}
 		xStarts := downsampleBounds(srcW, dstW)
 		out := &packedCMYKImage{data: make([]byte, outBytes), rect: rect, stride: outStride, depth: 16}
+		acc := make([][4]uint64, dstW)
 		for dy := 0; dy < dstH; dy++ {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
+			clear(acc)
+			for sy := y0; sy < y1; sy++ {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				py := b.Min.Y + sy
+				r0, err := samplers[0].readRow(py)
+				if err != nil {
+					return nil, err
+				}
+				r1, err := samplers[1].readRow(py)
+				if err != nil {
+					return nil, err
+				}
+				r2, err := samplers[2].readRow(py)
+				if err != nil {
+					return nil, err
+				}
+				r3, err := samplers[3].readRow(py)
+				if err != nil {
+					return nil, err
+				}
+				for dx := 0; dx < dstW; dx++ {
+					x0, x1 := xStarts[dx], xStarts[dx+1]
+					var s0, s1, s2, s3 uint64
+					for sx := x0; sx < x1; sx++ {
+						s0 += uint64(r0[sx])
+						s1 += uint64(r1[sx])
+						s2 += uint64(r2[sx])
+						s3 += uint64(r3[sx])
+					}
+					acc[dx][0] += s0
+					acc[dx][1] += s1
+					acc[dx][2] += s2
+					acc[dx][3] += s3
+				}
+			}
+			rowsCount := uint64(y1 - y0)
 			outRow := out.data[dy*out.stride:]
 			for dx := 0; dx < dstW; dx++ {
-				if dx&255 == 255 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				x0, x1 := xStarts[dx], xStarts[dx+1]
-				var sum [4]uint64
-				for sy := y0; sy < y1; sy++ {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					for sx := x0; sx < x1; sx++ {
-						if (sx-x0)&255 == 255 {
-							if err := ctx.Err(); err != nil {
-								return nil, err
-							}
-						}
-						p := s.pixel(b.Min.X+sx, b.Min.Y+sy)
-						for c := 0; c < 4; c++ {
-							sum[c] += uint64(p.values[c])
-						}
-					}
-				}
-				count := uint64(x1-x0) * uint64(y1-y0)
+				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
 				for c := 0; c < 4; c++ {
-					binary.BigEndian.PutUint16(outRow[dx*8+c*2:], uint16((sum[c]+count/2)/count))
+					binary.BigEndian.PutUint16(outRow[dx*8+c*2:], uint16((acc[dx][c]+count/2)/count))
 				}
 			}
 		}
 		return out, nil
 	}
 	if channels == 1 && s.alpha < 0 {
-		if imageByteExact(s) {
-			if _, _, err := imageCompositeBufferSize(dstW, dstH, 1, maxBytes); err != nil {
-				return nil, err
-			}
-			xStarts := downsampleBounds(srcW, dstW)
-			out := image.NewGray(rect)
-			for dy := 0; dy < dstH; dy++ {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
-				outRow := out.Pix[dy*out.Stride:]
-				for dx := 0; dx < dstW; dx++ {
-					if dx&255 == 255 {
-						if err := ctx.Err(); err != nil {
-							return nil, err
-						}
-					}
-					x0, x1 := xStarts[dx], xStarts[dx+1]
-					var sum uint64
-					for sy := y0; sy < y1; sy++ {
-						if err := ctx.Err(); err != nil {
-							return nil, err
-						}
-						for sx := x0; sx < x1; sx++ {
-							if (sx-x0)&255 == 255 {
-								if err := ctx.Err(); err != nil {
-									return nil, err
-								}
-							}
-							sum += uint64(s.sample(s.channels[0], b.Min.X+sx, b.Min.Y+sy) >> 8)
-						}
-					}
-					count := uint64(x1-x0) * uint64(y1-y0)
-					outRow[dx] = uint8((sum + count/2) / count)
-				}
-			}
-			return out, nil
+		byteExact := imageByteExact(s)
+		elemBytes := 2
+		if byteExact {
+			elemBytes = 1
 		}
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 2, maxBytes); err != nil {
+		if _, _, err := imageCompositeBufferSize(dstW, dstH, elemBytes, maxBytes); err != nil {
 			return nil, err
 		}
 		xStarts := downsampleBounds(srcW, dstW)
-		out := image.NewGray16(rect)
+		acc := make([]uint64, dstW)
+		var out8 *image.Gray
+		var out16 *image.Gray16
+		if byteExact {
+			out8 = image.NewGray(rect)
+		} else {
+			out16 = image.NewGray16(rect)
+		}
 		for dy := 0; dy < dstH; dy++ {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
-			outRow := out.Pix[dy*out.Stride:]
-			for dx := 0; dx < dstW; dx++ {
-				if dx&255 == 255 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
+			clear(acc)
+			for sy := y0; sy < y1; sy++ {
+				if err := ctx.Err(); err != nil {
+					return nil, err
 				}
-				x0, x1 := xStarts[dx], xStarts[dx+1]
-				var sum uint64
-				for sy := y0; sy < y1; sy++ {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					for sx := x0; sx < x1; sx++ {
-						if (sx-x0)&255 == 255 {
-							if err := ctx.Err(); err != nil {
-								return nil, err
-							}
+				r0, err := samplers[0].readRow(b.Min.Y + sy)
+				if err != nil {
+					return nil, err
+				}
+				if byteExact {
+					for dx := 0; dx < dstW; dx++ {
+						var sum uint64
+						for _, v := range r0[xStarts[dx]:xStarts[dx+1]] {
+							sum += uint64(v >> 8)
 						}
-						sum += uint64(s.sample(s.channels[0], b.Min.X+sx, b.Min.Y+sy))
+						acc[dx] += sum
+					}
+				} else {
+					for dx := 0; dx < dstW; dx++ {
+						var sum uint64
+						for _, v := range r0[xStarts[dx]:xStarts[dx+1]] {
+							sum += uint64(v)
+						}
+						acc[dx] += sum
 					}
 				}
-				count := uint64(x1-x0) * uint64(y1-y0)
-				binary.BigEndian.PutUint16(outRow[dx*2:], uint16((sum+count/2)/count))
+			}
+			rowsCount := uint64(y1 - y0)
+			if out8 != nil {
+				outRow := out8.Pix[dy*out8.Stride:]
+				for dx := 0; dx < dstW; dx++ {
+					count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
+					outRow[dx] = uint8((acc[dx] + count/2) / count)
+				}
+			} else {
+				outRow := out16.Pix[dy*out16.Stride:]
+				for dx := 0; dx < dstW; dx++ {
+					count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
+					binary.BigEndian.PutUint16(outRow[dx*2:], uint16((acc[dx]+count/2)/count))
+				}
 			}
 		}
-		return out, nil
+		if out8 != nil {
+			return out8, nil
+		}
+		return out16, nil
+	}
+	readRGBRow := func(py int) ([]uint16, []uint16, []uint16, error) {
+		r0, err := samplers[0].readRow(py)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if channels == 1 {
+			return r0, r0, r0, nil
+		}
+		r1, err := samplers[1].readRow(py)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		r2, err := samplers[2].readRow(py)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		return r0, r1, r2, nil
 	}
 	if s.alpha < 0 && imageByteExact(s) {
 		if _, _, err := imageCompositeBufferSize(dstW, dstH, 4, maxBytes); err != nil {
@@ -3209,40 +3750,41 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 		}
 		xStarts := downsampleBounds(srcW, dstW)
 		out := image.NewNRGBA(rect)
+		acc := make([][3]uint64, dstW)
 		for dy := 0; dy < dstH; dy++ {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
+			clear(acc)
+			for sy := y0; sy < y1; sy++ {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				r0, r1, r2, err := readRGBRow(b.Min.Y + sy)
+				if err != nil {
+					return nil, err
+				}
+				for dx := 0; dx < dstW; dx++ {
+					x0, x1 := xStarts[dx], xStarts[dx+1]
+					var sR, sG, sB uint64
+					for sx := x0; sx < x1; sx++ {
+						sR += uint64(r0[sx] >> 8)
+						sG += uint64(r1[sx] >> 8)
+						sB += uint64(r2[sx] >> 8)
+					}
+					acc[dx][0] += sR
+					acc[dx][1] += sG
+					acc[dx][2] += sB
+				}
+			}
+			rowsCount := uint64(y1 - y0)
 			outRow := out.Pix[dy*out.Stride:]
 			for dx := 0; dx < dstW; dx++ {
-				if dx&255 == 255 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				x0, x1 := xStarts[dx], xStarts[dx+1]
-				var sumR, sumG, sumB uint64
-				for sy := y0; sy < y1; sy++ {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					for sx := x0; sx < x1; sx++ {
-						if (sx-x0)&255 == 255 {
-							if err := ctx.Err(); err != nil {
-								return nil, err
-							}
-						}
-						p := s.pixel(b.Min.X+sx, b.Min.Y+sy)
-						sumR += uint64(p.values[0] >> 8)
-						sumG += uint64(p.values[1] >> 8)
-						sumB += uint64(p.values[2] >> 8)
-					}
-				}
-				count := uint64(x1-x0) * uint64(y1-y0)
-				outRow[dx*4] = uint8((sumR + count/2) / count)
-				outRow[dx*4+1] = uint8((sumG + count/2) / count)
-				outRow[dx*4+2] = uint8((sumB + count/2) / count)
+				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
+				outRow[dx*4] = uint8((acc[dx][0] + count/2) / count)
+				outRow[dx*4+1] = uint8((acc[dx][1] + count/2) / count)
+				outRow[dx*4+2] = uint8((acc[dx][2] + count/2) / count)
 				outRow[dx*4+3] = 255
 			}
 		}
@@ -3253,130 +3795,110 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 	}
 	xStarts := downsampleBounds(srcW, dstW)
 	out := image.NewNRGBA64(rect)
-	if s.alpha < 0 {
-		for dy := 0; dy < dstH; dy++ {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
-			for dx := 0; dx < dstW; dx++ {
-				if dx&255 == 255 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				x0, x1 := xStarts[dx], xStarts[dx+1]
-				var sumR, sumG, sumB uint64
-				for sy := y0; sy < y1; sy++ {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					for sx := x0; sx < x1; sx++ {
-						if (sx-x0)&255 == 255 {
-							if err := ctx.Err(); err != nil {
-								return nil, err
-							}
-						}
-						p := s.pixel(b.Min.X+sx, b.Min.Y+sy)
-						sumR += uint64(p.values[0])
-						sumG += uint64(p.values[1])
-						sumB += uint64(p.values[2])
-					}
-				}
-				count := uint64(x1-x0) * uint64(y1-y0)
-				out.SetNRGBA64(dx, dy, color.NRGBA64{
-					R: uint16((sumR + count/2) / count),
-					G: uint16((sumG + count/2) / count),
-					B: uint16((sumB + count/2) / count),
-					A: 65535,
-				})
-			}
-		}
-		return out, nil
-	}
-	if premultiplied {
-		for dy := 0; dy < dstH; dy++ {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
-			for dx := 0; dx < dstW; dx++ {
-				if dx&255 == 255 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				x0, x1 := xStarts[dx], xStarts[dx+1]
-				var sumR, sumG, sumB, sumA uint64
-				for sy := y0; sy < y1; sy++ {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					for sx := x0; sx < x1; sx++ {
-						if (sx-x0)&255 == 255 {
-							if err := ctx.Err(); err != nil {
-								return nil, err
-							}
-						}
-						p := s.pixel(b.Min.X+sx, b.Min.Y+sy)
-						sumR += uint64(p.values[0])
-						sumG += uint64(p.values[1])
-						sumB += uint64(p.values[2])
-						sumA += uint64(p.alpha)
-					}
-				}
-				count := uint64(x1-x0) * uint64(y1-y0)
-				out.SetNRGBA64(dx, dy, color.NRGBA64{
-					R: uint16((sumR + count/2) / count),
-					G: uint16((sumG + count/2) / count),
-					B: uint16((sumB + count/2) / count),
-					A: uint16((sumA + count/2) / count),
-				})
-			}
-		}
-		return out, nil
-	}
+	acc := make([][4]uint64, dstW)
 	for dy := 0; dy < dstH; dy++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
-		for dx := 0; dx < dstW; dx++ {
-			if dx&255 == 255 {
-				if err := ctx.Err(); err != nil {
+		clear(acc)
+		for sy := y0; sy < y1; sy++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			py := b.Min.Y + sy
+			r0, r1, r2, err := readRGBRow(py)
+			if err != nil {
+				return nil, err
+			}
+			var aRow []uint16
+			if alphaSampler != nil {
+				aRow, err = alphaSampler.readRow(py)
+				if err != nil {
 					return nil, err
 				}
 			}
-			x0, x1 := xStarts[dx], xStarts[dx+1]
-			var sumR, sumG, sumB, sumA uint64
-			for sy := y0; sy < y1; sy++ {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				for sx := x0; sx < x1; sx++ {
-					if (sx-x0)&255 == 255 {
-						if err := ctx.Err(); err != nil {
-							return nil, err
+			for dx := 0; dx < dstW; dx++ {
+				x0, x1 := xStarts[dx], xStarts[dx+1]
+				var sR, sG, sB, sA uint64
+				if s.ycc {
+					c0, c1 := s.chroma[0], s.chroma[1]
+					for sx := x0; sx < x1; sx++ {
+						yv := float64(r0[sx])
+						cb, cr := float64(r1[sx])-c0, float64(r2[sx])-c1
+						rv := uint64(math.Round(math.Max(0, math.Min(65535, yv+1.402*cr))))
+						gv := uint64(math.Round(math.Max(0, math.Min(65535, yv-.344136*cb-.714136*cr))))
+						bv := uint64(math.Round(math.Max(0, math.Min(65535, yv+1.772*cb))))
+						if aRow == nil {
+							sR += rv
+							sG += gv
+							sB += bv
+						} else if premultiplied {
+							sR += rv
+							sG += gv
+							sB += bv
+							sA += uint64(aRow[sx])
+						} else {
+							a := uint64(aRow[sx])
+							sR += rv * a
+							sG += gv * a
+							sB += bv * a
+							sA += a
 						}
 					}
-					p := s.pixel(b.Min.X+sx, b.Min.Y+sy)
-					a := uint64(p.alpha)
-					sumR += uint64(p.values[0]) * a
-					sumG += uint64(p.values[1]) * a
-					sumB += uint64(p.values[2]) * a
-					sumA += a
+				} else if aRow == nil {
+					for sx := x0; sx < x1; sx++ {
+						sR += uint64(r0[sx])
+						sG += uint64(r1[sx])
+						sB += uint64(r2[sx])
+					}
+				} else if premultiplied {
+					for sx := x0; sx < x1; sx++ {
+						sR += uint64(r0[sx])
+						sG += uint64(r1[sx])
+						sB += uint64(r2[sx])
+						sA += uint64(aRow[sx])
+					}
+				} else {
+					for sx := x0; sx < x1; sx++ {
+						a := uint64(aRow[sx])
+						sR += uint64(r0[sx]) * a
+						sG += uint64(r1[sx]) * a
+						sB += uint64(r2[sx]) * a
+						sA += a
+					}
 				}
+				acc[dx][0] += sR
+				acc[dx][1] += sG
+				acc[dx][2] += sB
+				acc[dx][3] += sA
 			}
-			count := uint64(x1-x0) * uint64(y1-y0)
-			if sumA == 0 {
-				continue
+		}
+		rowsCount := uint64(y1 - y0)
+		for dx := 0; dx < dstW; dx++ {
+			count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
+			if alphaSampler == nil {
+				out.SetNRGBA64(dx, dy, color.NRGBA64{
+					R: uint16((acc[dx][0] + count/2) / count),
+					G: uint16((acc[dx][1] + count/2) / count),
+					B: uint16((acc[dx][2] + count/2) / count),
+					A: 65535,
+				})
+			} else if premultiplied {
+				out.SetNRGBA64(dx, dy, color.NRGBA64{
+					R: uint16((acc[dx][0] + count/2) / count),
+					G: uint16((acc[dx][1] + count/2) / count),
+					B: uint16((acc[dx][2] + count/2) / count),
+					A: uint16((acc[dx][3] + count/2) / count),
+				})
+			} else if sumA := acc[dx][3]; sumA != 0 {
+				out.SetNRGBA64(dx, dy, color.NRGBA64{
+					R: uint16(min(65535, (acc[dx][0]+sumA/2)/sumA)),
+					G: uint16(min(65535, (acc[dx][1]+sumA/2)/sumA)),
+					B: uint16(min(65535, (acc[dx][2]+sumA/2)/sumA)),
+					A: uint16((sumA + count/2) / count),
+				})
 			}
-			out.SetNRGBA64(dx, dy, color.NRGBA64{
-				R: uint16(min(65535, (sumR+sumA/2)/sumA)),
-				G: uint16(min(65535, (sumG+sumA/2)/sumA)),
-				B: uint16(min(65535, (sumB+sumA/2)/sumA)),
-				A: uint16((sumA + count/2) / count),
-			})
 		}
 	}
 	return out, nil
@@ -3674,18 +4196,28 @@ func OptimizeImage(ctx context.Context, data []byte, options CompressionOptions,
 	if err != nil {
 		return nil, err
 	}
+	img = jpegZeroOrigin(img)
 	var encoded bytes.Buffer
 	limit := &optimizationBuffer{buffer: &encoded, limit: optimizationBufferLimit - len(metadata)}
-	if err := jpeg.Encode(&pdfOutput{ctx: ctx, writer: limit}, img, &jpeg.Options{Quality: options.ImageQuality()}); err != nil {
+	jb := img.Bounds()
+	workers := innerWorkersFromContext(ctx)
+	if workers <= 0 {
+		workers = 1
+		if int64(jb.Dx())*int64(jb.Dy()) >= 256*256 {
+			workers = 0
+		}
+	}
+	if err := gfxgo.EncodeJPEGContext(ctx, limit, img, gfxgo.JPEGEncodeOptions{
+		Quality:        options.ImageQuality(),
+		Workers:        workers,
+		OptimizeCoding: true,
+	}); err != nil {
 		if limit.exceeded {
 			return best, ctx.Err()
 		}
 		return nil, err
 	}
-	candidate, err := OptimizeJPEG(ctx, encoded.Bytes())
-	if err != nil {
-		return nil, err
-	}
+	candidate := encoded.Bytes()
 	if len(candidate)+len(metadata) < len(best) {
 		best = insertJPEGSegments(candidate, metadata)
 	}

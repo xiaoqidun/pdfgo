@@ -23,8 +23,19 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"slices"
 	"strings"
+)
+
+// contentArgKind 表示内容流值类型操作数的具体类型，消除数值与名称的Interface装箱
+const (
+	contentArgObj uint8 = iota
+	contentArgInt
+	contentArgReal
+	contentArgName
+	contentArgBool
+	contentArgNull
 )
 
 // Operation 保存内容流操作符及其操作数，不解释或执行操作
@@ -53,11 +64,147 @@ type inlineByteReader struct {
 	pos  int
 }
 
+// contentArg 保存内容流操作数的值类型表示，数值与名称直接存栈避免堆分配
+type contentArg struct {
+	kind uint8
+	num  float64
+	iv   int64
+	name Name
+	obj  Object
+}
+
 // WalkOperations 顺序解析内容操作，未知操作符交由调用方处理
 // 入参: ctx 取消上下文, data 内容流, visit 操作访问函数
 // 返回: error 错误信息
 func WalkOperations(ctx context.Context, data []byte, visit func(Operation) error) error {
 	return walkOperations(ctx, data, visit, nil, nil, false)
+}
+
+// toObject 将值类型操作数按需转换为Object接口，仅在公开API或复杂操作符路径使用
+// 返回: Object PDF对象
+func (a contentArg) toObject() Object {
+	switch a.kind {
+	case contentArgInt:
+		return Integer(a.iv)
+	case contentArgReal:
+		return Real(a.num)
+	case contentArgName:
+		return a.name
+	case contentArgBool:
+		return Boolean(a.iv != 0)
+	case contentArgNull:
+		return nil
+	default:
+		return a.obj
+	}
+}
+
+// number 从值类型操作数读取有限浮点数，零Interface拆箱
+// 返回: float64 有限数值, error 非数字或非有限错误
+func (a contentArg) number() (float64, error) {
+	switch a.kind {
+	case contentArgInt:
+		return float64(a.iv), nil
+	case contentArgReal:
+		if math.IsNaN(a.num) || math.IsInf(a.num, 0) {
+			return 0, fmt.Errorf("nonfinite operand")
+		}
+		return a.num, nil
+	case contentArgObj:
+		return numberOperand(a.obj)
+	default:
+		return 0, fmt.Errorf("nonnumeric operand")
+	}
+}
+
+// contentArgsNumbersInto 将值类型操作数切片批量提取至目标float64切片，零堆分配与Interface拆箱
+// 入参: args 值类型操作数切片, dst 目标数值切片
+// 返回: error 数量不匹配或非数字错误
+func contentArgsNumbersInto(args []contentArg, dst []float64) error {
+	if len(args) != len(dst) {
+		return fmt.Errorf("expected %d operands, got %d", len(dst), len(args))
+	}
+	for i, arg := range args {
+		switch arg.kind {
+		case contentArgInt:
+			dst[i] = float64(arg.iv)
+		case contentArgReal:
+			if math.IsNaN(arg.num) || math.IsInf(arg.num, 0) {
+				return fmt.Errorf("nonfinite operand")
+			}
+			dst[i] = arg.num
+		case contentArgObj:
+			v, err := numberOperand(arg.obj)
+			if err != nil {
+				return err
+			}
+			dst[i] = v
+		default:
+			return fmt.Errorf("nonnumeric operand")
+		}
+	}
+	return nil
+}
+
+// asName 从值类型操作数提取Name对象，零Interface拆箱
+// 返回: Name 名称, bool 是否为名称类型
+func (a contentArg) asName() (Name, bool) {
+	if a.kind == contentArgName {
+		return a.name, true
+	}
+	if a.kind == contentArgObj {
+		n, ok := a.obj.(Name)
+		return n, ok
+	}
+	return "", false
+}
+
+// contentArgFromObject 将Object接口转换为值类型操作数
+// 入参: obj PDF对象
+// 返回: contentArg 值类型操作数
+func contentArgFromObject(obj Object) contentArg {
+	switch v := obj.(type) {
+	case nil:
+		return contentArg{kind: contentArgNull}
+	case Integer:
+		return contentArg{kind: contentArgInt, iv: int64(v)}
+	case Real:
+		return contentArg{kind: contentArgReal, num: float64(v)}
+	case Name:
+		return contentArg{kind: contentArgName, name: v}
+	case Boolean:
+		if v {
+			return contentArg{kind: contentArgBool, iv: 1}
+		}
+		return contentArg{kind: contentArgBool}
+	default:
+		return contentArg{kind: contentArgObj, obj: obj}
+	}
+}
+
+// internContentName 将高频标准PDF名称映射为静态Name常量，避免高频字符串分配
+// 入参: raw 原始名称字节
+// 返回: Name 规范名称
+func internContentName(raw []byte) Name {
+	switch string(raw) {
+	case "DeviceGray":
+		return "DeviceGray"
+	case "DeviceRGB":
+		return "DeviceRGB"
+	case "DeviceCMYK":
+		return "DeviceCMYK"
+	case "Pattern":
+		return "Pattern"
+	case "RelativeColorimetric":
+		return "RelativeColorimetric"
+	case "Perceptual":
+		return "Perceptual"
+	case "Saturation":
+		return "Saturation"
+	case "AbsoluteColorimetric":
+		return "AbsoluteColorimetric"
+	}
+	return Name(raw)
 }
 
 // walkOperationsBorrowed 零拷贝顺序解析内容操作，调用方不得持久化保留Operation.Operands切片
@@ -74,10 +221,47 @@ func walkOperations(ctx context.Context, data []byte, visit func(Operation) erro
 	return walkOperationsReader(ctx, data, visit, resolve, warning, borrowed, nil)
 }
 
-// walkOperationsReader 按阅读器流预算配置解析内容流，在内联图像处应用上下文取消与解码上限
+// walkOperationsReader 按阅读器流预算配置解析内容流，将值类型操作数转换后交付访问回调
 // 入参: ctx 取消上下文, data 内容流, visit 操作访问函数, resolve 颜色空间解析器, warning 可恢复诊断, borrowed 是否允许复用操作数切片, reader 关联阅读器
 // 返回: error 解析或访问错误
 func walkOperationsReader(ctx context.Context, data []byte, visit func(Operation) error, resolve func(Object) (Object, error), warning func(Diagnostic), borrowed bool, reader *Reader) error {
+	if visit == nil {
+		return fmt.Errorf("missing operation visitor")
+	}
+	var objBuf []Object
+	return walkContentArgsReader(ctx, data, func(op string, args []contentArg, offset int64) error {
+		var values []Object
+		if len(args) != 0 {
+			if borrowed {
+				if cap(objBuf) < len(args) {
+					objBuf = make([]Object, len(args))
+				} else {
+					objBuf = objBuf[:len(args)]
+				}
+				for i, arg := range args {
+					objBuf[i] = arg.toObject()
+				}
+				values = objBuf[:len(args):len(args)]
+			} else {
+				values = make([]Object, len(args))
+				for i, arg := range args {
+					values[i] = arg.toObject()
+				}
+			}
+		}
+		err := visit(Operation{Operator: op, Operands: values, Offset: offset})
+		if borrowed && len(objBuf) != 0 {
+			clear(objBuf)
+			objBuf = objBuf[:0]
+		}
+		return err
+	}, resolve, warning, reader)
+}
+
+// walkContentArgsReader 使用栈上值类型操作数切片单遍扫描内容流，数值与无转义名称零递归零装箱
+// 入参: ctx 取消上下文, data 内容流, visit 操作回调（args切片仅在单次回调内有效）, resolve 内联图像颜色空间解析器, warning 可恢复诊断, reader 关联阅读器
+// 返回: error 解析或访问错误
+func walkContentArgsReader(ctx context.Context, data []byte, visit func(op string, args []contentArg, offset int64) error, resolve func(Object) (Object, error), warning func(Diagnostic), reader *Reader) error {
 	if ctx == nil {
 		return fmt.Errorf("invalid content context")
 	}
@@ -89,17 +273,30 @@ func walkOperationsReader(ctx context.Context, data []byte, visit func(Operation
 	}
 	maxStreamBytes, maxFilterChain := effectiveStreamLimits(reader, nil)
 	p := objectParser{data: data, warning: warning, content: true}
-	var operands []Object
+	var argStack [16]contentArg
+	args := argStack[:0]
 	compatibility := 0
+	dataLen := len(data)
 	for steps := 0; ; steps++ {
 		if steps&255 == 255 {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
-		p.skipSpace()
-		if p.pos == len(data) {
-			if len(operands) != 0 {
+		for p.pos < dataLen {
+			b := data[p.pos]
+			if isSpace(b) {
+				p.pos++
+			} else if b == '%' {
+				for p.pos < dataLen && data[p.pos] != '\r' && data[p.pos] != '\n' {
+					p.pos++
+				}
+			} else {
+				break
+			}
+		}
+		if p.pos == dataLen {
+			if len(args) != 0 {
 				if warning == nil {
 					return p.fail("content ends with unused operands")
 				}
@@ -109,51 +306,92 @@ func walkOperationsReader(ctx context.Context, data []byte, visit func(Operation
 		}
 		start := p.pos
 		b := data[start]
-		if b == '/' || b == '(' || b == '<' || b == '[' || b == '+' || b == '-' || b == '.' || (b >= '0' && b <= '9') {
-			var object Object
+		if b >= '0' && b <= '9' || b == '-' || b == '+' || b == '.' {
+			p.pos++
+			for p.pos < dataLen && !isDelimiter(data[p.pos]) {
+				p.pos++
+			}
+			raw := data[start:p.pos]
+			if iv, ok := parseFastInt(raw); ok {
+				args = append(args, contentArg{kind: contentArgInt, iv: iv})
+				continue
+			}
+			if rv, ok := parseFastReal(raw); ok {
+				args = append(args, contentArg{kind: contentArgReal, num: rv})
+				continue
+			}
+			p.pos = start
+			obj, err := p.object()
+			if err != nil {
+				return err
+			}
+			args = append(args, contentArgFromObject(obj))
+			continue
+		}
+		if b == '/' {
+			p.pos++
+			nameStart := p.pos
+			for p.pos < dataLen && !isDelimiter(data[p.pos]) && data[p.pos] != '#' {
+				p.pos++
+			}
+			if p.pos == dataLen || isDelimiter(data[p.pos]) {
+				args = append(args, contentArg{kind: contentArgName, name: internContentName(data[nameStart:p.pos])})
+				continue
+			}
+			p.pos = start
+			obj, err := p.name(ctx)
+			if err != nil {
+				return err
+			}
+			args = append(args, contentArg{kind: contentArgName, name: obj.(Name)})
+			continue
+		}
+		if b == '(' || b == '<' || b == '[' {
+			var obj Object
 			var err error
 			if b == '[' && warning != nil {
-				object, err = p.contentArray(ctx)
-			} else if b == '[' || b == '<' || b == '(' || b == '/' {
-				object, err = p.objectContext(ctx)
+				obj, err = p.contentArray(ctx)
 			} else {
-				object, err = p.object()
+				obj, err = p.objectContext(ctx)
 			}
 			if err != nil {
 				return err
 			}
-			operands = append(operands, object)
+			args = append(args, contentArg{kind: contentArgObj, obj: obj})
 			continue
 		}
-		raw := p.tokenBytes()
-		if len(raw) == 4 && bytes.Equal(raw, []byte("true")) {
-			operands = append(operands, Boolean(true))
-			continue
+		for p.pos < dataLen && !isDelimiter(data[p.pos]) {
+			p.pos++
 		}
-		if len(raw) == 5 && bytes.Equal(raw, []byte("false")) {
-			operands = append(operands, Boolean(false))
-			continue
-		}
-		if len(raw) == 4 && bytes.Equal(raw, []byte("null")) {
-			operands = append(operands, nil)
+		raw := data[start:p.pos]
+		if len(raw) == 4 {
+			if raw[0] == 't' && raw[1] == 'r' && raw[2] == 'u' && raw[3] == 'e' {
+				args = append(args, contentArg{kind: contentArgBool, iv: 1})
+				continue
+			}
+			if raw[0] == 'n' && raw[1] == 'u' && raw[2] == 'l' && raw[3] == 'l' {
+				args = append(args, contentArg{kind: contentArgNull})
+				continue
+			}
+		} else if len(raw) == 5 && raw[0] == 'f' && raw[1] == 'a' && raw[2] == 'l' && raw[3] == 's' && raw[4] == 'e' {
+			args = append(args, contentArg{kind: contentArgBool})
 			continue
 		}
 		if len(raw) == 0 {
 			return p.fail("invalid content operator")
 		}
 		op := internContentOperator(raw)
-		if compatibility == 0 && op == "R" && len(operands) >= 2 {
-			if num, ok1 := operands[len(operands)-2].(Integer); ok1 && num >= 0 {
-				if gen, ok2 := operands[len(operands)-1].(Integer); ok2 && gen >= 0 && gen <= 65535 {
-					return p.fail("indirect reference in content stream")
-				}
+		if compatibility == 0 && op == "R" && len(args) >= 2 {
+			a1, a2 := args[len(args)-2], args[len(args)-1]
+			if a1.kind == contentArgInt && a1.iv >= 0 && a2.kind == contentArgInt && a2.iv >= 0 && a2.iv <= 65535 {
+				return p.fail("indirect reference in content stream")
 			}
 		}
 		if warning != nil && compatibility == 0 && !contentOperator(op) {
 			for i := 1; i < len(op); i++ {
 				ch := op[i]
 				if ch == '+' || ch == '-' || ch == '.' || ch >= '0' && ch <= '9' {
-					if count := graphicsOperandCount(op[:i]); count >= 0 && len(operands) == count {
+					if count := graphicsOperandCount(op[:i]); count >= 0 && len(args) == count {
 						p.pos -= len(op) - i
 						op = op[:i]
 						warning(Diagnostic{Offset: int64(p.pos), Message: "missing separator after content operator " + op})
@@ -168,28 +406,20 @@ func walkOperationsReader(ctx context.Context, data []byte, visit func(Operation
 			compatibility--
 		}
 		if op == "BI" {
-			if len(operands) != 0 {
+			if len(args) != 0 {
 				return p.fail("inline image has operands")
 			}
 			stream, err := p.inlineImage(ctx, resolve, maxStreamBytes, maxFilterChain)
 			if err != nil {
 				return err
 			}
-			operands = append(operands, stream)
+			args = append(args, contentArg{kind: contentArgObj, obj: stream})
 		}
-		var values []Object
-		if len(operands) != 0 {
-			if borrowed {
-				values = operands[:len(operands):len(operands)]
-			} else {
-				values = slices.Clone(operands)
-			}
-		}
-		if err := visit(Operation{Operator: op, Operands: values, Offset: int64(start)}); err != nil {
+		if err := visit(op, args, int64(start)); err != nil {
 			return fmt.Errorf("content offset %d: %w", start, err)
 		}
-		clear(operands)
-		operands = operands[:0]
+		clear(args)
+		args = args[:0]
 	}
 }
 
@@ -640,7 +870,7 @@ func inlineFilterLength(ctx context.Context, data []byte, filter Name, params Ob
 			}
 			early = int64(n)
 		}
-		_, n, err := decodeLZWBytesLimitContext(ctx, data, early, maxBytes)
+		n, err := measureLZWBytesLimitContext(ctx, data, early, maxBytes)
 		if errors.Is(err, io.ErrShortBuffer) {
 			return 0, fmt.Errorf("inline image %w", ErrStreamLimitExceeded)
 		}

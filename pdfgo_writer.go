@@ -32,7 +32,7 @@ import (
 // 流式PDF写出器的结构与缓冲参数
 const (
 	streamPagesTreeDegree = 64
-	streamObjStmBatchSize = 128
+	streamObjStmBatchSize = 256
 	streamBufferBytes     = 256 << 10
 )
 
@@ -53,6 +53,7 @@ var flateWriterPools [12]sync.Pool
 // StreamWriterOptions 配置底层流式PDF 1.7写出器的页面树、压缩与交叉引用格式
 type StreamWriterOptions struct {
 	PageCount        int
+	PagesMediaBox    Array
 	Compress         *bool
 	CompressionLevel int
 	LegacyXRef       bool
@@ -72,6 +73,7 @@ type StreamWriter struct {
 	xref          []streamXRefEntry
 	catalogRef    Reference
 	pagesRootRef  Reference
+	pagesMediaBox Array
 	pageCount     int
 	pageRefs      []Reference
 	pageParents   []Reference
@@ -136,6 +138,7 @@ func NewStreamWriter(ctx context.Context, writer io.Writer, opts StreamWriterOpt
 		compressLevel: level,
 		legacyXRef:    opts.LegacyXRef,
 		xref:          []streamXRefEntry{{kind: streamXRefFree, field2: 0, field3: 65535}},
+		pagesMediaBox: opts.PagesMediaBox,
 		pageCount:     opts.PageCount,
 		objStmNums:    make([]int, 0, streamObjStmBatchSize),
 		objStmOffsets: make([]int, 0, streamObjStmBatchSize),
@@ -540,6 +543,8 @@ func (w *StreamWriter) Finish(catalog Dictionary, info Dictionary) error {
 			}
 			if node.parent.Number != 0 {
 				dict["Parent"] = node.parent
+			} else if len(w.pagesMediaBox) > 0 {
+				dict["MediaBox"] = w.pagesMediaBox
 			}
 			if err := w.WriteObject(node.ref, dict); err != nil {
 				return err

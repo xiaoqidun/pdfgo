@@ -46,30 +46,6 @@ const maxCanonicalDigestBytes int64 = 4 << 20
 // maxICCLUTBytes 限制单个ICC配置展开多维查找表与管线浮点网格的累计内存上限
 const maxICCLUTBytes int64 = 64 << 20
 
-// errICCSourceProfileClass 区分非源配置类别，不将设备链接或抽象变换替换为设备色
-var errICCSourceProfileClass = errors.New("invalid ICC source profile class")
-
-// iccD50ToLinearSRGB 保存D50白点经Bradford适应到D65并转线性sRGB的合并矩阵
-var iccD50ToLinearSRGB = [9]float64{
-	3.133782735081906, -1.616878091008565, -0.490623328209115,
-	-0.978761812801972, 1.916136685826815, 0.033441008074734,
-	0.071966941276779, -0.229027051584764, 1.405790510443146,
-}
-
-// iccSRGBEncodeTable 延迟初始化线性sRGB到sRGB编码查找表，避免逐像素幂运算
-var iccSRGBEncodeTable = sync.OnceValue(func() *[8193]float32 {
-	table := new([8193]float32)
-	for i := range table {
-		v := float64(i) / 8192
-		if v <= 0.0031308 {
-			table[i] = float32(12.92 * v)
-		} else {
-			table[i] = float32(1.055*math.Pow(v, 1/2.4) - 0.055)
-		}
-	}
-	return table
-})
-
 // colorParseStateKey 作为Context键传递单次颜色空间解析状态
 type colorParseStateKey struct{}
 
@@ -127,6 +103,15 @@ type iccToneCurve struct {
 	lut8       *[256]float64
 }
 
+// iccFastCache 缓存按4种渲染意图懒构建的矩阵曲线与3D/4D层级线性快速变换器
+type iccFastCache struct {
+	mu      sync.RWMutex
+	rgbDone [4]bool
+	rgb     [4]*iccRGBFastLUT
+	lutDone [4]bool
+	lut     [4]*iccLUTFast
+}
+
 // iccColorSpace 统一灰度、RGB、CMYK与Lab配置文件的绘制颜色变换
 type iccColorSpace struct {
 	data               []byte
@@ -147,6 +132,7 @@ type iccColorSpace struct {
 	hasAlternateDigest bool
 	intent             Name
 	exactSRGB8State    uint32
+	fast               *iccFastCache
 }
 
 // canonicalMemoKey 标识内存中可共享复用的复合对象指针与长度
@@ -176,17 +162,50 @@ type iccLUTSpace struct {
 	fromPCS    [3]*iccLUT
 }
 
-// iccRGBFastLUT 预计算8位3通道矩阵曲线ICC到16位sRGB的快速无分配变换表
+// iccRGBFastLUT 预计算8位3通道矩阵曲线ICC到线性sRGB的单矩阵无分配快速变换器
 type iccRGBFastLUT struct {
-	rLin     [256]float64
-	gLin     [256]float64
-	bLin     [256]float64
-	curves   [3]iccToneCurve
-	offset   [3]float64
-	mat      [9]float64
-	absScale [3]float64
-	useAbs   bool
-	enc      *[8193]float32
+	rLin   [256]float64
+	gLin   [256]float64
+	bLin   [256]float64
+	curves [3]iccToneCurve
+	offset [3]float64
+	mat    [9]float64
+	enc    *srgbEncodeLUT
+}
+
+// iccLUTFast 保存紧凑float32 3D/4D层级线性查找表与8位轴步长表，加速CMYK与多通道ICC转换
+type iccLUTFast struct {
+	channels       int
+	values         []float32
+	strides        [4]int32
+	inIdx          [4][256]int32
+	inFrac         [4][256]float32
+	outputCurves   [][]float64
+	outputIdentity bool
+	pipeM          []iccToneCurve
+	pipeMatrix     []float64
+	pipeB          []iccToneCurve
+	pcsXYZ         bool
+	labScale       float64
+	d50ToSRGB      [9]float64
+	enc            *srgbEncodeLUT
+}
+
+// errICCSourceProfileClass 区分非源配置类别，不将设备链接或抽象变换替换为设备色
+var errICCSourceProfileClass = errors.New("invalid ICC source profile class")
+
+// iccD50ToLinearSRGB 保存D50白点经Bradford适应到D65并转线性sRGB的合并矩阵
+var iccD50ToLinearSRGB = [9]float64{
+	3.133782735081906, -1.616878091008565, -0.490623328209115,
+	-0.978761812801972, 1.916136685826815, 0.033441008074734,
+	0.071966941276779, -0.229027051584764, 1.405790510443146,
+}
+
+// canonicalDigestHashPool 复用canonicalObjectDigest的单一SHA-256哈希实例
+var canonicalDigestHashPool = sync.Pool{
+	New: func() any {
+		return sha256.New()
+	},
 }
 
 // colorParseICCLimit 计算单次颜色空间解析允许累计驻留的ICC字节上限
@@ -288,7 +307,7 @@ func parseICCColorSpace(data []byte, count int, key [32]byte) (*iccColorSpace, e
 		return nil, err
 	}
 	signature := key
-	space := &iccColorSpace{absoluteScale: iccAbsoluteScale(tags["wtpt"]), lab: model == "Lab ", signature: &signature}
+	space := &iccColorSpace{absoluteScale: iccAbsoluteScale(tags["wtpt"]), lab: model == "Lab ", signature: &signature, fast: &iccFastCache{}}
 	switch binary.BigEndian.Uint32(data[64:68]) {
 	case 0:
 		space.intent = "Perceptual"
@@ -795,6 +814,39 @@ func (r *Reader) iccProfileStream(object Array) (*Stream, Integer, error) {
 	return stream, count, nil
 }
 
+// lookupICCRef 从文档级共享缓存按间接引用查询已验证ICC配置或v5标记，消除重复Flate解压与SHA-256
+// 入参: stream ICC流对象, count 声明通道数
+// 返回: iccRefCacheEntry 缓存项, bool 是否命中
+func (r *Reader) lookupICCRef(stream *Stream, count int) (iccRefCacheEntry, bool) {
+	if r == nil || r.shared == nil || stream == nil || stream.Reference.Number <= 0 || !r.ownsObject(stream.reader, stream.cache) {
+		return iccRefCacheEntry{}, false
+	}
+	key := iccRefCacheKey{ref: stream.Reference, count: count}
+	r.shared.iccMu.RLock()
+	entry, ok := r.shared.iccByRef[key]
+	r.shared.iccMu.RUnlock()
+	return entry, ok
+}
+
+// storeICCRef 将已成功验证的间接引用ICC配置写入文档级共享缓存
+// 入参: stream ICC流对象, count 声明通道数, space 已解析配置（v5为空）, isV5 是否为v5配置文件
+func (r *Reader) storeICCRef(stream *Stream, count int, space *iccColorSpace, isV5 bool) {
+	if r == nil || r.shared == nil || stream == nil || stream.Reference.Number <= 0 || !r.ownsObject(stream.reader, stream.cache) {
+		return
+	}
+	key := iccRefCacheKey{ref: stream.Reference, count: count}
+	r.shared.iccMu.Lock()
+	if !r.isClosed() {
+		if r.shared.iccByRef == nil {
+			r.shared.iccByRef = make(map[iccRefCacheKey]iccRefCacheEntry, 8)
+		} else if len(r.shared.iccByRef) >= maxColorProfileCacheEntries {
+			clear(r.shared.iccByRef)
+		}
+		r.shared.iccByRef[key] = iccRefCacheEntry{space: space, isV5: isV5}
+	}
+	r.shared.iccMu.Unlock()
+}
+
 // readICCSourceSpaceContext 在取消上下文内读取原始或已按资源校验的ICC源空间
 // 入参: ctx 取消上下文, object ICCBased数组, effective 是否已按资源校验并替换
 // 返回: *iccColorSpace 源颜色变换, error 配置、备用定义、预算或取消错误
@@ -848,6 +900,25 @@ func (r *Reader) readICCSourceSpaceContext(ctx context.Context, object Array, ef
 	if state.iccV5[streamKey] || state.iccRecover[streamKey] {
 		return loadAlt()
 	}
+	if refEntry, ok := r.lookupICCRef(stream, int(count)); ok {
+		if refEntry.isV5 {
+			if state.iccV5 == nil {
+				state.iccV5 = make(map[iccStreamKey]bool)
+			}
+			state.iccV5[streamKey] = true
+			return loadAlt()
+		}
+		if refEntry.space != nil {
+			if err := state.reserveICC(r, refEntry.space); err != nil {
+				return nil, err
+			}
+			if state.iccSpaces == nil {
+				state.iccSpaces = make(map[iccStreamKey]*iccColorSpace)
+			}
+			state.iccSpaces[streamKey] = refEntry.space
+			return refEntry.space.withRanges(ranges), nil
+		}
+	}
 	var space *iccColorSpace
 	data, err := r.DecodeStreamContext(ctx, stream)
 	if err == nil {
@@ -869,12 +940,14 @@ func (r *Reader) readICCSourceSpaceContext(ctx context.Context, object Array, ef
 		return cacheAlt(base)
 	}
 	if space == nil {
+		r.storeICCRef(stream, int(count), nil, true)
 		if state.iccV5 == nil {
 			state.iccV5 = make(map[iccStreamKey]bool)
 		}
 		state.iccV5[streamKey] = true
 		return loadAlt()
 	}
+	r.storeICCRef(stream, int(count), space, false)
 	if err := state.reserveICC(r, space); err != nil {
 		return nil, err
 	}
@@ -1244,15 +1317,67 @@ func (s *iccColorSpace) color(values []float64, intent Name) ([3]float64, error)
 	if !finiteFloat(lr) || !finiteFloat(lg) || !finiteFloat(lb) {
 		return [3]float64{}, fmt.Errorf("nonfinite ICC RGB value")
 	}
-	table := iccSRGBEncodeTable()
+	table := srgbHighPrecTable()
 	return [3]float64{
-		iccSRGBEncode(table, lr),
-		iccSRGBEncode(table, lg),
-		iccSRGBEncode(table, lb),
+		srgbEncodeLinear(table, lr),
+		srgbEncodeLinear(table, lg),
+		srgbEncodeLinear(table, lb),
 	}, nil
 }
 
-// rgbFastLUT 为3通道矩阵曲线型ICC构建8位精确查表变换器，加速图像逐行sRGB解码
+// iccIntentSlot 将规范渲染意图映射为4槽缓存下标
+// 入参: intent 渲染意图
+// 返回: int 槽位下标0..3, bool 是否有效
+func iccIntentSlot(intent Name) (int, bool) {
+	switch intent {
+	case "", "RelativeColorimetric":
+		return 1, true
+	case "Perceptual":
+		return 0, true
+	case "Saturation":
+		return 2, true
+	case "AbsoluteColorimetric":
+		return 3, true
+	default:
+		return 0, false
+	}
+}
+
+// cachedRGBFastLUT 按意图懒缓存并返回3通道矩阵曲线ICC的预乘单矩阵快速变换器
+// 入参: intent PDF渲染意图
+// 返回: *iccRGBFastLUT 快速变换器, bool 是否可用
+func (s *iccColorSpace) cachedRGBFastLUT(intent Name) (*iccRGBFastLUT, bool) {
+	if s == nil || s.rgb == nil || s.lut != nil || s.alternate != nil || s.ranges != nil {
+		return nil, false
+	}
+	slot, ok := iccIntentSlot(intent)
+	if !ok {
+		return nil, false
+	}
+	if s.fast == nil {
+		return s.rgbFastLUT(intent)
+	}
+	s.fast.mu.RLock()
+	if s.fast.rgbDone[slot] {
+		lut := s.fast.rgb[slot]
+		s.fast.mu.RUnlock()
+		return lut, lut != nil
+	}
+	s.fast.mu.RUnlock()
+	lut, valid := s.rgbFastLUT(intent)
+	s.fast.mu.Lock()
+	if !s.fast.rgbDone[slot] {
+		if valid {
+			s.fast.rgb[slot] = lut
+		}
+		s.fast.rgbDone[slot] = true
+	}
+	res := s.fast.rgb[slot]
+	s.fast.mu.Unlock()
+	return res, res != nil
+}
+
+// rgbFastLUT 为3通道矩阵曲线型ICC构建单矩阵预乘快速变换器，消除每像素双重3x3矩阵乘与条件分支
 // 入参: intent PDF渲染意图
 // 返回: *iccRGBFastLUT 快速变换器, bool 是否满足矩阵曲线直通条件
 func (s *iccColorSpace) rgbFastLUT(intent Name) (*iccRGBFastLUT, bool) {
@@ -1288,13 +1413,36 @@ func (s *iccColorSpace) rgbFastLUT(intent Name) (*iccRGBFastLUT, bool) {
 			return nil, false
 		}
 	}
+	col := s.rgb.matrix.matrix
+	rowMat := [9]float64{
+		col[0], col[3], col[6],
+		col[1], col[4], col[7],
+		col[2], col[5], col[8],
+	}
+	off := s.rgb.matrix.offset
+	if useAbs {
+		for r := range 3 {
+			sc := s.absoluteScale[r]
+			rowMat[3*r] *= sc
+			rowMat[3*r+1] *= sc
+			rowMat[3*r+2] *= sc
+			off[r] *= sc
+		}
+	}
+	combined := mulMat3(iccD50ToLinearSRGB, rowMat)
+	combinedOff := [3]float64{
+		iccD50ToLinearSRGB[0]*off[0] + iccD50ToLinearSRGB[1]*off[1] + iccD50ToLinearSRGB[2]*off[2],
+		iccD50ToLinearSRGB[3]*off[0] + iccD50ToLinearSRGB[4]*off[1] + iccD50ToLinearSRGB[5]*off[2],
+		iccD50ToLinearSRGB[6]*off[0] + iccD50ToLinearSRGB[7]*off[1] + iccD50ToLinearSRGB[8]*off[2],
+	}
+	if !finiteFloats(combined[:]) || !finiteFloats(combinedOff[:]) {
+		return nil, false
+	}
 	f := &iccRGBFastLUT{
-		curves:   s.rgb.curves,
-		offset:   s.rgb.matrix.offset,
-		mat:      s.rgb.matrix.matrix,
-		absScale: s.absoluteScale,
-		useAbs:   useAbs,
-		enc:      iccSRGBEncodeTable(),
+		curves: s.rgb.curves,
+		offset: combinedOff,
+		mat:    combined,
+		enc:    srgbHighPrecTable(),
 	}
 	for i := 0; i < 256; i++ {
 		v := inv255FloatLUT[i]
@@ -1309,46 +1457,377 @@ func (s *iccColorSpace) rgbFastLUT(intent Name) (*iccRGBFastLUT, bool) {
 	return f, true
 }
 
-// evalRGB8 将单个8位RGB像素按与iccColorSpace.color等价的数学路径转换为16位sRGB
+// evalRGBFloat 使用预乘矩阵与高精度查找表将单位浮点RGB转换为单位sRGB
+// 入参: r 红分量, g 绿分量, b 蓝分量
+// 返回: float64 sRGB红, float64 sRGB绿, float64 sRGB蓝
+func (f *iccRGBFastLUT) evalRGBFloat(r, g, b float64) (float64, float64, float64) {
+	vr := f.curves[0].evaluate(r)
+	vg := f.curves[1].evaluate(g)
+	vb := f.curves[2].evaluate(b)
+	m := f.mat
+	o := f.offset
+	return srgbEncodeLinear(f.enc, o[0]+m[0]*vr+m[1]*vg+m[2]*vb),
+		srgbEncodeLinear(f.enc, o[1]+m[3]*vr+m[4]*vg+m[5]*vb),
+		srgbEncodeLinear(f.enc, o[2]+m[6]*vr+m[7]*vg+m[8]*vb)
+}
+
+// evalRGB8 将单个8位RGB像素按预乘单矩阵快速路径转换为16位sRGB
 // 入参: r 红色分量, g 绿色分量, b 蓝色分量
 // 返回: uint16 红16位, uint16 绿16位, uint16 蓝16位
 func (f *iccRGBFastLUT) evalRGB8(r, g, b uint8) (uint16, uint16, uint16) {
 	vr, vg, vb := f.rLin[r], f.gLin[g], f.bLin[b]
-	x := f.offset[0] + f.mat[0]*vr + f.mat[3]*vg + f.mat[6]*vb
-	y := f.offset[1] + f.mat[1]*vr + f.mat[4]*vg + f.mat[7]*vb
-	z := f.offset[2] + f.mat[2]*vr + f.mat[5]*vg + f.mat[8]*vb
-	if f.useAbs {
-		x *= f.absScale[0]
-		y *= f.absScale[1]
-		z *= f.absScale[2]
-	}
-	m := iccD50ToLinearSRGB
-	sr := iccSRGBEncode(f.enc, m[0]*x+m[1]*y+m[2]*z)
-	sg := iccSRGBEncode(f.enc, m[3]*x+m[4]*y+m[5]*z)
-	sb := iccSRGBEncode(f.enc, m[6]*x+m[7]*y+m[8]*z)
+	m := f.mat
+	o := f.offset
+	sr := srgbEncodeLinear(f.enc, o[0]+m[0]*vr+m[1]*vg+m[2]*vb)
+	sg := srgbEncodeLinear(f.enc, o[1]+m[3]*vr+m[4]*vg+m[5]*vb)
+	sb := srgbEncodeLinear(f.enc, o[2]+m[6]*vr+m[7]*vg+m[8]*vb)
 	return uint16(math.Round(sr * 65535)), uint16(math.Round(sg * 65535)), uint16(math.Round(sb * 65535))
 }
 
-// evalRGB16 将单个16位RGB像素按与iccColorSpace.color比特等价的数学路径转换为16位sRGB
+// evalRGB8To8 将单个8位RGB像素按预乘单矩阵快速路径直接转换为8位sRGB
+// 入参: r 红色分量, g 绿色分量, b 蓝色分量
+// 返回: uint8 红8位, uint8 绿8位, uint8 蓝8位
+func (f *iccRGBFastLUT) evalRGB8To8(r, g, b uint8) (uint8, uint8, uint8) {
+	vr, vg, vb := f.rLin[r], f.gLin[g], f.bLin[b]
+	m := f.mat
+	o := f.offset
+	sr := srgbEncodeLinear(f.enc, o[0]+m[0]*vr+m[1]*vg+m[2]*vb)
+	sg := srgbEncodeLinear(f.enc, o[1]+m[3]*vr+m[4]*vg+m[5]*vb)
+	sb := srgbEncodeLinear(f.enc, o[2]+m[6]*vr+m[7]*vg+m[8]*vb)
+	return uint8(math.Round(sr * 255)), uint8(math.Round(sg * 255)), uint8(math.Round(sb * 255))
+}
+
+// convertRowRGB8 批量将一行连续8位RGB字节转换为8位sRGB字节
+// 入参: dst 目标RGB行, src 源RGB行
+func (f *iccRGBFastLUT) convertRowRGB8(dst, src []byte) {
+	m := f.mat
+	o := f.offset
+	enc := f.enc
+	for i := 0; i < len(src); i += 3 {
+		vr, vg, vb := f.rLin[src[i]], f.gLin[src[i+1]], f.bLin[src[i+2]]
+		dst[i] = uint8(math.Round(srgbEncodeLinear(enc, o[0]+m[0]*vr+m[1]*vg+m[2]*vb) * 255))
+		dst[i+1] = uint8(math.Round(srgbEncodeLinear(enc, o[1]+m[3]*vr+m[4]*vg+m[5]*vb) * 255))
+		dst[i+2] = uint8(math.Round(srgbEncodeLinear(enc, o[2]+m[6]*vr+m[7]*vg+m[8]*vb) * 255))
+	}
+}
+
+// evalRGB16 将单个16位RGB像素按预乘单矩阵快速路径转换为16位sRGB
 // 入参: r 16位红分量, g 16位绿分量, b 16位蓝分量
 // 返回: uint16 红16位, uint16 绿16位, uint16 蓝16位
 func (f *iccRGBFastLUT) evalRGB16(r, g, b uint16) (uint16, uint16, uint16) {
 	vr := f.curves[0].evaluate(float64(r) / 65535)
 	vg := f.curves[1].evaluate(float64(g) / 65535)
 	vb := f.curves[2].evaluate(float64(b) / 65535)
-	x := f.offset[0] + f.mat[0]*vr + f.mat[3]*vg + f.mat[6]*vb
-	y := f.offset[1] + f.mat[1]*vr + f.mat[4]*vg + f.mat[7]*vb
-	z := f.offset[2] + f.mat[2]*vr + f.mat[5]*vg + f.mat[8]*vb
-	if f.useAbs {
-		x *= f.absScale[0]
-		y *= f.absScale[1]
-		z *= f.absScale[2]
-	}
-	m := iccD50ToLinearSRGB
-	sr := iccSRGBEncode(f.enc, m[0]*x+m[1]*y+m[2]*z)
-	sg := iccSRGBEncode(f.enc, m[3]*x+m[4]*y+m[5]*z)
-	sb := iccSRGBEncode(f.enc, m[6]*x+m[7]*y+m[8]*z)
+	m := f.mat
+	o := f.offset
+	sr := srgbEncodeLinear(f.enc, o[0]+m[0]*vr+m[1]*vg+m[2]*vb)
+	sg := srgbEncodeLinear(f.enc, o[1]+m[3]*vr+m[4]*vg+m[5]*vb)
+	sb := srgbEncodeLinear(f.enc, o[2]+m[6]*vr+m[7]*vg+m[8]*vb)
 	return uint16(math.Round(sr * 65535)), uint16(math.Round(sg * 65535)), uint16(math.Round(sb * 65535))
+}
+
+// cachedLUTFast 按意图懒缓存并返回3D/4D紧凑层级线性快速变换器
+// 入参: intent PDF渲染意图
+// 返回: *iccLUTFast 快速查找表, bool 是否可用
+func (s *iccColorSpace) cachedLUTFast(intent Name) (*iccLUTFast, bool) {
+	if s == nil || s.lut == nil || s.alternate != nil || s.ranges != nil || s.lab {
+		return nil, false
+	}
+	slot, ok := iccIntentSlot(intent)
+	if !ok {
+		return nil, false
+	}
+	if s.fast == nil {
+		return s.buildLUTFast(intent)
+	}
+	s.fast.mu.RLock()
+	if s.fast.lutDone[slot] {
+		lut := s.fast.lut[slot]
+		s.fast.mu.RUnlock()
+		return lut, lut != nil
+	}
+	s.fast.mu.RUnlock()
+	built, valid := s.buildLUTFast(intent)
+	s.fast.mu.Lock()
+	if !s.fast.lutDone[slot] {
+		if valid {
+			s.fast.lut[slot] = built
+		}
+		s.fast.lutDone[slot] = true
+	}
+	res := s.fast.lut[slot]
+	s.fast.mu.Unlock()
+	return res, res != nil
+}
+
+// buildLUTFast 为3通道或4通道CLUT构建紧凑float32层级线性快速查表器
+// 入参: intent PDF渲染意图
+// 返回: *iccLUTFast 快速查表器, bool 是否满足构建条件
+func (s *iccColorSpace) buildLUTFast(intent Name) (*iccLUTFast, bool) {
+	if s == nil || s.lut == nil || s.alternate != nil || s.ranges != nil || s.lab {
+		return nil, false
+	}
+	for _, proc := range s.toFloat {
+		if proc != nil {
+			return nil, false
+		}
+	}
+	legacy := intent
+	useAbs := false
+	if legacy == "AbsoluteColorimetric" {
+		legacy = "RelativeColorimetric"
+		useAbs = true
+		for _, scale := range s.absoluteScale {
+			if scale == 0 || !finiteFloat(scale) {
+				return nil, false
+			}
+		}
+	}
+	idx, err := iccIntentIndex(legacy)
+	if err != nil {
+		return nil, false
+	}
+	lut := s.lut.toPCS[idx]
+	if lut == nil {
+		lut = s.lut.toPCS[0]
+	}
+	if lut == nil {
+		return nil, false
+	}
+	d50Mat := iccD50ToLinearSRGB
+	if useAbs {
+		for c := range 3 {
+			sc := s.absoluteScale[c]
+			d50Mat[c] *= sc
+			d50Mat[3+c] *= sc
+			d50Mat[6+c] *= sc
+		}
+	}
+	f := &iccLUTFast{
+		pcsXYZ:    s.lut.pcs == "XYZ ",
+		labScale:  1.0,
+		d50ToSRGB: d50Mat,
+		enc:       srgbHighPrecTable(),
+	}
+	if lut.pipeline != nil {
+		p := lut.pipeline
+		if p.reverse || (p.input != 3 && p.input != 4) || p.output != 3 || len(p.values) == 0 || len(p.grid) != p.input {
+			return nil, false
+		}
+		f.channels = p.input
+		f.pipeM = p.m
+		f.pipeMatrix = p.matrix
+		f.pipeB = p.b
+		f.outputIdentity = true
+		stride := int32(3)
+		for d := p.input - 1; d >= 0; d-- {
+			f.strides[d] = stride
+			stride *= int32(p.grid[d])
+		}
+		for d := range p.input {
+			scale := float64(p.grid[d] - 1)
+			limit := p.grid[d] - 2
+			for i := range 256 {
+				v := inv255FloatLUT[i]
+				if d < len(p.a) {
+					v = p.a[d].evaluate(v)
+				}
+				if !(v > 0) {
+					v = 0
+				} else if v > 1 {
+					v = 1
+				}
+				x := v * scale
+				gi := min(int(x), limit)
+				f.inIdx[d][i] = int32(gi) * f.strides[d]
+				f.inFrac[d][i] = float32(x - float64(gi))
+			}
+		}
+		f.values = make([]float32, len(p.values))
+		for i, v := range p.values {
+			f.values[i] = float32(v)
+		}
+		return f, true
+	}
+	ch := len(lut.input)
+	if (ch != 3 && ch != 4) || len(lut.output) != 3 || lut.grid < 2 {
+		return nil, false
+	}
+	if ch == 3 && lut.matrix != ([9]float64{1, 0, 0, 0, 1, 0, 0, 0, 1}) {
+		return nil, false
+	}
+	if lut.precision == 16 {
+		f.labScale = 65535.0 / 65280
+	}
+	f.channels = ch
+	f.outputCurves = lut.output
+	f.outputIdentity = lut.outputIdentity
+	stride := int32(3)
+	for d := ch - 1; d >= 0; d-- {
+		f.strides[d] = stride
+		stride *= int32(lut.grid)
+	}
+	scale := float64(lut.grid - 1)
+	limit := lut.grid - 2
+	for d := range ch {
+		for i := range 256 {
+			v := inv255FloatLUT[i]
+			if !lut.inputIdentity {
+				v = iccLookupCurve(lut.input[d], v)
+			}
+			x := v * scale
+			gi := min(int(x), limit)
+			f.inIdx[d][i] = int32(gi) * f.strides[d]
+			f.inFrac[d][i] = float32(x - float64(gi))
+		}
+	}
+	f.values = make([]float32, len(lut.values))
+	for i, v := range lut.values {
+		f.values[i] = float32(v)
+	}
+	return f, true
+}
+
+// finishPCS 将插值所得3通道PCS分量转换为8位sRGB
+// 入参: p0 第一PCS分量, p1 第二PCS分量, p2 第三PCS分量
+// 返回: uint8 红8位, uint8 绿8位, uint8 蓝8位
+func (f *iccLUTFast) finishPCS(p0, p1, p2 float64) (uint8, uint8, uint8) {
+	if !f.outputIdentity {
+		p0 = iccLookupCurve(f.outputCurves[0], p0)
+		p1 = iccLookupCurve(f.outputCurves[1], p1)
+		p2 = iccLookupCurve(f.outputCurves[2], p2)
+	}
+	if len(f.pipeM) == 3 {
+		p0 = f.pipeM[0].evaluate(p0)
+		p1 = f.pipeM[1].evaluate(p1)
+		p2 = f.pipeM[2].evaluate(p2)
+	}
+	if len(f.pipeMatrix) == 12 {
+		m := f.pipeMatrix
+		n0 := m[0]*p0 + m[1]*p1 + m[2]*p2 + m[9]
+		n1 := m[3]*p0 + m[4]*p1 + m[5]*p2 + m[10]
+		n2 := m[6]*p0 + m[7]*p1 + m[8]*p2 + m[11]
+		p0, p1, p2 = n0, n1, n2
+	}
+	if len(f.pipeB) == 3 {
+		p0 = f.pipeB[0].evaluate(p0)
+		p1 = f.pipeB[1].evaluate(p1)
+		p2 = f.pipeB[2].evaluate(p2)
+	}
+	var x, y, z float64
+	if f.pcsXYZ {
+		const xyzScale = 65535.0 / 32768.0
+		x, y, z = p0*xyzScale, p1*xyzScale, p2*xyzScale
+	} else {
+		l := p0 * 100 * f.labScale
+		if l > 100 {
+			l = 100
+		}
+		a := p1*255*f.labScale - 128
+		b := p2*255*f.labScale - 128
+		fy := (l + 16) / 116
+		fx, fz := fy+a/500, fy-b/200
+		const cut = 6.0 / 29.0
+		const slope = 3 * (6.0 / 29.0) * (6.0 / 29.0)
+		const shift = 4.0 / 29.0
+		if fx > cut {
+			x = 0.9642 * fx * fx * fx
+		} else {
+			x = 0.9642 * slope * (fx - shift)
+		}
+		if fy > cut {
+			y = fy * fy * fy
+		} else {
+			y = slope * (fy - shift)
+		}
+		if fz > cut {
+			z = 0.8249 * fz * fz * fz
+		} else {
+			z = 0.8249 * slope * (fz - shift)
+		}
+	}
+	m := f.d50ToSRGB
+	return uint8(math.Round(srgbEncodeLinear(f.enc, m[0]*x+m[1]*y+m[2]*z) * 255)),
+		uint8(math.Round(srgbEncodeLinear(f.enc, m[3]*x+m[4]*y+m[5]*z) * 255)),
+		uint8(math.Round(srgbEncodeLinear(f.enc, m[6]*x+m[7]*y+m[8]*z) * 255))
+}
+
+// eval3D8 使用紧凑float32零分支层级三线性插值将8位3通道像素转为8位sRGB
+// 入参: c0, c1, c2 三通道8位样本
+// 返回: uint8 红, uint8 绿, uint8 蓝
+func (f *iccLUTFast) eval3D8(c0, c1, c2 uint8) (uint8, uint8, uint8) {
+	v := f.values
+	p := f.inIdx[0][c0] + f.inIdx[1][c1] + f.inIdx[2][c2]
+	dx, dy, dz := f.inFrac[0][c0], f.inFrac[1][c1], f.inFrac[2][c2]
+	sX, sY := f.strides[0], f.strides[1]
+	p1 := p + sY
+	p2 := p + sX
+	p3 := p2 + sY
+	q0 := v[p : p+6 : p+6]
+	q1 := v[p1 : p1+6 : p1+6]
+	q2 := v[p2 : p2+6 : p2+6]
+	q3 := v[p3 : p3+6 : p3+6]
+	l00, a00, b00 := q0[0]+dz*(q0[3]-q0[0]), q0[1]+dz*(q0[4]-q0[1]), q0[2]+dz*(q0[5]-q0[2])
+	l01, a01, b01 := q1[0]+dz*(q1[3]-q1[0]), q1[1]+dz*(q1[4]-q1[1]), q1[2]+dz*(q1[5]-q1[2])
+	l10, a10, b10 := q2[0]+dz*(q2[3]-q2[0]), q2[1]+dz*(q2[4]-q2[1]), q2[2]+dz*(q2[5]-q2[2])
+	l11, a11, b11 := q3[0]+dz*(q3[3]-q3[0]), q3[1]+dz*(q3[4]-q3[1]), q3[2]+dz*(q3[5]-q3[2])
+	l0, a0, b0 := l00+dy*(l01-l00), a00+dy*(a01-a00), b00+dy*(b01-b00)
+	l1, a1, b1 := l10+dy*(l11-l10), a10+dy*(a11-a10), b10+dy*(b11-b10)
+	return f.finishPCS(float64(l0+dx*(l1-l0)), float64(a0+dx*(a1-a0)), float64(b0+dx*(b1-b0)))
+}
+
+// eval4D8 使用紧凑float32零分支层级四线性插值将8位CMYK像素转为8位sRGB
+// 入参: c, m, y, k 四通道8位样本
+// 返回: uint8 红, uint8 绿, uint8 蓝
+func (f *iccLUTFast) eval4D8(c, m, y, k uint8) (uint8, uint8, uint8) {
+	v := f.values
+	p := f.inIdx[0][c] + f.inIdx[1][m] + f.inIdx[2][y] + f.inIdx[3][k]
+	dc, dm, dy, dk := f.inFrac[0][c], f.inFrac[1][m], f.inFrac[2][y], f.inFrac[3][k]
+	sC, sM, sY := f.strides[0], f.strides[1], f.strides[2]
+	p1 := p + sY
+	p2 := p + sM
+	p3 := p2 + sY
+	pC := p + sC
+	pC1 := pC + sY
+	pC2 := pC + sM
+	pC3 := pC2 + sY
+	q000 := v[p : p+6 : p+6]
+	q001 := v[p1 : p1+6 : p1+6]
+	q010 := v[p2 : p2+6 : p2+6]
+	q011 := v[p3 : p3+6 : p3+6]
+	q100 := v[pC : pC+6 : pC+6]
+	q101 := v[pC1 : pC1+6 : pC1+6]
+	q110 := v[pC2 : pC2+6 : pC2+6]
+	q111 := v[pC3 : pC3+6 : pC3+6]
+	l000, a000, b000 := q000[0]+dk*(q000[3]-q000[0]), q000[1]+dk*(q000[4]-q000[1]), q000[2]+dk*(q000[5]-q000[2])
+	l001, a001, b001 := q001[0]+dk*(q001[3]-q001[0]), q001[1]+dk*(q001[4]-q001[1]), q001[2]+dk*(q001[5]-q001[2])
+	l010, a010, b010 := q010[0]+dk*(q010[3]-q010[0]), q010[1]+dk*(q010[4]-q010[1]), q010[2]+dk*(q010[5]-q010[2])
+	l011, a011, b011 := q011[0]+dk*(q011[3]-q011[0]), q011[1]+dk*(q011[4]-q011[1]), q011[2]+dk*(q011[5]-q011[2])
+	l100, a100, b100 := q100[0]+dk*(q100[3]-q100[0]), q100[1]+dk*(q100[4]-q100[1]), q100[2]+dk*(q100[5]-q100[2])
+	l101, a101, b101 := q101[0]+dk*(q101[3]-q101[0]), q101[1]+dk*(q101[4]-q101[1]), q101[2]+dk*(q101[5]-q101[2])
+	l110, a110, b110 := q110[0]+dk*(q110[3]-q110[0]), q110[1]+dk*(q110[4]-q110[1]), q110[2]+dk*(q110[5]-q110[2])
+	l111, a111, b111 := q111[0]+dk*(q111[3]-q111[0]), q111[1]+dk*(q111[4]-q111[1]), q111[2]+dk*(q111[5]-q111[2])
+	l00, a00, b00 := l000+dy*(l001-l000), a000+dy*(a001-a000), b000+dy*(b001-b000)
+	l01, a01, b01 := l010+dy*(l011-l010), a010+dy*(a011-a010), b010+dy*(b011-b010)
+	l10, a10, b10 := l100+dy*(l101-l100), a100+dy*(a101-a100), b100+dy*(b101-b100)
+	l11, a11, b11 := l110+dy*(l111-l110), a110+dy*(a111-a110), b110+dy*(b111-b110)
+	l0, a0, b0 := l00+dm*(l01-l00), a00+dm*(a01-a00), b00+dm*(b01-b00)
+	l1, a1, b1 := l10+dm*(l11-l10), a10+dm*(a11-a10), b10+dm*(b11-b10)
+	return f.finishPCS(float64(l0+dc*(l1-l0)), float64(a0+dc*(a1-a0)), float64(b0+dc*(b1-b0)))
+}
+
+// convertRow8 批量将一行8位3通道或4通道像素转换为8位sRGB字节
+// 入参: dst 目标RGB行, src 源3或4通道行
+func (f *iccLUTFast) convertRow8(dst, src []byte) {
+	if f.channels == 4 {
+		for sOff, dOff := 0, 0; sOff < len(src); sOff, dOff = sOff+4, dOff+3 {
+			dst[dOff], dst[dOff+1], dst[dOff+2] = f.eval4D8(src[sOff], src[sOff+1], src[sOff+2], src[sOff+3])
+		}
+		return
+	}
+	for off := 0; off < len(src); off += 3 {
+		dst[off], dst[off+1], dst[off+2] = f.eval3D8(src[off], src[off+1], src[off+2])
+	}
 }
 
 // validateRGBGroupSpaceContext 在取消上下文内检查混合空间与sRGB的偏差是否在8位量化精度内
@@ -1556,23 +2035,40 @@ func (r *Reader) remapICCAlternate(ctx context.Context, object Array, resources 
 	}
 	var cause error
 	if !state.iccV5[streamKey] {
-		var data []byte
-		data, cause = r.DecodeStreamContext(ctx, stream)
-		if cause == nil {
-			var profile *iccColorSpace
-			profile, cause = r.readICCProfileData(data, int(count))
-			if cause == nil && profile != nil {
+		if refEntry, hit := r.lookupICCRef(stream, int(count)); hit {
+			if refEntry.isV5 {
+				if state.iccV5 == nil {
+					state.iccV5 = make(map[iccStreamKey]bool)
+				}
+				state.iccV5[streamKey] = true
+			} else if refEntry.space != nil {
 				if state.iccValid == nil {
 					state.iccValid = make(map[iccStreamKey]bool)
 				}
 				state.iccValid[streamKey] = true
 				return object, nil
 			}
-			if cause == nil && profile == nil {
-				if state.iccV5 == nil {
-					state.iccV5 = make(map[iccStreamKey]bool)
+		} else {
+			var data []byte
+			data, cause = r.DecodeStreamContext(ctx, stream)
+			if cause == nil {
+				var profile *iccColorSpace
+				profile, cause = r.readICCProfileData(data, int(count))
+				if cause == nil && profile != nil {
+					r.storeICCRef(stream, int(count), profile, false)
+					if state.iccValid == nil {
+						state.iccValid = make(map[iccStreamKey]bool)
+					}
+					state.iccValid[streamKey] = true
+					return object, nil
 				}
-				state.iccV5[streamKey] = true
+				if cause == nil && profile == nil {
+					r.storeICCRef(stream, int(count), nil, true)
+					if state.iccV5 == nil {
+						state.iccV5 = make(map[iccStreamKey]bool)
+					}
+					state.iccV5[streamKey] = true
+				}
 			}
 		}
 	}
@@ -1712,7 +2208,7 @@ func (r *Reader) readICCAlternate(ctx context.Context, stream *Stream, count int
 	return profile, nil
 }
 
-// canonicalObjectDigest 在取消上下文与节点字节预算内计算颜色空间定义对象的内容摘要，复用共享内存DAG子摘要
+// canonicalObjectDigest 在取消上下文与节点字节预算内计算颜色空间定义对象的内容摘要，复用共享内存DAG子摘要与单一SHA-256实例
 // 入参: ctx 取消上下文, object 颜色空间定义对象
 // 返回: [32]byte 内容摘要, bool 是否生成有效摘要, error 上下文取消错误
 func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]byte, bool, error) {
@@ -1723,7 +2219,16 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 	refMemo := make(map[Reference][32]byte)
 	refActive := make(map[Reference]bool)
 	var pinned []Object
-	writeBytes := func(h hash.Hash, data []byte) (bool, error) {
+	h := canonicalDigestHashPool.Get().(hash.Hash)
+	defer canonicalDigestHashPool.Put(h)
+	reserveBytes := func(n int64) bool {
+		if n > maxCanonicalDigestBytes-totalBytes {
+			return false
+		}
+		totalBytes += n
+		return true
+	}
+	writeBytes := func(data []byte) (bool, error) {
 		if int64(len(data)) > maxCanonicalDigestBytes-totalBytes {
 			return false, nil
 		}
@@ -1737,10 +2242,10 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 		}
 		return true, nil
 	}
-	writeU64 := func(h hash.Hash, v uint64) (bool, error) {
+	writeU64 := func(v uint64) (bool, error) {
 		var buf [8]byte
 		binary.LittleEndian.PutUint64(buf[:], v)
-		return writeBytes(h, buf[:])
+		return writeBytes(buf[:])
 	}
 	var digest func(Object, int) ([32]byte, bool, bool, error)
 	digest = func(value Object, depth int) ([32]byte, bool, bool, error) {
@@ -1773,14 +2278,12 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 				}
 				return sum, ok, cyclic, derr
 			}
-			h := sha256.New()
-			if ok, err := writeBytes(h, []byte{9}); !ok || err != nil {
-				return [32]byte{}, false, false, err
-			}
-			if ok, err := writeU64(h, uint64(v.Number)); !ok || err != nil {
-				return [32]byte{}, false, false, err
-			}
-			if ok, err := writeU64(h, uint64(v.Generation)); !ok || err != nil {
+			h.Reset()
+			var buf [17]byte
+			buf[0] = 9
+			binary.LittleEndian.PutUint64(buf[1:9], uint64(v.Number))
+			binary.LittleEndian.PutUint64(buf[9:17], uint64(v.Generation))
+			if ok, err := writeBytes(buf[:]); !ok || err != nil {
 				return [32]byte{}, false, false, err
 			}
 			var sum [32]byte
@@ -1799,12 +2302,13 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 				active[key] = true
 				defer delete(active, key)
 			}
-			h := sha256.New()
-			if ok, err := writeBytes(h, []byte{6}); !ok || err != nil {
-				return [32]byte{}, false, false, err
+			if !reserveBytes(9) {
+				return [32]byte{}, false, false, nil
 			}
-			if ok, err := writeU64(h, uint64(len(v))); !ok || err != nil {
-				return [32]byte{}, false, false, err
+			var stackChildren [8][32]byte
+			children := stackChildren[:0]
+			if len(v) > len(stackChildren) {
+				children = make([][32]byte, 0, len(v))
 			}
 			cyclic := false
 			for _, item := range v {
@@ -1813,9 +2317,18 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 					return [32]byte{}, false, false, err
 				}
 				cyclic = cyclic || childCyclic
-				if ok, err := writeBytes(h, child[:]); !ok || err != nil {
-					return [32]byte{}, false, false, err
+				if !reserveBytes(32) {
+					return [32]byte{}, false, false, nil
 				}
+				children = append(children, child)
+			}
+			h.Reset()
+			var hdr [9]byte
+			hdr[0] = 6
+			binary.LittleEndian.PutUint64(hdr[1:9], uint64(len(v)))
+			h.Write(hdr[:])
+			for i := range children {
+				h.Write(children[i][:])
 			}
 			var sum [32]byte
 			h.Sum(sum[:0])
@@ -1837,29 +2350,37 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 				active[key] = true
 				defer delete(active, key)
 			}
-			h := sha256.New()
-			if ok, err := writeBytes(h, []byte{7}); !ok || err != nil {
-				return [32]byte{}, false, false, err
+			if !reserveBytes(9) {
+				return [32]byte{}, false, false, nil
 			}
-			if ok, err := writeU64(h, uint64(len(v))); !ok || err != nil {
-				return [32]byte{}, false, false, err
-			}
+			keys := slices.Sorted(maps.Keys(v))
+			childSums := make([][32]byte, len(keys))
 			cyclic := false
-			for _, name := range slices.Sorted(maps.Keys(v)) {
-				if ok, err := writeU64(h, uint64(len(name))); !ok || err != nil {
-					return [32]byte{}, false, false, err
-				}
-				if ok, err := writeBytes(h, []byte(name)); !ok || err != nil {
-					return [32]byte{}, false, false, err
+			for i, name := range keys {
+				if !reserveBytes(8 + int64(len(name))) {
+					return [32]byte{}, false, false, nil
 				}
 				child, ok, childCyclic, err := digest(v[name], depth+1)
 				if !ok || err != nil {
 					return [32]byte{}, false, false, err
 				}
 				cyclic = cyclic || childCyclic
-				if ok, err := writeBytes(h, child[:]); !ok || err != nil {
-					return [32]byte{}, false, false, err
+				if !reserveBytes(32) {
+					return [32]byte{}, false, false, nil
 				}
+				childSums[i] = child
+			}
+			h.Reset()
+			var hdr [9]byte
+			hdr[0] = 7
+			binary.LittleEndian.PutUint64(hdr[1:9], uint64(len(v)))
+			h.Write(hdr[:])
+			var lenBuf [8]byte
+			for i, name := range keys {
+				binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(name)))
+				h.Write(lenBuf[:])
+				h.Write([]byte(name))
+				h.Write(childSums[i][:])
 			}
 			var sum [32]byte
 			h.Sum(sum[:0])
@@ -1870,8 +2391,8 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 			return sum, true, cyclic, nil
 		case *Stream:
 			if v == nil {
-				h := sha256.New()
-				if ok, err := writeBytes(h, []byte{0}); !ok || err != nil {
+				h.Reset()
+				if ok, err := writeBytes([]byte{0}); !ok || err != nil {
 					return [32]byte{}, false, false, err
 				}
 				var sum [32]byte
@@ -1887,21 +2408,23 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 			}
 			active[key] = true
 			defer delete(active, key)
-			h := sha256.New()
-			if ok, err := writeBytes(h, []byte{8}); !ok || err != nil {
-				return [32]byte{}, false, false, err
+			if !reserveBytes(1) {
+				return [32]byte{}, false, false, nil
 			}
 			dictSum, ok, cyclic, err := digest(v.Dictionary, depth+1)
 			if !ok || err != nil {
 				return [32]byte{}, false, false, err
 			}
-			if ok, err := writeBytes(h, dictSum[:]); !ok || err != nil {
-				return [32]byte{}, false, false, err
+			if !reserveBytes(40) {
+				return [32]byte{}, false, false, nil
 			}
-			if ok, err := writeU64(h, uint64(len(v.Data))); !ok || err != nil {
-				return [32]byte{}, false, false, err
-			}
-			if ok, err := writeBytes(h, v.Data); !ok || err != nil {
+			h.Reset()
+			var hdr [41]byte
+			hdr[0] = 8
+			copy(hdr[1:33], dictSum[:])
+			binary.LittleEndian.PutUint64(hdr[33:41], uint64(len(v.Data)))
+			h.Write(hdr[:])
+			if ok, err := writeBytes(v.Data); !ok || err != nil {
 				return [32]byte{}, false, false, err
 			}
 			var sum [32]byte
@@ -1912,27 +2435,27 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 			}
 			return sum, true, cyclic, nil
 		}
-		h := sha256.New()
+		h.Reset()
 		switch v := value.(type) {
 		case nil:
-			if ok, err := writeBytes(h, []byte{0}); !ok || err != nil {
+			if ok, err := writeBytes([]byte{0}); !ok || err != nil {
 				return [32]byte{}, false, false, err
 			}
 		case Boolean:
 			if v {
-				if ok, err := writeBytes(h, []byte{1, 1}); !ok || err != nil {
+				if ok, err := writeBytes([]byte{1, 1}); !ok || err != nil {
 					return [32]byte{}, false, false, err
 				}
 			} else {
-				if ok, err := writeBytes(h, []byte{1, 0}); !ok || err != nil {
+				if ok, err := writeBytes([]byte{1, 0}); !ok || err != nil {
 					return [32]byte{}, false, false, err
 				}
 			}
 		case Integer:
-			if ok, err := writeBytes(h, []byte{2}); !ok || err != nil {
-				return [32]byte{}, false, false, err
-			}
-			if ok, err := writeU64(h, uint64(v)); !ok || err != nil {
+			var buf [9]byte
+			buf[0] = 2
+			binary.LittleEndian.PutUint64(buf[1:9], uint64(v))
+			if ok, err := writeBytes(buf[:]); !ok || err != nil {
 				return [32]byte{}, false, false, err
 			}
 		case Real:
@@ -1940,30 +2463,30 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 			if f == 0 {
 				f = 0
 			}
-			if ok, err := writeBytes(h, []byte{3}); !ok || err != nil {
-				return [32]byte{}, false, false, err
-			}
-			if ok, err := writeU64(h, math.Float64bits(f)); !ok || err != nil {
+			var buf [9]byte
+			buf[0] = 3
+			binary.LittleEndian.PutUint64(buf[1:9], math.Float64bits(f))
+			if ok, err := writeBytes(buf[:]); !ok || err != nil {
 				return [32]byte{}, false, false, err
 			}
 		case Name:
-			if ok, err := writeBytes(h, []byte{4}); !ok || err != nil {
+			if ok, err := writeBytes([]byte{4}); !ok || err != nil {
 				return [32]byte{}, false, false, err
 			}
-			if ok, err := writeU64(h, uint64(len(v))); !ok || err != nil {
+			if ok, err := writeU64(uint64(len(v))); !ok || err != nil {
 				return [32]byte{}, false, false, err
 			}
-			if ok, err := writeBytes(h, []byte(v)); !ok || err != nil {
+			if ok, err := writeBytes([]byte(v)); !ok || err != nil {
 				return [32]byte{}, false, false, err
 			}
 		case String:
-			if ok, err := writeBytes(h, []byte{5}); !ok || err != nil {
+			if ok, err := writeBytes([]byte{5}); !ok || err != nil {
 				return [32]byte{}, false, false, err
 			}
-			if ok, err := writeU64(h, uint64(len(v))); !ok || err != nil {
+			if ok, err := writeU64(uint64(len(v))); !ok || err != nil {
 				return [32]byte{}, false, false, err
 			}
-			if ok, err := writeBytes(h, v); !ok || err != nil {
+			if ok, err := writeBytes(v); !ok || err != nil {
 				return [32]byte{}, false, false, err
 			}
 		default:
@@ -2258,31 +2781,12 @@ func iccIntentIndex(intent Name) (int, error) {
 // 返回: [3]float64 单位sRGB分量
 func iccXYZRGB(xyz [3]float64) [3]float64 {
 	m := iccD50ToLinearSRGB
-	table := iccSRGBEncodeTable()
+	table := srgbHighPrecTable()
 	return [3]float64{
-		iccSRGBEncode(table, m[0]*xyz[0]+m[1]*xyz[1]+m[2]*xyz[2]),
-		iccSRGBEncode(table, m[3]*xyz[0]+m[4]*xyz[1]+m[5]*xyz[2]),
-		iccSRGBEncode(table, m[6]*xyz[0]+m[7]*xyz[1]+m[8]*xyz[2]),
+		srgbEncodeLinear(table, m[0]*xyz[0]+m[1]*xyz[1]+m[2]*xyz[2]),
+		srgbEncodeLinear(table, m[3]*xyz[0]+m[4]*xyz[1]+m[5]*xyz[2]),
+		srgbEncodeLinear(table, m[6]*xyz[0]+m[7]*xyz[1]+m[8]*xyz[2]),
 	}
-}
-
-// iccSRGBEncode 通过预计算表线性插值将线性分量编码为sRGB
-// 入参: table 编码查找表, v 线性分量
-// 返回: float64 单位sRGB分量
-func iccSRGBEncode(table *[8193]float32, v float64) float64 {
-	if !(v > 0) {
-		return 0
-	}
-	if v >= 1 {
-		return 1
-	}
-	if v <= 0.0031308 {
-		return 12.92 * v
-	}
-	x := v * 8192
-	i := int(x)
-	a := float64(table[i])
-	return a + (x-float64(i))*(float64(table[i+1])-a)
 }
 
 // evaluate 按矩阵、输入表、多维线性插值和输出表求值

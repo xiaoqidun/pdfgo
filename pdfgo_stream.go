@@ -40,101 +40,12 @@ const defaultMaxStreamBytes int64 = 256 << 20
 // defaultMaxFilterChain 限制单个流默认最大过滤器链深度
 const defaultMaxFilterChain = 16
 
-// streamFilterAliases 保存内联图像的标准过滤器缩写
-var streamFilterAliases = map[Name]Name{
-	"AHx": "ASCIIHexDecode",
-	"A85": "ASCII85Decode",
-	"LZW": "LZWDecode",
-	"Fl":  "FlateDecode",
-	"RL":  "RunLengthDecode",
-	"CCF": "CCITTFaxDecode",
-	"DCT": "DCTDecode",
-}
-
-// flateReaderPool 复用zlib解码器，降低高频Flate流解压的堆分配
-var flateReaderPool sync.Pool
-
-// brotliReaderPool 复用标准窗口Brotli解码器，降低高频Brotli流解压的堆分配
-var brotliReaderPool sync.Pool
-
-// brotliLargeReaderPool 复用大窗口Brotli解码器，与标准窗口缓冲池隔离
-var brotliLargeReaderPool sync.Pool
-
-// emptyZlibStream 保存空数据的合法zlib流，用于在归还解码器时解除原输入引用
-var emptyZlibStream = []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
-
-// filterRefEntry 保存过滤器间接引用的只读解析结果或原始解析错误
-type filterRefEntry struct {
-	value Object
-	err   error
-}
-
-// Stream 保存流字典、未经解码的数据及间接对象引用
-// 多工作视图并发场景应通过Reader.DecodeStreamContext解码共享流
-type Stream struct {
-	Dictionary     Dictionary
-	Data           []byte
-	Reference      Reference
-	reader         *Reader
-	cache          *objectCache
-	filterRefs     map[Reference]filterRefEntry
-	maxStreamBytes int64
-	maxFilterChain int
-	hasWarning     bool
-	decrypted      bool
-	compressed     bool
-}
-
-// contextInput 在分块读取之间检查取消
-type contextInput struct {
-	ctx    context.Context
-	reader io.Reader
-}
-
-// brotliBitReader 按LSB优先读取Brotli比特流，用于元块头及压缩块边界预检
-type brotliBitReader struct {
-	data      []byte
-	bitPos    int64
-	totalBits int64
-}
-
-// brotliHuffman 保存Brotli规范霍夫曼表，用于预检跳过非末尾压缩块
-type brotliHuffman struct {
-	single    bool
-	singleSym uint16
-	maxLen    int
-	count     [16]int
-	firstCode [16]int
-	firstSym  [16]int
-	symbols   []uint16
-}
-
-// brotliSkipStatus 表示压缩元块预检跳过的状态结果
-type brotliSkipStatus uint8
-
 // brotliSkipDone 等常量表示压缩元块预检跳过的结果状态
 const (
 	brotliSkipDone brotliSkipStatus = iota
 	brotliSkipUnsupported
 	brotliSkipTruncated
 	brotliSkipCorrupt
-)
-
-// brotliCodeLenOrder 等常量表对应RFC 7932霍夫曼码长、块长、插入复制长度及大窗口距离上限定义
-var (
-	brotliCodeLenOrder     = [18]byte{1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15}
-	brotliCodeLenPrefixLen = [16]byte{2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4}
-	brotliCodeLenPrefixVal = [16]byte{0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5}
-	brotliBlockLenOffset   = [26]uint32{1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625}
-	brotliBlockLenExtra    = [26]uint{2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24}
-	brotliInsBase          = [24]uint32{0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594}
-	brotliInsExtra         = [24]uint{0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24}
-	brotliCopyBase         = [24]uint32{2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118}
-	brotliCopyExtra        = [24]uint{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24}
-	brotliCmdInsRange      = [11]uint8{0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16}
-	brotliCmdCopyRange     = [11]uint8{0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16}
-	brotliMaxDistSymBound  = [4]uint32{0, 4, 12, 28}
-	brotliMaxDistSymDiff   = [4]uint32{73, 126, 228, 424}
 )
 
 // 输出压缩模式：原始、无损和有损
@@ -165,6 +76,165 @@ type CompressionOptions struct {
 	Level   CompressionLevel `json:"level,omitempty"`
 	Quality int              `json:"quality,omitempty"`
 	MaxDPI  int              `json:"maxDPI,omitempty"`
+}
+
+// Stream 保存流字典、未经解码的数据及间接对象引用
+// 多工作视图并发场景应通过Reader.DecodeStreamContext解码共享流
+type Stream struct {
+	Dictionary     Dictionary
+	Data           []byte
+	Reference      Reference
+	reader         *Reader
+	cache          *objectCache
+	filterRefs     map[Reference]filterRefEntry
+	maxStreamBytes int64
+	maxFilterChain int
+	hasWarning     bool
+	decrypted      bool
+	compressed     bool
+}
+
+// filterRefEntry 保存过滤器间接引用的只读解析结果或原始解析错误
+type filterRefEntry struct {
+	value Object
+	err   error
+}
+
+// lzwScratch 保存LZW解码字典、码长表与展开栈，借用sync.Pool避免高频栈清零与堆逃逸
+type lzwScratch struct {
+	prefixes [4096]uint16
+	lengths  [4096]uint16
+	suffixes [4096]byte
+	stack    [4096]byte
+}
+
+// contextInput 在分块读取之间检查取消
+type contextInput struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+// brotliBitReader 按LSB优先读取Brotli比特流，用于元块头及压缩块边界预检
+type brotliBitReader struct {
+	data      []byte
+	bitPos    int64
+	totalBits int64
+}
+
+// brotliHuffman 保存Brotli规范霍夫曼表，用于预检跳过非末尾压缩块
+type brotliHuffman struct {
+	single    bool
+	singleSym uint16
+	maxLen    int
+	count     [16]int
+	firstCode [16]int
+	firstSym  [16]int
+	symbols   []uint16
+}
+
+// brotliSkipStatus 表示压缩元块预检跳过的状态结果
+type brotliSkipStatus uint8
+
+// streamFilterAliases 保存内联图像的标准过滤器缩写
+var streamFilterAliases = map[Name]Name{
+	"AHx": "ASCIIHexDecode",
+	"A85": "ASCII85Decode",
+	"LZW": "LZWDecode",
+	"Fl":  "FlateDecode",
+	"RL":  "RunLengthDecode",
+	"CCF": "CCITTFaxDecode",
+	"DCT": "DCTDecode",
+}
+
+// flateReaderPool 复用zlib解码器，降低高频Flate流解压的堆分配
+var flateReaderPool sync.Pool
+
+// brotliReaderPool 复用标准窗口Brotli解码器，降低高频Brotli流解压的堆分配
+var brotliReaderPool sync.Pool
+
+// brotliLargeReaderPool 复用大窗口Brotli解码器，与标准窗口缓冲池隔离
+var brotliLargeReaderPool sync.Pool
+
+// lzwScratchPool 复用LZW解码字典缓冲
+var lzwScratchPool = sync.Pool{
+	New: func() any {
+		return new(lzwScratch)
+	},
+}
+
+// streamBufPool 复用多级流解码中间缓冲区，超过4MiB不回收防止常驻内存膨胀
+var streamBufPool = sync.Pool{
+	New: func() any {
+		return new(bytes.Buffer)
+	},
+}
+
+// emptyZlibStream 保存空数据的合法zlib流，用于在归还解码器时解除原输入引用
+var emptyZlibStream = []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
+
+// brotliCodeLenOrder 等常量表对应RFC 7932霍夫曼码长、块长、插入复制长度及大窗口距离上限定义
+var (
+	brotliCodeLenOrder     = [18]byte{1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	brotliCodeLenPrefixLen = [16]byte{2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4}
+	brotliCodeLenPrefixVal = [16]byte{0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5}
+	brotliBlockLenOffset   = [26]uint32{1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625}
+	brotliBlockLenExtra    = [26]uint{2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24}
+	brotliInsBase          = [24]uint32{0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594}
+	brotliInsExtra         = [24]uint{0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24}
+	brotliCopyBase         = [24]uint32{2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118}
+	brotliCopyExtra        = [24]uint{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24}
+	brotliCmdInsRange      = [11]uint8{0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16}
+	brotliCmdCopyRange     = [11]uint8{0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16}
+	brotliMaxDistSymBound  = [4]uint32{0, 4, 12, 28}
+	brotliMaxDistSymDiff   = [4]uint32{73, 126, 228, 424}
+)
+
+// acquireStreamBuffer 从缓冲池借用流解码临时缓冲
+// 入参: hint 预估字节容量
+// 返回: *bytes.Buffer 可写缓冲
+func acquireStreamBuffer(hint int) *bytes.Buffer {
+	buf := streamBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	if hint > 0 && buf.Cap() < hint && hint <= 4<<20 {
+		buf.Grow(hint)
+	}
+	return buf
+}
+
+// releaseStreamBuffer 将未超限的流解码缓冲归还缓冲池
+// 入参: buf 待归还缓冲
+func releaseStreamBuffer(buf *bytes.Buffer) {
+	if buf == nil || buf.Cap() > 4<<20 {
+		return
+	}
+	buf.Reset()
+	streamBufPool.Put(buf)
+}
+
+// isStandardStreamFilter 精确匹配PDF标准流过滤器名称，零分配短路常规路径
+// 入参: name 过滤器名称
+// 返回: bool 是否为标准过滤器名
+func isStandardStreamFilter(name Name) bool {
+	switch name {
+	case "FlateDecode", "BrotliDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode", "CCITTFaxDecode", "DCTDecode", "JPXDecode", "JXLDecode", "JBIG2Decode", "Crypt":
+		return true
+	}
+	return false
+}
+
+// dictionaryHasResolveRef 判断解码参数字典是否包含需解析的间接引用（忽略JBIG2Globals）
+// 入参: dict 参数字典
+// 返回: bool 是否包含间接引用
+func dictionaryHasResolveRef(dict Dictionary) bool {
+	for key, value := range dict {
+		if key == "JBIG2Globals" {
+			continue
+		}
+		if _, isRef := value.(Reference); isRef {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizeMaxStreamBytes 规范化流解压字节上限，零值取默认值，负值表示不限制
@@ -339,41 +409,47 @@ func asciiHexSize(ctx context.Context, data []byte, warning func(Diagnostic)) (i
 	return 0, 0, fmt.Errorf("missing ASCIIHex terminator")
 }
 
-// decodeLZWBytesLimitContext 有界解码LZW并返回消费长度，超出上限立即中止
+// decodeLZWBytesLimitContext 有界解码LZW并返回消费长度，使用uint64位缓冲、预分配输出与池化字典加速
 // 入参: ctx 取消上下文, data 编码数据, early 提前增长标志, limit 解码字节上限，非正数表示不限
 // 返回: []byte 解码数据, int 消费字节数, error 编码、超限或取消错误
 func decodeLZWBytesLimitContext(ctx context.Context, data []byte, early int64, limit int64) ([]byte, int, error) {
 	if early != 0 && early != 1 {
 		return nil, 0, fmt.Errorf("invalid LZW EarlyChange")
 	}
-	var prefixes [4096]uint16
-	var suffixes, stack [4096]byte
-	var out []byte
-	var bits uint32
+	scratch := lzwScratchPool.Get().(*lzwScratch)
+	defer lzwScratchPool.Put(scratch)
+	prefixes := &scratch.prefixes
+	suffixes := &scratch.suffixes
+	stack := &scratch.stack
+	out := make([]byte, 0, estimateFlateCapacity(len(data), limit))
+	var bits uint64
 	available, position := uint(0), 0
 	width, next, previous := uint(9), 258, -1
+	dataLen := len(data)
 	for steps := 0; ; steps++ {
 		if steps&255 == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, 0, err
 			}
 		}
-		for available < width {
-			if position == len(data) {
+		if available < width {
+			for available <= 56 && position < dataLen {
+				bits = bits<<8 | uint64(data[position])
+				available += 8
+				position++
+			}
+			if available < width {
 				return nil, 0, io.ErrUnexpectedEOF
 			}
-			bits = bits<<8 | uint32(data[position])
-			available += 8
-			position++
 		}
 		available -= width
-		code := int(bits >> available & (1<<width - 1))
+		code := int((bits >> available) & ((1 << width) - 1))
 		if code == 256 {
 			width, next, previous = 9, 258, -1
 			continue
 		}
 		if code == 257 {
-			return out, position, nil
+			return out, position - int(available>>3), nil
 		}
 		if code > next || code >= 4096 || previous < 0 && code >= 256 {
 			return nil, 0, fmt.Errorf("invalid LZW code %d", code)
@@ -402,6 +478,78 @@ func decodeLZWBytesLimitContext(ctx context.Context, data []byte, early int64, l
 		}
 		if previous >= 0 && next < 4096 {
 			prefixes[next], suffixes[next] = uint16(previous), byte(current)
+			next++
+			if width < 12 && next+int(early) == 1<<width {
+				width++
+			}
+		}
+		previous = code
+	}
+}
+
+// measureLZWBytesLimitContext 流式校验LZW并仅探测消费字节数与解压上限，零输出缓冲分配
+// 入参: ctx 取消上下文, data 编码数据, early 提前增长标志, limit 解码字节上限，非正数表示不限
+// 返回: int 消费字节数, error 编码、超限或取消错误
+func measureLZWBytesLimitContext(ctx context.Context, data []byte, early int64, limit int64) (int, error) {
+	if early != 0 && early != 1 {
+		return 0, fmt.Errorf("invalid LZW EarlyChange")
+	}
+	scratch := lzwScratchPool.Get().(*lzwScratch)
+	defer lzwScratchPool.Put(scratch)
+	lengths := &scratch.lengths
+	var bits uint64
+	var written int64
+	available, position := uint(0), 0
+	width, next, previous := uint(9), 258, -1
+	dataLen := len(data)
+	for steps := 0; ; steps++ {
+		if steps&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+		}
+		if available < width {
+			for available <= 56 && position < dataLen {
+				bits = bits<<8 | uint64(data[position])
+				available += 8
+				position++
+			}
+			if available < width {
+				return 0, io.ErrUnexpectedEOF
+			}
+		}
+		available -= width
+		code := int((bits >> available) & ((1 << width) - 1))
+		if code == 256 {
+			width, next, previous = 9, 258, -1
+			continue
+		}
+		if code == 257 {
+			return position - int(available>>3), nil
+		}
+		if code > next || code >= 4096 || previous < 0 && code >= 256 {
+			return 0, fmt.Errorf("invalid LZW code %d", code)
+		}
+		var extra uint16
+		if code < 256 {
+			extra = 1
+		} else if code < next {
+			extra = lengths[code]
+		} else if previous < 256 {
+			extra = 2
+		} else {
+			extra = lengths[previous] + 1
+		}
+		if limit > 0 && written+int64(extra) > limit {
+			return 0, fmt.Errorf("%w: %w", ErrStreamLimitExceeded, io.ErrShortBuffer)
+		}
+		written += int64(extra)
+		if previous >= 0 && next < 4096 {
+			prevLen := uint16(1)
+			if previous >= 258 {
+				prevLen = lengths[previous]
+			}
+			lengths[next] = prevLen + 1
 			next++
 			if width < 12 && next+int(early) == 1<<width {
 				width++
@@ -1909,6 +2057,15 @@ func readAllEstimated(input io.Reader, hint int) ([]byte, error) {
 	return buf.Bytes(), err
 }
 
+// readAllEstimatedPooled 使用池化临时缓冲区读取多级过滤器中间数据
+// 入参: input 数据源, hint 预估字节数
+// 返回: *bytes.Buffer 池化缓冲, []byte 读取数据切片, error 读取错误
+func readAllEstimatedPooled(input io.Reader, hint int) (*bytes.Buffer, []byte, error) {
+	buf := acquireStreamBuffer(hint)
+	_, err := buf.ReadFrom(input)
+	return buf, buf.Bytes(), err
+}
+
 // DecodeStream 使用当前阅读器及背景上下文解码通用流过滤器，支持多工作视图并发解码共享流
 // 入参: stream 数据流
 // 返回: []byte 独立解码数据, error 解码或关闭错误
@@ -1981,6 +2138,38 @@ func (s *Stream) decodeWith(ctx context.Context, reader *Reader, warning func(Di
 	return s.decodeWithLimit(ctx, reader, warning, limit, 0)
 }
 
+// fastSingleFilter 检查常见单标准过滤器且无间接引用参数的零分配快路
+// 入参: reader 关联阅读器
+// 返回: Name 过滤器名, Dictionary 解码参数, bool 是否命中零分配快路
+func (s *Stream) fastSingleFilter(reader *Reader) (Name, Dictionary, bool) {
+	if s.Dictionary == nil {
+		return "", nil, true
+	}
+	rawFilter := s.Dictionary["Filter"]
+	if rawFilter == nil {
+		return "", nil, true
+	}
+	name, ok := rawFilter.(Name)
+	if !ok || !isStandardStreamFilter(name) {
+		return "", nil, false
+	}
+	if s.decrypted && name == Name("Crypt") {
+		return "", nil, true
+	}
+	rawParms := s.Dictionary["DecodeParms"]
+	if rawParms == nil {
+		return name, nil, true
+	}
+	dict, ok := rawParms.(Dictionary)
+	if !ok {
+		return "", nil, false
+	}
+	if (reader != nil || s.filterRefs != nil) && dictionaryHasResolveRef(dict) {
+		return "", nil, false
+	}
+	return name, dict, true
+}
+
 // decodeWithLimit 按调用方阅读器、诊断策略及可选上限覆盖解码通用流，不修改阅读器状态
 // 入参: ctx 取消上下文, reader 解析间接过滤器用的阅读器, warning 恢复诊断, limit 恢复数据上限，零值沿用通用解码, maxBytesLimit 当前流解压字节上限覆盖
 // 返回: []byte 独立解码数据, error 解码、超限或取消错误
@@ -1991,9 +2180,25 @@ func (s *Stream) decodeWithLimit(ctx context.Context, reader *Reader, warning fu
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	filters, params, err := s.filterChainWith(reader, warning)
-	if err != nil {
-		return nil, err
+	var stackFilters [1]Object
+	var stackParams [1]Object
+	var filters Array
+	var params Array
+	if singleName, singleDict, fast := s.fastSingleFilter(reader); fast {
+		if singleName != "" {
+			stackFilters[0] = singleName
+			if singleDict != nil {
+				stackParams[0] = singleDict
+			}
+			filters = stackFilters[:]
+			params = stackParams[:]
+		}
+	} else {
+		var err error
+		filters, params, err = s.filterChainWith(reader, warning)
+		if err != nil {
+			return nil, err
+		}
 	}
 	maxBytes, _ := effectiveStreamLimits(reader, s)
 	if maxBytesLimit > 0 && (maxBytes == 0 || maxBytesLimit < maxBytes) {
@@ -2009,6 +2214,10 @@ func (s *Stream) decodeWithLimit(ctx context.Context, reader *Reader, warning fu
 	if maxBytes > 0 && int64(len(data)) > maxBytes && (len(filters) == 0 || (len(filters) == 1 && filters[0] == Name("Crypt"))) {
 		return nil, ErrStreamLimitExceeded
 	}
+	var prevPooled *bytes.Buffer
+	defer func() {
+		releaseStreamBuffer(prevPooled)
+	}()
 	for i, filter := range filters {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -2021,6 +2230,8 @@ func (s *Stream) decodeWithLimit(ctx context.Context, reader *Reader, warning fu
 				return nil, fmt.Errorf("unsupported bounded object stream filter")
 			}
 		}
+		isIntermediate := i+1 < len(filters)
+		var nextPooled *bytes.Buffer
 		var err error
 		switch name {
 		case "Crypt":
@@ -2033,10 +2244,16 @@ func (s *Stream) decodeWithLimit(ctx context.Context, reader *Reader, warning fu
 			reader, err = acquireZlibReader(bytes.NewReader(data))
 			if err == nil {
 				input := limitStreamReader(&contextInput{ctx: ctx, reader: reader}, maxBytes)
-				data, err = readAllEstimated(input, estimateFlateCapacity(len(encoded), maxBytes))
+				hint := estimateFlateCapacity(len(encoded), maxBytes)
+				if isIntermediate {
+					nextPooled, data, err = readAllEstimatedPooled(input, hint)
+				} else {
+					data, err = readAllEstimated(input, hint)
+				}
 				closeErr := reader.Close()
 				releaseZlibReader(reader)
 				if maxBytes > 0 && int64(len(data)) > maxBytes {
+					releaseStreamBuffer(nextPooled)
 					if limit > 0 {
 						return nil, fmt.Errorf("stream recovery %w", ErrStreamLimitExceeded)
 					}
@@ -2068,10 +2285,16 @@ func (s *Stream) decodeWithLimit(ctx context.Context, reader *Reader, warning fu
 			}
 			reader := acquireBrotliReaderWith(&contextInput{ctx: ctx, reader: brotliInput}, largeWindow)
 			input := limitStreamReader(&contextInput{ctx: ctx, reader: reader}, maxBytes)
-			data, err = readAllEstimated(input, estimateFlateCapacity(len(encoded), maxBytes))
+			hint := estimateFlateCapacity(len(encoded), maxBytes)
+			if isIntermediate {
+				nextPooled, data, err = readAllEstimatedPooled(input, hint)
+			} else {
+				data, err = readAllEstimated(input, hint)
+			}
 			exceeded := maxBytes > 0 && int64(len(data)) > maxBytes
 			releaseBrotliReaderWith(reader, int64(len(data)), exceeded || err != nil, largeWindow)
 			if exceeded {
+				releaseStreamBuffer(nextPooled)
 				if limit > 0 {
 					return nil, fmt.Errorf("stream recovery %w", ErrStreamLimitExceeded)
 				}
@@ -2098,6 +2321,10 @@ func (s *Stream) decodeWithLimit(ctx context.Context, reader *Reader, warning fu
 			data, err = decodeRunLengthLimit(ctx, data, warning, maxBytes)
 		default:
 			return nil, &UnsupportedError{Feature: "stream filter " + string(name)}
+		}
+		if name != "Crypt" {
+			releaseStreamBuffer(prevPooled)
+			prevPooled = nextPooled
 		}
 		if canceled := ctx.Err(); canceled != nil {
 			return nil, canceled
@@ -2273,19 +2500,22 @@ func (s *Stream) filterChainWith(reader *Reader, warning func(Diagnostic)) (Arra
 		if err != nil {
 			return nil, nil, err
 		}
-		if _, ok := filters[i].(Name); !ok {
+		filterName, ok := filters[i].(Name)
+		if !ok {
 			return nil, nil, fmt.Errorf("filter is not a name")
 		}
-		if warning != nil {
-			if name, ok := streamFilterAliases[filters[i].(Name)]; ok {
-				warning(Diagnostic{Message: "abbreviated stream filter expanded: " + string(filters[i].(Name))})
+		if warning != nil && !isStandardStreamFilter(filterName) {
+			if name, ok := streamFilterAliases[filterName]; ok {
+				warning(Diagnostic{Message: "abbreviated stream filter expanded: " + string(filterName)})
+				filterName = name
 				filters[i] = name
-			}
-			for _, name := range []Name{"FlateDecode", "BrotliDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode", "CCITTFaxDecode", "DCTDecode", "JPXDecode", "JBIG2Decode", "Crypt"} {
-				if filters[i] != name && strings.EqualFold(string(filters[i].(Name)), string(name)) {
-					warning(Diagnostic{Message: "stream filter name case normalized: " + string(filters[i].(Name))})
-					filters[i] = name
-					break
+			} else {
+				for _, name := range [...]Name{"FlateDecode", "BrotliDecode", "LZWDecode", "ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode", "CCITTFaxDecode", "DCTDecode", "JPXDecode", "JXLDecode", "JBIG2Decode", "Crypt"} {
+					if strings.EqualFold(string(filterName), string(name)) {
+						warning(Diagnostic{Message: "stream filter name case normalized: " + string(filterName)})
+						filters[i] = name
+						break
+					}
 				}
 			}
 		}
@@ -2298,7 +2528,7 @@ func (s *Stream) filterChainWith(reader *Reader, warning func(Diagnostic)) (Arra
 			if !ok {
 				return nil, nil, fmt.Errorf("invalid decode parameters")
 			}
-			if reader != nil || s.filterRefs != nil {
+			if (reader != nil || s.filterRefs != nil) && dictionaryHasResolveRef(dict) {
 				resolved := make(Dictionary, len(dict))
 				for key, value := range dict {
 					if key == "JBIG2Globals" {

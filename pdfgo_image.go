@@ -36,9 +36,6 @@ import (
 // jbig2GlobalsCacheBudget 限制JBIG2全局字典共享缓存的总字节上限
 const jbig2GlobalsCacheBudget int64 = 32 << 20
 
-// jbig2FileHeader 为顺序组织且页数未知的JBIG2文件头
-var jbig2FileHeader = []byte{0x97, 0x4a, 0x42, 0x32, 0x0d, 0x0a, 0x1a, 0x0a, 3}
-
 // Image 保存图像有效属性及原始数据流，颜色空间和遮罩使用PDF对象，Intent为空时继承绘图状态或回退相对色度
 // Warning非空时恢复尺寸、Decode、遮罩及封装差异并报告，ReadImage返回时默认为nil且不自动继承ReaderOptions.Warning
 // Workers限制图像内部解码并发度，非正值沿用Reader配置或自动选择
@@ -58,6 +55,8 @@ type Image struct {
 	Workers             int
 	reader              *Reader
 	effectiveColorSpace bool
+	jpxSlot             *jpxDecoderSlot
+	jxlSlot             *jxlDecoderSlot
 }
 
 // jbig2GlobalsEntry 保存单个JBIG2全局字典缓存项及其LRU链表节点
@@ -130,6 +129,16 @@ type packedGrayImage struct {
 type emptySampleImage struct {
 	rect image.Rectangle
 }
+
+// maskOpaqueProbe 在解码遮罩图像时单遍合并全不透明状态探测
+type maskOpaqueProbe struct {
+	inverted bool
+	known    bool
+	opaque   bool
+}
+
+// jbig2FileHeader 为顺序组织且页数未知的JBIG2文件头
+var jbig2FileHeader = []byte{0x97, 0x4a, 0x42, 0x32, 0x0d, 0x0a, 0x1a, 0x0a, 3}
 
 // newJBIG2GlobalsCache 创建带字节预算LRU的JBIG2全局字典共享缓存
 // 返回: *jbig2GlobalsCache 缓存实例
@@ -315,32 +324,82 @@ func jbig2SinglePageContext(ctx context.Context, data []byte) error {
 	return ctx.Err()
 }
 
-// imageMaskOpaque 判断图像遮罩是否全部不透明，避免全白高分辨率遮罩放大原图采样
+// imageMaskOpaque 判断图像遮罩是否全部不透明，使用字节块与位块快路避免逐像素虚调用
 // 入参: ctx 取消上下文, source 遮罩图像, inverted 是否反相遮罩
 // 返回: bool 是否全不透明, error 取消错误
 func imageMaskOpaque(ctx context.Context, source image.Image, inverted bool) (bool, error) {
+	if ds, ok := source.(*deviceSampleImage); ok && ds.mask == nil && ds.palette == nil && !ds.embedded {
+		source = ds.source
+	}
 	bounds := source.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return true, ctx.Err()
+	}
 	var pix []byte
 	var stride, rowBytes int
 	switch src := source.(type) {
 	case *image.Gray:
-		pix, stride, rowBytes = src.Pix[src.PixOffset(bounds.Min.X, bounds.Min.Y):], src.Stride, bounds.Dx()
+		pix, stride, rowBytes = src.Pix[src.PixOffset(bounds.Min.X, bounds.Min.Y):], src.Stride, w
 	case *image.Gray16:
-		pix, stride, rowBytes = src.Pix[src.PixOffset(bounds.Min.X, bounds.Min.Y):], src.Stride, bounds.Dx()*2
+		pix, stride, rowBytes = src.Pix[src.PixOffset(bounds.Min.X, bounds.Min.Y):], src.Stride, w*2
+	case *packedGrayImage:
+		if src.depth == 1 {
+			wantByte := byte(0xFF)
+			if inverted {
+				wantByte = 0x00
+			}
+			return packed1MaskAllByte(ctx, src, wantByte)
+		}
+		if src.depth == 2 || src.depth == 4 {
+			wantByte := byte(0xFF)
+			if inverted {
+				wantByte = 0x00
+			}
+			return packedSubByteMaskAll(ctx, src, wantByte)
+		}
+	case *mappedGrayImage:
+		if src.source != nil && src.source.depth == 1 {
+			want16 := uint16(65535)
+			if inverted {
+				want16 = 0
+			}
+			m0, m1 := src.lookup[0] == want16, src.lookup[1] == want16
+			if m0 && m1 {
+				return true, ctx.Err()
+			}
+			if !m0 && !m1 {
+				return false, ctx.Err()
+			}
+			wantByte := byte(0xFF)
+			if m0 {
+				wantByte = 0x00
+			}
+			return packed1MaskAllByte(ctx, src.source, wantByte)
+		}
 	}
 	if pix != nil {
 		want := uint8(255)
+		want64 := ^uint64(0)
 		if inverted {
 			want = 0
+			want64 = 0
 		}
-		for y := 0; y < bounds.Dy(); y++ {
+		for y := 0; y < h; y++ {
 			if y&63 == 0 {
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
 			}
-			for _, v := range pix[y*stride : y*stride+rowBytes] {
-				if v != want {
+			row := pix[y*stride : y*stride+rowBytes]
+			i := 0
+			for ; i+8 <= rowBytes; i += 8 {
+				if binary.LittleEndian.Uint64(row[i:i+8]) != want64 {
+					return false, nil
+				}
+			}
+			for ; i < rowBytes; i++ {
+				if row[i] != want {
 					return false, nil
 				}
 			}
@@ -364,6 +423,83 @@ func imageMaskOpaque(ctx context.Context, source image.Image, inverted bool) (bo
 			if imageRGBA64At(source, x, y).R != want {
 				return false, nil
 			}
+		}
+	}
+	return true, nil
+}
+
+// packed1MaskAllByte 按8字节块检查1位打包遮罩所有有效位是否全部等于目标字节模式
+// 入参: ctx 取消上下文, src 1位打包灰度图, wantByte 0x00或0xFF目标字节
+// 返回: bool 是否全匹配, error 取消错误
+func packed1MaskAllByte(ctx context.Context, src *packedGrayImage, wantByte byte) (bool, error) {
+	w, h := src.rect.Dx(), src.rect.Dy()
+	fullBytes := w >> 3
+	remBits := uint(w & 7)
+	tailMask := byte(0xFF << (8 - remBits))
+	wantTail := wantByte & tailMask
+	want64 := uint64(0)
+	if wantByte == 0xFF {
+		want64 = ^uint64(0)
+	}
+	for y := 0; y < h; y++ {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		row := src.data[y*src.stride:]
+		i := 0
+		for ; i+8 <= fullBytes; i += 8 {
+			if binary.LittleEndian.Uint64(row[i:i+8]) != want64 {
+				return false, nil
+			}
+		}
+		for ; i < fullBytes; i++ {
+			if row[i] != wantByte {
+				return false, nil
+			}
+		}
+		if remBits != 0 && row[fullBytes]&tailMask != wantTail {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// packedSubByteMaskAll 按8字节块检查2位或4位打包遮罩所有有效样本是否全为极值
+// 入参: ctx 取消上下文, src 打包灰度图, wantByte 0x00或0xFF目标字节
+// 返回: bool 是否全匹配, error 取消错误
+func packedSubByteMaskAll(ctx context.Context, src *packedGrayImage, wantByte byte) (bool, error) {
+	w, h := src.rect.Dx(), src.rect.Dy()
+	totalBits := w * src.depth
+	fullBytes := totalBits >> 3
+	remBits := uint(totalBits & 7)
+	tailMask := byte(0xFF << (8 - remBits))
+	wantTail := wantByte & tailMask
+	want64 := uint64(0)
+	if wantByte == 0xFF {
+		want64 = ^uint64(0)
+	}
+	for y := 0; y < h; y++ {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		row := src.data[y*src.stride:]
+		i := 0
+		for ; i+8 <= fullBytes; i += 8 {
+			if binary.LittleEndian.Uint64(row[i:i+8]) != want64 {
+				return false, nil
+			}
+		}
+		for ; i < fullBytes; i++ {
+			if row[i] != wantByte {
+				return false, nil
+			}
+		}
+		if remBits != 0 && row[fullBytes]&tailMask != wantTail {
+			return false, nil
 		}
 	}
 	return true, nil
@@ -565,7 +701,7 @@ func imageCMYKAt(source image.Image, x, y int) (cmykSample, bool) {
 	}
 }
 
-// HasMask 判断模板、显式、色键及JPEG2000内嵌遮罩，空引用不构成遮罩
+// HasMask 判断模板、显式、色键及JPEG2000/JXL内嵌遮罩，空引用不构成遮罩
 // 不解码像素，也不判断遮罩是否全不透明
 // 返回: bool 是否具有生效遮罩, error 引用或遮罩参数错误
 func (i *Image) HasMask() (bool, error) {
@@ -581,7 +717,7 @@ func (i *Image) HasMask() (bool, error) {
 	if i.Stream == nil {
 		return false, fmt.Errorf("missing image stream")
 	}
-	mode, err := i.jpxMaskMode(context.Background())
+	mode, err := i.embeddedMaskMode(context.Background())
 	if err != nil || mode != 0 {
 		return mode != 0, err
 	}
@@ -589,13 +725,13 @@ func (i *Image) HasMask() (bool, error) {
 	return object != nil, err
 }
 
-// HasSoftMask 判断显式及JPEG2000内嵌软遮罩，不将硬遮罩当作软遮罩
+// HasSoftMask 判断显式及JPEG2000/JXL内嵌软遮罩，不将硬遮罩当作软遮罩
 // 返回: bool 是否具有软遮罩, error 引用或遮罩参数错误
 func (i *Image) HasSoftMask() (bool, error) {
 	return i.HasSoftMaskContext(context.Background())
 }
 
-// HasSoftMaskContext 在取消上下文内判断显式及JPEG2000内嵌软遮罩，不将硬遮罩当作软遮罩
+// HasSoftMaskContext 在取消上下文内判断显式及JPEG2000/JXL内嵌软遮罩，不将硬遮罩当作软遮罩
 // 入参: ctx 取消上下文
 // 返回: bool 是否具有软遮罩, error 引用、遮罩参数或取消错误
 func (i *Image) HasSoftMaskContext(ctx context.Context) (bool, error) {
@@ -614,7 +750,7 @@ func (i *Image) HasSoftMaskContext(ctx context.Context) (bool, error) {
 	if i.Stream == nil {
 		return false, fmt.Errorf("missing image stream")
 	}
-	mode, err := i.jpxMaskMode(ctx)
+	mode, err := i.embeddedMaskMode(ctx)
 	if err != nil || mode != 0 {
 		return mode != 0, err
 	}
@@ -648,6 +784,11 @@ func (s *emptySampleImage) At(x, y int) color.Color { return color.NRGBA64{} }
 // 入参: x 横坐标, y 纵坐标
 // 返回: color.NRGBA64 透明颜色
 func (s *emptySampleImage) NRGBA64At(x, y int) color.NRGBA64 { return color.NRGBA64{} }
+
+// RGBA64At 返回None色料的零覆盖率预乘颜色，避免接口装箱
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.RGBA64 透明颜色
+func (s *emptySampleImage) RGBA64At(x, y int) color.RGBA64 { return color.RGBA64{} }
 
 // Opaque 返回图像没有不透明像素
 // 返回: bool 是否完全不透明
@@ -951,6 +1092,8 @@ func (r *Reader) readImage(ctx context.Context, object Object, resources Diction
 	bits := int64(1)
 	var embeddedSpace Object
 	var jpxDepth int
+	var jxlDepth int
+	var jxlSlot *jxlDecoderSlot
 	if !mask {
 		jpxDepth, embeddedSpace, err = r.jpxDefaults(ctx, stream, space)
 		if err != nil {
@@ -958,6 +1101,14 @@ func (r *Reader) readImage(ctx context.Context, object Object, resources Diction
 		}
 		if jpxDepth != 0 {
 			bits = int64(jpxDepth)
+		} else {
+			jxlDepth, embeddedSpace, jxlSlot, err = r.jxlDefaults(ctx, stream, space)
+			if err != nil {
+				return nil, err
+			}
+			if jxlDepth != 0 {
+				bits = int64(jxlDepth)
+			}
 		}
 		if space == nil {
 			space = embeddedSpace
@@ -974,13 +1125,13 @@ func (r *Reader) readImage(ctx context.Context, object Object, resources Diction
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if jpxDepth == 0 && (dict["BitsPerComponent"] != nil || !mask) {
+	if jpxDepth == 0 && (dict["BitsPerComponent"] != nil || !mask && jxlDepth == 0) {
 		bits, err = readInteger("BitsPerComponent")
 		if err != nil {
 			return nil, err
 		}
 	}
-	if jpxDepth == 0 {
+	if jpxDepth == 0 && jxlDepth == 0 {
 		if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 {
 			return nil, fmt.Errorf("invalid image component depth")
 		}
@@ -1021,7 +1172,11 @@ func (r *Reader) readImage(ctx context.Context, object Object, resources Diction
 		}
 		intent = normalizeRenderingIntent(intent)
 	}
-	return &Image{Width: int(w), Height: int(h), BitsPerComponent: int(bits), ColorSpace: space, Intent: intent, Decode: decode, ImageMask: mask, Interpolate: interpolate == Boolean(true), Mask: imageMask, SoftMask: dict["SMask"], Stream: stream, reader: r, effectiveColorSpace: effectiveColorSpace}, nil
+	var jpxSlot *jpxDecoderSlot
+	if jpxDepth != 0 {
+		jpxSlot = &jpxDecoderSlot{}
+	}
+	return &Image{Width: int(w), Height: int(h), BitsPerComponent: int(bits), ColorSpace: space, Intent: intent, Decode: decode, ImageMask: mask, Interpolate: interpolate == Boolean(true), Mask: imageMask, SoftMask: dict["SMask"], Stream: stream, reader: r, effectiveColorSpace: effectiveColorSpace, jpxSlot: jpxSlot, jxlSlot: jxlSlot}, nil
 }
 
 // renderingIntent 取得图像有效渲染意图，支持直接构造的图像及间接字典值
@@ -1133,6 +1288,391 @@ func (s *deviceSampleImage) NRGBA64At(x, y int) color.NRGBA64 {
 	}
 	pixel := imageNRGBA64At(s.source, x, y)
 	return s.combine(pixel, x, y)
+}
+
+// RGBA64At 直接返回预乘十六位颜色以实现image.RGBA64Image，彻底消除At接口装箱
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.RGBA64 预乘像素颜色
+func (s *deviceSampleImage) RGBA64At(x, y int) color.RGBA64 {
+	p := s.NRGBA64At(x, y)
+	a := uint32(p.A)
+	return color.RGBA64{
+		R: uint16(uint32(p.R) * a / 65535),
+		G: uint16(uint32(p.G) * a / 65535),
+		B: uint16(uint32(p.B) * a / 65535),
+		A: p.A,
+	}
+}
+
+// canWriteRowRGBA8 零分配预检当前deviceSampleImage是否支持writeRowRGBA8逐行合成快路
+// 返回: bool 是否支持逐行合成快路
+func (s *deviceSampleImage) canWriteRowRGBA8() bool {
+	if s == nil || !s.byteExact || s.embedded || s.source == nil {
+		return false
+	}
+	b := s.source.Bounds()
+	if b.Empty() {
+		return false
+	}
+	if s.mask != nil {
+		if s.mask.source == nil || s.mask.source.Bounds() != b {
+			return false
+		}
+		switch ms := s.mask.source.(type) {
+		case *image.Gray:
+		case *packedGrayImage:
+			if ms.depth != 1 {
+				return false
+			}
+		case *mappedGrayImage:
+			if !ms.byteExact || ms.source == nil || ms.source.depth != 1 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	if s.palette != nil {
+		if len(s.palette.colors) == 0 {
+			return false
+		}
+		switch src := s.source.(type) {
+		case *image.Gray:
+			return s.maximum == 255
+		case *packedGrayImage:
+			return src.depth > 0 && src.depth <= 8 && s.maximum == float64((uint(1)<<uint(src.depth))-1)
+		default:
+			return false
+		}
+	}
+	switch src := s.source.(type) {
+	case *image.NRGBA, *image.RGBA, *image.Gray, *image.YCbCr:
+		return true
+	case *packedGrayImage:
+		return src.depth == 1 || src.depth == 2 || src.depth == 4 || src.depth == 8
+	default:
+		return false
+	}
+}
+
+// writeRowRGBA8 为8位精确常见RGB/Gray/YCbCr/Indexed图像及同尺寸SMask/1位遮罩提供零虚调用行级合成快路
+// 入参: dst 目标4字节RGBA行缓冲, y 源行纵坐标, premul 是否输出预乘RGBA
+// 返回: bool 是否命中快路
+func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
+	if !s.byteExact || s.embedded {
+		return false
+	}
+	b := s.source.Bounds()
+	w := b.Dx()
+	if y < b.Min.Y || y >= b.Max.Y || len(dst) < w*4 {
+		return false
+	}
+	var maskGray *image.Gray
+	var maskPacked *packedGrayImage
+	var bitA0, bitA1 uint8
+	hasMask := s.mask != nil
+	if hasMask {
+		if s.mask.source.Bounds() != b {
+			return false
+		}
+		switch ms := s.mask.source.(type) {
+		case *image.Gray:
+			maskGray = ms
+		case *packedGrayImage:
+			if ms.depth != 1 {
+				return false
+			}
+			maskPacked = ms
+			bitA0, bitA1 = 0, 255
+		case *mappedGrayImage:
+			if !ms.byteExact || ms.source == nil || ms.source.depth != 1 {
+				return false
+			}
+			maskPacked = ms.source
+			bitA0, bitA1 = uint8(ms.lookup[0]>>8), uint8(ms.lookup[1]>>8)
+		default:
+			return false
+		}
+		if maskPacked != nil && s.inverted {
+			bitA0, bitA1 = 255-bitA0, 255-bitA1
+		}
+	}
+	var mRow []byte
+	if maskGray != nil {
+		mRow = maskGray.Pix[maskGray.PixOffset(b.Min.X, y):]
+	} else if maskPacked != nil {
+		mRow = maskPacked.data[(y-b.Min.Y)*maskPacked.stride:]
+	}
+	inv := s.inverted
+	writePixel := func(off int, r, g, bl, a uint8) {
+		if premul && a != 255 {
+			if a == 0 {
+				dst[off], dst[off+1], dst[off+2], dst[off+3] = 0, 0, 0, 0
+				return
+			}
+			a32 := uint32(a)
+			tR := uint32(r)*a32 + 128
+			tG := uint32(g)*a32 + 128
+			tB := uint32(bl)*a32 + 128
+			dst[off] = uint8((tR + (tR >> 8)) >> 8)
+			dst[off+1] = uint8((tG + (tG >> 8)) >> 8)
+			dst[off+2] = uint8((tB + (tB >> 8)) >> 8)
+			dst[off+3] = a
+			return
+		}
+		dst[off], dst[off+1], dst[off+2], dst[off+3] = r, g, bl, a
+	}
+	if s.palette != nil {
+		palColors := s.palette.colors
+		maxIdx := len(palColors) - 1
+		if maxIdx < 0 {
+			return false
+		}
+		switch src := s.source.(type) {
+		case *image.Gray:
+			if s.maximum != 255 {
+				return false
+			}
+			sRow := src.Pix[src.PixOffset(b.Min.X, y):]
+			for x := 0; x < w; x++ {
+				idx := min(int(sRow[x]), maxIdx)
+				c := palColors[idx]
+				ca := uint8(c.A >> 8)
+				if hasMask {
+					var ma uint8
+					if maskGray != nil {
+						ma = mRow[x]
+						if inv {
+							ma = 255 - ma
+						}
+					} else if (mRow[x>>3]>>uint(7-(x&7)))&1 == 0 {
+						ma = bitA0
+					} else {
+						ma = bitA1
+					}
+					if ca == 255 {
+						ca = ma
+					} else if ma != 255 {
+						ca = uint8((uint32(ca) * 257 * uint32(ma) * 257 / 65535) >> 8)
+					}
+				}
+				writePixel(x*4, uint8(c.R>>8), uint8(c.G>>8), uint8(c.B>>8), ca)
+			}
+			return true
+		case *packedGrayImage:
+			if src.depth <= 0 || src.depth > 8 || s.maximum != float64((uint(1)<<uint(src.depth))-1) {
+				return false
+			}
+			sRow := src.data[(y-b.Min.Y)*src.stride:]
+			for x := 0; x < w; x++ {
+				idx := min(int(packedSample(sRow, int64(x), src.depth)), maxIdx)
+				c := palColors[idx]
+				ca := uint8(c.A >> 8)
+				if hasMask {
+					var ma uint8
+					if maskGray != nil {
+						ma = mRow[x]
+						if inv {
+							ma = 255 - ma
+						}
+					} else if (mRow[x>>3]>>uint(7-(x&7)))&1 == 0 {
+						ma = bitA0
+					} else {
+						ma = bitA1
+					}
+					if ca == 255 {
+						ca = ma
+					} else if ma != 255 {
+						ca = uint8((uint32(ca) * 257 * uint32(ma) * 257 / 65535) >> 8)
+					}
+				}
+				writePixel(x*4, uint8(c.R>>8), uint8(c.G>>8), uint8(c.B>>8), ca)
+			}
+			return true
+		}
+		return false
+	}
+	switch src := s.source.(type) {
+	case *image.NRGBA:
+		sRow := src.Pix[src.PixOffset(b.Min.X, y):]
+		if !hasMask {
+			for x := 0; x < w; x++ {
+				off := x * 4
+				dst[off], dst[off+1], dst[off+2], dst[off+3] = sRow[off], sRow[off+1], sRow[off+2], 255
+			}
+			return true
+		}
+		if maskGray != nil {
+			for x := 0; x < w; x++ {
+				a := mRow[x]
+				if inv {
+					a = 255 - a
+				}
+				off := x * 4
+				writePixel(off, sRow[off], sRow[off+1], sRow[off+2], a)
+			}
+			return true
+		}
+		for x := 0; x < w; x++ {
+			a := bitA0
+			if (mRow[x>>3]>>uint(7-(x&7)))&1 != 0 {
+				a = bitA1
+			}
+			off := x * 4
+			writePixel(off, sRow[off], sRow[off+1], sRow[off+2], a)
+		}
+		return true
+	case *image.RGBA:
+		sRow := src.Pix[src.PixOffset(b.Min.X, y):]
+		if !hasMask {
+			for x := 0; x < w; x++ {
+				off := x * 4
+				if sRow[off+3] == 255 {
+					dst[off], dst[off+1], dst[off+2], dst[off+3] = sRow[off], sRow[off+1], sRow[off+2], 255
+				} else {
+					p := imageNRGBA64At(src, b.Min.X+x, y)
+					dst[off], dst[off+1], dst[off+2], dst[off+3] = uint8(p.R>>8), uint8(p.G>>8), uint8(p.B>>8), 255
+				}
+			}
+			return true
+		}
+		for x := 0; x < w; x++ {
+			var a uint8
+			if maskGray != nil {
+				a = mRow[x]
+				if inv {
+					a = 255 - a
+				}
+			} else if (mRow[x>>3]>>uint(7-(x&7)))&1 == 0 {
+				a = bitA0
+			} else {
+				a = bitA1
+			}
+			off := x * 4
+			var r, g, bl uint8
+			if sRow[off+3] == 255 {
+				r, g, bl = sRow[off], sRow[off+1], sRow[off+2]
+			} else {
+				p := imageNRGBA64At(src, b.Min.X+x, y)
+				r, g, bl = uint8(p.R>>8), uint8(p.G>>8), uint8(p.B>>8)
+			}
+			writePixel(off, r, g, bl, a)
+		}
+		return true
+	case *image.Gray:
+		sRow := src.Pix[src.PixOffset(b.Min.X, y):]
+		if !hasMask {
+			for x := 0; x < w; x++ {
+				v := sRow[x]
+				off := x * 4
+				dst[off], dst[off+1], dst[off+2], dst[off+3] = v, v, v, 255
+			}
+			return true
+		}
+		if maskGray != nil {
+			for x := 0; x < w; x++ {
+				a := mRow[x]
+				if inv {
+					a = 255 - a
+				}
+				v := sRow[x]
+				writePixel(x*4, v, v, v, a)
+			}
+			return true
+		}
+		for x := 0; x < w; x++ {
+			a := bitA0
+			if (mRow[x>>3]>>uint(7-(x&7)))&1 != 0 {
+				a = bitA1
+			}
+			v := sRow[x]
+			writePixel(x*4, v, v, v, a)
+		}
+		return true
+	case *packedGrayImage:
+		if src.depth != 1 && src.depth != 2 && src.depth != 4 && src.depth != 8 {
+			return false
+		}
+		sRow := src.data[(y-b.Min.Y)*src.stride:]
+		scale := uint8(255 / ((1 << src.depth) - 1))
+		for x := 0; x < w; x++ {
+			v := uint8(packedSample(sRow, int64(x), src.depth)) * scale
+			if !hasMask {
+				off := x * 4
+				dst[off], dst[off+1], dst[off+2], dst[off+3] = v, v, v, 255
+				continue
+			}
+			var a uint8
+			if maskGray != nil {
+				a = mRow[x]
+				if inv {
+					a = 255 - a
+				}
+			} else if (mRow[x>>3]>>uint(7-(x&7)))&1 == 0 {
+				a = bitA0
+			} else {
+				a = bitA1
+			}
+			writePixel(x*4, v, v, v, a)
+		}
+		return true
+	case *image.YCbCr:
+		yOff := src.YOffset(b.Min.X, y)
+		cOff := src.COffset(b.Min.X, y)
+		yRow := src.Y[yOff:]
+		cbRow := src.Cb[cOff:]
+		crRow := src.Cr[cOff:]
+		shiftX := uint(0)
+		switch src.SubsampleRatio {
+		case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+			shiftX = 1
+		case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+			shiftX = 2
+		}
+		cBaseX := b.Min.X >> shiftX
+		if !hasMask {
+			for x := 0; x < w; x++ {
+				ci := ((b.Min.X + x) >> shiftX) - cBaseX
+				r, g, bl := color.YCbCrToRGB(yRow[x], cbRow[ci], crRow[ci])
+				off := x * 4
+				dst[off], dst[off+1], dst[off+2], dst[off+3] = r, g, bl, 255
+			}
+			return true
+		}
+		if maskGray != nil {
+			for x := 0; x < w; x++ {
+				a := mRow[x]
+				if inv {
+					a = 255 - a
+				}
+				off := x * 4
+				if premul && a == 0 {
+					dst[off], dst[off+1], dst[off+2], dst[off+3] = 0, 0, 0, 0
+					continue
+				}
+				ci := ((b.Min.X + x) >> shiftX) - cBaseX
+				r, g, bl := color.YCbCrToRGB(yRow[x], cbRow[ci], crRow[ci])
+				writePixel(off, r, g, bl, a)
+			}
+			return true
+		}
+		for x := 0; x < w; x++ {
+			a := bitA0
+			if (mRow[x>>3]>>uint(7-(x&7)))&1 != 0 {
+				a = bitA1
+			}
+			off := x * 4
+			if premul && a == 0 {
+				dst[off], dst[off+1], dst[off+2], dst[off+3] = 0, 0, 0, 0
+				continue
+			}
+			ci := ((b.Min.X + x) >> shiftX) - cBaseX
+			r, g, bl := color.YCbCrToRGB(yRow[x], cbRow[ci], crRow[ci])
+			writePixel(off, r, g, bl, a)
+		}
+		return true
+	}
+	return false
 }
 
 // combine 将已采样颜色与索引色、内嵌透明度和显式遮罩合成
@@ -1267,17 +1807,17 @@ func (s *imageResample) At(x, y int) color.Color {
 	return color.RGBA64{R: uint16(math.Round(values[0])), G: uint16(math.Round(values[1])), B: uint16(math.Round(values[2])), A: uint16(math.Round(values[3]))}
 }
 
-// effectiveBitsPerComponent 校验并归一化图像分量位深，模板缺省按一位处理，JPEG2000按码流精度放行
-// 入参: isJPX 末级过滤器是否为JPXDecode
+// effectiveBitsPerComponent 校验并归一化图像分量位深，模板缺省按一位处理，JPEG2000与JXL按码流精度放行
+// 入参: flexibleDepth 末级过滤器是否为JPXDecode或JXLDecode
 // 返回: int 生效分量位深, error 非法位深错误
-func (i *Image) effectiveBitsPerComponent(isJPX bool) (int, error) {
+func (i *Image) effectiveBitsPerComponent(flexibleDepth bool) (int, error) {
 	if i.ImageMask {
 		if i.BitsPerComponent == 0 || i.BitsPerComponent == 1 {
 			return 1, nil
 		}
 		return 0, fmt.Errorf("invalid stencil component depth")
 	}
-	if isJPX {
+	if flexibleDepth {
 		if i.BitsPerComponent < 0 || i.BitsPerComponent > 38 {
 			return 0, fmt.Errorf("invalid image component depth")
 		}
@@ -1370,7 +1910,7 @@ func (i *Image) decodeSamplesRowsContext(ctx context.Context, size image.Point, 
 	var terminalParams Dictionary
 	if len(filters) > 0 {
 		last := filters[len(filters)-1]
-		if last == Name("DCTDecode") || last == Name("JBIG2Decode") || last == Name("JPXDecode") || last == Name("CCITTFaxDecode") {
+		if last == Name("DCTDecode") || last == Name("JBIG2Decode") || last == Name("JPXDecode") || last == Name("JXLDecode") || last == Name("CCITTFaxDecode") {
 			terminal = last.(Name)
 			if parameters[len(filters)-1] != nil {
 				var ok bool
@@ -1383,7 +1923,7 @@ func (i *Image) decodeSamplesRowsContext(ctx context.Context, size image.Point, 
 			parameters = parameters[:len(parameters)-1]
 		}
 	}
-	bits, err := i.effectiveBitsPerComponent(terminal == "JPXDecode")
+	bits, err := i.effectiveBitsPerComponent(terminal == "JPXDecode" || terminal == "JXLDecode")
 	if err != nil {
 		return nil, err
 	}
@@ -1511,6 +2051,9 @@ func (i *Image) decodeSamplesRowsContext(ctx context.Context, size image.Point, 
 		cmyk := normalizeDeviceColorSpace(i.ColorSpace) == Name("DeviceCMYK")
 		result, err = i.jpxSamplesRowsContext(ctx, data, cmyk, size, rows, maxBytes)
 		downsampled = size.X > 0 && size.Y > 0
+	case "JXLDecode":
+		result, err = i.jxlSamplesContext(ctx, data, target, maxBytes)
+		downsampled = target != (image.Point{})
 	default:
 		result, err = i.rawSamplesSize(ctx, data, target, maxBytes)
 		downsampled = target != (image.Point{})
@@ -1521,7 +2064,7 @@ func (i *Image) decodeSamplesRowsContext(ctx context.Context, size image.Point, 
 	if err != nil {
 		return nil, err
 	}
-	if !dimensionsRecovered && !downsampled && (result.Bounds().Dx() != i.Width || result.Bounds().Dy() != i.Height) && (i.Warning == nil || terminal != "DCTDecode" && terminal != "JPXDecode") {
+	if !dimensionsRecovered && !downsampled && (result.Bounds().Dx() != i.Width || result.Bounds().Dy() != i.Height) && (i.Warning == nil || terminal != "DCTDecode" && terminal != "JPXDecode" && terminal != "JXLDecode") {
 		return nil, fmt.Errorf("decoded image dimensions differ from dictionary")
 	}
 	if !downsampled && target != (image.Point{}) {
@@ -1827,6 +2370,17 @@ func (s *packedCMYKImage) At(x, y int) color.Color {
 	return s.sample(x, y)
 }
 
+// RGBA64At 直接返回转换后的十六位不透明RGB颜色，避免At接口装箱
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.RGBA64 像素颜色
+func (s *packedCMYKImage) RGBA64At(x, y int) color.RGBA64 {
+	if !image.Pt(x, y).In(s.rect) {
+		return color.RGBA64{}
+	}
+	r, g, b, a := s.sample(x, y).RGBA()
+	return color.RGBA64{R: uint16(r), G: uint16(g), B: uint16(b), A: uint16(a)}
+}
+
 // sample 读取已校验边界内的打包四色，供解码循环复用而不创建颜色接口
 // 入参: x 横向坐标, y 纵向坐标
 // 返回: cmykSample 原始四色分量
@@ -1860,6 +2414,18 @@ func (s *packedGrayImage) At(x, y int) color.Color {
 	return color.Gray16{Y: uint16(value * 65535 / ((uint32(1) << s.depth) - 1))}
 }
 
+// RGBA64At 直接返回十六位灰度预乘颜色，避免At接口装箱
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.RGBA64 灰度样本
+func (s *packedGrayImage) RGBA64At(x, y int) color.RGBA64 {
+	if !image.Pt(x, y).In(s.rect) {
+		return color.RGBA64{}
+	}
+	line := s.data[(y-s.rect.Min.Y)*s.stride:]
+	value := uint16(uint32(packedSample(line, int64(x-s.rect.Min.X), s.depth)) * 65535 / ((uint32(1) << s.depth) - 1))
+	return color.RGBA64{R: value, G: value, B: value, A: 65535}
+}
+
 // decodeImage 共用解码、遮罩和预混合恢复流程，按需保留颜色分量
 // 入参: ctx 取消上下文, target 可选分量输出, sampled 是否按需访问设备色分量
 // 返回: image.Image 显示图像，分量模式下为空, error 解码错误
@@ -1874,6 +2440,16 @@ func (i *Image) decodeImageSize(ctx context.Context, target *ImageComponents, sa
 	return i.decodeImageOutput(ctx, target, sampled, size, nil)
 }
 
+// decodeImageForRender 面向8位页面光栅化路径解码图像，避免8位常规与色彩管理图像升格16位NRGBA64
+// 入参: ctx 取消上下文, size 可选目标像素尺寸
+// 返回: image.Image 适配渲染的像素图像, error 解码错误
+func (i *Image) decodeImageForRender(ctx context.Context, size image.Point) (image.Image, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("invalid image context")
+	}
+	return i.decodeImageRows(ctx, nil, false, size, nil, nil, nil, true)
+}
+
 // decodeImageOutput 共用颜色、遮罩及分量解释，可按行写出校准色图像
 // 入参: ctx 取消上下文, target 可选分量输出, sampled 延迟分量采样, size 显式像素需求, writer 可选PNG输出流
 // 返回: image.Image 显示图像，分量或行输出模式下为空, error 解码或写入错误
@@ -1883,7 +2459,7 @@ func (i *Image) decodeImageOutput(ctx context.Context, target *ImageComponents, 
 		rows = &imageRowContext{}
 		defer rows.close()
 	}
-	result, err := i.decodeImageRows(ctx, target, sampled, size, writer, rows)
+	result, err := i.decodeImageRows(ctx, target, sampled, size, writer, rows, nil, false)
 	if err != nil || result == nil || writer == nil {
 		return result, err
 	}
@@ -1891,9 +2467,9 @@ func (i *Image) decodeImageOutput(ctx context.Context, target *ImageComponents, 
 }
 
 // decodeImageRows 共用颜色和遮罩处理，行输出及其遮罩共享解码资源
-// 入参: ctx 取消上下文, target 可选分量输出, sampled 延迟分量采样, size 像素需求, writer 可选PNG输出流, rows 可选行解码资源
+// 入参: ctx 取消上下文, target 可选分量输出, sampled 延迟分量采样, size 像素需求, writer 可选PNG输出流, rows 可选行解码资源, probe 可选遮罩不透明单遍探测, render8 是否为8位渲染路径
 // 返回: image.Image 显示图像，直接输出时为空, error 解码或写入错误
-func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sampled bool, size image.Point, writer io.Writer, rows *imageRowContext) (image.Image, error) {
+func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sampled bool, size image.Point, writer io.Writer, rows *imageRowContext, probe *maskOpaqueProbe, render8 bool) (image.Image, error) {
 	if i == nil || i.Stream == nil {
 		return nil, fmt.Errorf("missing image source")
 	}
@@ -1911,9 +2487,22 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 		return nil, err
 	}
 	isJPX := len(filters) != 0 && filters[len(filters)-1] == Name("JPXDecode")
-	bits, err := i.effectiveBitsPerComponent(isJPX)
+	isJXL := len(filters) != 0 && filters[len(filters)-1] == Name("JXLDecode")
+	bits, err := i.effectiveBitsPerComponent(isJPX || isJXL)
 	if err != nil {
 		return nil, err
+	}
+	if isJXL && bits == 0 {
+		data, _, jerr := i.encodedFileContext(ctx, "JXLDecode")
+		if jerr != nil {
+			return nil, jerr
+		}
+		maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
+		info, jerr := i.jxlInfoContext(ctx, data, maxBytes)
+		if jerr != nil {
+			return nil, jerr
+		}
+		bits = jxlBitDepth(info.BitDepth)
 	}
 	normalizedSpace := normalizeDeviceColorSpace(i.ColorSpace)
 	_, wasArray := i.ColorSpace.(Array)
@@ -2016,7 +2605,7 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 			}
 		}
 	}
-	embeddedMask, err := i.jpxMaskMode(ctx)
+	embeddedMask, err := i.embeddedMaskMode(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -2150,13 +2739,19 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 		if outSize != (image.Point{}) && len(matte) != 0 {
 			maskSize = boundedSampleSize(maskImage.Width, maskImage.Height, outSize)
 		}
-		decoded, err := maskImage.decodeImageRows(ctx, nil, false, maskSize, nil, rows)
+		maskProbe := maskOpaqueProbe{inverted: inverted}
+		decoded, err := maskImage.decodeImageRows(ctx, nil, false, maskSize, nil, rows, &maskProbe, false)
 		if err != nil {
 			return nil, err
 		}
-		opaque, err := imageMaskOpaque(ctx, decoded, inverted)
-		if err != nil {
-			return nil, err
+		var opaque bool
+		if maskProbe.known {
+			opaque = maskProbe.opaque
+		} else {
+			opaque, err = imageMaskOpaque(ctx, decoded, inverted)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if opaque {
 			matte = nil
@@ -2183,6 +2778,9 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 	}
 	if embeddedMask == 2 {
 		if parsed, ok, err := i.optionalNumberArray(i.Stream.Dictionary["Matte"], components); err != nil {
+			if isJXL {
+				return nil, fmt.Errorf("invalid JXL Matte: %w", err)
+			}
 			return nil, fmt.Errorf("invalid JPEG2000 Matte: %w", err)
 		} else if ok {
 			matte = parsed
@@ -2247,11 +2845,15 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 		}
 	}
 	if target == nil && (i.ColorSpace == Name("DeviceGray") && !i.ImageMask || rows != nil && i.ImageMask) && embeddedMask == 0 && mask == nil && len(keys) == 0 && len(matte) == 0 {
-		gray, err := decodeGrayImageContext(ctx, samples, ranges[0], ranges[1], maxBytes)
+		gray, opaqueKnown, opaque, err := decodeGrayImageOpaqueContext(ctx, samples, ranges[0], ranges[1], maxBytes, probe != nil, probe != nil && probe.inverted)
 		if err != nil {
 			return nil, err
 		}
 		if gray != nil {
+			if probe != nil && opaqueKnown {
+				probe.known = true
+				probe.opaque = opaque
+			}
 			return gray, nil
 		}
 	}
@@ -2297,6 +2899,7 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 		return composed, nil
 	}
 	var out *image.NRGBA64
+	var out8 *image.NRGBA
 	var encoder *pngImageEncoder
 	var xStarts []int
 	var scaleAcc [][4]uint64
@@ -2305,6 +2908,47 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 		return nil, err
 	}
 	if target == nil {
+		useOut8 := false
+		if writer == nil {
+			mask8OK := mask == nil || imageByteExact(mask)
+			src8OK := imageByteExact(samples)
+			if !src8OK && components == 4 {
+				switch s := samples.(type) {
+				case *image.CMYK:
+					src8OK = true
+				case *packedCMYKImage:
+					src8OK = s.depth <= 8
+				}
+			}
+			if src8OK && mask8OK {
+				if render8 {
+					useOut8 = true
+				} else if scaleTarget == (image.Point{}) && !(mask != nil && embeddedMask != 0) && calibrated == nil && lab == nil && profile == nil && separation == nil && deviceN == nil && components != 4 && len(matte) == 0 {
+					if palette != nil {
+						if defaultDecode {
+							palExact := true
+							for _, c := range palette.colors {
+								if c.R%257 != 0 || c.G%257 != 0 || c.B%257 != 0 || c.A%257 != 0 {
+									palExact = false
+									break
+								}
+							}
+							useOut8 = palExact
+						}
+					} else {
+						decExact := true
+						for c := 0; c < components; c++ {
+							r0, r1 := ranges[c*2], ranges[c*2+1]
+							if !((r0 == 0 && r1 == 1) || (r0 == 1 && r1 == 0)) {
+								decExact = false
+								break
+							}
+						}
+						useOut8 = decExact
+					}
+				}
+			}
+		}
 		if writer != nil {
 			channels, kind := 4, 6
 			if mask == nil && embeddedMask == 0 && len(keys) == 0 && palette == nil && (deviceN == nil || !deviceN.none) && (separation == nil || separation.name != "None" && !separation.none) && (profile == nil || profile.alternate == nil || !profile.alternate.invisible) {
@@ -2329,18 +2973,31 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 				out.Pix, out.Stride = make([]byte, stride), stride
 			}
 		} else if scaleTarget != (image.Point{}) {
+			pixelBytes, accRows := 8, 4
+			if useOut8 {
+				pixelBytes, accRows = 4, 8
+			}
 			if mask != nil {
-				if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), 8, maxBytes); err != nil {
+				if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
 					return nil, err
 				}
 			}
-			if _, _, err := imageCompositeBufferSize(scaleTarget.X, max(scaleTarget.Y, 4), 8, maxBytes); err != nil {
+			if _, _, err := imageCompositeBufferSize(scaleTarget.X, scaleTarget.Y+accRows, pixelBytes, maxBytes); err != nil {
 				return nil, err
 			}
-			out = image.NewNRGBA64(image.Rect(0, 0, scaleTarget.X, scaleTarget.Y))
+			if useOut8 {
+				out8 = image.NewNRGBA(image.Rect(0, 0, scaleTarget.X, scaleTarget.Y))
+			} else {
+				out = image.NewNRGBA64(image.Rect(0, 0, scaleTarget.X, scaleTarget.Y))
+			}
 			xStarts = downsampleBounds(bounds.Dx(), scaleTarget.X)
 			scaleAcc = make([][4]uint64, scaleTarget.X)
 			scaleY1 = int(int64(bounds.Dy()) / int64(scaleTarget.Y))
+		} else if useOut8 {
+			if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), 4, maxBytes); err != nil {
+				return nil, err
+			}
+			out8 = image.NewNRGBA(bounds)
 		} else {
 			if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), 8, maxBytes); err != nil {
 				return nil, err
@@ -2471,16 +3128,44 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 	}
 	var fastICC *iccRGBFastLUT
 	var fastICC16 *iccRGBFastLUT
+	var fastLUT8 *iccLUTFast
+	var fastCalRGB8 *calRGBSpace
 	nrgbaSrc, _ := samples.(*image.NRGBA)
 	rgbaSrc, _ := samples.(*image.RGBA)
-	if target == nil && palette == nil && deviceN == nil && separation == nil && lab == nil && components == 3 && len(keys) == 0 && len(matte) == 0 && defaultDecode && profile != nil && !profile.lab {
-		if lut, ok := profile.rgbFastLUT(intent); ok {
-			fastICC16 = lut
-			if bounds.Min == (image.Point{}) && imageByteExact(samples) {
-				if _, isYCbCr := samples.(*image.YCbCr); !isYCbCr {
-					fastICC = lut
+	if target == nil && palette == nil && deviceN == nil && separation == nil && lab == nil && len(keys) == 0 && len(matte) == 0 && defaultDecode {
+		if components == 3 && profile != nil && !profile.lab {
+			if lut, ok := profile.cachedRGBFastLUT(intent); ok {
+				fastICC16 = lut
+				if bounds.Min == (image.Point{}) && imageByteExact(samples) {
+					if out8 != nil {
+						fastICC = lut
+					} else if _, isYCbCr := samples.(*image.YCbCr); !isYCbCr {
+						fastICC = lut
+					}
 				}
 			}
+		}
+		if out8 != nil && scaleAcc == nil && bounds.Min == (image.Point{}) && fastICC == nil {
+			if profile != nil && (components == 3 || components == 4) {
+				if lut, ok := profile.cachedLUTFast(intent); ok && lut.channels == components {
+					fastLUT8 = lut
+				}
+			} else if profile == nil && components == 4 && i.ColorSpace == Name("DeviceCMYK") {
+				if prof := defaultCMYKSpace(); prof != nil {
+					if lut, ok := prof.cachedLUTFast("Perceptual"); ok && lut.channels == 4 {
+						fastLUT8 = lut
+					}
+				}
+			} else if calibrated != nil && components == 3 {
+				fastCalRGB8 = calibrated
+			}
+		}
+	}
+	if out8 != nil && scaleAcc == nil && (fastICC != nil || fastLUT8 != nil || fastCalRGB8 != nil) {
+		if handled, ferr := decodeImageRowsFastColor8(ctx, out8, samples, mask, bounds, inverted, embeddedMask != 0, components, fastICC, fastLUT8, fastCalRGB8); ferr != nil {
+			return nil, ferr
+		} else if handled {
+			return out8, nil
 		}
 	}
 	unitDirect := defaultDecode && len(keys) == 0 && len(matte) == 0 && palette == nil && lab == nil && (profile == nil || (!profile.lab && profile.ranges == nil))
@@ -2496,7 +3181,7 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 				return nil, err
 			}
 		}
-		if fastICC != nil {
+		if fastICC != nil && out != nil {
 			dx := bounds.Dx()
 			scaleDX := 0
 			var nrgbaRow, rgbaRow []byte
@@ -2691,6 +3376,12 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 					scaleAcc[scaleDX][3] += a
 				} else if encoder != nil {
 					out.SetNRGBA64(x, 0, pixel)
+				} else if out8 != nil {
+					off := out8.PixOffset(bounds.Min.X+x, bounds.Min.Y+y)
+					out8.Pix[off] = uint8((uint32(pixel.R) + 128) / 257)
+					out8.Pix[off+1] = uint8((uint32(pixel.G) + 128) / 257)
+					out8.Pix[off+2] = uint8((uint32(pixel.B) + 128) / 257)
+					out8.Pix[off+3] = uint8((uint32(pixel.A) + 128) / 257)
 				} else {
 					out.SetNRGBA64(x, y, pixel)
 				}
@@ -2851,6 +3542,12 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 				scaleAcc[scaleDX][3] += a
 			} else if encoder != nil {
 				out.SetNRGBA64(x, 0, pixel)
+			} else if out8 != nil {
+				off := out8.PixOffset(bounds.Min.X+x, bounds.Min.Y+y)
+				out8.Pix[off] = uint8((uint32(pixel.R) + 128) / 257)
+				out8.Pix[off+1] = uint8((uint32(pixel.G) + 128) / 257)
+				out8.Pix[off+2] = uint8((uint32(pixel.B) + 128) / 257)
+				out8.Pix[off+3] = uint8((uint32(pixel.A) + 128) / 257)
 			} else {
 				out.SetNRGBA64(x, y, pixel)
 			}
@@ -2863,12 +3560,19 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 					continue
 				}
 				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
-				out.SetNRGBA64(dx, scaleDY, color.NRGBA64{
-					R: uint16((scaleAcc[dx][0] + sumA/2) / sumA),
-					G: uint16((scaleAcc[dx][1] + sumA/2) / sumA),
-					B: uint16((scaleAcc[dx][2] + sumA/2) / sumA),
-					A: uint16((sumA + count/2) / count),
-				})
+				r16 := uint16((scaleAcc[dx][0] + sumA/2) / sumA)
+				g16 := uint16((scaleAcc[dx][1] + sumA/2) / sumA)
+				b16 := uint16((scaleAcc[dx][2] + sumA/2) / sumA)
+				a16 := uint16((sumA + count/2) / count)
+				if out8 != nil {
+					off := out8.PixOffset(dx, scaleDY)
+					out8.Pix[off] = uint8((uint32(r16) + 128) / 257)
+					out8.Pix[off+1] = uint8((uint32(g16) + 128) / 257)
+					out8.Pix[off+2] = uint8((uint32(b16) + 128) / 257)
+					out8.Pix[off+3] = uint8((uint32(a16) + 128) / 257)
+				} else {
+					out.SetNRGBA64(dx, scaleDY, color.NRGBA64{R: r16, G: g16, B: b16, A: a16})
+				}
 			}
 			scaleDY++
 			if scaleDY < scaleTarget.Y {
@@ -2899,10 +3603,246 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 	if encoder != nil {
 		return nil, encoder.finish()
 	}
+	if out8 != nil {
+		return out8, nil
+	}
 	if out == nil {
 		return nil, nil
 	}
 	return out, nil
+}
+
+// decodeImageRowsFastColor8 为8位ICC矩阵、3D/4D CLUT、DeviceCMYK与CalRGB图像提供直出NRGBA无升格行快路
+// 入参: ctx 取消上下文, out8 目标8位非预乘图像, samples 源样本图像, mask 可选遮罩重采样器, bounds 图像边界, inverted 遮罩是否反相, embedded 是否含内嵌透明通道, components 分量数, fastICC RGB矩阵查找表, fastLUT8 3D/4D层级线性查找表, fastCalRGB CalRGB色彩空间
+// 返回: bool 是否命中快路, error 解码或取消错误
+func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, samples image.Image, mask *imageResample, bounds image.Rectangle, inverted, embedded bool, components int, fastICC *iccRGBFastLUT, fastLUT8 *iccLUTFast, fastCalRGB *calRGBSpace) (bool, error) {
+	w, h := bounds.Dx(), bounds.Dy()
+	var maskGray *image.Gray
+	var maskPacked *packedGrayImage
+	var bitA0, bitA1 uint8
+	if mask != nil && mask.source.Bounds() == bounds {
+		switch ms := mask.source.(type) {
+		case *image.Gray:
+			maskGray = ms
+		case *packedGrayImage:
+			if ms.depth == 1 {
+				maskPacked = ms
+				bitA0, bitA1 = 0, 255
+			}
+		case *mappedGrayImage:
+			if ms.byteExact && ms.source != nil && ms.source.depth == 1 {
+				maskPacked = ms.source
+				bitA0, bitA1 = uint8(ms.lookup[0]>>8), uint8(ms.lookup[1]>>8)
+			}
+		}
+		if maskPacked != nil && inverted {
+			bitA0, bitA1 = 255-bitA0, 255-bitA1
+		}
+	}
+	if components == 4 {
+		if fastLUT8 == nil || embedded {
+			return false, nil
+		}
+		var cmykImg *image.CMYK
+		var packedCMYK *packedCMYKImage
+		switch s := samples.(type) {
+		case *image.CMYK:
+			if s.Bounds() == bounds {
+				cmykImg = s
+			}
+		case *packedCMYKImage:
+			if s.depth == 8 && s.rect == bounds {
+				packedCMYK = s
+			}
+		}
+		if cmykImg == nil && packedCMYK == nil {
+			return false, nil
+		}
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if mask != nil {
+				if err := prepareImageRows(ctx, mask, y, y+1); err != nil {
+					return false, err
+				}
+			}
+			var srcRow []byte
+			if cmykImg != nil {
+				srcRow = cmykImg.Pix[cmykImg.PixOffset(0, y):]
+			} else {
+				srcRow = packedCMYK.data[y*packedCMYK.stride:]
+			}
+			outRow := out8.Pix[y*out8.Stride:]
+			var mRow []byte
+			if maskGray != nil {
+				mRow = maskGray.Pix[maskGray.PixOffset(0, y):]
+			} else if maskPacked != nil {
+				mRow = maskPacked.data[y*maskPacked.stride:]
+			}
+			for x := 0; x < w; x++ {
+				if x&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return false, err
+					}
+				}
+				off := x * 4
+				r, g, b := fastLUT8.eval4D8(srcRow[off], srcRow[off+1], srcRow[off+2], srcRow[off+3])
+				a := uint8(255)
+				if mask != nil {
+					if maskGray != nil {
+						a = mRow[x]
+						if inverted {
+							a = 255 - a
+						}
+					} else if maskPacked != nil {
+						if (mRow[x>>3]>>uint(7-(x&7)))&1 == 0 {
+							a = bitA0
+						} else {
+							a = bitA1
+						}
+					} else {
+						ma := imageRGBA64At(mask, x, y).R
+						if inverted {
+							ma = 65535 - ma
+						}
+						a = uint8((uint32(ma) + 128) / 257)
+					}
+				}
+				outRow[off], outRow[off+1], outRow[off+2], outRow[off+3] = r, g, b, a
+			}
+		}
+		return true, nil
+	}
+	if components != 3 {
+		return false, nil
+	}
+	nrgbaSrc, _ := samples.(*image.NRGBA)
+	rgbaSrc, _ := samples.(*image.RGBA)
+	ycbcrSrc, _ := samples.(*image.YCbCr)
+	if nrgbaSrc != nil && nrgbaSrc.Bounds() != bounds {
+		nrgbaSrc = nil
+	}
+	if rgbaSrc != nil && rgbaSrc.Bounds() != bounds {
+		rgbaSrc = nil
+	}
+	if ycbcrSrc != nil && ycbcrSrc.Bounds() != bounds {
+		ycbcrSrc = nil
+	}
+	shiftX := uint(0)
+	if ycbcrSrc != nil {
+		switch ycbcrSrc.SubsampleRatio {
+		case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+			shiftX = 1
+		case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+			shiftX = 2
+		}
+	}
+	for y := 0; y < h; y++ {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if err := prepareImageRows(ctx, samples, y, y+1); err != nil {
+			return false, err
+		}
+		if mask != nil {
+			if err := prepareImageRows(ctx, mask, y, y+1); err != nil {
+				return false, err
+			}
+		}
+		outRow := out8.Pix[y*out8.Stride:]
+		var nrgbaRow, rgbaRow, yRow, cbRow, crRow, mRow []byte
+		if nrgbaSrc != nil {
+			nrgbaRow = nrgbaSrc.Pix[nrgbaSrc.PixOffset(0, y):]
+		} else if rgbaSrc != nil {
+			rgbaRow = rgbaSrc.Pix[rgbaSrc.PixOffset(0, y):]
+		} else if ycbcrSrc != nil {
+			yRow = ycbcrSrc.Y[ycbcrSrc.YOffset(0, y):]
+			cOff := ycbcrSrc.COffset(0, y)
+			cbRow = ycbcrSrc.Cb[cOff:]
+			crRow = ycbcrSrc.Cr[cOff:]
+		}
+		if maskGray != nil {
+			mRow = maskGray.Pix[maskGray.PixOffset(0, y):]
+		} else if maskPacked != nil {
+			mRow = maskPacked.data[y*maskPacked.stride:]
+		}
+		for x := 0; x < w; x++ {
+			if x&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			var sr, sg, sb uint8
+			a := uint8(255)
+			switch {
+			case nrgbaRow != nil:
+				off := x * 4
+				sr, sg, sb = nrgbaRow[off], nrgbaRow[off+1], nrgbaRow[off+2]
+				if embedded {
+					a = nrgbaRow[off+3]
+				}
+			case rgbaRow != nil:
+				off := x * 4
+				if rgbaRow[off+3] == 255 {
+					sr, sg, sb = rgbaRow[off], rgbaRow[off+1], rgbaRow[off+2]
+				} else {
+					sp := imageNRGBA64At(samples, x, y)
+					sr, sg, sb = uint8(sp.R>>8), uint8(sp.G>>8), uint8(sp.B>>8)
+					if embedded {
+						a = uint8(sp.A >> 8)
+					}
+				}
+			case yRow != nil:
+				ci := x >> shiftX
+				sr, sg, sb = color.YCbCrToRGB(yRow[x], cbRow[ci], crRow[ci])
+			default:
+				sp := imageNRGBA64At(samples, x, y)
+				sr, sg, sb = uint8(sp.R>>8), uint8(sp.G>>8), uint8(sp.B>>8)
+				if embedded {
+					a = uint8(sp.A >> 8)
+				}
+			}
+			if mask != nil {
+				var ma uint8
+				if maskGray != nil {
+					ma = mRow[x]
+					if inverted {
+						ma = 255 - ma
+					}
+				} else if maskPacked != nil {
+					if (mRow[x>>3]>>uint(7-(x&7)))&1 == 0 {
+						ma = bitA0
+					} else {
+						ma = bitA1
+					}
+				} else {
+					v := imageRGBA64At(mask, x, y).R
+					if inverted {
+						v = 65535 - v
+					}
+					ma = uint8((uint32(v) + 128) / 257)
+				}
+				if a == 255 {
+					a = ma
+				} else if ma != 255 {
+					a = uint8((uint32(a)*uint32(ma) + 127) / 255)
+				}
+			}
+			var r, g, b uint8
+			switch {
+			case fastICC != nil:
+				r, g, b = fastICC.evalRGB8To8(sr, sg, sb)
+			case fastLUT8 != nil:
+				r, g, b = fastLUT8.eval3D8(sr, sg, sb)
+			default:
+				r, g, b = fastCalRGB.color8(sr, sg, sb)
+			}
+			off := x * 4
+			outRow[off], outRow[off+1], outRow[off+2], outRow[off+3] = r, g, b, a
+		}
+	}
+	return true, nil
 }
 
 // downsamplePremultipliedImage 按预乘透明度面积加权将设备样本图像缩放到目标尺寸
@@ -3248,38 +4188,145 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 					return nil, true, err
 				}
 				mRow := maskPacked.data[sy*maskPacked.stride:]
-				for dx := 0; dx < dstW; dx++ {
-					x0, x1 := xStarts[dx], xStarts[dx+1]
-					var sR, sG, sB, sA uint64
-					for sx := x0; sx < x1; {
-						if sx&7 == 0 && sx+8 <= x1 {
-							bv := mRow[sx>>3]
-							if (skipZeroByte && bv == 0) || (skipFullByte && bv == 0xFF) {
-								sx += 8
-								continue
-							}
-						}
-						var a uint64
-						if (mRow[sx>>3]>>uint(7-(sx&7)))&1 == 0 {
-							a = bitA0
-						} else {
-							a = bitA1
-						}
-						if a != 0 {
-							r, g, bl, effA := samplePixel(sx, sy, a)
-							if effA != 0 {
-								sR += r * effA
-								sG += g * effA
-								sB += bl * effA
-								sA += effA
-							}
-						}
-						sx++
+				switch {
+				case ycbcrSrc != nil:
+					py := b.Min.Y + sy
+					yOff := ycbcrSrc.YOffset(b.Min.X, py)
+					cOff := ycbcrSrc.COffset(b.Min.X, py)
+					yRow := ycbcrSrc.Y[yOff:]
+					cbRow := ycbcrSrc.Cb[cOff:]
+					crRow := ycbcrSrc.Cr[cOff:]
+					shiftX := uint(0)
+					switch ycbcrSrc.SubsampleRatio {
+					case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+						shiftX = 1
+					case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+						shiftX = 2
 					}
-					acc[dx][0] += sR
-					acc[dx][1] += sG
-					acc[dx][2] += sB
-					acc[dx][3] += sA
+					cBaseX := b.Min.X >> shiftX
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						var sR, sG, sB, sA uint64
+						for sx := x0; sx < x1; {
+							if sx&7 == 0 && sx+8 <= x1 {
+								bv := mRow[sx>>3]
+								if (skipZeroByte && bv == 0) || (skipFullByte && bv == 0xFF) {
+									sx += 8
+									continue
+								}
+							}
+							a := bitA0
+							if (mRow[sx>>3]>>uint(7-(sx&7)))&1 != 0 {
+								a = bitA1
+							}
+							if a != 0 {
+								ci := ((b.Min.X + sx) >> shiftX) - cBaseX
+								r, g, bl := color.YCbCrToRGB(yRow[sx], cbRow[ci], crRow[ci])
+								sR += uint64(r) * a
+								sG += uint64(g) * a
+								sB += uint64(bl) * a
+								sA += a
+							}
+							sx++
+						}
+						acc[dx][0] += sR
+						acc[dx][1] += sG
+						acc[dx][2] += sB
+						acc[dx][3] += sA
+					}
+				case nrgbaSrc != nil:
+					sRow := nrgbaSrc.Pix[nrgbaSrc.PixOffset(b.Min.X, b.Min.Y+sy):]
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						var sR, sG, sB, sA uint64
+						for sx := x0; sx < x1; {
+							if sx&7 == 0 && sx+8 <= x1 {
+								bv := mRow[sx>>3]
+								if (skipZeroByte && bv == 0) || (skipFullByte && bv == 0xFF) {
+									sx += 8
+									continue
+								}
+							}
+							a := bitA0
+							if (mRow[sx>>3]>>uint(7-(sx&7)))&1 != 0 {
+								a = bitA1
+							}
+							if a != 0 {
+								off := sx * 4
+								sR += uint64(sRow[off]) * a
+								sG += uint64(sRow[off+1]) * a
+								sB += uint64(sRow[off+2]) * a
+								sA += a
+							}
+							sx++
+						}
+						acc[dx][0] += sR
+						acc[dx][1] += sG
+						acc[dx][2] += sB
+						acc[dx][3] += sA
+					}
+				case graySrc != nil:
+					sRow := graySrc.Pix[graySrc.PixOffset(b.Min.X, b.Min.Y+sy):]
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						var sV, sA uint64
+						for sx := x0; sx < x1; {
+							if sx&7 == 0 && sx+8 <= x1 {
+								bv := mRow[sx>>3]
+								if (skipZeroByte && bv == 0) || (skipFullByte && bv == 0xFF) {
+									sx += 8
+									continue
+								}
+							}
+							a := bitA0
+							if (mRow[sx>>3]>>uint(7-(sx&7)))&1 != 0 {
+								a = bitA1
+							}
+							if a != 0 {
+								sV += uint64(sRow[sx]) * a
+								sA += a
+							}
+							sx++
+						}
+						acc[dx][0] += sV
+						acc[dx][1] += sV
+						acc[dx][2] += sV
+						acc[dx][3] += sA
+					}
+				default:
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						var sR, sG, sB, sA uint64
+						for sx := x0; sx < x1; {
+							if sx&7 == 0 && sx+8 <= x1 {
+								bv := mRow[sx>>3]
+								if (skipZeroByte && bv == 0) || (skipFullByte && bv == 0xFF) {
+									sx += 8
+									continue
+								}
+							}
+							var a uint64
+							if (mRow[sx>>3]>>uint(7-(sx&7)))&1 == 0 {
+								a = bitA0
+							} else {
+								a = bitA1
+							}
+							if a != 0 {
+								r, g, bl, effA := samplePixel(sx, sy, a)
+								if effA != 0 {
+									sR += r * effA
+									sG += g * effA
+									sB += bl * effA
+									sA += effA
+								}
+							}
+							sx++
+						}
+						acc[dx][0] += sR
+						acc[dx][1] += sG
+						acc[dx][2] += sB
+						acc[dx][3] += sA
+					}
 				}
 			}
 		}

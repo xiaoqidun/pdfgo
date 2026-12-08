@@ -33,6 +33,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/j2kgo"
 	"github.com/xiaoqidun/jbig2"
 	"golang.org/x/image/draw"
@@ -40,24 +41,6 @@ import (
 
 // jpxRowMemoryLimit 设置条带样本与小波重建缓冲的估算内存目标
 const jpxRowMemoryLimit = 8 << 20
-
-// inv255FloatLUT 预计算8位整数样本归一化到[0,1]区间的浮点查找表
-var inv255FloatLUT = func() [256]float64 {
-	var t [256]float64
-	for i := range t {
-		t[i] = float64(i) / 255.0
-	}
-	return t
-}()
-
-// mul257FloatLUT 预计算8位整数扩展到16位后的浮点查找表，与float64(uint16(v)*257)逐bit一致
-var mul257FloatLUT = func() [256]float64 {
-	var t [256]float64
-	for i := range t {
-		t[i] = float64(uint16(i) * 257)
-	}
-	return t
-}()
 
 // imageColorEntry 保存完全相同输入分量和背景还原透明度的颜色，包含色键透明度但不叠加遮罩
 type imageColorEntry struct {
@@ -186,6 +169,14 @@ type catmullRomDistrib struct {
 	contribs []catmullRomContrib
 }
 
+// catmullRomHorizScratch 保存单个工作Goroutine水平解包复用的行缓冲
+type catmullRomHorizScratch struct {
+	premul []uint16
+	rgb16  []uint16
+	gray   []byte
+	rgba64 []color.RGBA64
+}
+
 // imageRowContext 管理一次图像导出使用的区域解码器
 type imageRowContext struct {
 	sources []*jpxSampleImage
@@ -213,6 +204,24 @@ type rowGrayImage struct {
 type imageUnwrapper interface {
 	Unwrap() image.Image
 }
+
+// inv255FloatLUT 预计算8位整数样本归一化到[0,1]区间的浮点查找表
+var inv255FloatLUT = func() [256]float64 {
+	var t [256]float64
+	for i := range t {
+		t[i] = float64(i) / 255.0
+	}
+	return t
+}()
+
+// mul257FloatLUT 预计算8位整数扩展到16位后的浮点查找表，与float64(uint16(v)*257)逐bit一致
+var mul257FloatLUT = func() [256]float64 {
+	var t [256]float64
+	for i := range t {
+		t[i] = float64(uint16(i) * 257)
+	}
+	return t
+}()
 
 // entry 定位颜色缓存，完整分量用于核对散列碰撞
 // 入参: values 原始16位分量, alpha 背景还原透明度，无背景还原时为零
@@ -1116,12 +1125,12 @@ func (i *Image) EncodePNG(ctx context.Context, writer io.Writer) error {
 	return err
 }
 
-// decodeGrayImageContext 应用灰度映射，紧凑样本保持延迟展开并校验合成内存预算
-// 入参: ctx 取消上下文, samples 独立样本, lower 映射起点, upper 映射终点, maxBytes 流解压字节上限
-// 返回: image.Image 灰度图像，不支持的样本类型为空, error 尺寸、超限或取消错误
-func decodeGrayImageContext(ctx context.Context, samples image.Image, lower, upper float64, maxBytes int64) (image.Image, error) {
+// decodeGrayImageOpaqueContext 应用灰度映射并在遍历写缓冲时单遍合并遮罩不透明探测
+// 入参: ctx 取消上下文, samples 独立样本, lower 映射起点, upper 映射终点, maxBytes 流解压字节上限, checkOpaque 是否合并探测不透明, inverted 是否反相遮罩
+// 返回: image.Image 灰度图像, bool 是否已完成不透明探测, bool 是否全不透明, error 尺寸、超限或取消错误
+func decodeGrayImageOpaqueContext(ctx context.Context, samples image.Image, lower, upper float64, maxBytes int64, checkOpaque, inverted bool) (image.Image, bool, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, false, err
 	}
 	bounds := samples.Bounds()
 	if source, ok := samples.(*jpxSampleImage); ok && source.rows != nil {
@@ -1131,28 +1140,37 @@ func decodeGrayImageContext(ctx context.Context, samples image.Image, lower, upp
 			pixelBytes = 1
 		}
 		if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
-			return nil, err
+			return nil, false, false, err
 		}
-		return &rowGrayImage{source: source, lower: lower, upper: upper, byteExact: byteExact}, nil
+		return &rowGrayImage{source: source, lower: lower, upper: upper, byteExact: byteExact}, false, false, nil
+	}
+	want16 := uint16(65535)
+	if inverted {
+		want16 = 0
 	}
 	if source, ok := samples.(*image.Gray16); ok {
 		if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), 2, maxBytes); err != nil {
-			return nil, err
+			return nil, false, false, err
 		}
 		if lower != 0 || upper != 1 {
+			allOpaque := true
 			for y := 0; y < bounds.Dy(); y++ {
 				if err := ctx.Err(); err != nil {
-					return nil, err
+					return nil, false, false, err
 				}
 				row := source.Pix[y*source.Stride:]
 				for x := 0; x < bounds.Dx(); x++ {
 					value := uint16(row[2*x])<<8 | uint16(row[2*x+1])
 					value = uint16(math.Round(math.Max(0, math.Min(1, functionValue(float64(value)/65535, lower, upper))) * 65535))
 					row[2*x], row[2*x+1] = byte(value>>8), byte(value)
+					if checkOpaque && value != want16 {
+						allOpaque = false
+					}
 				}
 			}
+			return source, checkOpaque, allOpaque, nil
 		}
-		return source, nil
+		return source, false, false, nil
 	}
 	var source *image.Gray
 	var packed *packedGrayImage
@@ -1161,36 +1179,46 @@ func decodeGrayImageContext(ctx context.Context, samples image.Image, lower, upp
 	case *image.Gray:
 		if lower == 0 && upper == 1 {
 			if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), 1, maxBytes); err != nil {
-				return nil, err
+				return nil, false, false, err
 			}
-			return value, nil
+			return value, false, false, nil
 		}
 		source = value
 	case *packedGrayImage:
 		if value.depth > 8 {
-			return nil, nil
+			return nil, false, false, nil
 		}
 		packed = value
 		maximum = 1<<value.depth - 1
 	default:
-		return nil, nil
+		return nil, false, false, nil
 	}
 	var lookup [256]uint16
 	byteExact := true
+	allMatch, anyMatch := true, false
 	for n := 0; n <= maximum; n++ {
 		value := float64(uint32(n)*65535/uint32(maximum)) / 65535
 		lookup[n] = uint16(math.Round(math.Max(0, math.Min(1, functionValue(value, lower, upper))) * 65535))
 		byteExact = byteExact && lookup[n]%257 == 0
+		if lookup[n] == want16 {
+			anyMatch = true
+		} else {
+			allMatch = false
+		}
 	}
 	pixelBytes := 2
 	if byteExact {
 		pixelBytes = 1
 	}
 	if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
-		return nil, err
+		return nil, false, false, err
 	}
 	if packed != nil {
-		return &mappedGrayImage{source: packed, lookup: lookup, byteExact: byteExact}, nil
+		img := &mappedGrayImage{source: packed, lookup: lookup, byteExact: byteExact}
+		if checkOpaque && (allMatch || !anyMatch) {
+			return img, true, allMatch, nil
+		}
+		return img, false, false, nil
 	}
 	var out8 *image.Gray
 	var out16 *image.Gray16
@@ -1199,9 +1227,10 @@ func decodeGrayImageContext(ctx context.Context, samples image.Image, lower, upp
 	} else {
 		out16 = image.NewGray16(bounds)
 	}
+	allOpaque := true
 	for y := 0; y < bounds.Dy(); y++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, false, false, err
 		}
 		row := source.Pix[y*source.Stride:]
 		var output []byte
@@ -1212,6 +1241,9 @@ func decodeGrayImageContext(ctx context.Context, samples image.Image, lower, upp
 		}
 		for x := 0; x < bounds.Dx(); x++ {
 			value := lookup[row[x]]
+			if checkOpaque && value != want16 {
+				allOpaque = false
+			}
 			if out8 != nil {
 				output[x] = byte(value >> 8)
 			} else {
@@ -1220,9 +1252,9 @@ func decodeGrayImageContext(ctx context.Context, samples image.Image, lower, upp
 		}
 	}
 	if out8 != nil {
-		return out8, nil
+		return out8, checkOpaque, allOpaque, nil
 	}
-	return out16, nil
+	return out16, checkOpaque, allOpaque, nil
 }
 
 // ColorModel 返回映射结果可无损表达的灰度模型
@@ -1290,11 +1322,83 @@ func compactPNGGray(ctx context.Context, img image.Image, depth int, alpha bool,
 		maxLen = min(len(best), optimizationBufferLimit)
 	}
 	limit := &optimizationBuffer{buffer: &out, limit: maxLen}
+	bounds := img.Bounds()
+	if depth == 8 && alpha {
+		w, h := bounds.Dx(), bounds.Dy()
+		streamEnc, err := gfxgo.NewPNGStreamEncoder(limit, gfxgo.PNGStreamOptions{
+			Width:            w,
+			Height:           h,
+			Gray:             true,
+			Opaque:           false,
+			CompressionLevel: 9,
+		})
+		if err != nil {
+			if limit.exceeded {
+				if len(best) == 0 {
+					return nil, io.ErrShortBuffer
+				}
+				return best, ctx.Err()
+			}
+			return nil, err
+		}
+		nrgbaSrc, isNRGBA := img.(*image.NRGBA)
+		var rowBuf []byte
+		if !isNRGBA {
+			rowBuf = make([]byte, w*4)
+		}
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				_ = streamEnc.Close()
+				return nil, err
+			}
+			var writeErr error
+			if isNRGBA {
+				srcRow := nrgbaSrc.Pix[nrgbaSrc.PixOffset(bounds.Min.X, bounds.Min.Y+y) : nrgbaSrc.PixOffset(bounds.Min.X, bounds.Min.Y+y)+w*4]
+				writeErr = streamEnc.WriteRGBARows(ctx, srcRow, w*4, 1, false)
+			} else {
+				for x := 0; x < w; x++ {
+					if x&4095 == 4095 {
+						if err := ctx.Err(); err != nil {
+							_ = streamEnc.Close()
+							return nil, err
+						}
+					}
+					c := imageNRGBAAt(img, bounds.Min.X+x, bounds.Min.Y+y)
+					off := x * 4
+					rowBuf[off], rowBuf[off+1], rowBuf[off+2], rowBuf[off+3] = c.R, c.G, c.B, c.A
+				}
+				writeErr = streamEnc.WriteRGBARows(ctx, rowBuf, w*4, 1, false)
+			}
+			if writeErr != nil {
+				_ = streamEnc.Close()
+				if limit.exceeded {
+					if len(best) == 0 {
+						return nil, io.ErrShortBuffer
+					}
+					return best, ctx.Err()
+				}
+				return nil, writeErr
+			}
+		}
+		if err := streamEnc.Close(); err != nil {
+			if limit.exceeded {
+				if len(best) == 0 {
+					return nil, io.ErrShortBuffer
+				}
+				return best, ctx.Err()
+			}
+			return nil, err
+		}
+		if len(best) == 0 || out.Len() < len(best) {
+			best = out.Bytes()
+		}
+		return best, ctx.Err()
+	}
 	channels, kind := 1, 0
 	if alpha {
 		channels, kind = 2, 4
 	}
-	encoder, err := newPNGImageEncoderWithCompression(ctx, limit, img.Bounds(), depth, channels, kind, true)
+	encoder, err := newPNGImageEncoderWithCompression(ctx, limit, bounds, depth, channels, kind, true)
 	if err != nil {
 		if limit.exceeded {
 			if len(best) == 0 {
@@ -1305,7 +1409,6 @@ func compactPNGGray(ctx context.Context, img image.Image, depth int, alpha bool,
 		return nil, err
 	}
 	defer encoder.release()
-	bounds := img.Bounds()
 	step := uint16(65535 / (1<<depth - 1))
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {
@@ -1661,14 +1764,6 @@ func catmullRomRingSize(vert *catmullRomDistrib) int {
 		ring <<= 1
 	}
 	return ring
-}
-
-// catmullRomHorizScratch 保存单个工作Goroutine水平解包复用的行缓冲
-type catmullRomHorizScratch struct {
-	premul []uint16
-	rgb16  []uint16
-	gray   []byte
-	rgba64 []color.RGBA64
 }
 
 // computeCatmullRomHorizRow 按源图像具体类型计算单行水平Catmull-Rom滤波结果，严格保持float64累加顺序

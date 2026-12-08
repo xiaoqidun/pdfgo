@@ -91,10 +91,49 @@ type ColorantProcess struct {
 	alternate  bool
 }
 
+// transferLUT 保存TransferFunction预计算的256x3不可变RGB查找表
+type transferLUT struct {
+	r [256]uint8
+	g [256]uint8
+	b [256]uint8
+}
+
 // TransferFunction 保存红、绿、蓝及灰度的传递函数，可独立于阅读器并发求值
 // 输入输出均按加色分量解释，空值表示恒等设备默认值
 type TransferFunction struct {
 	functions [4]*ColorFunction
+	cachedLUT atomic.Pointer[transferLUT]
+}
+
+// rgbLUT 无锁懒构建并复用256x3不可变RGB查找表，消除重复求值
+// 返回: *transferLUT 只读查找表指针
+func (f *TransferFunction) rgbLUT() *transferLUT {
+	if cached := f.cachedLUT.Load(); cached != nil {
+		return cached
+	}
+	built := new(transferLUT)
+	for i := range 256 {
+		v := float64(i) / 255.0
+		if out, err := f.Evaluate(v, 0); err == nil {
+			built.r[i] = uint8(math.Round(clampUnit(out) * 255))
+		} else {
+			built.r[i] = uint8(i)
+		}
+		if out, err := f.Evaluate(v, 1); err == nil {
+			built.g[i] = uint8(math.Round(clampUnit(out) * 255))
+		} else {
+			built.g[i] = uint8(i)
+		}
+		if out, err := f.Evaluate(v, 2); err == nil {
+			built.b[i] = uint8(math.Round(clampUnit(out) * 255))
+		} else {
+			built.b[i] = uint8(i)
+		}
+	}
+	if f.cachedLUT.CompareAndSwap(nil, built) {
+		return built
+	}
+	return f.cachedLUT.Load()
 }
 
 // overprintComponent 移除兼容套印隐式非隔离组的背景贡献，保留未标记通道
@@ -1500,7 +1539,7 @@ func (r *Reader) DeviceTransfer(fallback *TransferFunction, halftone *Halftone, 
 		if result == nil {
 			result = &TransferFunction{}
 			if fallback != nil {
-				*result = *fallback
+				result.functions = fallback.functions
 			}
 		}
 		result.functions[channel] = nil

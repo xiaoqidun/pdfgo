@@ -29,13 +29,33 @@ import (
 	"math"
 	"os"
 	"sort"
+	"sync"
 
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/j2kgo"
 	baseimage "github.com/xiaoqidun/pdfgo/internal/base/image"
 )
 
+// jpxFullDecodeMemoryLimit 限制行输出模式下直走单次全图DecodeSize的安全内存上限
+const jpxFullDecodeMemoryLimit uint64 = 64 << 20
+
 // jpegRecoveryPixelLimit 限制异常JPEG恢复验证的像素预算，不按损坏帧头扩大分配
 const jpegRecoveryPixelLimit = 128 << 20
+
+// pngRowCacheLimit 限制单个重采样器的临时缓存，超限仍按原图像采样
+const pngRowCacheLimit = 8 << 20
+
+// jpxDecoderSlot 并发安全缓存同一JPX码流的已解析解码器与无损检测结果，消除双重NewDecoder
+type jpxDecoderSlot struct {
+	mu            sync.Mutex
+	decoder       *j2kgo.Decoder
+	stream        []byte
+	maxBytes      int64
+	workers       int
+	losslessKnown bool
+	lossless      bool
+	maxBits       int
+}
 
 // jpegFrame 保存采样布局和独立显示元数据状态
 type jpegFrame struct {
@@ -80,9 +100,6 @@ type jpxSampleImage struct {
 	chroma   [2]float64
 	rows     *jpxRowReader
 }
-
-// pngRowCacheLimit 限制单个重采样器的临时缓存，超限仍按原图像采样
-const pngRowCacheLimit = 8 << 20
 
 // pngContextWriter 在分块写入前检查取消及短写
 type pngContextWriter struct {
@@ -168,6 +185,125 @@ func (j *jpegCMYKImage) At(x, y int) color.Color {
 // 返回: color.RGBA64 十六位预乘颜色
 func (j *jpegCMYKImage) RGBA64At(x, y int) color.RGBA64 {
 	return imageRGBA64At(j.source, j.origin.X+x, j.origin.Y+y)
+}
+
+// matchStream 判断缓存槽是否对应同一段底层JPX码流字节切片
+// 入参: stream 码流切片
+// 返回: bool 是否匹配
+func (s *jpxDecoderSlot) matchStream(stream []byte) bool {
+	if len(stream) == 0 || len(s.stream) != len(stream) {
+		return false
+	}
+	return &s.stream[0] == &stream[0] || bytes.Equal(s.stream, stream)
+}
+
+// cachedLossless 返回同码流已缓存的无损标志与最大分量位深
+// 入参: stream 码流切片
+// 返回: bool 是否无损, int 最大位深, bool 是否命中缓存
+func (s *jpxDecoderSlot) cachedLossless(stream []byte) (bool, int, bool) {
+	if s == nil || len(stream) == 0 {
+		return false, 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.losslessKnown || !s.matchStream(stream) {
+		return false, 0, false
+	}
+	return s.lossless, s.maxBits, true
+}
+
+// storeLossless 缓存无损检测结果并保留已解析解码器供同Image后续解码复用
+// 入参: stream 码流切片, maxBytes 预算上限, workers 解码并发度, decoder 已打开解码器, lossless 是否无损, maxBits 最大位深
+// 返回: bool 是否已接管解码器所有权
+func (s *jpxDecoderSlot) storeLossless(stream []byte, maxBytes int64, workers int, decoder *j2kgo.Decoder, lossless bool, maxBits int) bool {
+	if s == nil || len(stream) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.decoder != nil && s.decoder != decoder {
+		_ = s.decoder.Close()
+		s.decoder = nil
+	}
+	s.stream = stream
+	s.maxBytes = maxBytes
+	s.workers = workers
+	s.losslessKnown = true
+	s.lossless = lossless
+	s.maxBits = maxBits
+	s.decoder = decoder
+	return decoder != nil
+}
+
+// recordNonLossless 记录已确认非可逆JPX码流的无损判定结果，避免后续重复打开解码器
+// 入参: stream 码流切片, info 码流头信息
+func (s *jpxDecoderSlot) recordNonLossless(stream []byte, info j2kgo.Info) {
+	if s == nil || len(stream) == 0 {
+		return
+	}
+	maxBits := 0
+	for _, component := range info.Components {
+		if int(component.Precision) > maxBits {
+			maxBits = int(component.Precision)
+		}
+	}
+	s.mu.Lock()
+	if !s.losslessKnown {
+		s.stream = stream
+		s.losslessKnown = true
+		s.lossless = false
+		s.maxBits = maxBits
+	}
+	s.mu.Unlock()
+}
+
+// takeDecoder 消费并移交与当前码流及预算配置匹配的已解析解码器，避免重复解析头部与包索引
+// 入参: stream 码流切片, maxBytes 预算上限, workers 解码并发度
+// 返回: *j2kgo.Decoder 可复用解码器，未命中时返回nil
+func (s *jpxDecoderSlot) takeDecoder(stream []byte, maxBytes int64, workers int) *j2kgo.Decoder {
+	if s == nil || len(stream) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.decoder == nil || !s.matchStream(stream) || s.maxBytes != maxBytes || s.workers != workers {
+		return nil
+	}
+	decoder := s.decoder
+	s.decoder = nil
+	return decoder
+}
+
+// jpxFullRasterBytes 估算整幅JPX解码所需分量平面及小波工作集内存字节数
+// 入参: info 码流头信息
+// 返回: uint64 估算字节数，溢出时返回0
+func jpxFullRasterBytes(info j2kgo.Info) uint64 {
+	bounds := info.Bounds
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 || len(info.Components) == 0 {
+		return 0
+	}
+	var total uint64
+	for _, comp := range info.Components {
+		xStep, yStep := int64(max(1, int(comp.XStep))), int64(max(1, int(comp.YStep)))
+		cw := uint64((int64(w) + xStep - 1) / xStep)
+		ch := uint64((int64(h) + yStep - 1) / yStep)
+		if cw == 0 || ch == 0 || cw > math.MaxUint64/ch {
+			return 0
+		}
+		pixels := cw * ch
+		sampleBytes := uint64(1)
+		if comp.Precision > 16 {
+			sampleBytes = 4
+		} else if comp.Precision > 8 {
+			sampleBytes = 2
+		}
+		if pixels > (math.MaxUint64-total)/(sampleBytes+4) {
+			return 0
+		}
+		total += pixels * (sampleBytes + 4)
+	}
+	return total
 }
 
 // jpegEncodingImage 为不透明八位及CMYK图像生成一致的JPEG编码视图，避免朴素CMYK公式与逐像素接口分配
@@ -564,6 +700,9 @@ func (r *Reader) encodedImageDimensions(ctx context.Context, stream *Stream) (in
 				return 0, 0, fmt.Errorf("JPEG2000 dimension recovery exceeds sample budget")
 			}
 			return width, height, err
+		case Name("JXLDecode"):
+			maxBytes, _ := effectiveStreamLimits(r, stream)
+			return jxlEncodedDimensions(ctx, stream.Data, maxBytes)
 		}
 	}
 	return 0, 0, fmt.Errorf("image encoding has no independent dimensions")
@@ -1541,14 +1680,21 @@ func (i *Image) JPXLosslessContext(ctx context.Context) (bool, int, error) {
 	if err != nil {
 		return false, 0, err
 	}
+	if cachedLossless, cachedBits, ok := i.jpxSlot.cachedLossless(stream); ok {
+		return cachedLossless, cachedBits, ctx.Err()
+	}
 	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
 	options := i.jpxDecodeOptions(false, maxBytes)
-	options.Workers = 1
 	decoder, err := j2kgo.NewDecoder(ctx, bytes.NewReader(stream), options)
 	if err != nil {
 		return false, 0, wrapJPXError(err)
 	}
-	defer decoder.Close()
+	retained := false
+	defer func() {
+		if !retained {
+			decoder.Close()
+		}
+	}()
 	info := decoder.Info()
 	maxBitDepth := 0
 	for _, component := range info.Components {
@@ -1556,11 +1702,18 @@ func (i *Image) JPXLosslessContext(ctx context.Context) (bool, int, error) {
 			maxBitDepth = int(component.Precision)
 		}
 	}
-	lossless, err := decoder.Lossless(ctx)
-	if err != nil {
-		return false, 0, wrapJPXError(err)
+	var lossless bool
+	if decoder.Reversible() {
+		lossless, err = decoder.Lossless(ctx)
+		if err != nil {
+			return false, 0, wrapJPXError(err)
+		}
 	}
-	return lossless, maxBitDepth, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return false, 0, err
+	}
+	retained = i.jpxSlot.storeLossless(stream, maxBytes, options.Workers, decoder, lossless, maxBitDepth)
+	return lossless, maxBitDepth, nil
 }
 
 // jpxMaskMode 在取消上下文内读取JPEG2000内嵌软遮罩模式
@@ -2203,19 +2356,28 @@ func (i *Image) jpxSamplesRowsContext(ctx context.Context, data []byte, cmyk boo
 		return nil, err
 	}
 	options := i.jpxDecodeOptions(true, maxBytes)
-	decoder, err := j2kgo.NewDecoder(ctx, bytes.NewReader(stream), options)
-	var limitErr *j2kgo.LimitError
-	if err != nil && !errors.As(err, &limitErr) && i.Warning != nil && ctx.Err() == nil {
-		end := bytes.LastIndex(stream, []byte{255, 217}) + 2
-		if end > 2 && end < len(stream) {
-			if recovered, recoveredErr := j2kgo.NewDecoder(ctx, bytes.NewReader(stream[:end]), i.jpxDecodeOptions(false, maxBytes)); recoveredErr == nil {
-				i.Warning(Diagnostic{Message: fmt.Sprintf("JPEG2000 has %d trailing bytes after a complete EOC; retaining all validated tile-parts", len(stream)-end)})
-				decoder, err = recovered, nil
+	var decoder *j2kgo.Decoder
+	if i.Warning == nil {
+		decoder = i.jpxSlot.takeDecoder(stream, maxBytes, options.Workers)
+	}
+	if decoder == nil {
+		decoder, err = j2kgo.NewDecoder(ctx, bytes.NewReader(stream), options)
+		var limitErr *j2kgo.LimitError
+		if err != nil && !errors.As(err, &limitErr) && i.Warning != nil && ctx.Err() == nil {
+			end := bytes.LastIndex(stream, []byte{255, 217}) + 2
+			if end > 2 && end < len(stream) {
+				if recovered, recoveredErr := j2kgo.NewDecoder(ctx, bytes.NewReader(stream[:end]), i.jpxDecodeOptions(false, maxBytes)); recoveredErr == nil {
+					i.Warning(Diagnostic{Message: fmt.Sprintf("JPEG2000 has %d trailing bytes after a complete EOC; retaining all validated tile-parts", len(stream)-end)})
+					decoder, err = recovered, nil
+				}
 			}
 		}
-	}
-	if err != nil {
-		return nil, wrapJPXError(err)
+		if err != nil {
+			return nil, wrapJPXError(err)
+		}
+		if !decoder.Reversible() {
+			i.jpxSlot.recordNonLossless(stream, decoder.Info())
+		}
 	}
 	retained := false
 	defer func() {
@@ -2223,17 +2385,25 @@ func (i *Image) jpxSamplesRowsContext(ctx context.Context, data []byte, cmyk boo
 			decoder.Close()
 		}
 	}()
+	var limitErr *j2kgo.LimitError
 	var raster *j2kgo.Raster
 	var rowReader *jpxRowReader
 	reduce, err := decoder.Reduction(size)
 	if err != nil {
 		return nil, wrapJPXError(err)
 	}
-	if rows != nil && reduce == 0 {
+	fullBudget := min(options.Limits.MaxMemoryBytes, jpxFullDecodeMemoryLimit)
+	fullBytes := jpxFullRasterBytes(decoder.Info())
+	preferFull := rows == nil || reduce > 0 || (fullBytes > 0 && fullBytes <= fullBudget)
+	if preferFull {
+		raster, err = decoder.DecodeSize(ctx, size)
+		if err != nil && rows != nil && reduce == 0 && errors.As(err, &limitErr) {
+			rowReader = newJPXRowReader(decoder)
+			raster, err = rowReader.read(ctx, 0, 1)
+		}
+	} else {
 		rowReader = newJPXRowReader(decoder)
 		raster, err = rowReader.read(ctx, 0, 1)
-	} else {
-		raster, err = decoder.DecodeSize(ctx, size)
 	}
 	if err != nil && size != (image.Point{}) {
 		full := decoder.Info().Bounds
@@ -2417,10 +2587,153 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 		}
 	}
 	output := pngContextWriter{ctx: ctx, writer: writer}
+	if ds, ok := source.(*deviceSampleImage); ok && ds.mask == nil && ds.palette == nil && ds.source.Bounds() == bounds {
+		switch inner := ds.source.(type) {
+		case *image.Gray:
+			source = inner
+		case *image.NRGBA:
+			if ds.embedded || (ds.byteExact && inner.Opaque()) {
+				source = inner
+			}
+		case *image.RGBA:
+			if ds.embedded || inner.Opaque() {
+				source = inner
+			}
+		}
+	}
+	if pg, ok := source.(*packedGrayImage); ok && pg.depth == 8 {
+		source = &image.Gray{Pix: pg.data, Stride: pg.stride, Rect: pg.rect}
+	}
+	switch src := source.(type) {
+	case *image.NRGBA, *image.RGBA, *image.Gray, *image.Paletted:
+		if _, rowBytes, err := imageBufferSize(bounds.Dx(), 6, 8); err != nil || bounds.Dx() > imageBufferLimit()/64 || rowBytes > optimizationBufferLimit {
+			return fmt.Errorf("PNG row exceeds platform buffer range")
+		}
+		if pal, ok := src.(*image.Paletted); !ok || (len(pal.Palette) > 0 && len(pal.Palette) <= 256) {
+			workers := innerWorkersFromContext(ctx)
+			if workers <= 0 && int64(bounds.Dx())*int64(bounds.Dy()) < 65536 {
+				workers = 1
+			}
+			return gfxgo.EncodePNGContext(ctx, output, src, gfxgo.PNGEncodeOptions{
+				CompressionLevel: 5,
+				Workers:          workers,
+			})
+		}
+	case *deviceSampleImage:
+		if src.byteExact {
+			width, height := bounds.Dx(), bounds.Dy()
+			stride, _, err := imageSampleSize(width, 1, 4, 8)
+			if err != nil || stride >= imageBufferLimit()/4 || stride > optimizationBufferLimit/4 {
+				return fmt.Errorf("PNG row exceeds platform buffer range")
+			}
+			opaque := src.mask == nil && !src.embedded && src.palette == nil
+			streamEnc, err := gfxgo.NewPNGStreamEncoder(output, gfxgo.PNGStreamOptions{
+				Width:            width,
+				Height:           height,
+				Opaque:           opaque,
+				CompressionLevel: 5,
+			})
+			if err != nil {
+				return err
+			}
+			rowBuf := make([]byte, width*4)
+			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+				if err := ctx.Err(); err != nil {
+					_ = streamEnc.Close()
+					return err
+				}
+				if err := prepareImageRows(ctx, src, y, y+1); err != nil {
+					_ = streamEnc.Close()
+					return err
+				}
+				if !src.writeRowRGBA8(rowBuf, y, false) {
+					written, jerr := pngJPXRow(ctx, rowBuf, src, y, 8, 4)
+					if jerr != nil {
+						_ = streamEnc.Close()
+						return jerr
+					}
+					if !written {
+						for x := 0; x < width; x++ {
+							if x&4095 == 4095 {
+								if err := ctx.Err(); err != nil {
+									_ = streamEnc.Close()
+									return err
+								}
+							}
+							p := src.NRGBA64At(bounds.Min.X+x, y)
+							off := x * 4
+							rowBuf[off] = uint8(p.R >> 8)
+							rowBuf[off+1] = uint8(p.G >> 8)
+							rowBuf[off+2] = uint8(p.B >> 8)
+							rowBuf[off+3] = uint8(p.A >> 8)
+						}
+					}
+				}
+				if err := streamEnc.WriteRGBARows(ctx, rowBuf, width*4, 1, false); err != nil {
+					_ = streamEnc.Close()
+					return err
+				}
+			}
+			return streamEnc.Close()
+		}
+	case *jpxSampleImage:
+		if !src.cmyk && !src.ycc && imageByteExact(src) {
+			width, height := bounds.Dx(), bounds.Dy()
+			stride, _, err := imageSampleSize(width, 1, 4, 8)
+			if err != nil || stride >= imageBufferLimit()/4 || stride > optimizationBufferLimit/4 {
+				return fmt.Errorf("PNG row exceeds platform buffer range")
+			}
+			streamEnc, err := gfxgo.NewPNGStreamEncoder(output, gfxgo.PNGStreamOptions{
+				Width:            width,
+				Height:           height,
+				Opaque:           src.alpha < 0,
+				CompressionLevel: 5,
+			})
+			if err != nil {
+				return err
+			}
+			rowBuf := make([]byte, width*4)
+			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+				if err := ctx.Err(); err != nil {
+					_ = streamEnc.Close()
+					return err
+				}
+				if err := prepareImageRows(ctx, src, y, y+1); err != nil {
+					_ = streamEnc.Close()
+					return err
+				}
+				written, jerr := pngJPXRow(ctx, rowBuf, src, y, 8, 4)
+				if jerr != nil {
+					_ = streamEnc.Close()
+					return jerr
+				}
+				if !written {
+					for x := 0; x < width; x++ {
+						if x&4095 == 4095 {
+							if err := ctx.Err(); err != nil {
+								_ = streamEnc.Close()
+								return err
+							}
+						}
+						p := src.NRGBA64At(bounds.Min.X+x, y)
+						off := x * 4
+						rowBuf[off] = uint8(p.R >> 8)
+						rowBuf[off+1] = uint8(p.G >> 8)
+						rowBuf[off+2] = uint8(p.B >> 8)
+						rowBuf[off+3] = uint8(p.A >> 8)
+					}
+				}
+				if err := streamEnc.WriteRGBARows(ctx, rowBuf, width*4, 1, false); err != nil {
+					_ = streamEnc.Close()
+					return err
+				}
+			}
+			return streamEnc.Close()
+		}
+	}
 	_, direct := source.(interface{ NRGBA64At(int, int) color.NRGBA64 })
-	nrgba, _ := source.(*image.NRGBA)
 	_, cmyk := source.(*image.CMYK)
-	if _, packed := source.(*packedGrayImage); !direct && !packed && !cmyk && nrgba == nil {
+	if _, packed := source.(*packedGrayImage); !direct && !packed && !cmyk {
 		if _, rowBytes, err := imageBufferSize(bounds.Dx(), 6, 8); err != nil || bounds.Dx() > imageBufferLimit()/64 || rowBytes > optimizationBufferLimit {
 			return fmt.Errorf("PNG row exceeds platform buffer range")
 		}
@@ -2452,22 +2765,7 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 			return err
 		}
 		row := encoder.row
-		if nrgba != nil {
-			start := nrgba.PixOffset(bounds.Min.X, y)
-			input := nrgba.Pix[start : start+bounds.Dx()*4]
-			if channels == 4 {
-				copy(row, input)
-			} else {
-				for x := 0; x < bounds.Dx(); x++ {
-					if x&4095 == 0 {
-						if err := ctx.Err(); err != nil {
-							return err
-						}
-					}
-					copy(row[x*3:x*3+3], input[x*4:x*4+3])
-				}
-			}
-		} else if gray != nil {
+		if gray != nil {
 			if err := pngGrayRow(ctx, row, gray, y, depth, &grayBytes); err != nil {
 				return err
 			}

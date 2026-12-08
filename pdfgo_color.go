@@ -29,20 +29,34 @@ import (
 	"sync/atomic"
 )
 
-// calRGBSpace 保存校准RGB到D65白点的颜色变换参数
+// maxColorSpaceRemapNodes 限制单次颜色空间重映射允许访问的最大节点数，防止共享DAG指数展开
+const maxColorSpaceRemapNodes = 4096
+
+// calRGBSpace 保存校准RGB到D65白点的颜色变换参数、预乘线性sRGB矩阵与8位Gamma查找表
 type calRGBSpace struct {
-	gamma  [3]float64
-	matrix [9]float64
-	adapt  [3]float64
-	offset [3]float64
+	gamma              [3]float64
+	matrix             [9]float64
+	adapt              [3]float64
+	offset             [3]float64
+	toLinearSRGB       [9]float64
+	toLinearSRGBOffset [3]float64
+	gamma8             [3][256]float64
 }
 
-// labSpace 保存Lab黑白点和分量范围
+// labSpace 保存Lab黑白点、分量范围及预乘XYZ到线性sRGB矩阵
 type labSpace struct {
-	white   [3]float64
-	black   [3]float64
-	rangeAB [4]float64
-	adapt   [3]float64
+	white           [3]float64
+	black           [3]float64
+	blackScale      [3]float64
+	rangeAB         [4]float64
+	adapt           [3]float64
+	xyzToLinearSRGB [9]float64
+}
+
+// srgbEncodeLUT 保存两段式高精度线性sRGB到sRGB编码查找表（16位0 LSB级别误差）
+type srgbEncodeLUT struct {
+	low  [2049]float64
+	high [4097]float64
 }
 
 // graphicsColorSpace 保存页面着色使用的校准色或索引色参数
@@ -53,21 +67,6 @@ type graphicsColorSpace struct {
 	palette      *imagePalette
 	displaySpace ColorSpace
 }
-
-// defaultCMYKProfile 保存CC0公有领域CGATS TR 001印刷配置文件，用于未标定DeviceCMYK屏显
-// https://github.com/saucecontrol/Compact-ICC-Profiles
-//
-//go:embed assets/color/CGATS001Compat-v2-micro.icc
-var defaultCMYKProfile []byte
-
-// defaultCMYKSpace 延迟解析内置印刷CMYK色彩空间，未处理CMYK文档时不占用内存
-var defaultCMYKSpace = sync.OnceValue(func() *iccColorSpace {
-	space, err := NewICCColorSpace(defaultCMYKProfile)
-	if err != nil {
-		return nil
-	}
-	return space.profile
-})
 
 // ColorFunction 保存单输入单输出颜色函数，解析后可独立于阅读器并发求值
 type ColorFunction struct {
@@ -80,13 +79,17 @@ type ColorConversion struct {
 	UndercolorRemoval *ColorFunction
 }
 
-// ColorConverter 保存颜色空间及转换参数的只读快照，可用于并发分量转换
+// ColorConverter 保存颜色空间及预解析转换参数的只读快照，绑定直接转换闭包并支持并发分量与批量行转换
 type ColorConverter struct {
 	destination, source ColorSpace
 	intent              Name
 	conversion          ColorConversion
 	same                bool
 	ready               bool
+	srcComp             int
+	dstComp             int
+	convertFn           func([]float64) ([4]float64, error)
+	convertRowFn        func(dst, src []byte) error
 }
 
 // iccInverseSpace 按需读取共享逆向标签，不影响源颜色或配置身份
@@ -112,9 +115,6 @@ type iccPipeline struct {
 	reverse bool
 }
 
-// maxColorSpaceRemapNodes 限制单次颜色空间重映射允许访问的最大节点数，防止共享DAG指数展开
-const maxColorSpaceRemapNodes = 4096
-
 // colorRemapKey 标识单次重映射中可复用的间接颜色空间引用及设备色替换模式
 type colorRemapKey struct {
 	ref   Reference
@@ -136,6 +136,103 @@ type colorRemapState struct {
 	iccValid      map[iccStreamKey]bool
 	iccV5         map[iccStreamKey]bool
 	iccAlternates map[iccAlternateKey]Object
+}
+
+// srgbHighPrecTable 懒构建高精度两段式sRGB编码查找表，替代逐像素math.Pow
+var srgbHighPrecTable = sync.OnceValue(func() *srgbEncodeLUT {
+	t := new(srgbEncodeLUT)
+	const lowCut = 0.0031308
+	const midCut = 0.0625
+	lowStep := (midCut - lowCut) / 2048.0
+	for i := range t.low {
+		v := lowCut + float64(i)*lowStep
+		t.low[i] = 1.055*math.Pow(v, 1.0/2.4) - 0.055
+	}
+	highStep := (1.0 - midCut) / 4096.0
+	for i := range t.high {
+		v := midCut + float64(i)*highStep
+		t.high[i] = 1.055*math.Pow(v, 1.0/2.4) - 0.055
+	}
+	t.high[4096] = 1
+	return t
+})
+
+// defaultCMYKProfile 保存CC0公有领域CGATS TR 001印刷配置文件，用于未标定DeviceCMYK屏显
+// https://github.com/saucecontrol/Compact-ICC-Profiles
+//
+//go:embed assets/color/CGATS001Compat-v2-micro.icc
+var defaultCMYKProfile []byte
+
+// defaultCMYKSpace 延迟解析内置印刷CMYK色彩空间，未处理CMYK文档时不占用内存
+var defaultCMYKSpace = sync.OnceValue(func() *iccColorSpace {
+	space, err := NewICCColorSpace(defaultCMYKProfile)
+	if err != nil {
+		return nil
+	}
+	return space.profile
+})
+
+// srgbEncodeLinear 使用高精度两段式查表将线性分量映射到单位sRGB范围，误差低于0.01/65535
+// 入参: t 高精度查找表, v 线性颜色分量
+// 返回: float64 单位sRGB分量
+func srgbEncodeLinear(t *srgbEncodeLUT, v float64) float64 {
+	if !(v > 0) {
+		return 0
+	}
+	if v >= 1 {
+		return 1
+	}
+	if v <= 0.0031308 {
+		return 12.92 * v
+	}
+	if v < 0.0625 {
+		x := (v - 0.0031308) * (2048.0 / (0.0625 - 0.0031308))
+		i := int(x)
+		a := t.low[i]
+		return a + (x-float64(i))*(t.low[i+1]-a)
+	}
+	x := (v - 0.0625) * (4096.0 / (1.0 - 0.0625))
+	i := int(x)
+	a := t.high[i]
+	return a + (x-float64(i))*(t.high[i+1]-a)
+}
+
+// mulMat3 计算两个行主序3x3矩阵的乘积
+// 入参: a 左矩阵, b 右矩阵
+// 返回: [9]float64 乘积矩阵
+func mulMat3(a, b [9]float64) [9]float64 {
+	return [9]float64{
+		a[0]*b[0] + a[1]*b[3] + a[2]*b[6], a[0]*b[1] + a[1]*b[4] + a[2]*b[7], a[0]*b[2] + a[1]*b[5] + a[2]*b[8],
+		a[3]*b[0] + a[4]*b[3] + a[5]*b[6], a[3]*b[1] + a[4]*b[4] + a[5]*b[7], a[3]*b[2] + a[4]*b[5] + a[5]*b[8],
+		a[6]*b[0] + a[7]*b[3] + a[8]*b[6], a[6]*b[1] + a[7]*b[4] + a[8]*b[7], a[6]*b[2] + a[7]*b[5] + a[8]*b[8],
+	}
+}
+
+// buildAdaptToLinearSRGB 将Bradford白点适应链与D65到线性sRGB矩阵预乘为单个行主序3x3矩阵
+// 入参: adapt 锥体响应缩放因子
+// 返回: [9]float64 合并矩阵
+func buildAdaptToLinearSRGB(adapt [3]float64) [9]float64 {
+	mBradford := [9]float64{
+		0.8951, 0.2664, -0.1614,
+		-0.7502, 1.7135, 0.0367,
+		0.0389, -0.0685, 1.0296,
+	}
+	mInvBradford := [9]float64{
+		0.9869929, -0.1470543, 0.1599627,
+		0.4323053, 0.5183603, 0.0492912,
+		-0.0085287, 0.0400428, 0.9684867,
+	}
+	mD65ToSRGB := [9]float64{
+		3.2404542, -1.5371385, -0.4985314,
+		-0.9692660, 1.8760108, 0.0415560,
+		0.0556434, -0.2040259, 1.0572252,
+	}
+	scaled := [9]float64{
+		adapt[0] * mBradford[0], adapt[0] * mBradford[1], adapt[0] * mBradford[2],
+		adapt[1] * mBradford[3], adapt[1] * mBradford[4], adapt[1] * mBradford[5],
+		adapt[2] * mBradford[6], adapt[2] * mBradford[7], adapt[2] * mBradford[8],
+	}
+	return mulMat3(mD65ToSRGB, mulMat3(mInvBradford, scaled))
 }
 
 // finiteFloat 判断浮点数是否为有限数值
@@ -187,17 +284,11 @@ func bradford(v [3]float64) [3]float64 {
 	return [3]float64{0.8951*v[0] + 0.2664*v[1] - 0.1614*v[2], -0.7502*v[0] + 1.7135*v[1] + 0.0367*v[2], 0.0389*v[0] - 0.0685*v[1] + 1.0296*v[2]}
 }
 
-// srgbComponent 将线性分量映射到sRGB编码范围
+// srgbComponent 使用高精度分段查表将线性分量映射到16位sRGB编码范围
 // 入参: v 线性颜色分量
 // 返回: uint16 16位sRGB分量
 func srgbComponent(v float64) uint16 {
-	v = math.Max(0, math.Min(1, v))
-	if v <= 0.0031308 {
-		v *= 12.92
-	} else {
-		v = 1.055*math.Pow(v, 1/2.4) - 0.055
-	}
-	return uint16(math.Round(v * 65535))
+	return uint16(math.Round(srgbEncodeLinear(srgbHighPrecTable(), v) * 65535))
 }
 
 // paint 将页面颜色操作数转换为画刷，索引色保留基色空间分量
@@ -307,6 +398,9 @@ func (r *Reader) readLab(object Object) (*labSpace, error) {
 				return nil, fmt.Errorf("invalid Lab black point")
 			}
 			s.black[n] = value
+			if value != 0 {
+				s.blackScale[n] = s.white[n] / (s.white[n] - value)
+			}
 		}
 	}
 	source := bradford(s.white)
@@ -320,10 +414,11 @@ func (r *Reader) readLab(object Object) (*labSpace, error) {
 			return nil, fmt.Errorf("invalid Lab white point")
 		}
 	}
+	s.xyzToLinearSRGB = buildAdaptToLinearSRGB(s.adapt)
 	return s, nil
 }
 
-// color 将Lab分量转换为sRGB颜色
+// color 使用预乘矩阵与高精度sRGB查找表将Lab分量转换为16位sRGB颜色
 // 入参: lightness 亮度, a 红绿分量, b 黄蓝分量
 // 返回: color.NRGBA64 非预乘sRGB颜色
 func (s *labSpace) color(lightness, a, b float64) color.NRGBA64 {
@@ -332,26 +427,39 @@ func (s *labSpace) color(lightness, a, b float64) color.NRGBA64 {
 	b = math.Max(s.rangeAB[2], math.Min(s.rangeAB[3], b))
 	fy := (lightness + 16) / 116
 	fx, fz := fy+a/500, fy-b/200
-	inverse := func(v float64) float64 {
-		if v > 6.0/29 {
-			return v * v * v
-		}
-		return 3 * (6.0 / 29) * (6.0 / 29) * (v - 4.0/29)
+	var x, y, z float64
+	if fx > 6.0/29 {
+		x = s.white[0] * fx * fx * fx
+	} else {
+		x = s.white[0] * (3 * (6.0 / 29) * (6.0 / 29) * (fx - 4.0/29))
 	}
-	xyz := [3]float64{s.white[0] * inverse(fx), s.white[1] * inverse(fy), s.white[2] * inverse(fz)}
-	for n, black := range s.black {
-		if black != 0 {
-			xyz[n] = (xyz[n] - black) * s.white[n] / (s.white[n] - black)
-		}
+	if fy > 6.0/29 {
+		y = s.white[1] * fy * fy * fy
+	} else {
+		y = s.white[1] * (3 * (6.0 / 29) * (6.0 / 29) * (fy - 4.0/29))
 	}
-	cone := bradford(xyz)
-	for n := range cone {
-		cone[n] *= s.adapt[n]
+	if fz > 6.0/29 {
+		z = s.white[2] * fz * fz * fz
+	} else {
+		z = s.white[2] * (3 * (6.0 / 29) * (6.0 / 29) * (fz - 4.0/29))
 	}
-	x := 0.9869929*cone[0] - 0.1470543*cone[1] + 0.1599627*cone[2]
-	y := 0.4323053*cone[0] + 0.5183603*cone[1] + 0.0492912*cone[2]
-	z := -0.0085287*cone[0] + 0.0400428*cone[1] + 0.9684867*cone[2]
-	return color.NRGBA64{R: srgbComponent(3.2404542*x - 1.5371385*y - 0.4985314*z), G: srgbComponent(-0.969266*x + 1.8760108*y + 0.041556*z), B: srgbComponent(0.0556434*x - 0.2040259*y + 1.0572252*z), A: 65535}
+	if s.black[0] != 0 {
+		x = (x - s.black[0]) * s.blackScale[0]
+	}
+	if s.black[1] != 0 {
+		y = (y - s.black[1]) * s.blackScale[1]
+	}
+	if s.black[2] != 0 {
+		z = (z - s.black[2]) * s.blackScale[2]
+	}
+	m := s.xyzToLinearSRGB
+	t := srgbHighPrecTable()
+	return color.NRGBA64{
+		R: uint16(math.Round(srgbEncodeLinear(t, m[0]*x+m[1]*y+m[2]*z) * 65535)),
+		G: uint16(math.Round(srgbEncodeLinear(t, m[3]*x+m[4]*y+m[5]*z) * 65535)),
+		B: uint16(math.Round(srgbEncodeLinear(t, m[6]*x+m[7]*y+m[8]*z) * 65535)),
+		A: 65535,
+	}
 }
 
 // readCalGray 将单分量校准灰度展开为等价的三轴颜色变换
@@ -492,7 +600,37 @@ func (r *Reader) readCalRGB(object Object) (*calRGBSpace, error) {
 	if !finiteFloats(s.matrix[:]) || !finiteFloats(s.offset[:]) || !finiteFloats(s.adapt[:]) {
 		return nil, fmt.Errorf("invalid CalRGB transform")
 	}
+	s.precompute()
 	return s, nil
+}
+
+// precompute 在构造期预乘CalRGB到线性sRGB矩阵并预建8位Gamma查表
+func (s *calRGBSpace) precompute() {
+	adaptToSRGB := buildAdaptToLinearSRGB(s.adapt)
+	m := s.matrix
+	colAsRow := [9]float64{
+		m[0], m[3], m[6],
+		m[1], m[4], m[7],
+		m[2], m[5], m[8],
+	}
+	s.toLinearSRGB = mulMat3(adaptToSRGB, colAsRow)
+	s.toLinearSRGBOffset = [3]float64{
+		adaptToSRGB[0]*s.offset[0] + adaptToSRGB[1]*s.offset[1] + adaptToSRGB[2]*s.offset[2],
+		adaptToSRGB[3]*s.offset[0] + adaptToSRGB[4]*s.offset[1] + adaptToSRGB[5]*s.offset[2],
+		adaptToSRGB[6]*s.offset[0] + adaptToSRGB[7]*s.offset[1] + adaptToSRGB[8]*s.offset[2],
+	}
+	for c := range 3 {
+		g := s.gamma[c]
+		if g == 1 {
+			for i := range 256 {
+				s.gamma8[c][i] = float64(i) / 255
+			}
+		} else {
+			for i := range 256 {
+				s.gamma8[c][i] = math.Pow(float64(i)/255, g)
+			}
+		}
+	}
 }
 
 // compatibleBlackPoint 按浏览器的归一化亮度解释恢复奇异黑点，保留矩阵与仿射偏移
@@ -538,19 +676,43 @@ func (s *calRGBSpace) compatibleBlackPoint(white, black [3]float64) error {
 	return nil
 }
 
-// color 应用CalRGB矩阵及白点适应，输出sRGB颜色
+// color 使用预乘矩阵与高精度sRGB查找表将CalRGB分量转换为16位sRGB颜色
 // 入参: a 第一分量, b 第二分量, c 第三分量，各分量范围为0至1
 // 返回: color.NRGBA64 非预乘sRGB颜色
 func (s *calRGBSpace) color(a, b, c float64) color.NRGBA64 {
-	a, b, c = math.Pow(a, s.gamma[0]), math.Pow(b, s.gamma[1]), math.Pow(c, s.gamma[2])
-	cone := bradford(s.linearXYZ(a, b, c))
-	for n := range cone {
-		cone[n] *= s.adapt[n]
+	if s.gamma[0] != 1 {
+		a = math.Pow(a, s.gamma[0])
 	}
-	x := 0.9869929*cone[0] - 0.1470543*cone[1] + 0.1599627*cone[2]
-	y := 0.4323053*cone[0] + 0.5183603*cone[1] + 0.0492912*cone[2]
-	z := -0.0085287*cone[0] + 0.0400428*cone[1] + 0.9684867*cone[2]
-	return color.NRGBA64{R: srgbComponent(3.2404542*x - 1.5371385*y - 0.4985314*z), G: srgbComponent(-0.969266*x + 1.8760108*y + 0.041556*z), B: srgbComponent(0.0556434*x - 0.2040259*y + 1.0572252*z), A: 65535}
+	if s.gamma[1] != 1 {
+		b = math.Pow(b, s.gamma[1])
+	}
+	if s.gamma[2] != 1 {
+		c = math.Pow(c, s.gamma[2])
+	}
+	m := s.toLinearSRGB
+	o := s.toLinearSRGBOffset
+	t := srgbHighPrecTable()
+	return color.NRGBA64{
+		R: uint16(math.Round(srgbEncodeLinear(t, m[0]*a+m[1]*b+m[2]*c+o[0]) * 65535)),
+		G: uint16(math.Round(srgbEncodeLinear(t, m[3]*a+m[4]*b+m[5]*c+o[1]) * 65535)),
+		B: uint16(math.Round(srgbEncodeLinear(t, m[6]*a+m[7]*b+m[8]*c+o[2]) * 65535)),
+		A: 65535,
+	}
+}
+
+// color8 使用预建8位Gamma表与预乘矩阵将8位CalRGB像素转换为8位sRGB颜色
+// 入参: r 8位第一分量, g 8位第二分量, b 8位第三分量
+// 返回: uint8 红, uint8 绿, uint8 蓝
+func (s *calRGBSpace) color8(r, g, b uint8) (uint8, uint8, uint8) {
+	a := s.gamma8[0][r]
+	v := s.gamma8[1][g]
+	c := s.gamma8[2][b]
+	m := s.toLinearSRGB
+	o := s.toLinearSRGBOffset
+	t := srgbHighPrecTable()
+	return uint8(math.Round(srgbEncodeLinear(t, m[0]*a+m[1]*v+m[2]*c+o[0]) * 255)),
+		uint8(math.Round(srgbEncodeLinear(t, m[3]*a+m[4]*v+m[5]*c+o[1]) * 255)),
+		uint8(math.Round(srgbEncodeLinear(t, m[6]*a+m[7]*v+m[8]*c+o[2]) * 255))
 }
 
 // linearXYZ 将已线性化分量变换为色度，保留黑点补偿的偏移
@@ -1097,21 +1259,49 @@ func (c iccToneCurve) inverse(value float64) (float64, error) {
 	return value, nil
 }
 
-// PrepareConversion 准备源空间到当前空间的转换，不近似配置文件或颜色函数
+// PrepareConversion 准备源空间到当前空间的转换，在构造期预解析渲染意图并绑定直接转换闭包
 // 入参: source 源空间, intent 渲染意图, conversion 设备转换函数
 // 返回: ColorConverter 只读转换器, error 无效空间
 func (s *ColorSpace) PrepareConversion(source *ColorSpace, intent Name, conversion ColorConversion) (ColorConverter, error) {
-	if s.Components() == 0 || source.Components() == 0 {
+	dstComp := s.Components()
+	srcComp := source.Components()
+	if dstComp == 0 || srcComp == 0 {
 		return ColorConverter{}, fmt.Errorf("invalid color conversion space")
 	}
-	return ColorConverter{
-		destination: ColorSpace{Model: s.Model, profile: s.profile, mapped: s.mapped},
-		source:      ColorSpace{Model: source.Model, profile: source.profile, mapped: source.mapped},
-		intent:      normalizeRenderingIntent(intent),
+	normIntent := normalizeRenderingIntent(intent)
+	dst := ColorSpace{Model: s.Model, profile: s.profile, mapped: s.mapped}
+	src := ColorSpace{Model: source.Model, profile: source.profile, mapped: source.mapped}
+	same := s.Equal(source)
+	conv := ColorConverter{
+		destination: dst,
+		source:      src,
+		intent:      normIntent,
 		conversion:  conversion,
-		same:        s.Equal(source),
+		same:        same,
 		ready:       true,
-	}, nil
+		srcComp:     srcComp,
+		dstComp:     dstComp,
+	}
+	conv.bindClosures()
+	return conv, nil
+}
+
+// SourceComponents 返回源颜色空间的分量数量
+// 返回: int 源分量数，未准备时为0
+func (c *ColorConverter) SourceComponents() int {
+	if c == nil || !c.ready {
+		return 0
+	}
+	return c.srcComp
+}
+
+// DestinationComponents 返回目标颜色空间的分量数量
+// 返回: int 目标分量数，未准备时为0
+func (c *ColorConverter) DestinationComponents() int {
+	if c == nil || !c.ready {
+		return 0
+	}
+	return c.dstComp
 }
 
 // Convert 验证源分量并使用已准备的空间转换，不保留输入或共享求值缓冲
@@ -1124,13 +1314,207 @@ func (c *ColorConverter) Convert(values []float64) ([4]float64, error) {
 	if err := c.source.validate(values); err != nil {
 		return [4]float64{}, err
 	}
-	return c.destination.convert(values, &c.source, c.intent, c.conversion, c.same)
+	return c.convertFn(values)
+}
+
+// ConvertSlice 批量转换连续打包的浮点颜色分量切片，每像素按源/目标通道数依次读写
+// 入参: dst 目标浮点切片（长度为像素数*目标分量数）, src 源浮点切片（长度为像素数*源分量数）
+// 返回: error 长度不匹配、分量越界或变换错误
+func (c *ColorConverter) ConvertSlice(dst, src []float64) error {
+	if c == nil || !c.ready {
+		return fmt.Errorf("unprepared color converter")
+	}
+	if len(src)%c.srcComp != 0 {
+		return fmt.Errorf("invalid source color slice length")
+	}
+	pixels := len(src) / c.srcComp
+	if len(dst) != pixels*c.dstComp {
+		return fmt.Errorf("invalid destination color slice length")
+	}
+	if pixels == 0 {
+		return nil
+	}
+	fn := c.convertFn
+	srcComp, dstComp := c.srcComp, c.dstComp
+	for i := range pixels {
+		in := src[i*srcComp : (i+1)*srcComp]
+		for _, v := range in {
+			if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {
+				return fmt.Errorf("invalid color component")
+			}
+		}
+		out, err := fn(in)
+		if err != nil {
+			return err
+		}
+		copy(dst[i*dstComp:(i+1)*dstComp], out[:dstComp])
+	}
+	return nil
+}
+
+// ConvertRow 批量转换一行连续打包的8位无符号整数字节像素，优先走预编译查表快路
+// 入参: dst 目标像素行字节（长度为像素数*目标分量数）, src 源像素行字节（长度为像素数*源分量数）
+// 返回: error 长度不匹配或变换错误
+func (c *ColorConverter) ConvertRow(dst, src []byte) error {
+	if c == nil || !c.ready {
+		return fmt.Errorf("unprepared color converter")
+	}
+	if len(src)%c.srcComp != 0 {
+		return fmt.Errorf("invalid source color row length")
+	}
+	pixels := len(src) / c.srcComp
+	if len(dst) != pixels*c.dstComp {
+		return fmt.Errorf("invalid destination color row length")
+	}
+	if pixels == 0 {
+		return nil
+	}
+	if c.convertRowFn != nil {
+		return c.convertRowFn(dst, src)
+	}
+	fn := c.convertFn
+	srcComp, dstComp := c.srcComp, c.dstComp
+	var inBuf [4]float64
+	in := inBuf[:srcComp]
+	for i := range pixels {
+		sOff := i * srcComp
+		for ch := range srcComp {
+			in[ch] = inv255FloatLUT[src[sOff+ch]]
+		}
+		out, err := fn(in)
+		if err != nil {
+			return err
+		}
+		dOff := i * dstComp
+		for ch := range dstComp {
+			v := out[ch]
+			if !(v > 0) {
+				dst[dOff+ch] = 0
+			} else if v >= 1 {
+				dst[dOff+ch] = 255
+			} else {
+				dst[dOff+ch] = uint8(math.Round(v * 255))
+			}
+		}
+	}
+	return nil
+}
+
+// bindClosures 在构造期为ColorConverter绑定无分支直接转换与批量8位行转换闭包
+func (c *ColorConverter) bindClosures() {
+	if c.same {
+		c.convertFn = func(values []float64) ([4]float64, error) {
+			var result [4]float64
+			copy(result[:], values)
+			return result, nil
+		}
+		c.convertRowFn = func(dst, src []byte) error {
+			copy(dst, src)
+			return nil
+		}
+		return
+	}
+	dstVal := c.destination
+	srcVal := c.source
+	intent := c.intent
+	conversion := c.conversion
+	if !dstVal.Calibrated() && dstVal.Model == "DeviceRGB" {
+		if srcProfile := srcVal.profile; srcProfile != nil {
+			if c.srcComp == 3 {
+				if fast, ok := srcProfile.cachedRGBFastLUT(intent); ok {
+					c.convertFn = func(values []float64) ([4]float64, error) {
+						r, g, b := fast.evalRGBFloat(values[0], values[1], values[2])
+						return [4]float64{r, g, b}, nil
+					}
+					c.convertRowFn = func(dstRow, srcRow []byte) error {
+						fast.convertRowRGB8(dstRow, srcRow)
+						return nil
+					}
+					return
+				}
+			}
+			if fastLUT, ok := srcProfile.cachedLUTFast(intent); ok && fastLUT.channels == c.srcComp {
+				c.convertFn = func(values []float64) ([4]float64, error) {
+					rgb, err := srcProfile.color(values, intent)
+					return [4]float64{rgb[0], rgb[1], rgb[2]}, err
+				}
+				c.convertRowFn = func(dstRow, srcRow []byte) error {
+					fastLUT.convertRow8(dstRow, srcRow)
+					return nil
+				}
+				return
+			}
+		} else if srcVal.Model == "DeviceGray" {
+			c.convertFn = func(values []float64) ([4]float64, error) {
+				v := values[0]
+				return [4]float64{v, v, v}, nil
+			}
+			c.convertRowFn = func(dstRow, srcRow []byte) error {
+				for i, y := range srcRow {
+					o := i * 3
+					dstRow[o], dstRow[o+1], dstRow[o+2] = y, y, y
+				}
+				return nil
+			}
+			return
+		} else if srcVal.Model == "DeviceCMYK" {
+			if prof := defaultCMYKSpace(); prof != nil {
+				if fastLUT, ok := prof.cachedLUTFast("Perceptual"); ok && fastLUT.channels == 4 {
+					c.convertFn = func(values []float64) ([4]float64, error) {
+						rgb := deviceCMYKRGB(values)
+						return [4]float64{rgb[0], rgb[1], rgb[2]}, nil
+					}
+					c.convertRowFn = func(dstRow, srcRow []byte) error {
+						fastLUT.convertRow8(dstRow, srcRow)
+						return nil
+					}
+					return
+				}
+			}
+		}
+	}
+	if !dstVal.Calibrated() && !srcVal.Calibrated() {
+		switch dstVal.Model {
+		case "DeviceGray":
+			if srcVal.Model == "DeviceRGB" {
+				c.convertFn = func(values []float64) ([4]float64, error) {
+					return [4]float64{0.3*values[0] + 0.59*values[1] + 0.11*values[2]}, nil
+				}
+				c.convertRowFn = func(dstRow, srcRow []byte) error {
+					n := len(dstRow)
+					for i := range n {
+						o := i * 3
+						dstRow[i] = uint8(math.Round(0.3*float64(srcRow[o]) + 0.59*float64(srcRow[o+1]) + 0.11*float64(srcRow[o+2])))
+					}
+					return nil
+				}
+				return
+			}
+		case "DeviceCMYK":
+			if srcVal.Model == "DeviceRGB" && srcVal.Device() {
+				c.convertFn = func(values []float64) ([4]float64, error) {
+					return conversion.RGBToCMYK([3]float64{values[0], values[1], values[2]})
+				}
+				return
+			}
+		}
+	}
+	c.convertFn = func(values []float64) ([4]float64, error) {
+		return dstVal.convert(values, &srcVal, intent, conversion, false)
+	}
 }
 
 // selectColorSpace 设置已解析的颜色空间及初始颜色，保留透明度
 // 入参: object 有效颜色空间, fill 是否填充色
 // 返回: error 定义或初始颜色错误
 func (p *pageInterpreter) selectColorSpace(object Object, fill bool) error {
+	return p.selectColorSpaceWithInit(object, fill, true)
+}
+
+// selectColorSpaceWithInit 设置已解析的颜色空间，按需跳过初始默认颜色求值
+// 入参: object 有效颜色空间, fill 是否填充色, initDefault 是否按规范计算初始默认颜色
+// 返回: error 定义或初始颜色错误
+func (p *pageInterpreter) selectColorSpaceWithInit(object Object, fill, initDefault bool) error {
 	name := colorSpaceFamily(object)
 	var profile *iccColorSpace
 	var separation *separationSpace
@@ -1176,6 +1560,18 @@ func (p *pageInterpreter) selectColorSpace(object Object, fill bool) error {
 	if err != nil {
 		return err
 	}
+	if !initDefault {
+		if fill {
+			p.state.fillSpace, p.state.fillPatternBase, p.state.fillICC = name, patternBase, profile
+			p.state.fillICCValues = [4]float64{}
+			p.state.fillSeparation, p.state.fillDeviceN, p.state.fillColor = separation, deviceN, calibrated
+		} else {
+			p.state.strokeSpace, p.state.strokePatternBase, p.state.strokeICC = name, patternBase, profile
+			p.state.strokeICCValues = [4]float64{}
+			p.state.strokeSeparation, p.state.strokeDeviceN, p.state.strokeColor = separation, deviceN, calibrated
+		}
+		return nil
+	}
 	paint := Paint{SourceSpace: name}
 	switch {
 	case name == "DeviceGray", name == "DeviceRGB":
@@ -1210,30 +1606,18 @@ func (p *pageInterpreter) selectColorSpace(object Object, fill bool) error {
 		p.state.fillICCValues = [4]float64{}
 		p.state.fillSeparation, p.state.fillDeviceN, p.state.fillColor = separation, deviceN, calibrated
 		p.state.style.Fill = paint
+		p.state.fillICCValid = true
+		p.state.fillValidatedIntent = p.state.style.RenderingIntent
 	} else {
 		paint.Alpha = p.state.style.Stroke.Alpha
 		p.state.strokeSpace, p.state.strokePatternBase, p.state.strokeICC = name, patternBase, profile
 		p.state.strokeICCValues = [4]float64{}
 		p.state.strokeSeparation, p.state.strokeDeviceN, p.state.strokeColor = separation, deviceN, calibrated
 		p.state.style.Stroke = paint
+		p.state.strokeICCValid = true
+		p.state.strokeValidatedIntent = p.state.style.RenderingIntent
 	}
 	return nil
-}
-
-// deviceColor 设置已选设备空间的颜色，不重复选择当前资源中的默认空间
-// 入参: operands 原始设备分量, fill 是否填充色
-// 返回: error 分量错误
-func (p *pageInterpreter) deviceColor(operands []Object, fill bool) error {
-	name := p.state.fillSpace
-	if !fill {
-		name = p.state.strokeSpace
-	}
-	count := (&ColorSpace{Model: name}).Components()
-	values, err := numbers(operands, count)
-	if err != nil {
-		return err
-	}
-	return p.setDeviceColor(values, name, fill)
 }
 
 // setDeviceColor 写入有限设备分量并清除先前颜色空间状态
@@ -1265,10 +1649,14 @@ func (p *pageInterpreter) setDeviceColor(values []float64, name Name, fill bool)
 		p.state.fillSpace, p.state.fillPatternBase, p.state.fillICC = name, nil, nil
 		p.state.fillSeparation, p.state.fillDeviceN, p.state.fillColor = nil, nil, nil
 		p.state.style.Fill = paint
+		p.state.fillICCValid = true
+		p.state.fillValidatedIntent = p.state.style.RenderingIntent
 	} else {
 		p.state.strokeSpace, p.state.strokePatternBase, p.state.strokeICC = name, nil, nil
 		p.state.strokeSeparation, p.state.strokeDeviceN, p.state.strokeColor = nil, nil, nil
 		p.state.style.Stroke = paint
+		p.state.strokeICCValid = true
+		p.state.strokeValidatedIntent = p.state.style.RenderingIntent
 	}
 	return nil
 }

@@ -30,6 +30,7 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/jbig2"
 	baseimage "github.com/xiaoqidun/pdfgo/internal/base/image"
 )
@@ -416,6 +417,86 @@ func (r *Reader) optimizeJPXImage(ctx context.Context, stream *Stream, options C
 	return stream, ctx.Err()
 }
 
+// optimizeJXLImage 在有损模式下优化JXL图片，支持设备色、校准色与索引色转sRGB或灰度
+// 入参: ctx 取消上下文, stream 原始流, options 有损配置, size 两轴像素需求, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩
+// 返回: *Stream 更小输出或原始流, error 取消或编码错误
+func (r *Reader) optimizeJXLImage(ctx context.Context, stream *Stream, options CompressionOptions, size image.Point, colorResources Dictionary, ignoreSMask bool) (*Stream, error) {
+	if options.Mode != CompressionLossy {
+		return stream, ctx.Err()
+	}
+	source, err := r.readOptimizationImage(stream, colorResources)
+	if err != nil || source.ImageMask {
+		return stream, ctx.Err()
+	}
+	if ignoreSMask {
+		source.SoftMask = nil
+	}
+	embeddedMask, err := source.jxlMaskMode(ctx)
+	if err != nil || embeddedMask != 0 {
+		return stream, ctx.Err()
+	}
+	masked, err := source.HasMask()
+	if err != nil || masked {
+		return stream, ctx.Err()
+	}
+	targetSpace, convertible := r.lossyConvertibleColorSpace(source.ColorSpace)
+	if !convertible || lossyColorConflict(source.ColorSpace, targetSpace, colorResources) {
+		return stream, ctx.Err()
+	}
+	downscale := false
+	if size.X > 0 && size.Y > 0 && source.Width > 0 && source.Height > 0 {
+		scale := math.Max(float64(size.X)/float64(source.Width), float64(size.Y)/float64(source.Height))
+		if scale > 0 && scale < 1 {
+			downscale = true
+			w, h := math.Ceil(float64(source.Width)*scale), math.Ceil(float64(source.Height)*scale)
+			if !(w > 0 && h > 0 && w <= float64(optimizationBufferLimit/8)/h) {
+				return stream, ctx.Err()
+			}
+		}
+	}
+	if !downscale {
+		size = image.Point{}
+	}
+	if !pixelsWithinBudget(int64(source.Width), int64(source.Height), optimizationBufferLimit/8) {
+		if !downscale {
+			return stream, ctx.Err()
+		}
+		data, _, err := source.encodedFileContext(ctx, "JXLDecode")
+		if err != nil {
+			return stream, ctx.Err()
+		}
+		maxBytes, _ := effectiveStreamLimits(r, stream)
+		reduce, err := jxlReduction(ctx, data, size, maxBytes)
+		if err != nil || reduce <= 1 {
+			return stream, ctx.Err()
+		}
+	}
+	decoded, err := source.DecodeImageSizeContext(ctx, size)
+	if err != nil {
+		return stream, ctx.Err()
+	}
+	b := decoded.Bounds()
+	if !pixelsWithinBudget(int64(b.Dx()), int64(b.Dy()), optimizationBufferLimit/4) {
+		return stream, ctx.Err()
+	}
+	wantGray := targetSpace == Name("DeviceGray")
+	if wantGray && source.ColorSpace != Name("DeviceGray") {
+		gray, err := imageAllGray(ctx, decoded)
+		if err != nil {
+			return nil, err
+		}
+		wantGray = gray
+	}
+	candidate, err := r.encodePDFImageLossy(ctx, stream, decoded, wantGray, options, false, colorResources)
+	if err != nil {
+		return nil, err
+	}
+	if candidate != nil && pdfStreamByteSize(ctx, candidate) < pdfStreamByteSize(ctx, stream) {
+		return candidate, ctx.Err()
+	}
+	return stream, ctx.Err()
+}
+
 // readOptimizationImage 读取图像描述并仅应用文档自带的默认颜色空间资源，不将查看器设备配置文件烘焙进输出
 // 入参: stream 图像流, colorResources 可选颜色空间资源字典
 // 返回: *Image 图像描述, error 解析错误
@@ -630,18 +711,28 @@ func (r *Reader) encodePDFImageLossy(ctx context.Context, orig *Stream, img imag
 	if defaultColorConflict(outSpace, colorResources) {
 		return nil, ctx.Err()
 	}
+	jpegSource = jpegZeroOrigin(jpegSource)
 	var data bytes.Buffer
 	limit := &optimizationBuffer{buffer: &data, limit: optimizationBufferLimit}
-	if err := jpeg.Encode(&pdfOutput{ctx: ctx, writer: limit}, jpegSource, &jpeg.Options{Quality: options.ImageQuality()}); err != nil {
+	jb := jpegSource.Bounds()
+	workers := innerWorkersFromContext(ctx)
+	if workers <= 0 {
+		workers = 1
+		if int64(jb.Dx())*int64(jb.Dy()) >= 256*256 {
+			workers = 0
+		}
+	}
+	if err := gfxgo.EncodeJPEGContext(ctx, limit, jpegSource, gfxgo.JPEGEncodeOptions{
+		Quality:        options.ImageQuality(),
+		Workers:        workers,
+		OptimizeCoding: true,
+	}); err != nil {
 		if limit.exceeded {
 			return nil, ctx.Err()
 		}
 		return nil, err
 	}
-	encoded, err := OptimizeJPEG(ctx, data.Bytes())
-	if err != nil {
-		return nil, err
-	}
+	encoded := data.Bytes()
 	result, err := r.reencodedStream(orig, encoded, Name("DCTDecode"))
 	if err != nil {
 		return nil, err
@@ -3541,6 +3632,12 @@ func (r *Reader) optimizeStreamWithOwnedSMask(ctx context.Context, mainStream, s
 		hasEmbeddedMask, maskErr := r.hasNonZeroSMaskInData(ctx, mainStream.Dictionary)
 		if maskErr != nil {
 			return nil, nil, false, maskErr
+		}
+		if !hasEmbeddedMask && mainStream.Dictionary["SMaskInData"] == nil {
+			hasEmbeddedMask, maskErr = r.jxlStreamHasAlpha(ctx, mainStream)
+			if maskErr != nil {
+				return nil, nil, false, maskErr
+			}
 		}
 		if hasEmbeddedMask {
 			losslessOpts := options

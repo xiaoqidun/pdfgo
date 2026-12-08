@@ -74,12 +74,17 @@ type SoftMask struct {
 	stream      *Stream
 }
 
-// patternBaseColor 按底层颜色空间解释无色图案的颜色分量
-// 入参: paint 当前画刷, space 底层色空间, operands 颜色分量, intent 渲染意图
+// patternBaseColorArgs 按底层颜色空间直接从值类型操作数解释无色图案的颜色分量，由调用方提供栈缓冲避免逃逸
+// 入参: paint 当前画刷, space 底层色空间, args 颜色分量值类型操作数, intent 渲染意图, buf 调用方栈缓冲
 // 返回: []float64 解析后的底层分量, error 分量或颜色转换错误
-func patternBaseColor(paint *Paint, space *patternColorSpace, operands []Object, intent Name) ([]float64, error) {
-	values, err := numbers(operands, space.components)
-	if err != nil {
+func patternBaseColorArgs(paint *Paint, space *patternColorSpace, args []contentArg, intent Name, buf *[8]float64) ([]float64, error) {
+	var values []float64
+	if buf != nil && space.components <= len(buf) {
+		values = buf[:space.components]
+	} else {
+		values = make([]float64, space.components)
+	}
+	if err := contentArgsNumbersInto(args, values); err != nil {
 		return nil, err
 	}
 	base, err := space.convert(values, intent)
@@ -540,7 +545,7 @@ func (m *SoftMask) Walk(ctx context.Context, visitor Visitor) error {
 	return p.form(m.stream)
 }
 
-// readSoftMask 读取蒙版颜色空间、背景及图形，不执行页面合成
+// readSoftMask 读取蒙版颜色空间、背景及图形并在同次遍历作用域内按规范键复用不可变SoftMask实例
 // 入参: value 蒙版字典
 // 返回: *SoftMask 蒙版信息, error 错误信息
 func (p *pageInterpreter) readSoftMask(value Object) (*SoftMask, error) {
@@ -563,6 +568,31 @@ func (p *pageInterpreter) readSoftMask(value Object) (*SoftMask, error) {
 	stream, ok := v.(*Stream)
 	if !ok || stream == nil {
 		return nil, fmt.Errorf("invalid soft mask group")
+	}
+	walk := p.ensureWalkState()
+	dictPtr := pinWalkDict(walk, dict)
+	pageResPtr := pinWalkDict(walk, p.pageResources)
+	cacheKey := softMaskCacheKey{
+		reader:           p.reader,
+		dictPtr:          dictPtr,
+		stream:           stream,
+		subtype:          subtype,
+		matrix:           p.state.matrix,
+		bounds:           p.bounds,
+		pageResPtr:       pageResPtr,
+		blendingSpace:    p.blendingSpace,
+		maskGroup:        p.maskGroup,
+		opaqueGroup:      p.opaqueGroup,
+		uncoloredPattern: p.uncoloredPattern,
+		uncoloredType3:   p.uncoloredType3,
+		depth:            p.depth,
+		hasWarning:       p.visitor.Warning != nil,
+	}
+	canCache := dictPtr != 0 && len(p.formStreams) == 0 && len(p.glyphStreams) == 0 && len(p.patternStreams) == 0
+	if canCache && walk.softMasks != nil {
+		if cached := walk.softMasks[cacheKey]; cached != nil {
+			return cached, nil
+		}
 	}
 	v, err = p.reader.Resolve(stream.Dictionary["Subtype"])
 	if err != nil {
@@ -670,6 +700,12 @@ func (p *pageInterpreter) readSoftMask(value Object) (*SoftMask, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+	if canCache && len(walk.softMasks) < 256 {
+		if walk.softMasks == nil {
+			walk.softMasks = make(map[softMaskCacheKey]*SoftMask, 8)
+		}
+		walk.softMasks[cacheKey] = m
 	}
 	return m, nil
 }

@@ -44,6 +44,9 @@ import (
 	"unicode/utf16"
 )
 
+// pageTreeDegree 定义平衡页面树各内部节点的最大分支度
+const pageTreeDegree = 64
+
 // OptimizeOptions 配置原生PDF重写，不经过页面渲染
 // 原始模式或包含签名时保留源文件；加密文档保留原安全处理器、密码和权限
 // Creator非空时设置重写结果的制作软件；OnProgress回报scan、compress、write阶段，支持取消
@@ -61,31 +64,6 @@ type OptimizeReport struct {
 	Objects   int
 	Streams   int
 	Preserved bool
-}
-
-// pdfOutputBufioPool 跨调用复用256KiB写缓冲，避免小文档反复分配与清零
-var pdfOutputBufioPool sync.Pool
-
-// acquireOutputBufioWriter 从全局池借用256KiB写缓冲并绑定目标流
-// 入参: w 目标输出流
-// 返回: *bufio.Writer 绑定后的写缓冲
-func acquireOutputBufioWriter(w io.Writer) *bufio.Writer {
-	if v := pdfOutputBufioPool.Get(); v != nil {
-		bw := v.(*bufio.Writer)
-		bw.Reset(w)
-		return bw
-	}
-	return bufio.NewWriterSize(w, streamBufferBytes)
-}
-
-// releaseOutputBufioWriter 解除目标流引用并将写缓冲归还全局池
-// 入参: bw 待归还的写缓冲
-func releaseOutputBufioWriter(bw *bufio.Writer) {
-	if bw == nil {
-		return
-	}
-	bw.Reset(io.Discard)
-	pdfOutputBufioPool.Put(bw)
 }
 
 // pdfOutput 写出间接对象并累计文件偏移
@@ -135,6 +113,16 @@ type streamOptJob struct {
 	err              error
 }
 
+// balancedPageTree 保存平衡页面树重建产生的覆盖字典、移除节点与新增中间节点
+type balancedPageTree struct {
+	overrides map[Reference]Object
+	removed   map[Reference]bool
+	added     []Reference
+}
+
+// pdfOutputBufioPool 跨调用复用256KiB写缓冲，避免小文档反复分配与清零
+var pdfOutputBufioPool sync.Pool
+
 // embeddedFileSpecKeys 定义文件说明及EF字典中的规范文件键顺序
 var embeddedFileSpecKeys = [5]Name{"UF", "F", "DOS", "Mac", "Unix"}
 
@@ -144,14 +132,26 @@ var optimizationWriters sync.Pool
 // defaultOptimizationWriters 复用默认级别的流编码缓冲，用于原始写出模式的新增或重写流
 var defaultOptimizationWriters sync.Pool
 
-// pageTreeDegree 定义平衡页面树各内部节点的最大分支度
-const pageTreeDegree = 64
+// acquireOutputBufioWriter 从全局池借用256KiB写缓冲并绑定目标流
+// 入参: w 目标输出流
+// 返回: *bufio.Writer 绑定后的写缓冲
+func acquireOutputBufioWriter(w io.Writer) *bufio.Writer {
+	if v := pdfOutputBufioPool.Get(); v != nil {
+		bw := v.(*bufio.Writer)
+		bw.Reset(w)
+		return bw
+	}
+	return bufio.NewWriterSize(w, streamBufferBytes)
+}
 
-// balancedPageTree 保存平衡页面树重建产生的覆盖字典、移除节点与新增中间节点
-type balancedPageTree struct {
-	overrides map[Reference]Object
-	removed   map[Reference]bool
-	added     []Reference
+// releaseOutputBufioWriter 解除目标流引用并将写缓冲归还全局池
+// 入参: bw 待归还的写缓冲
+func releaseOutputBufioWriter(bw *bufio.Writer) {
+	if bw == nil {
+		return
+	}
+	bw.Reset(io.Discard)
+	pdfOutputBufioPool.Put(bw)
 }
 
 // optimizeWorkers 按配置与运行平台计算并行工作协程数，WASM环境恒返回1
@@ -464,6 +464,12 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 			if lazyImages[ref] != nil {
 				return nil, nil
 			}
+			if !isStream[ref] {
+				if cached, ok := metadata[ref]; ok {
+					cur = cached
+					continue
+				}
+			}
 			resolved, readErr := r.Object(ref)
 			if !originalCache[ref] {
 				r.cache.delete(ref)
@@ -567,8 +573,8 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 					}
 				}
 			}
-			for _, key := range slices.Sorted(maps.Keys(v)) {
-				if err := collect(v[key], depth+1); err != nil {
+			for _, item := range v {
+				if err := collect(item, depth+1); err != nil {
 					return err
 				}
 			}
@@ -809,17 +815,19 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		var value Object
 		if lazy := lazyImages[maskRefs[i]]; lazy != nil {
 			value = lazy.baseDict
+		} else if cached, ok := metadata[maskRefs[i]]; ok {
+			value = cached
 		} else {
 			value, err = object(maskRefs[i])
 			if err != nil {
 				return report, err
 			}
+			if !originalCache[maskRefs[i]] {
+				r.cache.delete(maskRefs[i])
+			}
 		}
 		if err := collect(value, 0); err != nil {
 			return report, err
-		}
-		if !originalCache[maskRefs[i]] {
-			r.cache.delete(maskRefs[i])
 		}
 	}
 	protecting = false
@@ -1551,6 +1559,15 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		} else if !resolved {
 			if optimized := fontUpdates[ref]; optimized != nil {
 				value = optimized
+			} else if !isStream[ref] {
+				if cached, ok := metadata[ref]; ok {
+					value = cached
+				} else {
+					value, err = object(ref)
+					if err != nil {
+						return report, err
+					}
+				}
 			} else {
 				value, err = object(ref)
 				if err != nil {
@@ -1625,7 +1642,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		if !originalCache[ref] && (!useParallel || !isStream[ref]) {
 			r.cache.delete(ref)
 		}
-		if useParallel {
+		if useParallel && (i&127 == 127) {
 			r.cache.pruneObjectsIfOver(originalCache, 1024)
 		}
 	}
@@ -2288,7 +2305,7 @@ func (r *Reader) optimizeStreamEncoding(ctx context.Context, s *Stream, options 
 	if err != nil {
 		return s, nil
 	}
-	if len(filters) > 1 && (filters[len(filters)-1] == Name("DCTDecode") || filters[len(filters)-1] == Name("JPXDecode")) {
+	if len(filters) > 1 && (filters[len(filters)-1] == Name("DCTDecode") || filters[len(filters)-1] == Name("JPXDecode") || filters[len(filters)-1] == Name("JXLDecode")) {
 		inner, err := r.unwrapImageStream(ctx, s, filters, params)
 		if err != nil {
 			return nil, err
@@ -2305,6 +2322,9 @@ func (r *Reader) optimizeStreamEncoding(ctx context.Context, s *Stream, options 
 	}
 	if len(filters) == 1 && filters[0] == Name("JPXDecode") && dict["Subtype"] == Name("Image") {
 		return r.optimizeJPXImage(ctx, s, options, size, colorResources, ignoreSMask)
+	}
+	if len(filters) == 1 && filters[0] == Name("JXLDecode") && dict["Subtype"] == Name("Image") {
+		return r.optimizeJXLImage(ctx, s, options, size, colorResources, ignoreSMask)
 	}
 	if len(filters) == 1 && filters[0] == Name("DCTDecode") {
 		dctParams, _ := params[0].(Dictionary)
@@ -2488,7 +2508,7 @@ func (r *Reader) streamFilterVersion(dict Dictionary) string {
 			required = max(required, "1.4")
 		case "JPXDecode":
 			required = max(required, "1.5")
-		case "BrotliDecode":
+		case "BrotliDecode", "JXLDecode":
 			required = max(required, "2.0")
 		}
 	}

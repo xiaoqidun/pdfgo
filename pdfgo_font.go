@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -35,6 +36,9 @@ const maxFontCacheEntries = 256
 
 // maxFontCacheBytes 限制单个Reader常驻缓存的字体总字节上限
 const maxFontCacheBytes int64 = 128 << 20
+
+// maxType3CharProcCacheBytes 限制单个Type3字体常驻缓存的CharProc解压字节上限
+const maxType3CharProcCacheBytes int64 = 8 << 20
 
 // 预定义Unicode官方CMap编码类型枚举
 const (
@@ -75,6 +79,7 @@ type Font struct {
 	predefinedUnicode    uint8
 	cidMap               *cidCMap
 	cidUnicode           UnicodeMap
+	cidUnicodeName       Name
 	glyphMap             []byte
 	glyphCount           uint32
 	simpleCmap           []byte
@@ -90,9 +95,30 @@ type Font struct {
 	type3Procs           Dictionary
 	type3ProcState       map[Name]uint8
 	type3Resources       Dictionary
+	runtime              *fontRuntimeCache
 	reader               *Reader
 	cache                *objectCache
 	hasWarning           bool
+}
+
+// fontRuntimeCache 将字体运行时并发缓存收敛到堆对象中，避免值拷贝Font时触发锁拷贝告警
+type fontRuntimeCache struct {
+	encode      atomic.Pointer[fontEncodeCache]
+	type3Stream atomic.Pointer[type3CharProcCache]
+}
+
+// type3CharProcEntry 保存已解压的只读Type3字形CharProc流数据与d0/d1分类标记
+type type3CharProcEntry struct {
+	stream *Stream
+	data   []byte
+	kind   uint8
+}
+
+// type3CharProcCache 并发安全缓存单个Type3字体的CharProc解压流，消除高频字形重复Flate解压
+type type3CharProcCache struct {
+	mu      sync.RWMutex
+	entries map[Name]type3CharProcEntry
+	bytes   int64
 }
 
 // Glyph 保存原始字符码、Unicode文本、字形名称、编号和千分之一字宽
@@ -109,6 +135,13 @@ type Glyph struct {
 	Width     float64
 	Vertical  VerticalMetrics
 	WordSpace bool
+}
+
+// coreFontMetrics 保存标准字体的缺省编码、字宽及整体边界
+type coreFontMetrics struct {
+	names  [256]string
+	widths map[string]float64
+	bounds *Rectangle
 }
 
 // errFontCmapUnavailable 表示缺少适用字符表，非符号字体可改用名称表
@@ -139,13 +172,6 @@ var coreFonts = sync.OnceValues(func() (map[string]*coreFontMetrics, error) {
 	}
 	return fonts, nil
 })
-
-// coreFontMetrics 保存标准字体的缺省编码、字宽及整体边界
-type coreFontMetrics struct {
-	names  [256]string
-	widths map[string]float64
-	bounds *Rectangle
-}
 
 // adobeGlyphResources 保存Adobe字形映射、命名资源及授权文件
 // https://github.com/adobe-type-tools/agl-aglfn
@@ -327,8 +353,9 @@ func (r *Reader) ReadFontContext(ctx context.Context, object Object) (*Font, err
 		return r.readFontUncached(ctx, object)
 	}
 	if r.shared == nil {
-		if r.fonts[ref] != nil {
-			return r.fonts[ref], nil
+		if font := r.fonts[ref]; font != nil {
+			r.touchLocalFont(ref)
+			return font, nil
 		}
 		font, err := r.readFontUncached(ctx, object)
 		if err != nil {
@@ -339,9 +366,13 @@ func (r *Reader) ReadFontContext(ctx context.Context, object Object) (*Font, err
 	}
 	key := fontCacheKey{ref: ref, lenient: r.warning != nil}
 	r.shared.fontMu.RLock()
-	cached, hit := r.shared.fonts[key]
-	r.shared.fontMu.RUnlock()
-	if hit {
+	node := r.shared.fonts[key]
+	if node != nil {
+		if node.refBit.Load() == 0 {
+			node.refBit.Store(1)
+		}
+		cached := node.entry
+		r.shared.fontMu.RUnlock()
 		if r.warning != nil {
 			for _, w := range cached.warnings {
 				r.warning(w)
@@ -349,14 +380,19 @@ func (r *Reader) ReadFontContext(ctx context.Context, object Object) (*Font, err
 		}
 		return cached.font, nil
 	}
+	r.shared.fontMu.RUnlock()
 	if r.loadingFonts[ref] {
 		return r.readFontUncached(ctx, object)
 	}
 	loaded, err := r.shared.fontFlight.do(ctx, key, func() (cachedFont, error) {
 		r.shared.fontMu.RLock()
-		if existing, ok := r.shared.fonts[key]; ok {
+		if existing := r.shared.fonts[key]; existing != nil {
+			if existing.refBit.Load() == 0 {
+				existing.refBit.Store(1)
+			}
+			entry := existing.entry
 			r.shared.fontMu.RUnlock()
-			return existing, nil
+			return entry, nil
 		}
 		r.shared.fontMu.RUnlock()
 		if r.loadingFonts == nil {
@@ -400,7 +436,164 @@ func (r *Reader) ReadFontContext(ctx context.Context, object Object) (*Font, err
 	return loaded.font, nil
 }
 
-// storeSharedFont 按条目数与总字节上限将已解析字体存入共享缓存
+// getType3Cache 无锁按需初始化并返回Type3字形内容流缓存
+// 返回: *type3CharProcCache 字形内容流缓存
+func (f *Font) getType3Cache() *type3CharProcCache {
+	if f.runtime == nil {
+		return &type3CharProcCache{}
+	}
+	if c := f.runtime.type3Stream.Load(); c != nil {
+		return c
+	}
+	created := &type3CharProcCache{}
+	if f.runtime.type3Stream.CompareAndSwap(nil, created) {
+		return created
+	}
+	return f.runtime.type3Stream.Load()
+}
+
+// classifyType3CharProc 扫描CharProc首条度量指令以区分d0有色(1)与d1无色(2)，未命中返回0
+// 入参: data 解压后的CharProc字节流
+// 返回: uint8 0未知/1有色d0/2无色d1
+func classifyType3CharProc(data []byte) uint8 {
+	p := objectParser{data: data, content: true}
+	limit := min(len(data), 512)
+	for steps := 0; p.pos < limit && steps < 32; steps++ {
+		p.skipSpace()
+		if p.pos >= limit {
+			break
+		}
+		b := data[p.pos]
+		if b == '/' || b == '(' || b == '<' || b == '[' || b == '+' || b == '-' || b == '.' || (b >= '0' && b <= '9') {
+			if b == '(' || b == '<' || b == '[' {
+				return 0
+			}
+			if b == '/' {
+				p.pos++
+			}
+			for p.pos < len(data) && !isDelimiter(data[p.pos]) {
+				p.pos++
+			}
+			continue
+		}
+		raw := p.tokenBytes()
+		if len(raw) == 2 && raw[0] == 'd' {
+			if raw[1] == '0' {
+				return 1
+			}
+			if raw[1] == '1' {
+				return 2
+			}
+		}
+		return 0
+	}
+	return 0
+}
+
+// decodeType3CharProc 按字形名称并发安全缓存解压后的Type3 CharProc流及d0/d1分类标记
+// 入参: ctx 取消上下文, r 阅读器, glyphName 字形名称, stream CharProc流对象
+// 返回: []byte 解压后的只读内容流, uint8 d0/d1分类标记, error 解码错误
+func (f *Font) decodeType3CharProc(ctx context.Context, r *Reader, glyphName Name, stream *Stream) ([]byte, uint8, error) {
+	if f == nil || stream == nil {
+		return nil, 0, fmt.Errorf("missing Type3 character procedure")
+	}
+	cache := f.getType3Cache()
+	cache.mu.RLock()
+	if entry, ok := cache.entries[glyphName]; ok && entry.stream == stream {
+		cache.mu.RUnlock()
+		return entry.data, entry.kind, nil
+	}
+	cache.mu.RUnlock()
+	data, err := r.DecodeStreamContext(ctx, stream)
+	if err != nil {
+		return nil, 0, err
+	}
+	kind := classifyType3CharProc(data)
+	size := int64(len(data)) + 128
+	if size <= maxType3CharProcCacheBytes {
+		cache.mu.Lock()
+		if cache.entries == nil {
+			cache.entries = make(map[Name]type3CharProcEntry, 32)
+		}
+		var prevSize int64
+		if prev, exists := cache.entries[glyphName]; exists {
+			prevSize = int64(len(prev.data)) + 128
+		}
+		if cache.bytes-prevSize+size <= maxType3CharProcCacheBytes {
+			cache.entries[glyphName] = type3CharProcEntry{stream: stream, data: data, kind: kind}
+			cache.bytes = cache.bytes - prevSize + size
+		}
+		cache.mu.Unlock()
+	}
+	return data, kind, nil
+}
+
+// linkSharedFontLocked 将共享字体缓存节点插入Clock循环链表，调用方须持有fontMu写锁
+// 入参: node 待插入节点
+func (s *readerSharedCache) linkSharedFontLocked(node *sharedFontNode) {
+	if s.fontHand == nil {
+		node.prev = node
+		node.next = node
+		s.fontHand = node
+		return
+	}
+	prev := s.fontHand.prev
+	node.prev = prev
+	node.next = s.fontHand
+	prev.next = node
+	s.fontHand.prev = node
+}
+
+// unlinkSharedFontLocked 将共享字体缓存节点从Clock循环链表摘除，调用方须持有fontMu写锁
+// 入参: node 待摘除节点
+func (s *readerSharedCache) unlinkSharedFontLocked(node *sharedFontNode) {
+	if node.next == node {
+		s.fontHand = nil
+	} else {
+		node.prev.next = node.next
+		node.next.prev = node.prev
+		if s.fontHand == node {
+			s.fontHand = node.next
+		}
+	}
+	node.prev = nil
+	node.next = nil
+}
+
+// evictOneSharedFontLocked 按Clock算法逐个淘汰共享字体缓存中一个旧条目，调用方须持有fontMu写锁
+// 入参: skip 保留不淘汰的新插入节点
+// 返回: fontCacheKey 被淘汰键, bool 是否成功淘汰
+func (s *readerSharedCache) evictOneSharedFontLocked(skip *sharedFontNode) (fontCacheKey, bool) {
+	if s.fontHand == nil {
+		return fontCacheKey{}, false
+	}
+	maxSteps := len(s.fonts)*2 + 2
+	for range maxSteps {
+		cur := s.fontHand
+		if cur == nil {
+			return fontCacheKey{}, false
+		}
+		if cur == skip {
+			if cur.next == cur {
+				return fontCacheKey{}, false
+			}
+			s.fontHand = cur.next
+			continue
+		}
+		if cur.refBit.Load() != 0 {
+			cur.refBit.Store(0)
+			s.fontHand = cur.next
+			continue
+		}
+		s.unlinkSharedFontLocked(cur)
+		delete(s.fonts, cur.key)
+		s.fontCacheBytes -= cur.cost
+		return cur.key, true
+	}
+	return fontCacheKey{}, false
+}
+
+// storeSharedFont 按条目数与总字节上限逐个淘汰旧项并将已解析字体存入共享Clock缓存
 // 入参: key 字体缓存键, entry 缓存条目
 func (r *Reader) storeSharedFont(key fontCacheKey, entry cachedFont) {
 	cost := fontMemoryBytes(entry.font)
@@ -414,18 +607,34 @@ func (r *Reader) storeSharedFont(key fontCacheKey, entry cachedFont) {
 		return
 	}
 	if s.fonts == nil {
-		s.fonts = make(map[fontCacheKey]cachedFont)
-	} else if len(s.fonts) >= maxFontCacheEntries || cost > maxFontCacheBytes-s.fontCacheBytes {
-		clear(s.fonts)
-		s.fontCacheBytes = 0
-		if r.isUnsharedRoot() && r.fonts != nil {
-			clear(r.fonts)
-			r.fontCacheBytes = 0
+		s.fonts = make(map[fontCacheKey]*sharedFontNode)
+	}
+	var node *sharedFontNode
+	if existing, ok := s.fonts[key]; ok {
+		s.fontCacheBytes -= existing.cost
+		existing.entry = entry
+		existing.cost = cost
+		existing.refBit.Store(1)
+		s.fontCacheBytes += cost
+		node = existing
+	} else {
+		node = &sharedFontNode{key: key, entry: entry, cost: cost}
+		node.refBit.Store(1)
+		s.fonts[key] = node
+		s.linkSharedFontLocked(node)
+		s.fontCacheBytes += cost
+	}
+	syncLocal := r.isUnsharedRoot()
+	for len(s.fonts) > maxFontCacheEntries || s.fontCacheBytes > maxFontCacheBytes {
+		evictedKey, ok := s.evictOneSharedFontLocked(node)
+		if !ok {
+			break
+		}
+		if syncLocal && r.fonts != nil {
+			delete(r.fonts, evictedKey.ref)
 		}
 	}
-	s.fonts[key] = entry
-	s.fontCacheBytes += cost
-	if r.isUnsharedRoot() {
+	if syncLocal {
 		if r.fonts == nil {
 			r.fonts = make(map[Reference]*Font)
 		}
@@ -454,7 +663,7 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object) (*Font, er
 	if !ok {
 		return nil, fmt.Errorf("missing font subtype")
 	}
-	font := &Font{Dictionary: dict, Subtype: subtype, widths: map[uint32]float64{}, reader: r, cache: r.cache, hasWarning: r.warning != nil}
+	font := &Font{Dictionary: dict, Subtype: subtype, widths: map[uint32]float64{}, runtime: &fontRuntimeCache{}, reader: r, cache: r.cache, hasWarning: r.warning != nil}
 	value, err = r.Resolve(dict["BaseFont"])
 	if err != nil {
 		return nil, err
@@ -1121,6 +1330,7 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object) (*Font, er
 								if err != nil {
 									return nil, err
 								}
+								font.cidUnicodeName = name
 							}
 						}
 					}
@@ -1218,7 +1428,7 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object) (*Font, er
 	return font, nil
 }
 
-// fontMemoryBytes 估算单个已解析字体对象的近似常驻内存字节数
+// fontMemoryBytes 估算单个已解析字体对象的近似常驻内存字节数，排除全局共享不可变CMap
 // 入参: f 字体资源
 // 返回: int64 估算字节数
 func fontMemoryBytes(f *Font) int64 {
@@ -1231,8 +1441,10 @@ func fontMemoryBytes(f *Font) int64 {
 	for k, v := range f.Unicode {
 		cost += 64 + int64(len(k)) + int64(len(v))
 	}
-	for k, v := range f.cidUnicode {
-		cost += 64 + int64(len(k)) + int64(len(v))
+	if f.cidUnicodeName == "" {
+		for k, v := range f.cidUnicode {
+			cost += 64 + int64(len(k)) + int64(len(v))
+		}
 	}
 	for _, name := range f.cffNames {
 		cost += 48 + int64(len(name))
@@ -1240,7 +1452,7 @@ func fontMemoryBytes(f *Font) int64 {
 	for _, name := range f.differences {
 		cost += 48 + int64(len(name))
 	}
-	for current := f.cidMap; current != nil; current = current.base {
+	for current := f.cidMap; current != nil && !current.shared; current = current.base {
 		cost += 512 + int64(len(current.ranges))*32 + int64(len(current.spaces))*16 + int64(len(current.notdef))*32 + int64(len(current.registry)) + int64(len(current.ordering))
 		for _, bucket := range current.spaceByFirst {
 			cost += int64(len(bucket)) * 2
@@ -1272,7 +1484,32 @@ func fontMemoryBytes(f *Font) int64 {
 	return cost
 }
 
-// cacheFont 在条目数与总字节上限内缓存已解析字体，超限时清空旧缓存
+// touchLocalFont 将本地字体LRU节点移动至表头
+// 入参: ref 字体间接引用
+func (r *Reader) touchLocalFont(ref Reference) {
+	node := r.fontNodes[ref]
+	if node == nil || node == r.fontLRUHead {
+		return
+	}
+	if node.prev != nil {
+		node.prev.next = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else {
+		r.fontLRUTail = node.prev
+	}
+	node.prev = nil
+	node.next = r.fontLRUHead
+	if r.fontLRUHead != nil {
+		r.fontLRUHead.prev = node
+	} else {
+		r.fontLRUTail = node
+	}
+	r.fontLRUHead = node
+}
+
+// cacheFont 在条目数与总字节上限内按LRU逐个淘汰并缓存已解析字体
 // 入参: ref 字体间接引用, font 已解析字体
 func (r *Reader) cacheFont(ref Reference, font *Font) {
 	cost := fontMemoryBytes(font)
@@ -1281,12 +1518,40 @@ func (r *Reader) cacheFont(ref Reference, font *Font) {
 	}
 	if r.fonts == nil {
 		r.fonts = make(map[Reference]*Font)
-	} else if len(r.fonts) >= maxFontCacheEntries || cost > maxFontCacheBytes-r.fontCacheBytes {
-		clear(r.fonts)
-		r.fontCacheBytes = 0
+		r.fontNodes = make(map[Reference]*localFontNode)
 	}
-	r.fonts[ref] = font
-	r.fontCacheBytes += cost
+	if node, ok := r.fontNodes[ref]; ok {
+		r.fontCacheBytes -= node.cost
+		node.cost = cost
+		r.fonts[ref] = font
+		r.fontCacheBytes += cost
+		r.touchLocalFont(ref)
+	} else {
+		node = &localFontNode{ref: ref, cost: cost, next: r.fontLRUHead}
+		if r.fontLRUHead != nil {
+			r.fontLRUHead.prev = node
+		} else {
+			r.fontLRUTail = node
+		}
+		r.fontLRUHead = node
+		r.fontNodes[ref] = node
+		r.fonts[ref] = font
+		r.fontCacheBytes += cost
+	}
+	for (len(r.fonts) > maxFontCacheEntries || r.fontCacheBytes > maxFontCacheBytes) && r.fontLRUTail != nil && r.fontLRUTail.ref != ref {
+		victim := r.fontLRUTail
+		r.fontLRUTail = victim.prev
+		if r.fontLRUTail != nil {
+			r.fontLRUTail.next = nil
+		} else {
+			r.fontLRUHead = nil
+		}
+		victim.prev = nil
+		victim.next = nil
+		delete(r.fontNodes, victim.ref)
+		delete(r.fonts, victim.ref)
+		r.fontCacheBytes -= victim.cost
+	}
 }
 
 // fontFlags 读取字体描述符的整数标志，支持间接对象

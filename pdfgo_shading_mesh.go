@@ -268,17 +268,41 @@ func (g *MeshGradient) colorValues(input []float64) ([4]float64, error) {
 	return shadingColorValues(g.Space, g.tint, g.lab, input)
 }
 
-// read 读取指定位数的无符号整数
+// read 读取指定位数的无符号整数，对8/16/24/32位字节对齐提供直读快路
 // 入参: count 位数
 // 返回: uint32 数值, error 截断错误
 func (b *meshBits) read(count int) (uint32, error) {
 	if int64(count) > int64(len(b.data))*8-b.pos {
 		return 0, io.ErrUnexpectedEOF
 	}
+	if b.pos&7 == 0 {
+		idx := int(b.pos >> 3)
+		switch count {
+		case 8:
+			b.pos += 8
+			return uint32(b.data[idx]), nil
+		case 16:
+			b.pos += 16
+			return uint32(b.data[idx])<<8 | uint32(b.data[idx+1]), nil
+		case 24:
+			b.pos += 24
+			return uint32(b.data[idx])<<16 | uint32(b.data[idx+1])<<8 | uint32(b.data[idx+2]), nil
+		case 32:
+			b.pos += 32
+			return uint32(b.data[idx])<<24 | uint32(b.data[idx+1])<<16 | uint32(b.data[idx+2])<<8 | uint32(b.data[idx+3]), nil
+		}
+	}
 	var value uint32
-	for range count {
-		value = value<<1 | uint32(b.data[b.pos/8]>>uint(7-b.pos%8)&1)
-		b.pos++
+	rem := count
+	for rem > 0 {
+		bitOff := int(b.pos & 7)
+		avail := 8 - bitOff
+		take := min(rem, avail)
+		shift := uint(avail - take)
+		mask := byte((1 << uint(take)) - 1)
+		value = value<<uint(take) | uint32((b.data[b.pos>>3]>>shift)&mask)
+		b.pos += int64(take)
+		rem -= take
 	}
 	return value, nil
 }
@@ -383,9 +407,24 @@ func (p *pageInterpreter) meshPaint(stream *Stream, matrix Matrix) (Paint, error
 	}
 	var previous [16]Point
 	var colors [4][]float64
-	decode := func(depth, index int) (float64, error) {
-		value, err := bits.read(depth)
-		return functionValue(float64(value)/float64(uint64(1)<<uint(depth)-1), ranges[index], ranges[index+1]), err
+	coordDenom := float64(uint64(1)<<uint(depths[0]) - 1)
+	compDenom := float64(uint64(1)<<uint(depths[1]) - 1)
+	decodeCoord := func(index int) (float64, error) {
+		value, err := bits.read(depths[0])
+		return functionValue(float64(value)/coordDenom, ranges[index], ranges[index+1]), err
+	}
+	decodeComp := func(index int) (float64, error) {
+		value, err := bits.read(depths[1])
+		return functionValue(float64(value)/compDenom, ranges[index], ranges[index+1]), err
+	}
+	var colorArena []float64
+	allocColor := func() []float64 {
+		if len(colorArena) < components {
+			colorArena = make([]float64, max(4096, components*64))
+		}
+		slice := colorArena[:components:components]
+		colorArena = colorArena[components:]
+		return slice
 	}
 	warnedFlag := false
 	for bits.pos < int64(len(data))*8 {
@@ -419,19 +458,19 @@ func (p *pageInterpreter) meshPaint(stream *Stream, matrix Matrix) (Paint, error
 			startPoint, startColor = 4, 2
 		}
 		for i := startPoint; i < pointCount; i++ {
-			points[i].X, err = decode(depths[0], 0)
+			points[i].X, err = decodeCoord(0)
 			if err != nil {
 				return Paint{}, err
 			}
-			points[i].Y, err = decode(depths[0], 2)
+			points[i].Y, err = decodeCoord(2)
 			if err != nil {
 				return Paint{}, err
 			}
 		}
 		for i := startColor; i < 4; i++ {
-			colors[i] = make([]float64, components)
+			colors[i] = allocColor()
 			for c := 0; c < components; c++ {
-				colors[i][c], err = decode(depths[1], 4+2*c)
+				colors[i][c], err = decodeComp(4 + 2*c)
 				if err != nil {
 					return Paint{}, err
 				}
@@ -485,9 +524,23 @@ func (p *pageInterpreter) meshTriangleData(dict Dictionary, data []byte, depths 
 	}
 	count := len(data) / stride
 	bits := meshBits{data: data}
+	coordDenom := float64(uint64(1)<<uint(depths[0]) - 1)
+	compDenom := float64(uint64(1)<<uint(depths[1]) - 1)
+	var colorBacking []float64
+	if count > 0 && components > 0 && count <= math.MaxInt/components {
+		colorBacking = make([]float64, count*components)
+	}
+	colorPos := 0
 	warnedFlag := false
 	read := func() (vertex, uint32, error) {
-		v := vertex{color: make([]float64, components)}
+		var colorSlice []float64
+		if colorPos+components <= len(colorBacking) {
+			colorSlice = colorBacking[colorPos : colorPos+components : colorPos+components]
+			colorPos += components
+		} else {
+			colorSlice = make([]float64, components)
+		}
+		v := vertex{color: colorSlice}
 		flag, err := bits.read(depths[2])
 		if err != nil {
 			return v, 0, err
@@ -499,28 +552,26 @@ func (p *pageInterpreter) meshTriangleData(dict Dictionary, data []byte, depths 
 			}
 			flag &= 3
 		}
-		for index := 0; index < 2+components; index++ {
-			depth := depths[1]
-			if index < 2 {
-				depth = depths[0]
-			}
-			n, err := bits.read(depth)
+		nx, err := bits.read(depths[0])
+		if err != nil {
+			return v, 0, err
+		}
+		v.point.X = functionValue(float64(nx)/coordDenom, ranges[0], ranges[1])
+		ny, err := bits.read(depths[0])
+		if err != nil {
+			return v, 0, err
+		}
+		v.point.Y = functionValue(float64(ny)/coordDenom, ranges[2], ranges[3])
+		for c := 0; c < components; c++ {
+			n, err := bits.read(depths[1])
 			if err != nil {
 				return v, 0, err
 			}
-			value := functionValue(float64(n)/float64(uint64(1)<<uint(depth)-1), ranges[index*2], ranges[index*2+1])
-			switch index {
-			case 0:
-				v.point.X = value
-			case 1:
-				v.point.Y = value
-			default:
-				if colorBounds != nil {
-					c := index - 2
-					value = max(colorBounds[2*c], min(colorBounds[2*c+1], value))
-				}
-				v.color[index-2] = value
+			value := functionValue(float64(n)/compDenom, ranges[(c+2)*2], ranges[(c+2)*2+1])
+			if colorBounds != nil {
+				value = max(colorBounds[2*c], min(colorBounds[2*c+1], value))
 			}
+			v.color[c] = value
 		}
 		bits.pos = (bits.pos + 7) &^ 7
 		return v, flag, nil

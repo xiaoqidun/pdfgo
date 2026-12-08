@@ -744,17 +744,10 @@ func (p *pageInterpreter) shadingPatternPaint(v Object, m Matrix) (Paint, error)
 	return paint, nil
 }
 
-// shadingFill 按当前裁剪和图形状态直接绘制着色资源，不改变当前路径
-// 入参: operands 着色资源名, offset 当前内容流中的字节位置
+// shadingFillName 按名称绘制当前资源作用域中的着色资源
+// 入参: name 着色资源名, offset 当前内容流中的字节位置
 // 返回: error 解析或绘制错误
-func (p *pageInterpreter) shadingFill(operands []Object, offset int64) error {
-	if len(operands) != 1 {
-		return fmt.Errorf("invalid shading operands")
-	}
-	name, ok := operands[0].(Name)
-	if !ok {
-		return fmt.Errorf("invalid shading name")
-	}
+func (p *pageInterpreter) shadingFillName(name Name, offset int64) error {
 	if p.hidden {
 		return nil
 	}

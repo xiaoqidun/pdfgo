@@ -1015,6 +1015,7 @@ func (d *Document) registerParsedFace(face *basefont.Face) (*DocumentFont, error
 		pdfFont: &Font{
 			Name:    psName,
 			Program: face.Data,
+			runtime: &fontRuntimeCache{},
 		},
 	}
 	d.fonts = append(d.fonts, df)

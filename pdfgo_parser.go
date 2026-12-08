@@ -17,6 +17,7 @@ package pdfgo
 import (
 	"bytes"
 	"context"
+	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -47,16 +48,134 @@ var hexNibbleTable = func() [256]int8 {
 	return t
 }()
 
-// objectParser 维护解析位置、嵌套深度及试探读取的窗口耗尽状态
+// objectParser 维护解析位置、嵌套深度及试探读取或流式增量补给状态
 type objectParser struct {
 	data      []byte
 	pos       int
 	base      int64
+	discarded int64
 	depth     int
 	exhausted bool
 	final     bool
 	content   bool
 	warning   func(Diagnostic)
+	src       io.Reader
+	srcRem    int64
+	srcChunk  int
+	readErr   error
+	readOff   int64
+}
+
+// offset 返回相对当前解析起点的已消费字节偏移
+// 返回: int64 字节偏移
+func (p *objectParser) offset() int64 {
+	return p.discarded + int64(p.pos)
+}
+
+// baseOffset 返回相对文档基址的绝对字节偏移
+// 入参: pos 当前缓冲位置
+// 返回: int64 绝对偏移
+func (p *objectParser) baseOffset(pos int) int64 {
+	return p.base + p.discarded + int64(pos)
+}
+
+// refill 按需从流式数据源增量补充字节，避免从头重复扫描
+// 返回: bool 是否成功读入新字节
+func (p *objectParser) refill() bool {
+	if p.src == nil || p.srcRem <= 0 || p.readErr != nil {
+		p.exhausted = true
+		return false
+	}
+	chunk := p.srcChunk
+	if chunk <= 0 {
+		chunk = 4096
+	}
+	want := int(min(p.srcRem, int64(chunk)))
+	oldLen := len(p.data)
+	if cap(p.data)-oldLen < want {
+		nextCap := max(cap(p.data)*2, oldLen+want)
+		buf := make([]byte, oldLen, nextCap)
+		copy(buf, p.data)
+		p.data = buf
+	}
+	dst := p.data[oldLen : oldLen+want]
+	n, err := io.ReadFull(p.src, dst)
+	if err != nil {
+		p.readErr = err
+		p.readOff = p.discarded + int64(oldLen+n)
+		p.exhausted = true
+		return false
+	}
+	p.data = p.data[:oldLen+n]
+	p.srcRem -= int64(n)
+	if p.srcChunk < 65536 {
+		p.srcChunk = min(p.srcChunk*2, 65536)
+	}
+	return n > 0
+}
+
+// atEOF 判断是否已到达输入末尾，流式模式下自动尝试增量补给
+// 返回: bool 是否已到末尾
+func (p *objectParser) atEOF() bool {
+	return p.pos >= len(p.data) && !p.refill()
+}
+
+// ensure 确保当前位置起至少有n字节可读
+// 入参: n 所需字节数
+// 返回: bool 是否满足长度要求
+func (p *objectParser) ensure(n int) bool {
+	for len(p.data)-p.pos < n {
+		if !p.refill() {
+			return false
+		}
+	}
+	return true
+}
+
+// compact 丢弃流式解析器中已安全消费的前缀字节，将峰值内存固定在窗口大小内
+func (p *objectParser) compact() {
+	if p.src == nil || p.pos == 0 {
+		return
+	}
+	rem := copy(p.data, p.data[p.pos:])
+	p.discarded += int64(p.pos)
+	p.data = p.data[:rem]
+	p.pos = 0
+}
+
+// parseNonNegIntBytes 直接按字节解析非负十进制整数，避免字符串分配与strconv开销
+// 入参: raw 词法原始字节
+// 返回: int64 整数值, bool 是否解析成功
+func parseNonNegIntBytes(raw []byte) (int64, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	i := 0
+	if raw[0] == '+' {
+		i = 1
+		if i == len(raw) {
+			return 0, false
+		}
+	}
+	var val uint64
+	for ; i < len(raw); i++ {
+		b := raw[i]
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+		d := uint64(b - '0')
+		if val > (math.MaxInt64-d)/10 {
+			return 0, false
+		}
+		val = val*10 + d
+	}
+	return int64(val), true
+}
+
+// parseNonNegIntToken 直接按字节扫描非负十进制整数，避免字符串分配与strconv开销
+// 返回: int64 整数值, bool 是否解析成功
+func (p *objectParser) parseNonNegIntToken() (int64, bool) {
+	return parseNonNegIntBytes(p.tokenBytes())
 }
 
 // isSpace 判断PDF空白字节
@@ -254,25 +373,24 @@ func fontNamePart(part string) bool {
 
 // skipSpace 跳过空白与注释
 func (p *objectParser) skipSpace() {
-	for p.pos < len(p.data) {
+	for !p.atEOF() {
 		if isSpace(p.data[p.pos]) {
 			p.pos++
 		} else if p.data[p.pos] == '%' {
-			for p.pos < len(p.data) && p.data[p.pos] != '\r' && p.data[p.pos] != '\n' {
+			for !p.atEOF() && p.data[p.pos] != '\r' && p.data[p.pos] != '\n' {
 				p.pos++
 			}
 		} else {
 			return
 		}
 	}
-	p.exhausted = true
 }
 
 // fail 创建当前偏移位置的语法错误
 // 入参: message 错误描述
 // 返回: error 包含字节偏移的语法错误
 func (p *objectParser) fail(message string) error {
-	return &SyntaxError{Offset: p.base + int64(p.pos), Message: message}
+	return &SyntaxError{Offset: p.baseOffset(p.pos), Message: message}
 }
 
 // tokenBytes 读取非分隔符组成的词法单元原始切片，不分配字符串
@@ -280,11 +398,8 @@ func (p *objectParser) fail(message string) error {
 func (p *objectParser) tokenBytes() []byte {
 	p.skipSpace()
 	start := p.pos
-	for p.pos < len(p.data) && !isDelimiter(p.data[p.pos]) {
+	for !p.atEOF() && !isDelimiter(p.data[p.pos]) {
 		p.pos++
-	}
-	if p.pos == len(p.data) {
-		p.exhausted = true
 	}
 	return p.data[start:p.pos]
 }
@@ -300,25 +415,23 @@ func (p *objectParser) token() string {
 func (p *objectParser) streamDataStart() bool {
 	start := p.pos
 	if p.warning != nil {
-		for p.pos < len(p.data) && (p.data[p.pos] == ' ' || p.data[p.pos] == '\t' || p.data[p.pos] == 0 || p.data[p.pos] == '\f') {
+		for !p.atEOF() && (p.data[p.pos] == ' ' || p.data[p.pos] == '\t' || p.data[p.pos] == 0 || p.data[p.pos] == '\f') {
 			p.pos++
 		}
 	}
-	if p.pos == len(p.data) {
-		p.exhausted = true
+	if p.atEOF() {
 		return false
 	}
 	if p.data[p.pos] == '\r' {
 		p.pos++
-		if p.pos == len(p.data) {
-			p.exhausted = true
+		if p.atEOF() {
 			return false
 		}
 		if p.data[p.pos] != '\n' {
 			if p.warning == nil {
 				return false
 			}
-			p.warning(Diagnostic{Offset: p.base + int64(start), Message: "stream line ending recovered from CR"})
+			p.warning(Diagnostic{Offset: p.baseOffset(start), Message: "stream line ending recovered from CR"})
 			return true
 		}
 	}
@@ -327,7 +440,7 @@ func (p *objectParser) streamDataStart() bool {
 	}
 	p.pos++
 	if p.warning != nil && p.pos-start > 1 && p.data[start] != '\r' {
-		p.warning(Diagnostic{Offset: p.base + int64(start), Message: "horizontal whitespace before stream line ending"})
+		p.warning(Diagnostic{Offset: p.baseOffset(start), Message: "horizontal whitespace before stream line ending"})
 	}
 	return true
 }
@@ -348,7 +461,7 @@ func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 		}
 	}
 	p.skipSpace()
-	if p.pos == len(p.data) {
+	if p.atEOF() {
 		return nil, p.fail("unexpected end of object")
 	}
 	if p.depth >= 256 {
@@ -362,7 +475,7 @@ func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 	case '(':
 		return p.literalString(ctx)
 	case '<':
-		if p.pos+1 < len(p.data) && p.data[p.pos+1] == '<' {
+		if p.ensure(2) && p.data[p.pos+1] == '<' {
 			return p.dictionary(ctx)
 		}
 		return p.hexString(ctx)
@@ -376,11 +489,11 @@ func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 				}
 			}
 			p.skipSpace()
-			if p.pos == len(p.data) && p.final && p.warning != nil {
-				p.warning(Diagnostic{Offset: p.base + int64(p.pos), Message: "array closed at source EOF; parsed elements retained"})
+			if p.atEOF() && p.final && p.warning != nil {
+				p.warning(Diagnostic{Offset: p.baseOffset(p.pos), Message: "array closed at source EOF; parsed elements retained"})
 				return values, nil
 			}
-			if p.pos < len(p.data) && p.data[p.pos] == ']' {
+			if !p.atEOF() && p.data[p.pos] == ']' {
 				p.pos++
 				return values, nil
 			}
@@ -415,7 +528,7 @@ func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 		if prefix, ok := strings.CutSuffix(token, "endobj"); ok && validNumber(prefix) {
 			token = prefix
 			p.pos -= len("endobj")
-			p.warning(Diagnostic{Offset: p.base + int64(p.pos), Message: "numeric object adjacent to endobj; numeric value retained"})
+			p.warning(Diagnostic{Offset: p.baseOffset(p.pos), Message: "numeric object adjacent to endobj; numeric value retained"})
 		}
 	}
 	valid := validNumber(token)
@@ -424,7 +537,7 @@ func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 		return nil, p.fail("invalid object token")
 	}
 	if scientific {
-		p.warning(Diagnostic{Offset: p.base + int64(p.pos-len(token)), Message: "non-standard scientific numeric notation"})
+		p.warning(Diagnostic{Offset: p.baseOffset(p.pos - len(token)), Message: "non-standard scientific numeric notation"})
 	}
 	if !strings.ContainsAny(token, ".eE") {
 		if value, err := strconv.ParseInt(token, 10, 64); err == nil {
@@ -449,7 +562,7 @@ func (p *objectParser) integerOrReference(value int64) Object {
 	if generation, ok := parseGeneration(p.tokenBytes()); ok && (value > 0 || (value == 0 && p.warning != nil)) {
 		if refRaw := p.tokenBytes(); len(refRaw) == 1 && refRaw[0] == 'R' {
 			if value == 0 {
-				p.warning(Diagnostic{Offset: p.base + int64(saved), Message: "zero object number in indirect reference treated as null"})
+				p.warning(Diagnostic{Offset: p.baseOffset(saved), Message: "zero object number in indirect reference treated as null"})
 				return nil
 			}
 			return Reference{Number: value, Generation: generation}
@@ -465,14 +578,14 @@ func (p *objectParser) integerOrReference(value int64) Object {
 func (p *objectParser) name(ctx context.Context) (Object, error) {
 	p.pos++
 	start := p.pos
-	for p.pos < len(p.data) && !isDelimiter(p.data[p.pos]) && p.data[p.pos] != '#' {
+	for !p.atEOF() && !isDelimiter(p.data[p.pos]) && p.data[p.pos] != '#' {
 		p.pos++
 	}
 	if p.pos == len(p.data) || isDelimiter(p.data[p.pos]) {
 		return Name(p.data[start:p.pos]), nil
 	}
 	value := append([]byte(nil), p.data[start:p.pos]...)
-	for steps := 0; p.pos < len(p.data) && !isDelimiter(p.data[p.pos]); steps++ {
+	for steps := 0; !p.atEOF() && !isDelimiter(p.data[p.pos]); steps++ {
 		if ctx != nil && steps&255 == 255 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -481,7 +594,7 @@ func (p *objectParser) name(ctx context.Context) (Object, error) {
 		b := p.data[p.pos]
 		p.pos++
 		if b == '#' {
-			if p.pos+2 > len(p.data) {
+			if !p.ensure(2) {
 				return nil, p.fail("incomplete name escape")
 			}
 			hi, lo := hexNibbleTable[p.data[p.pos]], hexNibbleTable[p.data[p.pos+1]]
@@ -505,17 +618,16 @@ func (p *objectParser) name(ctx context.Context) (Object, error) {
 func (p *objectParser) literalString(ctx context.Context) (Object, error) {
 	p.pos++
 	start := p.pos
-	data := p.data
-	for p.pos < len(data) {
+	for !p.atEOF() {
 		if ctx != nil && (p.pos-start)&4095 == 4095 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
-		b := data[p.pos]
+		b := p.data[p.pos]
 		if b == ')' {
 			res := make(String, p.pos-start)
-			copy(res, data[start:p.pos])
+			copy(res, p.data[start:p.pos])
 			p.pos++
 			return res, nil
 		}
@@ -524,25 +636,25 @@ func (p *objectParser) literalString(ctx context.Context) (Object, error) {
 		}
 		p.pos++
 	}
-	if p.pos == len(data) {
+	if p.pos == len(p.data) {
 		if p.final && p.warning != nil {
 			res := make(String, p.pos-start)
-			copy(res, data[start:p.pos])
-			p.warning(Diagnostic{Offset: p.base + int64(p.pos), Message: "literal string terminated at source EOF; decoded bytes retained"})
+			copy(res, p.data[start:p.pos])
+			p.warning(Diagnostic{Offset: p.baseOffset(p.pos), Message: "literal string terminated at source EOF; decoded bytes retained"})
 			return res, nil
 		}
 		return nil, p.fail("unterminated literal string")
 	}
 	level := 1
 	value := make(String, p.pos-start, (p.pos-start)+16)
-	copy(value, data[start:p.pos])
-	for steps := 0; p.pos < len(data); steps++ {
+	copy(value, p.data[start:p.pos])
+	for steps := 0; !p.atEOF(); steps++ {
 		if ctx != nil && steps&255 == 255 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
-		b := data[p.pos]
+		b := p.data[p.pos]
 		p.pos++
 		switch b {
 		case '(':
@@ -553,15 +665,15 @@ func (p *objectParser) literalString(ctx context.Context) (Object, error) {
 				return value, nil
 			}
 		case '\r':
-			if p.pos < len(data) && data[p.pos] == '\n' {
+			if !p.atEOF() && p.data[p.pos] == '\n' {
 				p.pos++
 			}
 			b = '\n'
 		case '\\':
-			if p.pos == len(data) {
+			if p.atEOF() {
 				return nil, p.fail("incomplete string escape")
 			}
-			b = data[p.pos]
+			b = p.data[p.pos]
 			p.pos++
 			switch b {
 			case 'n':
@@ -577,15 +689,15 @@ func (p *objectParser) literalString(ctx context.Context) (Object, error) {
 			case '\n':
 				continue
 			case '\r':
-				if p.pos < len(data) && data[p.pos] == '\n' {
+				if !p.atEOF() && p.data[p.pos] == '\n' {
 					p.pos++
 				}
 				continue
 			default:
 				if b >= '0' && b <= '7' {
 					v := int(b - '0')
-					for n := 1; n < 3 && p.pos < len(data) && data[p.pos] >= '0' && data[p.pos] <= '7'; n++ {
-						v = v*8 + int(data[p.pos]-'0')
+					for n := 1; n < 3 && !p.atEOF() && p.data[p.pos] >= '0' && p.data[p.pos] <= '7'; n++ {
+						v = v*8 + int(p.data[p.pos]-'0')
 						p.pos++
 					}
 					b = byte(v)
@@ -595,7 +707,7 @@ func (p *objectParser) literalString(ctx context.Context) (Object, error) {
 		value = append(value, b)
 	}
 	if p.final && p.warning != nil {
-		p.warning(Diagnostic{Offset: p.base + int64(p.pos), Message: "literal string terminated at source EOF; decoded bytes retained"})
+		p.warning(Diagnostic{Offset: p.baseOffset(p.pos), Message: "literal string terminated at source EOF; decoded bytes retained"})
 		return value, nil
 	}
 	return nil, p.fail("unterminated literal string")
@@ -613,14 +725,13 @@ func (p *objectParser) hexString(ctx context.Context) (Object, error) {
 	haveHigh := false
 	warnedInvalid := false
 	hasInvalid := false
-	data := p.data
-	for steps := 0; p.pos < len(data); steps++ {
+	for steps := 0; !p.atEOF(); steps++ {
 		if ctx != nil && steps&255 == 255 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
-		b := data[p.pos]
+		b := p.data[p.pos]
 		p.pos++
 		if b == '>' {
 			if hasInvalid {
@@ -643,7 +754,7 @@ func (p *objectParser) hexString(ctx context.Context) (Object, error) {
 		if nib < 0 {
 			if p.warning != nil {
 				if !warnedInvalid {
-					p.warning(Diagnostic{Offset: p.base + int64(p.pos-1), Message: "invalid hex string digits ignored; valid nibbles retained"})
+					p.warning(Diagnostic{Offset: p.baseOffset(p.pos - 1), Message: "invalid hex string digits ignored; valid nibbles retained"})
 					warnedInvalid = true
 				}
 				continue
@@ -676,7 +787,7 @@ func (p *objectParser) hexString(ctx context.Context) (Object, error) {
 		} else {
 			res = String(out)
 		}
-		p.warning(Diagnostic{Offset: p.base + int64(p.pos), Message: "hex string terminated at source EOF; decoded bytes retained"})
+		p.warning(Diagnostic{Offset: p.baseOffset(p.pos), Message: "hex string terminated at source EOF; decoded bytes retained"})
 		return res, nil
 	}
 	return nil, p.fail("unterminated hex string")
@@ -695,15 +806,15 @@ func (p *objectParser) dictionary(ctx context.Context) (Object, error) {
 			}
 		}
 		p.skipSpace()
-		if p.pos == len(p.data) && p.final && p.warning != nil {
-			p.warning(Diagnostic{Offset: p.base + int64(p.pos), Message: "dictionary closed at source EOF; parsed entries retained"})
+		if p.atEOF() && p.final && p.warning != nil {
+			p.warning(Diagnostic{Offset: p.baseOffset(p.pos), Message: "dictionary closed at source EOF; parsed entries retained"})
 			return value, nil
 		}
-		if p.pos+1 < len(p.data) && p.data[p.pos] == '>' && p.data[p.pos+1] == '>' {
+		if p.ensure(2) && p.data[p.pos] == '>' && p.data[p.pos+1] == '>' {
 			p.pos += 2
 			return value, nil
 		}
-		if p.pos == len(p.data) || p.data[p.pos] != '/' {
+		if p.atEOF() || p.data[p.pos] != '/' {
 			return nil, p.fail("expected dictionary key")
 		}
 		key, err := p.name(ctx)
@@ -715,7 +826,7 @@ func (p *objectParser) dictionary(ctx context.Context) (Object, error) {
 			if p.warning == nil {
 				return nil, p.fail("duplicate dictionary key")
 			}
-			p.warning(Diagnostic{Offset: p.base + int64(p.pos), Message: "duplicate dictionary key " + string(name) + "; last value retained"})
+			p.warning(Diagnostic{Offset: p.baseOffset(p.pos), Message: "duplicate dictionary key " + string(name) + "; last value retained"})
 		}
 		entry, err := p.objectContext(ctx)
 		if err != nil {
@@ -733,7 +844,7 @@ func (p *objectParser) dictionary(ctx context.Context) (Object, error) {
 					return nil, p.fail("invalid unescaped font name")
 				}
 				font += Name(" " + part)
-				p.warning(Diagnostic{Offset: p.base + int64(saved), Message: "unescaped space in font name; complete name retained"})
+				p.warning(Diagnostic{Offset: p.baseOffset(saved), Message: "unescaped space in font name; complete name retained"})
 			}
 			entry = font
 		}

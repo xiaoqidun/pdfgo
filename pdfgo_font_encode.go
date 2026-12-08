@@ -26,8 +26,22 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
+
+// fontEncodeCache 保存按需懒构建的反向Unicode索引与已验证字符编码缓存，支持跨Fork并发读取
+type fontEncodeCache struct {
+	mu                  sync.RWMutex
+	reverseReady        bool
+	unicodeSingle       map[rune][]string
+	unicodeMulti        map[string][]string
+	unicodeMultiByFirst map[rune][]string
+	cidRev              *unicodeCIDReverse
+	single              map[rune]fontEncodedGlyph
+	miss                map[rune]struct{}
+	simpleBuilt         bool
+}
 
 // fontEncodedGlyph 保存源字体字符码及对应字形，不改变字体资源
 type fontEncodedGlyph struct {
@@ -39,6 +53,20 @@ type fontEncodedGlyph struct {
 type fontEncodingNode struct {
 	children map[rune]*fontEncodingNode
 	entry    *fontEncodedGlyph
+}
+
+// type1EncodingScanner 按词项读取Type1字体明文段
+type type1EncodingScanner struct {
+	ctx  context.Context
+	data []byte
+	pos  int
+}
+
+// GlyphWidth 指定内嵌字形及其字体程序字宽，单位为千分之一字号
+// Width不含字距、字偶调整或整形偏移，不以整形后的推进量代替
+type GlyphWidth struct {
+	ID    uint16
+	Width float64
 }
 
 // pdfWinAnsiNames 保存PDF标准简单字体编码的字形名称
@@ -270,20 +298,6 @@ emdash .notdef .notdef .notdef .notdef .notdef .notdef .notdef .notdef .notdef .
 .notdef ae .notdef .notdef .notdef dotlessi .notdef .notdef lslash oslash oe germandbls .notdef .notdef .notdef .notdef
 `)
 
-// type1EncodingScanner 按词项读取Type1字体明文段
-type type1EncodingScanner struct {
-	ctx  context.Context
-	data []byte
-	pos  int
-}
-
-// GlyphWidth 指定内嵌字形及其字体程序字宽，单位为千分之一字号
-// Width不含字距、字偶调整或整形偏移，不以整形后的推进量代替
-type GlyphWidth struct {
-	ID    uint16
-	Width float64
-}
-
 // encodeFontSequence 选择可完整覆盖原文的编码，不在连字匹配失败时丢弃字符
 // 入参: ctx 取消上下文, text 原文, lookup 单字符编码, sequences 多字符编码
 // 返回: []*fontEncodedGlyph 只读编码与字形, error 缺字或取消错误
@@ -380,6 +394,40 @@ func (f *Font) EncodeContext(ctx context.Context, text string) ([]byte, error) {
 	if text == "" {
 		return nil, nil
 	}
+	ec := f.getEncodeCache()
+	ec.mu.RLock()
+	if len(ec.single) > 0 {
+		allCached := true
+		totalBytes := 0
+		for _, ch := range text {
+			if err := ctx.Err(); err != nil {
+				ec.mu.RUnlock()
+				return nil, err
+			}
+			entry, ok := ec.single[ch]
+			if !ok {
+				allCached = false
+				break
+			}
+			totalBytes += len(entry.code)
+		}
+		if allCached {
+			result := make([]byte, 0, totalBytes)
+			for _, ch := range text {
+				if err := ctx.Err(); err != nil {
+					ec.mu.RUnlock()
+					return nil, err
+				}
+				result = append(result, ec.single[ch].code...)
+			}
+			ec.mu.RUnlock()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return result, nil
+		}
+	}
+	ec.mu.RUnlock()
 	wanted := make(map[rune]bool)
 	for _, ch := range text {
 		if err := ctx.Err(); err != nil {
@@ -431,40 +479,189 @@ func (f *Font) EncodeContext(ctx context.Context, text string) ([]byte, error) {
 	return result, nil
 }
 
-// characterCodes 收集所需文字的候选字符码，优先保留显式Unicode映射
-// 入参: ctx 取消上下文, wanted 所需字符
-// 返回: []string 候选字符码, error 超限或取消错误
-func (f *Font) characterCodes(ctx context.Context, wanted map[rune]bool) ([]string, error) {
-	codes, err := f.encodingCodes(ctx, func(value string) bool {
-		ch, n := utf8.DecodeRuneInString(value)
-		return n == len(value) && wanted[ch]
-	}, !f.composite)
-	if err != nil || !f.composite || f.cidMap == nil || !isPredefinedUnicodeCMap(f.encoding) {
-		return codes, err
+// getEncodeCache 无锁按需初始化并返回字体关联的编码反向缓存
+// 返回: *fontEncodeCache 编码缓存实例
+func (f *Font) getEncodeCache() *fontEncodeCache {
+	if f.runtime == nil {
+		return &fontEncodeCache{}
 	}
-	var predefined []string
-	for ch := range wanted {
+	if cached := f.runtime.encode.Load(); cached != nil {
+		return cached
+	}
+	created := &fontEncodeCache{}
+	if f.runtime.encode.CompareAndSwap(nil, created) {
+		return created
+	}
+	return f.runtime.encode.Load()
+}
+
+// ensureReverseIndex 在首次编码查询时懒构建f.Unicode与f.cidUnicode的反向映射索引
+// 入参: ctx 取消上下文, ec 字体编码缓存
+// 返回: error 取消错误
+func (f *Font) ensureReverseIndex(ctx context.Context, ec *fontEncodeCache) error {
+	ec.mu.RLock()
+	ready := ec.reverseReady
+	ec.mu.RUnlock()
+	if ready {
+		return nil
+	}
+	var unicodeSingle map[rune][]string
+	var unicodeMulti map[string][]string
+	var unicodeMultiByFirst map[rune][]string
+	if len(f.Unicode) > 0 {
+		unicodeSingle = make(map[rune][]string, len(f.Unicode))
+		step := 0
+		for code, value := range f.Unicode {
+			if step&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			step++
+			if value == "" {
+				continue
+			}
+			ch, n := utf8.DecodeRuneInString(value)
+			if n == len(value) && utf8.ValidString(value) {
+				unicodeSingle[ch] = append(unicodeSingle[ch], code)
+			} else if n < len(value) && utf8.ValidString(value) {
+				if unicodeMulti == nil {
+					unicodeMulti = make(map[string][]string)
+					unicodeMultiByFirst = make(map[rune][]string)
+				}
+				if _, exists := unicodeMulti[value]; !exists {
+					unicodeMultiByFirst[ch] = append(unicodeMultiByFirst[ch], value)
+				}
+				unicodeMulti[value] = append(unicodeMulti[value], code)
+			}
+		}
+		for ch, list := range unicodeSingle {
+			if len(list) > 1 {
+				slices.Sort(list)
+				unicodeSingle[ch] = slices.Compact(list)
+			}
+		}
+		for seq, list := range unicodeMulti {
+			if len(list) > 1 {
+				slices.Sort(list)
+				unicodeMulti[seq] = slices.Compact(list)
+			}
+		}
+	}
+	var cidRev *unicodeCIDReverse
+	if f.composite && len(f.cidUnicode) > 0 {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
-		code, ok := predefinedUnicodeCode(f.encoding, ch)
-		if !ok {
-			continue
+		if f.cidUnicodeName != "" {
+			cidRev = loadUnicodeCIDReverse(f.cidUnicodeName, f.cidUnicode)
+		} else {
+			cidRev = buildUnicodeCIDReverse(f.cidUnicode)
 		}
-		if _, overridden := f.Unicode[code]; overridden {
-			continue
-		}
-		cid, mapped, err := f.cidMap.mappedCID(ctx, []byte(code))
-		if err != nil {
-			return nil, err
-		}
-		if !mapped || len(f.Program) != 0 && !f.hasCIDGlyph(uint32(cid)) {
-			continue
-		}
-		predefined = append(predefined, code)
 	}
-	slices.Sort(predefined)
-	return append(codes, predefined...), ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ec.mu.Lock()
+	if !ec.reverseReady {
+		ec.unicodeSingle = unicodeSingle
+		ec.unicodeMulti = unicodeMulti
+		ec.unicodeMultiByFirst = unicodeMultiByFirst
+		ec.cidRev = cidRev
+		ec.reverseReady = true
+	}
+	ec.mu.Unlock()
+	return nil
+}
+
+// characterCodesIndexed 使用懒构建反向索引为目标字符集合收集有序候选字符码
+// 入参: ctx 取消上下文, ec 已就绪的反向缓存, wanted 所需字符集
+// 返回: []string 候选字符码, int 显式Unicode映射前缀长度, error 超限或取消错误
+func (f *Font) characterCodesIndexed(ctx context.Context, ec *fontEncodeCache, wanted map[rune]bool) ([]string, int, error) {
+	var codes []string
+	if ec.unicodeSingle != nil {
+		for ch := range wanted {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+			codes = append(codes, ec.unicodeSingle[ch]...)
+		}
+		if len(codes) > 1 {
+			slices.Sort(codes)
+			codes = slices.Compact(codes)
+		}
+	}
+	explicitCount := len(codes)
+	var extra []string
+	if !f.composite {
+		extra = make([]string, 256)
+		for i := range 256 {
+			extra[i] = string([]byte{byte(i)})
+		}
+	} else if ec.cidRev != nil {
+		var cids []uint16
+		for ch := range wanted {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+			for _, cid := range ec.cidRev.single[ch] {
+				if len(f.Program) == 0 || f.hasCIDGlyph(uint32(cid)) {
+					cids = append(cids, cid)
+				}
+			}
+		}
+		if len(cids) > 1 {
+			slices.Sort(cids)
+			cids = slices.Compact(cids)
+		}
+		if len(cids) > 0 {
+			if f.cidMap != nil {
+				var err error
+				extra, err = f.cidMap.characterCodes(ctx, cids, f.Unicode)
+				if err != nil {
+					return nil, 0, err
+				}
+			} else {
+				extra = make([]string, len(cids))
+				for i, cid := range cids {
+					extra[i] = string([]byte{byte(cid >> 8), byte(cid)})
+				}
+			}
+		}
+	}
+	if len(extra) > 1 {
+		slices.Sort(extra)
+		extra = slices.Compact(extra)
+	}
+	codes = append(codes, extra...)
+	if f.composite && f.cidMap != nil && isPredefinedUnicodeCMap(f.encoding) {
+		var predefined []string
+		for ch := range wanted {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+			code, ok := predefinedUnicodeCode(f.encoding, ch)
+			if !ok {
+				continue
+			}
+			if _, overridden := f.Unicode[code]; overridden {
+				continue
+			}
+			cid, mapped, err := f.cidMap.mappedCID(ctx, []byte(code))
+			if err != nil {
+				return nil, 0, err
+			}
+			if !mapped || len(f.Program) != 0 && !f.hasCIDGlyph(uint32(cid)) {
+				continue
+			}
+			predefined = append(predefined, code)
+		}
+		if len(predefined) > 1 {
+			slices.Sort(predefined)
+		}
+		codes = append(codes, predefined...)
+	}
+	return codes, explicitCount, ctx.Err()
 }
 
 // encodingCodes 收集符合条件的字符码，复合字体沿标准字符集反查CID
@@ -522,16 +719,45 @@ func (f *Font) encodingCodes(ctx context.Context, accept func(string) bool, simp
 	return codes, nil
 }
 
-// characterLookup 查找单字符的原始编码，保留字体字宽和书写方向度量
+// characterLookup 查找单字符的原始编码，保留字体字宽和书写方向度量并按需缓存验证结果
 // 入参: ctx 取消上下文, wanted 所需字符
 // 返回: map[rune]fontEncodedGlyph 编码与字形, error 解码、超限或取消错误
 func (f *Font) characterLookup(ctx context.Context, wanted map[rune]bool) (map[rune]fontEncodedGlyph, error) {
-	codes, err := f.characterCodes(ctx, wanted)
+	ec := f.getEncodeCache()
+	lookup := make(map[rune]fontEncodedGlyph, len(wanted))
+	var missing map[rune]bool
+	ec.mu.RLock()
+	for ch := range wanted {
+		if entry, ok := ec.single[ch]; ok {
+			lookup[ch] = entry
+			continue
+		}
+		if ec.simpleBuilt && !f.composite {
+			continue
+		}
+		if _, missed := ec.miss[ch]; missed {
+			continue
+		}
+		if missing == nil {
+			missing = make(map[rune]bool, len(wanted)-len(lookup))
+		}
+		missing[ch] = true
+	}
+	ec.mu.RUnlock()
+	if len(missing) == 0 {
+		return lookup, ctx.Err()
+	}
+	if err := f.ensureReverseIndex(ctx, ec); err != nil {
+		return nil, err
+	}
+	codes, explicitCount, err := f.characterCodesIndexed(ctx, ec, missing)
 	if err != nil {
 		return nil, err
 	}
-	lookup := make(map[rune]fontEncodedGlyph)
-	for _, code := range codes {
+	foundForCache := make(map[rune]fontEncodedGlyph, len(missing))
+	resolvedMissing := 0
+	brokeEarly := false
+	for idx, code := range codes {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -551,25 +777,71 @@ func (f *Font) characterLookup(ctx context.Context, wanted map[rune]bool) (map[r
 		ch, _ := utf8.DecodeRuneInString(glyph.Text)
 		entry := fontEncodedGlyph{code: code, glyph: glyph}
 		nbspSpace := glyph.Name == "space" || glyph.Name == "" && f.Subtype == "TrueType" && (f.differences[0xa0] == "" || f.differences[0xa0] == "space")
-		if wanted['\u00a0'] && !f.composite && f.encoding == "WinAnsiEncoding" && code == "\xa0" && nbspSpace && glyph.Text == " " && f.Unicode[code] == "" {
-			if _, ok := lookup['\u00a0']; !ok {
-				lookup['\u00a0'] = entry
+		if !f.composite && f.encoding == "WinAnsiEncoding" && code == "\xa0" && nbspSpace && glyph.Text == " " && f.Unicode[code] == "" {
+			if missing['\u00a0'] {
+				if _, ok := lookup['\u00a0']; !ok {
+					lookup['\u00a0'] = entry
+					resolvedMissing++
+				}
+				if _, ok := foundForCache['\u00a0']; !ok {
+					foundForCache['\u00a0'] = entry
+				}
+			} else if len(ec.unicodeSingle['\u00a0']) == 0 {
+				if _, ok := foundForCache['\u00a0']; !ok {
+					foundForCache['\u00a0'] = entry
+				}
 			}
 		}
-		if _, ok := lookup[ch]; !ok && wanted[ch] {
-			lookup[ch] = entry
+		if missing[ch] {
+			if _, ok := lookup[ch]; !ok {
+				lookup[ch] = entry
+				resolvedMissing++
+			}
+			if _, ok := foundForCache[ch]; !ok {
+				foundForCache[ch] = entry
+			}
+		} else if !f.composite && idx >= explicitCount && len(ec.unicodeSingle[ch]) == 0 {
+			if _, ok := foundForCache[ch]; !ok {
+				foundForCache[ch] = entry
+			}
 		}
-		if len(lookup) == len(wanted) {
+		if resolvedMissing == len(missing) {
+			brokeEarly = true
 			break
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ec.mu.Lock()
+	if len(foundForCache) > 0 {
+		if ec.single == nil {
+			ec.single = make(map[rune]fontEncodedGlyph, len(foundForCache))
+		}
+		for ch, entry := range foundForCache {
+			if _, exists := ec.single[ch]; !exists {
+				ec.single[ch] = entry
+			}
+		}
+	}
+	if !brokeEarly {
+		if ec.miss == nil {
+			ec.miss = make(map[rune]struct{})
+		}
+		for ch := range missing {
+			if _, ok := lookup[ch]; !ok {
+				ec.miss[ch] = struct{}{}
+			}
+		}
+		if !f.composite && len(ec.unicodeSingle) == 0 {
+			ec.simpleBuilt = true
+		}
+	}
+	ec.mu.Unlock()
 	return lookup, nil
 }
 
-// sequenceLookup 收集原文可能使用的多字符编码，不合成字形或修改映射
+// sequenceLookup 收集原文可能使用的多字符编码，借助反向索引避免全表扫描
 // 入参: ctx 取消上下文, text Unicode原文
 // 返回: map[string]fontEncodedGlyph 多字符编码, error 解码、超限或取消错误
 func (f *Font) sequenceLookup(ctx context.Context, text string) (map[string]fontEncodedGlyph, error) {
@@ -584,10 +856,69 @@ func (f *Font) sequenceLookup(ctx context.Context, text string) (map[string]font
 		ch, n := utf8.DecodeRuneInString(value)
 		return len(value) <= len(text) && n < len(value) && wanted[ch] && utf8.ValidString(value)
 	}
-	codes, err := f.encodingCodes(ctx, accept, !f.composite)
-	if err != nil {
+	ec := f.getEncodeCache()
+	if err := f.ensureReverseIndex(ctx, ec); err != nil {
 		return nil, err
 	}
+	var codes []string
+	if ec.unicodeMultiByFirst != nil {
+		for ch := range wanted {
+			for _, seq := range ec.unicodeMultiByFirst[ch] {
+				if len(seq) <= len(text) {
+					codes = append(codes, ec.unicodeMulti[seq]...)
+				}
+			}
+		}
+		if len(codes) > 1 {
+			slices.Sort(codes)
+			codes = slices.Compact(codes)
+		}
+	}
+	var extra []string
+	if !f.composite {
+		extra = make([]string, 256)
+		for i := range 256 {
+			extra[i] = string([]byte{byte(i)})
+		}
+	} else if ec.cidRev != nil && len(ec.cidRev.multi) > 0 {
+		var cids []uint16
+		for seq, list := range ec.cidRev.multi {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if !accept(seq) {
+				continue
+			}
+			for _, cid := range list {
+				if len(f.Program) == 0 || f.hasCIDGlyph(uint32(cid)) {
+					cids = append(cids, cid)
+				}
+			}
+		}
+		if len(cids) > 1 {
+			slices.Sort(cids)
+			cids = slices.Compact(cids)
+		}
+		if len(cids) > 0 {
+			if f.cidMap != nil {
+				var err error
+				extra, err = f.cidMap.characterCodes(ctx, cids, f.Unicode)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				extra = make([]string, len(cids))
+				for i, cid := range cids {
+					extra[i] = string([]byte{byte(cid >> 8), byte(cid)})
+				}
+			}
+		}
+	}
+	if len(extra) > 1 {
+		slices.Sort(extra)
+		extra = slices.Compact(extra)
+	}
+	codes = append(codes, extra...)
 	lookup := make(map[string]fontEncodedGlyph)
 	for _, code := range codes {
 		if err := ctx.Err(); err != nil {

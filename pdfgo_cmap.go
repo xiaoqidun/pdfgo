@@ -118,6 +118,13 @@ type cidCMap struct {
 	use             Name
 	base            *cidCMap
 	recovered       bool
+	shared          bool
+}
+
+// unicodeCIDReverse 保存只读Unicode到CID的反向索引，按字符与多字符序列分组并升序排列
+type unicodeCIDReverse struct {
+	single map[rune][]uint16
+	multi  map[string][]uint16
 }
 
 // cmapResources 保存Adobe官方原始映射，按上游目录区分编码和Unicode资源
@@ -153,6 +160,75 @@ var predefinedCIDMaps sync.Map
 // predefinedUnicodeMaps 复用只读Unicode映射
 var predefinedUnicodeMaps sync.Map
 
+// predefinedUnicodeReverse 复用预定义Adobe-*-UCS2的只读反向Unicode到CID映射表
+var predefinedUnicodeReverse sync.Map
+
+// ParseUnicodeMap 读取ToUnicode映射中的字符与范围定义
+// 入参: data 已解码的CMap数据
+// 返回: UnicodeMap 字符映射, error 错误信息
+func ParseUnicodeMap(data []byte) (UnicodeMap, error) {
+	return ParseUnicodeMapContext(context.Background(), data)
+}
+
+// ParseUnicodeMapContext 读取Unicode映射，在解析、展开及继承时检查取消
+// 入参: ctx 取消上下文, data 已解码的CMap数据
+// 返回: UnicodeMap 完整映射, error 解析或取消错误
+func ParseUnicodeMapContext(ctx context.Context, data []byte) (UnicodeMap, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("invalid CMap context")
+	}
+	return parseUnicodeMapContext(ctx, data, nil)
+}
+
+// buildUnicodeCIDReverse 一次性将只读CID-Unicode映射表反转为有序Unicode到CID索引
+// 入参: mapping 只读CID-Unicode映射
+// 返回: *unicodeCIDReverse 反向索引
+func buildUnicodeCIDReverse(mapping UnicodeMap) *unicodeCIDReverse {
+	rev := &unicodeCIDReverse{
+		single: make(map[rune][]uint16, len(mapping)),
+	}
+	for raw, value := range mapping {
+		if len(raw) != 2 || value == "" {
+			continue
+		}
+		cid := uint16(raw[0])<<8 | uint16(raw[1])
+		ch, n := utf8.DecodeRuneInString(value)
+		if n == len(value) && utf8.ValidString(value) {
+			rev.single[ch] = append(rev.single[ch], cid)
+		} else {
+			if rev.multi == nil {
+				rev.multi = make(map[string][]uint16)
+			}
+			rev.multi[value] = append(rev.multi[value], cid)
+		}
+	}
+	for ch, list := range rev.single {
+		if len(list) > 1 {
+			slices.Sort(list)
+			rev.single[ch] = slices.Compact(list)
+		}
+	}
+	for seq, list := range rev.multi {
+		if len(list) > 1 {
+			slices.Sort(list)
+			rev.multi[seq] = slices.Compact(list)
+		}
+	}
+	return rev
+}
+
+// loadUnicodeCIDReverse 获取并全局共享缓存预定义Adobe-*-UCS2的反向Unicode到CID索引
+// 入参: name 预定义Unicode CMap名称, mapping 对应的只读UnicodeMap
+// 返回: *unicodeCIDReverse 只读反向索引
+func loadUnicodeCIDReverse(name Name, mapping UnicodeMap) *unicodeCIDReverse {
+	if cached, ok := predefinedUnicodeReverse.Load(name); ok {
+		return cached.(*unicodeCIDReverse)
+	}
+	rev := buildUnicodeCIDReverse(mapping)
+	cached, _ := predefinedUnicodeReverse.LoadOrStore(name, rev)
+	return cached.(*unicodeCIDReverse)
+}
+
 // unicodeMapBytes 统计Unicode映射表已占用的键与文本总字节数，超限时返回错误
 // 入参: ctx 取消上下文, mapping 字符映射
 // 返回: uint64 总字节数, error 超限或取消错误
@@ -173,23 +249,6 @@ func unicodeMapBytes(ctx context.Context, mapping UnicodeMap) (uint64, error) {
 		total += added
 	}
 	return total, ctx.Err()
-}
-
-// ParseUnicodeMap 读取ToUnicode映射中的字符与范围定义
-// 入参: data 已解码的CMap数据
-// 返回: UnicodeMap 字符映射, error 错误信息
-func ParseUnicodeMap(data []byte) (UnicodeMap, error) {
-	return ParseUnicodeMapContext(context.Background(), data)
-}
-
-// ParseUnicodeMapContext 读取Unicode映射，在解析、展开及继承时检查取消
-// 入参: ctx 取消上下文, data 已解码的CMap数据
-// 返回: UnicodeMap 完整映射, error 解析或取消错误
-func ParseUnicodeMapContext(ctx context.Context, data []byte) (UnicodeMap, error) {
-	if ctx == nil {
-		return nil, fmt.Errorf("invalid CMap context")
-	}
-	return parseUnicodeMapContext(ctx, data, nil)
 }
 
 // parseUnicodeMapContext 读取映射及命名继承，取消时不返回部分结果
@@ -2162,6 +2221,7 @@ func loadCIDCMapContext(ctx context.Context, name Name, active map[Name]bool) (*
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	mapping.shared = true
 	cached, _ := predefinedCIDMaps.LoadOrStore(name, mapping)
 	return cached.(*cidCMap), nil
 }

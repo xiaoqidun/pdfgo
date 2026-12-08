@@ -273,6 +273,8 @@ type graphicsState struct {
 	fillSeparation, strokeSeparation                      *separationSpace
 	fillDeviceN, strokeDeviceN                            *deviceNSpace
 	fillColor, strokeColor                                *graphicsColorSpace
+	fillICCValid, strokeICCValid                          bool
+	fillValidatedIntent, strokeValidatedIntent            Name
 }
 
 // markedContentState 保存标记名称、外层区段、可见性及替换文本作用域
@@ -296,7 +298,53 @@ type cachedActualText struct {
 	decoded string
 }
 
-// pageWalkState 维护单次遍历跨表单与Type3共享的展开计数、文本预算与可选内容求值缓存
+// csScopeKey 按阅读器、资源字典指针、颜色空间名称与渲染意图标识页面作用域颜色空间缓存条目
+type csScopeKey struct {
+	reader *Reader
+	resPtr uintptr
+	name   Name
+	intent Name
+}
+
+// devSpaceScopeKey 按阅读器、资源字典指针与默认设备空间名标识DefaultGray/RGB/CMYK重映射缓存
+type devSpaceScopeKey struct {
+	reader *Reader
+	resPtr uintptr
+	name   Name
+}
+
+// cachedColorSpace 保存页面资源作用域内已解析的只读颜色空间与初始画刷快照
+type cachedColorSpace struct {
+	family       Name
+	profile      *iccColorSpace
+	separation   *separationSpace
+	deviceN      *deviceNSpace
+	patternBase  *patternColorSpace
+	calibrated   *graphicsColorSpace
+	initialPaint Paint
+	iccValues    [4]float64
+	hasInitial   bool
+}
+
+// softMaskCacheKey 按阅读器、字典指针、组流、安装CTM、边界与组渲染上下文参数标识可复用不可变SoftMask
+type softMaskCacheKey struct {
+	reader           *Reader
+	dictPtr          uintptr
+	stream           *Stream
+	subtype          Name
+	matrix           Matrix
+	bounds           Rectangle
+	pageResPtr       uintptr
+	blendingSpace    *ColorSpace
+	maskGroup        *Stream
+	opaqueGroup      bool
+	uncoloredPattern bool
+	uncoloredType3   bool
+	depth            int
+	hasWarning       bool
+}
+
+// pageWalkState 维护单次遍历跨表单与Type3共享的展开计数、文本预算、颜色空间、软蒙版与可选内容求值缓存
 type pageWalkState struct {
 	formExpansions   int
 	textBudget       textStringBudget
@@ -305,6 +353,10 @@ type pageWalkState struct {
 	ocEvaluator      *optionalContentEvaluator
 	ocReader         *Reader
 	ocNone           bool
+	colorSpaces      map[csScopeKey]*cachedColorSpace
+	defaultDevSpaces map[devSpaceScopeKey]Object
+	softMasks        map[softMaskCacheKey]*SoftMask
+	pinnedDicts      []Dictionary
 }
 
 // 外部图形状态快照字段位掩码
@@ -329,6 +381,7 @@ const (
 	extMaskFont
 	extMaskSMaskNone
 	extMaskTRDefault
+	extMaskTransfer
 )
 
 // extStateSnapshot 保存单资源作用域内可安全重放的外部图形状态快照
@@ -353,6 +406,7 @@ type extStateSnapshot struct {
 	antialias       *bool
 	font            *Font
 	fontSize        float64
+	transfer        *TransferFunction
 }
 
 // pageInterpreter 按内容顺序解释页面或表单
@@ -422,10 +476,17 @@ type formCache struct {
 	bytes   int
 }
 
+// cachedContentOp 保存表单缓存中的值类型操作指令，重放时零Interface装箱
+type cachedContentOp struct {
+	operator string
+	args     []contentArg
+	offset   int64
+}
+
 // formContent 保存表单内容及可独立于资源作用域重放的操作
 type formContent struct {
 	data       []byte
-	operations []Operation
+	operations []cachedContentOp
 	parsed     bool
 }
 
@@ -450,6 +511,26 @@ func (p *pageInterpreter) ensureWalkState() *pageWalkState {
 		p.walk = &pageWalkState{}
 	}
 	return p.walk
+}
+
+// pinWalkDict 返回资源字典底层指针并在当前遍历期间保活以防GC复用地址
+// 入参: walk 当前遍历状态, dict 资源字典
+// 返回: uintptr 字典指针，空字典返回0
+func pinWalkDict(walk *pageWalkState, dict Dictionary) uintptr {
+	if len(dict) == 0 {
+		return 0
+	}
+	ptr := reflect.ValueOf(dict).Pointer()
+	if n := len(walk.pinnedDicts); n != 0 && reflect.ValueOf(walk.pinnedDicts[n-1]).Pointer() == ptr {
+		return ptr
+	}
+	for _, existing := range walk.pinnedDicts {
+		if reflect.ValueOf(existing).Pointer() == ptr {
+			return ptr
+		}
+	}
+	walk.pinnedDicts = append(walk.pinnedDicts, dict)
+	return ptr
 }
 
 // dashCycleValid 校验非空虚线数组元素非负有限且总周期为正有限值，周期性检查取消
@@ -762,8 +843,8 @@ func (r *Reader) Fork(options ForkOptions) *Reader {
 	}
 	cache := r.cache
 	if cache != nil {
-		cache.mu.Lock()
-		defer cache.mu.Unlock()
+		cache.lifeMu.Lock()
+		defer cache.lifeMu.Unlock()
 	}
 	if r.isClosed() {
 		return &Reader{closed: true}
@@ -1031,7 +1112,8 @@ func (r *Reader) WalkType3Glyph(ctx context.Context, mark TextMark, index int, v
 	if mark.Mode == 3 {
 		return nil
 	}
-	procedure, present := font.type3Procs[Name(mark.Glyphs[index].Name)]
+	glyphName := Name(mark.Glyphs[index].Name)
+	procedure, present := font.type3Procs[glyphName]
 	if !present {
 		return nil
 	}
@@ -1067,7 +1149,7 @@ func (r *Reader) WalkType3Glyph(ctx context.Context, mark TextMark, index int, v
 		visitor.Warning(Diagnostic{Message: message})
 		return nil
 	}
-	data, err := r.DecodeStreamContext(ctx, stream)
+	data, _, err := font.decodeType3CharProc(ctx, r, glyphName, stream)
 	if err != nil {
 		return err
 	}
@@ -1101,6 +1183,10 @@ func (r *Reader) WalkType3Glyph(ctx context.Context, mark TextMark, index int, v
 		interpreter.state = *mark.state
 		interpreter.state.matrix = matrix
 		interpreter.state.hscale = 1
+		if interpreter.state.style.RenderingIntent != mark.Style.RenderingIntent {
+			interpreter.state.fillICCValid = false
+			interpreter.state.strokeICCValid = false
+		}
 		interpreter.state.style = mark.Style
 	} else {
 		fillSpace, strokeSpace := Name("DeviceGray"), Name("DeviceGray")
@@ -1155,7 +1241,7 @@ func (p *pageInterpreter) run(data []byte) error {
 			return err
 		}
 		if p.inText {
-			if err := p.operation(Operation{Operator: "ET", Offset: int64(len(data))}); err != nil {
+			if err := p.operationArgs("ET", nil, int64(len(data))); err != nil {
 				return err
 			}
 		}
@@ -1163,7 +1249,7 @@ func (p *pageInterpreter) run(data []byte) error {
 			if err := p.ctx.Err(); err != nil {
 				return err
 			}
-			if err := p.markedContent(Operation{Operator: "EMC", Offset: int64(len(data))}); err != nil {
+			if err := p.markedContentArgs("EMC", nil, int64(len(data))); err != nil {
 				return err
 			}
 		}
@@ -1196,11 +1282,28 @@ func (p *pageInterpreter) run(data []byte) error {
 // 入参: op 内容标记操作
 // 返回: error 错误信息
 func (p *pageInterpreter) markedContent(op Operation) error {
-	mark := MarkedContentMark{Reader: p.reader, Page: p.page, Stream: p.stream, Operator: op.Operator, Offset: op.Offset, Hidden: p.hidden}
+	var argBuf [4]contentArg
+	var args []contentArg
+	if len(op.Operands) <= len(argBuf) {
+		args = argBuf[:len(op.Operands)]
+	} else {
+		args = make([]contentArg, len(op.Operands))
+	}
+	for i, obj := range op.Operands {
+		args[i] = contentArgFromObject(obj)
+	}
+	return p.markedContentArgs(op.Operator, args, op.Offset)
+}
+
+// markedContentArgs 使用值类型操作数更新可选区段可见性并交付内容标记
+// 入参: op 操作符名称, operands 值类型操作数, offset 流偏移
+// 返回: error 错误信息
+func (p *pageInterpreter) markedContentArgs(op string, operands []contentArg, offset int64) error {
+	mark := MarkedContentMark{Reader: p.reader, Page: p.page, Stream: p.stream, Operator: op, Offset: offset, Hidden: p.hidden}
 	optional := false
-	if op.Operator == "EMC" {
-		if len(op.Operands) != 0 || len(p.marked) == 0 {
-			return p.operationWarning(op, "unmatched marked content end")
+	if op == "EMC" {
+		if len(operands) != 0 || len(p.marked) == 0 {
+			return p.operationWarningOp(offset, "unmatched marked content end")
 		}
 		state := p.marked[len(p.marked)-1]
 		mark.Tag, p.hidden = state.tag, state.hidden
@@ -1210,19 +1313,19 @@ func (p *pageInterpreter) markedContent(op Operation) error {
 	} else {
 		hidden := p.hidden
 		count := 1
-		if op.Operator == "BDC" || op.Operator == "DP" {
+		if op == "BDC" || op == "DP" {
 			count = 2
 		}
-		if len(op.Operands) != count {
+		if len(operands) != count {
 			return fmt.Errorf("invalid marked content operands")
 		}
 		var ok bool
-		mark.Tag, ok = op.Operands[0].(Name)
+		mark.Tag, ok = operands[0].asName()
 		if !ok {
-			if err := p.operationWarning(op, "invalid marked content tag; enclosed drawing retained"); err != nil {
+			if err := p.operationWarningOp(offset, "invalid marked content tag; enclosed drawing retained"); err != nil {
 				return err
 			}
-			if op.Operator == "BMC" || op.Operator == "BDC" {
+			if op == "BMC" || op == "BDC" {
 				if len(p.marked) >= maxMarkedContentDepth {
 					return fmt.Errorf("%w: marked content depth limit exceeded", ErrStreamLimitExceeded)
 				}
@@ -1231,21 +1334,23 @@ func (p *pageInterpreter) markedContent(op Operation) error {
 			return p.ctx.Err()
 		}
 		if count == 2 {
-			object := op.Operands[1]
-			if name, ok := object.(Name); ok {
+			var object Object
+			if name, isName := operands[1].asName(); isName {
 				value, err := p.reader.Resolve(p.resources["Properties"])
 				if err != nil {
 					return err
 				}
 				properties, ok := value.(Dictionary)
 				if !ok || properties[name] == nil {
-					if err := p.operationWarning(op, "missing Properties resource "+string(name)+"; enclosed drawing retained"); err != nil {
+					if err := p.operationWarningOp(offset, "missing Properties resource "+string(name)+"; enclosed drawing retained"); err != nil {
 						return err
 					}
 					object = Dictionary{}
 				} else {
 					object = properties[name]
 				}
+			} else {
+				object = operands[1].toObject()
 			}
 			value, err := p.reader.Resolve(object)
 			if err != nil {
@@ -1261,7 +1366,7 @@ func (p *pageInterpreter) markedContent(op Operation) error {
 					return err
 				}
 				optional = kind == Name("OCG") || kind == Name("OCMD")
-				if optional && op.Operator == "BDC" {
+				if optional && op == "BDC" {
 					visible, err := p.optionalVisible(object)
 					if err != nil {
 						return err
@@ -1270,18 +1375,18 @@ func (p *pageInterpreter) markedContent(op Operation) error {
 				}
 			}
 		}
-		if op.Operator == "BMC" || op.Operator == "BDC" {
+		if op == "BMC" || op == "BDC" {
 			if len(p.marked) >= maxMarkedContentDepth {
 				return fmt.Errorf("%w: marked content depth limit exceeded", ErrStreamLimitExceeded)
 			}
-			if op.Operator == "BDC" && mark.Tag == "Span" {
+			if op == "BDC" && mark.Tag == "Span" {
 				var err error
 				mark.Replacement, err = p.replacementText(mark.Properties)
 				if err != nil {
 					if p.visitor.Warning == nil || isFatalReaderError(err) {
 						return err
 					}
-					p.visitor.Warning(Diagnostic{Offset: op.Offset, Message: "invalid PDF ActualText ignored: " + err.Error()})
+					p.visitor.Warning(Diagnostic{Offset: offset, Message: "invalid PDF ActualText ignored: " + err.Error()})
 				}
 			}
 			p.marked = append(p.marked, markedContentState{tag: mark.Tag, hidden: hidden, previous: p.replacement, replacement: mark.Replacement, sequence: p.sequence})
@@ -1299,11 +1404,11 @@ func (p *pageInterpreter) markedContent(op Operation) error {
 	if p.visitor.MarkedContent != nil {
 		return p.visitor.MarkedContent(mark)
 	}
-	if op.Operator != "EMC" && !optional {
+	if op != "EMC" && !optional {
 		if p.visitor.Warning == nil {
 			return &UnsupportedError{Feature: "marked content requiring semantic preservation"}
 		}
-		p.visitor.Warning(Diagnostic{Offset: op.Offset, Message: fmt.Sprintf("marked content %s not preserved", mark.Tag)})
+		p.visitor.Warning(Diagnostic{Offset: offset, Message: fmt.Sprintf("marked content %s not preserved", mark.Tag)})
 	}
 	return nil
 }
@@ -1323,45 +1428,241 @@ func (p *pageInterpreter) addPathSegment(name string, points ...Point) {
 	p.path.Segments = append(p.path.Segments, Segment{name, stored})
 }
 
-// operation 执行内容操作，诊断模式跳过无效状态及未知指令
+// operation 执行内容操作，将公开Operation转换为值类型操作数后委托给operationArgs
 // 入参: op 内容操作
 // 返回: error 错误信息
 func (p *pageInterpreter) operation(op Operation) error {
-	a := op.Operands
+	var argBuf [8]contentArg
+	var args []contentArg
+	if len(op.Operands) <= len(argBuf) {
+		args = argBuf[:len(op.Operands)]
+	} else {
+		args = make([]contentArg, len(op.Operands))
+	}
+	for i, operand := range op.Operands {
+		args[i] = contentArgFromObject(operand)
+	}
+	return p.operationArgs(op.Operator, args, op.Offset)
+}
+
+// applyCachedColorSpace 将页面作用域缓存的颜色空间快照写入当前图形状态，按需同步初始画刷
+// 入参: entry 颜色空间缓存条目, fill 是否为填充色, withInitial 是否同时写入初始画刷快照
+func (p *pageInterpreter) applyCachedColorSpace(entry *cachedColorSpace, fill, withInitial bool) {
+	intent := p.state.style.RenderingIntent
+	if fill {
+		p.state.fillSpace, p.state.fillPatternBase, p.state.fillICC = entry.family, entry.patternBase, entry.profile
+		p.state.fillSeparation, p.state.fillDeviceN, p.state.fillColor = entry.separation, entry.deviceN, entry.calibrated
+		if withInitial {
+			paint := entry.initialPaint
+			paint.Alpha = p.state.style.Fill.Alpha
+			p.state.fillICCValues = entry.iccValues
+			p.state.style.Fill = paint
+			p.state.fillICCValid = true
+			p.state.fillValidatedIntent = intent
+		} else {
+			p.state.fillICCValues = [4]float64{}
+		}
+		return
+	}
+	p.state.strokeSpace, p.state.strokePatternBase, p.state.strokeICC = entry.family, entry.patternBase, entry.profile
+	p.state.strokeSeparation, p.state.strokeDeviceN, p.state.strokeColor = entry.separation, entry.deviceN, entry.calibrated
+	if withInitial {
+		paint := entry.initialPaint
+		paint.Alpha = p.state.style.Stroke.Alpha
+		p.state.strokeICCValues = entry.iccValues
+		p.state.style.Stroke = paint
+		p.state.strokeICCValid = true
+		p.state.strokeValidatedIntent = intent
+	} else {
+		p.state.strokeICCValues = [4]float64{}
+	}
+}
+
+// resolveDefaultDeviceSpace 按页面资源作用域缓存DeviceGray/RGB/CMYK到Default*颜色空间的映射
+// 入参: name 设备颜色空间名称
+// 返回: Object 解析后的颜色空间对象, error 错误信息
+func (p *pageInterpreter) resolveDefaultDeviceSpace(name Name) (Object, error) {
+	walk := p.ensureWalkState()
+	resPtr := pinWalkDict(walk, p.resources)
+	key := devSpaceScopeKey{reader: p.reader, resPtr: resPtr, name: name}
+	if walk.defaultDevSpaces != nil {
+		if cached, ok := walk.defaultDevSpaces[key]; ok {
+			return cached, nil
+		}
+	}
+	object, err := p.reader.resourceColorSpaceContext(p.ctx, name, p.resources)
+	if err != nil {
+		return nil, err
+	}
+	if len(walk.defaultDevSpaces) < 1024 {
+		if walk.defaultDevSpaces == nil {
+			walk.defaultDevSpaces = make(map[devSpaceScopeKey]Object, 4)
+		}
+		walk.defaultDevSpaces[key] = object
+	}
+	return object, nil
+}
+
+// applyNamedColorSpace 解析并应用命名颜色空间及其默认初始颜色，在页面资源作用域内复用只读快照
+// 入参: name 颜色空间名称, fill 是否为填充色
+// 返回: error 错误信息
+func (p *pageInterpreter) applyNamedColorSpace(name Name, fill bool) error {
+	return p.applyNamedColorSpaceWithInit(name, fill, true)
+}
+
+// selectNamedColorSpace 仅切换命名颜色空间不计算默认颜色，供紧跟显式分量的g/G/rg/RG/k/K路径使用
+// 入参: name 颜色空间名称, fill 是否为填充色
+// 返回: error 错误信息
+func (p *pageInterpreter) selectNamedColorSpace(name Name, fill bool) error {
+	return p.applyNamedColorSpaceWithInit(name, fill, false)
+}
+
+// applyNamedColorSpaceWithInit 解析并应用命名颜色空间，按需跳过默认颜色求值并在页面资源作用域内复用只读快照
+// 入参: name 颜色空间名称, fill 是否为填充色, initDefault 是否按规范计算默认初始颜色
+// 返回: error 错误信息
+func (p *pageInterpreter) applyNamedColorSpaceWithInit(name Name, fill, initDefault bool) error {
+	walk := p.ensureWalkState()
+	resPtr := pinWalkDict(walk, p.resources)
+	intent := normalizeRenderingIntent(p.state.style.RenderingIntent)
+	key := csScopeKey{reader: p.reader, resPtr: resPtr, name: name, intent: intent}
+	if walk.colorSpaces != nil {
+		if cached := walk.colorSpaces[key]; cached != nil && (!initDefault || cached.hasInitial) {
+			p.applyCachedColorSpace(cached, fill, initDefault)
+			return nil
+		}
+	}
+	warned := false
+	origVisWarn := p.visitor.Warning
+	if origVisWarn != nil {
+		p.visitor.Warning = func(d Diagnostic) {
+			warned = true
+			origVisWarn(d)
+		}
+		defer func() { p.visitor.Warning = origVisWarn }()
+	}
+	original, err := p.reader.remapColorSpaceContext(p.ctx, name, p.resources, false)
+	if err != nil {
+		return err
+	}
+	object, err := p.reader.resourceColorSpaceContext(p.ctx, original, p.resources)
+	if err != nil {
+		return err
+	}
+	model := colorSpaceFamily(original)
+	needDeviceDefault := initDefault && (model == "DeviceGray" || model == "DeviceRGB" || model == "DeviceCMYK")
+	if err := p.selectColorSpaceWithInit(object, fill, initDefault && !needDeviceDefault); err != nil {
+		return err
+	}
+	if needDeviceDefault {
+		var initArgs [4]contentArg
+		count := (&ColorSpace{Model: model}).Components()
+		for i := range count {
+			initArgs[i] = contentArg{kind: contentArgInt, iv: 0}
+		}
+		if model == "DeviceCMYK" {
+			initArgs[3] = contentArg{kind: contentArgInt, iv: 1}
+		}
+		operator := "scn"
+		if !fill {
+			operator = "SCN"
+		}
+		if err := p.operationArgs(operator, initArgs[:count], 0); err != nil {
+			return err
+		}
+	}
+	canCache := !warned && len(walk.colorSpaces) < 1024
+	if canCache && p.reader.warning != nil {
+		var prof *iccColorSpace
+		if fill {
+			prof = p.state.fillICC
+		} else {
+			prof = p.state.strokeICC
+		}
+		if prof != nil && prof.alternate != nil {
+			canCache = false
+		}
+		if canCache && original == Name("DeviceGray") && name != "DeviceGray" && name != "DefaultGray" {
+			if spacesObj, err := p.reader.Resolve(p.resources["ColorSpace"]); err != nil {
+				canCache = false
+			} else if spaces, ok := spacesObj.(Dictionary); !ok || spaces[name] == nil {
+				canCache = false
+			}
+		}
+	}
+	if canCache {
+		entry := &cachedColorSpace{hasInitial: initDefault}
+		if fill {
+			entry.family = p.state.fillSpace
+			entry.profile = p.state.fillICC
+			entry.separation = p.state.fillSeparation
+			entry.deviceN = p.state.fillDeviceN
+			entry.patternBase = p.state.fillPatternBase
+			entry.calibrated = p.state.fillColor
+			if initDefault {
+				entry.initialPaint = p.state.style.Fill
+				entry.iccValues = p.state.fillICCValues
+			}
+		} else {
+			entry.family = p.state.strokeSpace
+			entry.profile = p.state.strokeICC
+			entry.separation = p.state.strokeSeparation
+			entry.deviceN = p.state.strokeDeviceN
+			entry.patternBase = p.state.strokePatternBase
+			entry.calibrated = p.state.strokeColor
+			if initDefault {
+				entry.initialPaint = p.state.style.Stroke
+				entry.iccValues = p.state.strokeICCValues
+			}
+		}
+		if initDefault {
+			entry.initialPaint.Alpha = 1
+		}
+		if walk.colorSpaces == nil {
+			walk.colorSpaces = make(map[csScopeKey]*cachedColorSpace, 8)
+		}
+		walk.colorSpaces[key] = entry
+	}
+	return nil
+}
+
+// operationArgs 直接消费值类型操作数栈执行内容操作，高频路径零Interface装箱
+// 入参: opName 操作符名称, a 值类型操作数切片, offset 流字节偏移
+// 返回: error 错误信息
+func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset int64) error {
 	if p.uncoloredPattern {
-		switch op.Operator {
+		switch opName {
 		case "g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN", "sh", "ri":
-			return p.operationWarning(op, "color operator in uncolored pattern")
+			return p.operationWarningOp(offset, "color operator in uncolored pattern")
 		}
 	}
 	var numBuf [6]float64
 	var v []float64
-	if n := graphicsOperandCount(op.Operator); n >= 0 {
+	if n := graphicsOperandCount(opName); n >= 0 {
 		if len(a) > n && p.visitor.Warning != nil {
-			if err := p.operationWarning(op, "excess numeric operands; trailing operands retained"); err != nil {
+			if err := p.operationWarningOp(offset, "excess numeric operands; trailing operands retained"); err != nil {
 				return err
 			}
 			a = a[len(a)-n:]
 		}
 		v = numBuf[:n]
-		if err := numbersInto(a, v); err != nil {
-			return p.operationWarning(op, "invalid operands for "+op.Operator+": "+err.Error())
+		if err := contentArgsNumbersInto(a, v); err != nil {
+			return p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
 		}
 	}
 	if p.uncoloredType3 {
-		switch op.Operator {
+		switch opName {
 		case "g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN", "sh", "ri":
 			return nil
 		}
 	}
 	point := func(x, y float64) Point { return p.state.matrix.Apply(Point{x, y}) }
 	add := p.addPathSegment
-	switch op.Operator {
+	switch opName {
 	case "BX":
 		p.compatibility++
 	case "EX":
 		if p.compatibility == 0 {
-			return p.operationWarning(op, `unmatched operator "EX"`)
+			return p.operationWarningOp(offset, `unmatched operator "EX"`)
 		}
 		p.compatibility--
 	case "d0", "d1":
@@ -1372,8 +1673,8 @@ func (p *pageInterpreter) operation(op Operation) error {
 			return nil
 		}
 		p.type3Metrics = true
-		p.uncoloredType3 = p.uncoloredType3 || op.Operator == "d1"
-		if op.Operator == "d1" {
+		p.uncoloredType3 = p.uncoloredType3 || opName == "d1"
+		if opName == "d1" {
 			syncStroke := func(state *graphicsState) {
 				state.style.Stroke = state.style.Fill
 				state.strokeSpace = state.fillSpace
@@ -1383,6 +1684,8 @@ func (p *pageInterpreter) operation(op Operation) error {
 				state.strokeSeparation = state.fillSeparation
 				state.strokeDeviceN = state.fillDeviceN
 				state.strokeColor = state.fillColor
+				state.strokeICCValid = state.fillICCValid
+				state.strokeValidatedIntent = state.fillValidatedIntent
 			}
 			syncStroke(&p.state)
 			for i := range p.stack {
@@ -1390,7 +1693,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 			}
 			bounds := transformedBounds(Rectangle{v[2], v[3], v[4], v[5]}, p.state.matrix)
 			if !rectFinite(bounds) {
-				return p.operationWarning(op, "nonfinite Type3 glyph bounds")
+				return p.operationWarningOp(offset, "nonfinite Type3 glyph bounds")
 			}
 			p.bounds = bounds
 		}
@@ -1402,19 +1705,19 @@ func (p *pageInterpreter) operation(op Operation) error {
 		p.stack = append(p.stack, p.state)
 	case "Q":
 		if len(p.stack) == 0 {
-			return p.operationWarning(op, "unmatched operator Q")
+			return p.operationWarningOp(offset, "unmatched operator Q")
 		}
 		p.state = p.stack[len(p.stack)-1]
 		p.stack = p.stack[:len(p.stack)-1]
 	case "cm":
 		next := p.state.matrix.Mul(Matrix(v))
 		if !matrixFinite(next) {
-			return p.operationWarning(op, "nonfinite transform matrix")
+			return p.operationWarningOp(offset, "nonfinite transform matrix")
 		}
 		p.state.matrix = next
 	case "w":
 		if v[0] < 0 {
-			if err := p.operationWarning(op, "negative line width uses hairline default"); err != nil {
+			if err := p.operationWarningOp(offset, "negative line width uses hairline default"); err != nil {
 				return err
 			}
 			v[0] = 0
@@ -1422,16 +1725,16 @@ func (p *pageInterpreter) operation(op Operation) error {
 		p.state.style.LineWidth = v[0]
 	case "J", "j":
 		if v[0] < 0 || v[0] > 2 || v[0] != math.Trunc(v[0]) {
-			return p.operationWarning(op, "invalid line style ignored")
+			return p.operationWarningOp(offset, "invalid line style ignored")
 		}
-		if op.Operator == "J" {
+		if opName == "J" {
 			p.state.style.Cap = int(v[0])
 		} else {
 			p.state.style.Join = int(v[0])
 		}
 	case "M":
 		if v[0] < 1 {
-			if err := p.operationWarning(op, "miter limit below PDF minimum"); err != nil {
+			if err := p.operationWarningOp(offset, "miter limit below PDF minimum"); err != nil {
 				return err
 			}
 			if v[0] <= 0 {
@@ -1445,15 +1748,19 @@ func (p *pageInterpreter) operation(op Operation) error {
 				return fmt.Errorf("invalid dash operands")
 			}
 			p.state.style.Dash, p.state.style.DashPhase = nil, 0
-			return p.operationWarning(op, "invalid dash operands; solid line default used")
+			return p.operationWarningOp(offset, "invalid dash operands; solid line default used")
 		}
-		values, ok := a[0].(Array)
+		var values Array
+		var ok bool
+		if a[0].kind == contentArgObj {
+			values, ok = a[0].obj.(Array)
+		}
 		if !ok {
 			if p.visitor.Warning == nil {
 				return fmt.Errorf("invalid dash pattern")
 			}
 			p.state.style.Dash, p.state.style.DashPhase = nil, 0
-			return p.operationWarning(op, "invalid dash pattern; solid line default used")
+			return p.operationWarningOp(offset, "invalid dash pattern; solid line default used")
 		}
 		if len(values) > maxDashElements {
 			return fmt.Errorf("%w: dash array length limit exceeded", ErrStreamLimitExceeded)
@@ -1464,7 +1771,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 				return err
 			}
 			p.state.style.Dash, p.state.style.DashPhase = nil, 0
-			return p.operationWarning(op, "invalid dash pattern; solid line default used")
+			return p.operationWarningOp(offset, "invalid dash pattern; solid line default used")
 		}
 		sum := 0.0
 		for i, n := range dash {
@@ -1478,7 +1785,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 					return fmt.Errorf("negative dash")
 				}
 				p.state.style.Dash, p.state.style.DashPhase = nil, 0
-				return p.operationWarning(op, "negative dash; solid line default used")
+				return p.operationWarningOp(offset, "negative dash; solid line default used")
 			}
 			sum += n
 		}
@@ -1487,29 +1794,29 @@ func (p *pageInterpreter) operation(op Operation) error {
 				return fmt.Errorf("empty dash cycle")
 			}
 			p.state.style.Dash, p.state.style.DashPhase = nil, 0
-			return p.operationWarning(op, "empty dash cycle; solid line default used")
+			return p.operationWarningOp(offset, "empty dash cycle; solid line default used")
 		}
 		if len(dash) > 0 && (math.IsInf(sum, 0) || math.IsNaN(sum)) {
 			if p.visitor.Warning == nil {
 				return fmt.Errorf("nonfinite dash cycle")
 			}
 			p.state.style.Dash, p.state.style.DashPhase = nil, 0
-			return p.operationWarning(op, "nonfinite dash cycle; solid line default used")
+			return p.operationWarningOp(offset, "nonfinite dash cycle; solid line default used")
 		}
-		phase, err := numberOperand(a[1])
+		phase, err := a[1].number()
 		if err != nil {
 			if p.visitor.Warning == nil {
 				return err
 			}
 			p.state.style.Dash, p.state.style.DashPhase = nil, 0
-			return p.operationWarning(op, "invalid dash phase; solid line default used")
+			return p.operationWarningOp(offset, "invalid dash phase; solid line default used")
 		}
 		p.state.style.Dash = dash
 		p.state.style.DashPhase = phase
 	case "m":
 		pt := point(v[0], v[1])
 		if !pointFinite(pt) {
-			return p.operationWarning(op, "nonfinite path coordinate")
+			return p.operationWarningOp(offset, "nonfinite path coordinate")
 		}
 		p.current = pt
 		p.start = pt
@@ -1517,42 +1824,42 @@ func (p *pageInterpreter) operation(op Operation) error {
 		add("M", pt)
 	case "l":
 		if !p.hasPoint {
-			return p.operationWarning(op, "line without current point")
+			return p.operationWarningOp(offset, "line without current point")
 		}
 		pt := point(v[0], v[1])
 		if !pointFinite(pt) {
-			return p.operationWarning(op, "nonfinite path coordinate")
+			return p.operationWarningOp(offset, "nonfinite path coordinate")
 		}
 		p.current = pt
 		add("L", pt)
 	case "c", "v", "y":
 		if !p.hasPoint {
-			return p.operationWarning(op, "curve without current point")
+			return p.operationWarningOp(offset, "curve without current point")
 		}
 		var c1, c2, end Point
-		if op.Operator == "c" {
+		if opName == "c" {
 			c1 = point(v[0], v[1])
 			c2 = point(v[2], v[3])
 			end = point(v[4], v[5])
 		}
-		if op.Operator == "v" {
+		if opName == "v" {
 			c1 = p.current
 			c2 = point(v[0], v[1])
 			end = point(v[2], v[3])
 		}
-		if op.Operator == "y" {
+		if opName == "y" {
 			c1 = point(v[0], v[1])
 			end = point(v[2], v[3])
 			c2 = end
 		}
 		if !pointFinite(c1) || !pointFinite(c2) || !pointFinite(end) {
-			return p.operationWarning(op, "nonfinite path coordinate")
+			return p.operationWarningOp(offset, "nonfinite path coordinate")
 		}
 		add("B", c1, c2, end)
 		p.current = end
 	case "h":
 		if !p.hasPoint {
-			return p.operationWarning(op, "close without current point")
+			return p.operationWarningOp(offset, "close without current point")
 		}
 		add("C")
 		p.current = p.start
@@ -1560,7 +1867,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 		x2, y2 := v[0]+v[2], v[1]+v[3]
 		p0, p1, p2, p3 := point(v[0], v[1]), point(x2, v[1]), point(x2, y2), point(v[0], y2)
 		if math.IsNaN(x2) || math.IsInf(x2, 0) || math.IsNaN(y2) || math.IsInf(y2, 0) || !pointFinite(p0) || !pointFinite(p1) || !pointFinite(p2) || !pointFinite(p3) {
-			return p.operationWarning(op, "nonfinite path coordinate")
+			return p.operationWarningOp(offset, "nonfinite path coordinate")
 		}
 		p.start = p0
 		p.current = p0
@@ -1572,20 +1879,20 @@ func (p *pageInterpreter) operation(op Operation) error {
 		add("C")
 	case "W", "W*":
 		p.pendingClip = true
-		p.clipEvenOdd = op.Operator == "W*"
+		p.clipEvenOdd = opName == "W*"
 	case "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n":
-		if (op.Operator == "s" || op.Operator == "b" || op.Operator == "b*") && p.hasPoint {
+		if (opName == "s" || opName == "b" || opName == "b*") && p.hasPoint {
 			add("C")
 		}
-		fill := op.Operator == "f" || op.Operator == "F" || op.Operator == "f*" || op.Operator == "B" || op.Operator == "B*" || op.Operator == "b" || op.Operator == "b*"
-		stroke := op.Operator == "S" || op.Operator == "s" || op.Operator == "B" || op.Operator == "B*" || op.Operator == "b" || op.Operator == "b*"
-		p.path.EvenOdd = op.Operator == "f*" || op.Operator == "B*" || op.Operator == "b*"
+		fill := opName == "f" || opName == "F" || opName == "f*" || opName == "B" || opName == "B*" || opName == "b" || opName == "b*"
+		stroke := opName == "S" || opName == "s" || opName == "B" || opName == "B*" || opName == "b" || opName == "b*"
+		p.path.EvenOdd = opName == "f*" || opName == "B*" || opName == "b*"
 		fill, stroke = p.visiblePaint(fill, stroke)
 		if (fill || stroke) && len(p.path.Segments) != 0 && !p.hasPoint {
 			if p.visitor.Warning == nil {
 				return fmt.Errorf("empty painted path")
 			}
-			p.visitor.Warning(Diagnostic{Offset: op.Offset, Message: "empty painted path ignored"})
+			p.visitor.Warning(Diagnostic{Offset: offset, Message: "empty painted path ignored"})
 			if err := p.ctx.Err(); err != nil {
 				return err
 			}
@@ -1658,7 +1965,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 								return fmt.Errorf("nonfinite dash cycle")
 							}
 							style.Dash, style.DashPhase = nil, 0
-							if err := p.operationWarning(op, "nonfinite dash cycle; solid line default used"); err != nil {
+							if err := p.operationWarningOp(offset, "nonfinite dash cycle; solid line default used"); err != nil {
 								return err
 							}
 						}
@@ -1668,7 +1975,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 						if p.visitor.Warning == nil {
 							return &UnsupportedError{Feature: "singular path stroke"}
 						}
-						p.visitor.Warning(Diagnostic{Offset: op.Offset, Message: "singular path stroke ignored"})
+						p.visitor.Warning(Diagnostic{Offset: offset, Message: "singular path stroke ignored"})
 						if err := p.ctx.Err(); err != nil {
 							return err
 						}
@@ -1709,63 +2016,38 @@ func (p *pageInterpreter) operation(op Operation) error {
 		case 4:
 			name = "DeviceCMYK"
 		}
-		fill := op.Operator == "g" || op.Operator == "rg" || op.Operator == "k"
+		fill := opName == "g" || opName == "rg" || opName == "k"
 		if p.resources["ColorSpace"] == nil && p.reader.deviceProfile == nil {
 			return p.setDeviceColor(v, name, fill)
 		}
-		object, err := p.reader.resourceColorSpaceContext(p.ctx, name, p.resources)
+		object, err := p.resolveDefaultDeviceSpace(name)
 		if err != nil {
 			return err
 		}
 		if model, ok := object.(Name); ok && (model == "DeviceGray" || model == "DeviceRGB" || model == "DeviceCMYK") {
 			return p.setDeviceColor(v, model, fill)
 		}
-		if err := p.selectColorSpace(object, fill); err != nil {
+		if err := p.selectNamedColorSpace(name, fill); err != nil {
 			return err
 		}
-		operands := make([]Object, len(v))
+		var valArgs [4]contentArg
 		for i, value := range v {
-			operands[i] = Real(value)
+			valArgs[i] = contentArg{kind: contentArgReal, num: value}
 		}
 		operator := "scn"
 		if !fill {
 			operator = "SCN"
 		}
-		return p.operation(Operation{Operator: operator, Operands: operands})
+		return p.operationArgs(operator, valArgs[:len(v)], offset)
 	case "cs", "CS":
 		if len(a) != 1 {
 			return fmt.Errorf("invalid color space")
 		}
-		name, ok := a[0].(Name)
+		name, ok := a[0].asName()
 		if !ok {
 			return fmt.Errorf("invalid color space name")
 		}
-		original, err := p.reader.remapColorSpaceContext(p.ctx, name, p.resources, false)
-		if err != nil {
-			return err
-		}
-		object, err := p.reader.resourceColorSpaceContext(p.ctx, original, p.resources)
-		if err != nil {
-			return err
-		}
-		fill := op.Operator == "cs"
-		if err := p.selectColorSpace(object, fill); err != nil {
-			return err
-		}
-		if model := colorSpaceFamily(original); model == "DeviceGray" || model == "DeviceRGB" || model == "DeviceCMYK" {
-			operands := make([]Object, (&ColorSpace{Model: model}).Components())
-			for i := range operands {
-				operands[i] = Integer(0)
-			}
-			if model == "DeviceCMYK" {
-				operands[3] = Integer(1)
-			}
-			operator := "scn"
-			if !fill {
-				operator = "SCN"
-			}
-			return p.operation(Operation{Operator: operator, Operands: operands})
-		}
+		return p.applyNamedColorSpace(name, opName == "cs")
 	case "sc", "scn", "SC", "SCN":
 		space := p.state.fillSpace
 		patternBase := p.state.fillPatternBase
@@ -1773,15 +2055,14 @@ func (p *pageInterpreter) operation(op Operation) error {
 		separation := p.state.fillSeparation
 		deviceN := p.state.fillDeviceN
 		calibrated := p.state.fillColor
-		operator := "g"
-		if op.Operator == "SC" || op.Operator == "SCN" {
+		isFill := opName == "sc" || opName == "scn"
+		if !isFill {
 			space = p.state.strokeSpace
 			patternBase = p.state.strokePatternBase
 			profile = p.state.strokeICC
 			separation = p.state.strokeSeparation
 			deviceN = p.state.strokeDeviceN
 			calibrated = p.state.strokeColor
-			operator = "G"
 		}
 		if space == "Lab" || space == "CalRGB" || space == "CalGray" || space == "Indexed" {
 			count := 3
@@ -1790,19 +2071,23 @@ func (p *pageInterpreter) operation(op Operation) error {
 			}
 			var valBuf [4]float64
 			values := valBuf[:count]
-			if err := numbersInto(a, values); err != nil {
+			if err := contentArgsNumbersInto(a, values); err != nil {
 				return err
 			}
 			paint, err := calibrated.paint(values)
 			if err != nil {
 				return err
 			}
-			if operator == "g" {
+			if isFill {
 				paint.Alpha = p.state.style.Fill.Alpha
 				p.state.style.Fill = paint
+				p.state.fillICCValid = true
+				p.state.fillValidatedIntent = p.state.style.RenderingIntent
 			} else {
 				paint.Alpha = p.state.style.Stroke.Alpha
 				p.state.style.Stroke = paint
+				p.state.strokeICCValid = true
+				p.state.strokeValidatedIntent = p.state.style.RenderingIntent
 			}
 			return nil
 		}
@@ -1814,19 +2099,23 @@ func (p *pageInterpreter) operation(op Operation) error {
 			} else {
 				values = make([]float64, deviceN.components)
 			}
-			if err := numbersInto(a, values); err != nil {
+			if err := contentArgsNumbersInto(a, values); err != nil {
 				return err
 			}
 			paint, err := deviceN.paint(values, p.state.style.RenderingIntent)
 			if err != nil {
 				return err
 			}
-			if operator == "g" {
+			if isFill {
 				paint.Alpha = p.state.style.Fill.Alpha
 				p.state.style.Fill = paint
+				p.state.fillICCValid = true
+				p.state.fillValidatedIntent = p.state.style.RenderingIntent
 			} else {
 				paint.Alpha = p.state.style.Stroke.Alpha
 				p.state.style.Stroke = paint
+				p.state.strokeICCValid = true
+				p.state.strokeValidatedIntent = p.state.style.RenderingIntent
 			}
 			return nil
 		}
@@ -1834,7 +2123,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 			if len(a) != 1 {
 				return fmt.Errorf("expected 1 operands, got %d", len(a))
 			}
-			tint, err := numberOperand(a[0])
+			tint, err := a[0].number()
 			if err != nil {
 				return err
 			}
@@ -1842,12 +2131,16 @@ func (p *pageInterpreter) operation(op Operation) error {
 			if err != nil {
 				return err
 			}
-			if operator == "g" {
+			if isFill {
 				paint.Alpha = p.state.style.Fill.Alpha
 				p.state.style.Fill = paint
+				p.state.fillICCValid = true
+				p.state.fillValidatedIntent = p.state.style.RenderingIntent
 			} else {
 				paint.Alpha = p.state.style.Stroke.Alpha
 				p.state.style.Stroke = paint
+				p.state.strokeICCValid = true
+				p.state.strokeValidatedIntent = p.state.style.RenderingIntent
 			}
 			return nil
 		}
@@ -1860,21 +2153,25 @@ func (p *pageInterpreter) operation(op Operation) error {
 			} else {
 				values = make([]float64, count)
 			}
-			if err := numbersInto(a, values); err != nil {
+			if err := contentArgsNumbersInto(a, values); err != nil {
 				return err
 			}
 			paint, err := profile.paint(values, p.state.style.RenderingIntent)
 			if err != nil {
 				return err
 			}
-			if operator == "g" {
+			if isFill {
 				copy(p.state.fillICCValues[:], values)
 				paint.Alpha = p.state.style.Fill.Alpha
 				p.state.style.Fill = paint
+				p.state.fillICCValid = true
+				p.state.fillValidatedIntent = p.state.style.RenderingIntent
 			} else {
 				copy(p.state.strokeICCValues[:], values)
 				paint.Alpha = p.state.style.Stroke.Alpha
 				p.state.style.Stroke = paint
+				p.state.strokeICCValid = true
+				p.state.strokeValidatedIntent = p.state.style.RenderingIntent
 			}
 			return nil
 		}
@@ -1882,12 +2179,12 @@ func (p *pageInterpreter) operation(op Operation) error {
 			if len(a) == 0 {
 				return fmt.Errorf("missing pattern name")
 			}
-			name, ok := a[len(a)-1].(Name)
+			name, ok := a[len(a)-1].asName()
 			if !ok {
 				return fmt.Errorf("invalid pattern name")
 			}
 			paint := p.state.style.Fill
-			if operator == "G" {
+			if !isFill {
 				paint = p.state.style.Stroke
 			}
 			pattern, err := p.tilingPattern(name)
@@ -1895,7 +2192,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 				return err
 			}
 			if patternBase != nil && (pattern == nil || pattern.PaintType == 1) {
-				if err := p.operationWarning(op, "colored pattern does not use its declared base color space"); err != nil {
+				if err := p.operationWarningOp(offset, "colored pattern does not use its declared base color space"); err != nil {
 					return err
 				}
 				patternBase = nil
@@ -1904,7 +2201,8 @@ func (p *pageInterpreter) operation(op Operation) error {
 			var patternICC *iccColorSpace
 			var patternICCValues [4]float64
 			if patternBase != nil {
-				values, err := patternBaseColor(&paint, patternBase, a[:len(a)-1], p.state.style.RenderingIntent)
+				var patternValBuf [8]float64
+				values, err := patternBaseColorArgs(&paint, patternBase, a[:len(a)-1], p.state.style.RenderingIntent, &patternValBuf)
 				if err != nil {
 					return err
 				}
@@ -1924,12 +2222,16 @@ func (p *pageInterpreter) operation(op Operation) error {
 				} else {
 					paint.Tiling, paint.Axial, paint.Radial, paint.Mesh, paint.Function, paint.Shading = pattern, nil, nil, nil, nil, nil
 				}
-				if operator == "g" {
+				if isFill {
 					p.state.fillICC, p.state.fillICCValues = patternICC, patternICCValues
 					p.state.style.Fill = paint
+					p.state.fillICCValid = true
+					p.state.fillValidatedIntent = p.state.style.RenderingIntent
 				} else {
 					p.state.strokeICC, p.state.strokeICCValues = patternICC, patternICCValues
 					p.state.style.Stroke = paint
+					p.state.strokeICCValid = true
+					p.state.strokeValidatedIntent = p.state.style.RenderingIntent
 				}
 				return nil
 			}
@@ -1940,14 +2242,18 @@ func (p *pageInterpreter) operation(op Operation) error {
 			if err != nil {
 				return err
 			}
-			if operator == "g" {
+			if isFill {
 				p.state.fillICC, p.state.fillICCValues = nil, [4]float64{}
 				gradient.Alpha = p.state.style.Fill.Alpha
 				p.state.style.Fill = gradient
+				p.state.fillICCValid = true
+				p.state.fillValidatedIntent = p.state.style.RenderingIntent
 			} else {
 				p.state.strokeICC, p.state.strokeICCValues = nil, [4]float64{}
 				gradient.Alpha = p.state.style.Stroke.Alpha
 				p.state.style.Stroke = gradient
+				p.state.strokeICCValid = true
+				p.state.strokeValidatedIntent = p.state.style.RenderingIntent
 			}
 			return nil
 		}
@@ -1958,16 +2264,17 @@ func (p *pageInterpreter) operation(op Operation) error {
 			count = 4
 		}
 		var valBuf [4]float64
-		if err := numbersInto(a, valBuf[:count]); err != nil {
-			return p.operationWarning(op, "invalid color operands: "+err.Error())
+		values := valBuf[:count]
+		if err := contentArgsNumbersInto(a, values); err != nil {
+			return p.operationWarningOp(offset, "invalid color operands: "+err.Error())
 		}
-		return p.deviceColor(a, operator == "g")
+		return p.setDeviceColor(values, space, isFill)
 	case "BT":
 		if p.inText {
 			if !p.implicitText {
 				return fmt.Errorf("nested text object")
 			}
-			if err := p.operation(Operation{Operator: "ET"}); err != nil {
+			if err := p.operationArgs("ET", nil, offset); err != nil {
 				return err
 			}
 		}
@@ -1978,7 +2285,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 		p.lineMatrix = Identity()
 	case "ET":
 		if !p.inText {
-			return p.operationWarning(op, "unmatched operator ET")
+			return p.operationWarningOp(offset, "unmatched operator ET")
 		}
 		p.inText = false
 		p.implicitText = false
@@ -1993,11 +2300,11 @@ func (p *pageInterpreter) operation(op Operation) error {
 		if len(a) != 2 {
 			return fmt.Errorf("invalid font operands")
 		}
-		name, ok := a[0].(Name)
+		name, ok := a[0].asName()
 		if !ok {
 			return fmt.Errorf("invalid font name")
 		}
-		size, err := numberOperand(a[1])
+		size, err := a[1].number()
 		if err != nil {
 			return err
 		}
@@ -2021,7 +2328,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 		p.state.leading = v[0]
 	case "Tr":
 		if v[0] < 0 || v[0] > 7 || v[0] != math.Trunc(v[0]) {
-			return p.operationWarning(op, "invalid text rendering mode")
+			return p.operationWarningOp(offset, "invalid text rendering mode")
 		}
 		p.state.mode = int(v[0])
 	case "Ts":
@@ -2032,9 +2339,9 @@ func (p *pageInterpreter) operation(op Operation) error {
 	case "Td", "TD":
 		next := p.lineMatrix.Mul(Matrix{1, 0, 0, 1, v[0], v[1]})
 		if !matrixFinite(next) {
-			return p.operationWarning(op, "nonfinite text matrix")
+			return p.operationWarningOp(offset, "nonfinite text matrix")
 		}
-		if op.Operator == "TD" {
+		if opName == "TD" {
 			p.state.leading = -v[1]
 		}
 		p.lineMatrix = next
@@ -2042,32 +2349,36 @@ func (p *pageInterpreter) operation(op Operation) error {
 	case "T*":
 		next := p.lineMatrix.Mul(Matrix{1, 0, 0, 1, 0, -p.state.leading})
 		if !matrixFinite(next) {
-			return p.operationWarning(op, "nonfinite text matrix")
+			return p.operationWarningOp(offset, "nonfinite text matrix")
 		}
 		p.lineMatrix = next
 		p.textMatrix = next
 	case "'", "\"":
-		if op.Operator == "\"" {
+		if opName == "\"" {
 			if len(a) != 3 {
 				return fmt.Errorf("invalid quoted text")
 			}
 			var n [2]float64
-			if err := numbersInto(a[:2], n[:]); err != nil {
+			if err := contentArgsNumbersInto(a[:2], n[:]); err != nil {
 				return err
 			}
 			p.state.wordSpacing = n[0]
 			p.state.spacing = n[1]
 			a = a[2:]
 		}
-		if err := p.operation(Operation{Operator: "T*"}); err != nil {
+		if err := p.operationArgs("T*", nil, offset); err != nil {
 			return err
 		}
-		return p.operation(Operation{Operator: "Tj", Operands: a})
+		return p.operationArgs("Tj", a, offset)
 	case "Tj":
 		if len(a) != 1 {
 			return fmt.Errorf("invalid text operands")
 		}
-		text, ok := a[0].(String)
+		var text String
+		var ok bool
+		if a[0].kind == contentArgObj {
+			text, ok = a[0].obj.(String)
+		}
 		if !ok {
 			return fmt.Errorf("text operand is not a string")
 		}
@@ -2076,7 +2387,11 @@ func (p *pageInterpreter) operation(op Operation) error {
 		if len(a) != 1 {
 			return fmt.Errorf("invalid text array")
 		}
-		array, ok := a[0].(Array)
+		var array Array
+		var ok bool
+		if a[0].kind == contentArgObj {
+			array, ok = a[0].obj.(Array)
+		}
 		if !ok {
 			return fmt.Errorf("text operand is not an array")
 		}
@@ -2098,7 +2413,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 				}
 				next := p.textMatrix.Mul(shift)
 				if !matrixFinite(next) {
-					return p.operationWarning(op, "nonfinite text matrix")
+					return p.operationWarningOp(offset, "nonfinite text matrix")
 				}
 				p.textMatrix = next
 			case Real:
@@ -2117,7 +2432,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 				}
 				next := p.textMatrix.Mul(shift)
 				if !matrixFinite(next) {
-					return p.operationWarning(op, "nonfinite text matrix")
+					return p.operationWarningOp(offset, "nonfinite text matrix")
 				}
 				p.textMatrix = next
 			default:
@@ -2125,54 +2440,84 @@ func (p *pageInterpreter) operation(op Operation) error {
 			}
 		}
 	case "sh":
+		if len(a) != 1 {
+			return fmt.Errorf("invalid shading operands")
+		}
+		name, ok := a[0].asName()
+		if !ok {
+			return fmt.Errorf("invalid shading name")
+		}
 		p.sealClips()
-		return p.shadingFill(a, op.Offset)
+		return p.shadingFillName(name, offset)
 	case "Do":
-		return p.xobject(a)
+		if len(a) != 1 {
+			return fmt.Errorf("invalid XObject operands")
+		}
+		name, ok := a[0].asName()
+		if !ok {
+			return fmt.Errorf("invalid XObject name")
+		}
+		return p.xobjectName(name)
 	case "BI":
 		if len(a) != 1 {
 			return fmt.Errorf("invalid inline image operands")
 		}
-		stream, ok := a[0].(*Stream)
+		var stream *Stream
+		var ok bool
+		if a[0].kind == contentArgObj {
+			stream, ok = a[0].obj.(*Stream)
+		}
 		if !ok {
 			return fmt.Errorf("invalid inline image stream")
 		}
 		return p.image(stream)
 	case "gs":
-		return p.extState(a, op.Offset)
+		if len(a) != 1 {
+			return fmt.Errorf("invalid graphics state operands")
+		}
+		name, ok := a[0].asName()
+		if !ok {
+			return fmt.Errorf("invalid graphics state name")
+		}
+		return p.extStateName(name, offset)
 	case "ri":
 		if len(a) != 1 {
 			return fmt.Errorf("invalid rendering intent operands")
 		}
-		intent, ok := a[0].(Name)
+		intent, ok := a[0].asName()
 		if !ok {
 			return fmt.Errorf("invalid rendering intent")
 		}
-		p.state.style.RenderingIntent = normalizeRenderingIntent(intent)
+		normalized := normalizeRenderingIntent(intent)
+		if p.state.style.RenderingIntent != normalized {
+			p.state.style.RenderingIntent = normalized
+			p.state.fillICCValid = false
+			p.state.strokeICCValid = false
+		}
 	case "i":
 		var n [1]float64
-		if err := numbersInto(a, n[:]); err != nil {
+		if err := contentArgsNumbersInto(a, n[:]); err != nil {
 			if p.visitor.Warning == nil {
 				return err
 			}
-			return p.operationWarning(op, "invalid flatness ignored")
+			return p.operationWarningOp(offset, "invalid flatness ignored")
 		}
 		if n[0] < 0 || n[0] > 100 {
 			if p.visitor.Warning == nil {
 				return fmt.Errorf("invalid flatness")
 			}
-			return p.operationWarning(op, "flatness out of range clamped")
+			return p.operationWarningOp(offset, "flatness out of range clamped")
 		}
 	case "BMC", "BDC", "EMC", "MP", "DP":
-		return p.markedContent(op)
+		return p.markedContentArgs(opName, a, offset)
 	default:
 		if p.compatibility != 0 {
 			return nil
 		}
 		if p.visitor.Warning != nil {
-			return p.operationWarning(op, "unsupported content operator "+op.Operator)
+			return p.operationWarningOp(offset, "unsupported content operator "+opName)
 		}
-		return &UnsupportedError{Feature: "content operator " + op.Operator}
+		return &UnsupportedError{Feature: "content operator " + opName}
 	}
 	return nil
 }
@@ -2181,13 +2526,20 @@ func (p *pageInterpreter) operation(op Operation) error {
 // 入参: op 原始指令, message 诊断原因
 // 返回: error 严格校验或取消错误
 func (p *pageInterpreter) operationWarning(op Operation, message string) error {
+	return p.operationWarningOp(op.Offset, message)
+}
+
+// operationWarningOp 无结构体包装地发送内容诊断，严格模式返回错误
+// 入参: offset 流偏移, message 诊断原因
+// 返回: error 严格校验或取消错误
+func (p *pageInterpreter) operationWarningOp(offset int64, message string) error {
 	if err := p.ctx.Err(); err != nil {
 		return err
 	}
 	if p.visitor.Warning == nil {
 		return fmt.Errorf("%s", message)
 	}
-	p.visitor.Warning(Diagnostic{Offset: op.Offset, Message: message})
+	p.visitor.Warning(Diagnostic{Offset: offset, Message: message})
 	return p.ctx.Err()
 }
 
@@ -2382,17 +2734,10 @@ func (p *pageInterpreter) resource(kind, name Name) (Object, error) {
 	return dict[name], nil
 }
 
-// xobject 解释图像或表单资源并限制递归
-// 入参: a XObject操作数
+// xobjectName 解释已解析名称的图像或表单资源并限制递归
+// 入参: name XObject资源名
 // 返回: error 错误信息
-func (p *pageInterpreter) xobject(a []Object) error {
-	if len(a) != 1 {
-		return fmt.Errorf("invalid XObject operands")
-	}
-	name, ok := a[0].(Name)
-	if !ok {
-		return fmt.Errorf("invalid XObject name")
-	}
+func (p *pageInterpreter) xobjectName(name Name) error {
 	if p.hidden {
 		return nil
 	}
@@ -2503,7 +2848,7 @@ func (p *pageInterpreter) image(stream *Stream) error {
 	return p.visitor.Image(ImageMark{Sequence: p.sequence, Image: image, Matrix: p.state.matrix, Style: style})
 }
 
-// validatePaint 检查实际使用的颜色状态，避免未指定图案或未支持的色彩意图被静默替换
+// validatePaint 检查实际使用的颜色状态，利用脏标记跳过颜色与渲染意图未变时的重复ICC转换
 // 入参: fill 是否填充, stroke 是否描边
 // 返回: error 颜色状态错误
 func (p *pageInterpreter) validatePaint(fill, stroke bool) error {
@@ -2513,38 +2858,53 @@ func (p *pageInterpreter) validatePaint(fill, stroke bool) error {
 	if p.uncoloredPattern {
 		return nil
 	}
-	for _, target := range []struct {
-		used    bool
-		profile *iccColorSpace
-		paint   *Paint
-		values  [4]float64
-	}{{fill, p.state.fillICC, &p.state.style.Fill, p.state.fillICCValues}, {stroke, p.state.strokeICC, &p.state.style.Stroke, p.state.strokeICCValues}} {
-		if !target.used || target.paint.None || target.paint.Axial != nil || target.paint.Radial != nil || target.paint.Function != nil || target.paint.Mesh != nil || target.paint.Tiling != nil && target.paint.Tiling.PaintType == 1 || target.paint.Shading != nil {
-			continue
+	intent := p.state.style.RenderingIntent
+	if fill && !(p.state.fillICCValid && p.state.fillValidatedIntent == intent) {
+		if err := p.validateSinglePaint(&p.state.style.Fill, p.state.fillICC, p.state.fillICCValues, intent); err != nil {
+			return err
 		}
-		profile := target.profile
-		if profile == nil && target.paint.Space != nil {
-			profile = target.paint.Space.profile
+		p.state.fillICCValid = true
+		p.state.fillValidatedIntent = intent
+	}
+	if stroke && !(p.state.strokeICCValid && p.state.strokeValidatedIntent == intent) {
+		if err := p.validateSinglePaint(&p.state.style.Stroke, p.state.strokeICC, p.state.strokeICCValues, intent); err != nil {
+			return err
 		}
-		if profile == nil {
-			continue
-		}
-		if target.profile != nil && profile.alternate != nil {
-			paint, err := profile.paint(target.values[:profile.components()], p.state.style.RenderingIntent)
-			if err != nil {
-				return err
-			}
-			paint.Alpha = target.paint.Alpha
-			paint.Tiling = target.paint.Tiling
-			*target.paint = paint
-			continue
-		}
-		rgb, err := profile.color(target.paint.Values[:profile.components()], p.state.style.RenderingIntent)
+		p.state.strokeICCValid = true
+		p.state.strokeValidatedIntent = intent
+	}
+	return nil
+}
+
+// validateSinglePaint 按当前渲染意图刷新单个填充或描边画刷的ICC显示颜色
+// 入参: paint 目标画刷, explicitProfile 显式ICC配置, values 原始ICC分量, intent 渲染意图
+// 返回: error 颜色转换错误
+func (p *pageInterpreter) validateSinglePaint(paint *Paint, explicitProfile *iccColorSpace, values [4]float64, intent Name) error {
+	if paint.None || paint.Axial != nil || paint.Radial != nil || paint.Function != nil || paint.Mesh != nil || paint.Tiling != nil && paint.Tiling.PaintType == 1 || paint.Shading != nil {
+		return nil
+	}
+	profile := explicitProfile
+	if profile == nil && paint.Space != nil {
+		profile = paint.Space.profile
+	}
+	if profile == nil {
+		return nil
+	}
+	if explicitProfile != nil && profile.alternate != nil {
+		converted, err := profile.paint(values[:profile.components()], intent)
 		if err != nil {
 			return err
 		}
-		target.paint.RGB = rgb
+		converted.Alpha = paint.Alpha
+		converted.Tiling = paint.Tiling
+		*paint = converted
+		return nil
 	}
+	rgb, err := profile.color(paint.Values[:profile.components()], intent)
+	if err != nil {
+		return err
+	}
+	paint.RGB = rgb
 	return nil
 }
 
@@ -2926,7 +3286,11 @@ func (p *pageInterpreter) applyExtStateSnapshot(s *extStateSnapshot) {
 		p.state.style.OverprintMode = s.overprintMode
 	}
 	if m&extMaskIntent != 0 {
-		p.state.style.RenderingIntent = s.intent
+		if p.state.style.RenderingIntent != s.intent {
+			p.state.style.RenderingIntent = s.intent
+			p.state.fillICCValid = false
+			p.state.strokeICCValid = false
+		}
 	}
 	if m&extMaskTK != 0 {
 		p.state.nonKnockout = s.nonKnockout
@@ -2950,19 +3314,15 @@ func (p *pageInterpreter) applyExtStateSnapshot(s *extStateSnapshot) {
 	if m&extMaskTRDefault != 0 {
 		p.state.style.Transfer = nil
 	}
+	if m&extMaskTransfer != 0 {
+		p.state.style.Transfer = s.transfer
+	}
 }
 
-// extState 读取已支持的外部图形状态，未列出的私有或扩展键按规范忽略
-// 入参: a 图形状态操作数, offset 当前内容流中的字节位置
+// extStateName 按已解析名称读取外部图形状态，未列出的私有或扩展键按规范忽略
+// 入参: name 图形状态名称, offset 当前内容流中的字节位置
 // 返回: error 错误信息
-func (p *pageInterpreter) extState(a []Object, offset int64) error {
-	if len(a) != 1 {
-		return fmt.Errorf("invalid graphics state operands")
-	}
-	name, ok := a[0].(Name)
-	if !ok {
-		return fmt.Errorf("invalid graphics state name")
-	}
+func (p *pageInterpreter) extStateName(name Name, offset int64) error {
 	canCache := !p.opaqueGroup && !p.uncoloredPattern && !p.uncoloredType3
 	if canCache && p.extStates != nil {
 		if snap := p.extStates[name]; snap != nil && (snap.mask&extMaskTK == 0 || !p.inText) {
@@ -3181,13 +3541,19 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 				p.state.style.Transfer = nil
 				if cacheable {
 					snap.mask |= extMaskTRDefault
+					snap.mask &^= extMaskTransfer
+					snap.transfer = nil
 				}
 				continue
 			}
-			cacheable = false
 			p.state.style.Transfer, err = p.reader.readTransferFunctionContext(p.ctx, value)
 			if err != nil {
 				return false, err
+			}
+			if cacheable {
+				snap.mask |= extMaskTransfer
+				snap.mask &^= extMaskTRDefault
+				snap.transfer = p.state.style.Transfer
 			}
 		case "Font":
 			array, ok := value.(Array)
@@ -3217,7 +3583,11 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 				return false, fmt.Errorf("invalid rendering intent")
 			}
 			normalized := normalizeRenderingIntent(intent)
-			p.state.style.RenderingIntent = normalized
+			if p.state.style.RenderingIntent != normalized {
+				p.state.style.RenderingIntent = normalized
+				p.state.fillICCValid = false
+				p.state.strokeICCValid = false
+			}
 			if cacheable {
 				snap.mask |= extMaskIntent
 				snap.intent = normalized
@@ -3490,13 +3860,22 @@ func (r *Reader) readBlendMode(ctx context.Context, value Object) (Name, error) 
 	return "Normal", nil
 }
 
-// formOperationSize 估算操作及操作数占用，可变语义对象不参与重放
-// 入参: operation 内容操作
+// formArgOpSize 估算值类型操作及操作数占用，可变语义对象不参与重放
+// 入参: opName 操作符名称, args 值类型操作数切片
 // 返回: int 估算字节数, bool 是否可复用
-func formOperationSize(operation Operation) (int, bool) {
-	size := 128 + len(operation.Operator)
-	for _, operand := range operation.Operands {
-		cost, ok := formOperandSize(operand)
+func formArgOpSize(opName string, args []contentArg) (int, bool) {
+	size := 128 + len(opName)
+	for _, arg := range args {
+		var cost int
+		var ok bool
+		switch arg.kind {
+		case contentArgInt, contentArgReal, contentArgBool, contentArgNull:
+			cost, ok = 48, true
+		case contentArgName:
+			cost, ok = 48+len(arg.name), true
+		default:
+			cost, ok = formOperandSize(arg.obj)
+		}
 		if !ok || cost > formCacheLimit-size {
 			return 0, false
 		}
@@ -3559,43 +3938,43 @@ func (p *pageInterpreter) formData(stream *Stream) ([]byte, *formContent, error)
 	return data, content, nil
 }
 
-// walkContent 顺序访问内容，仅收集不暴露可变字典或内联图像的表单操作
+// walkContent 顺序访问内容，直连值类型操作数栈消除装箱并仅收集可安全重放的表单操作
 // 入参: data 解码内容
-// 返回: []Operation 可保留操作, int 估算字节数, error 解析、访问或取消错误
-func (p *pageInterpreter) walkContent(data []byte) ([]Operation, int, error) {
+// 返回: []cachedContentOp 可保留操作, int 估算字节数, error 解析、访问或取消错误
+func (p *pageInterpreter) walkContent(data []byte) ([]cachedContentOp, int, error) {
 	if p.content != nil && p.content.operations != nil {
-		for _, operation := range p.content.operations {
+		for _, item := range p.content.operations {
 			if err := p.ctx.Err(); err != nil {
 				return nil, 0, err
 			}
-			if err := p.operation(operation); err != nil {
-				return nil, 0, fmt.Errorf("content offset %d: %w", operation.Offset, err)
+			if err := p.operationArgs(item.operator, item.args, item.offset); err != nil {
+				return nil, 0, fmt.Errorf("content offset %d: %w", item.offset, err)
 			}
 		}
 		return nil, 0, p.ctx.Err()
 	}
-	var operations []Operation
+	var operations []cachedContentOp
 	if p.content != nil && !p.content.parsed {
-		operations = []Operation{}
+		operations = []cachedContentOp{}
 	}
 	size := 0
-	err := walkOperationsReader(p.ctx, data, func(operation Operation) error {
+	err := walkContentArgsReader(p.ctx, data, func(opName string, args []contentArg, offset int64) error {
 		if operations != nil {
-			cost, ok := formOperationSize(operation)
+			cost, ok := formArgOpSize(opName, args)
 			if !ok || cost > formCacheLimit-p.forms.bytes-size {
 				operations = nil
 				size = 0
 			} else {
-				saved := operation
-				if len(operation.Operands) != 0 {
-					saved.Operands = slices.Clone(operation.Operands)
+				var copied []contentArg
+				if len(args) != 0 {
+					copied = slices.Clone(args)
 				}
-				operations = append(operations, saved)
+				operations = append(operations, cachedContentOp{operator: opName, args: copied, offset: offset})
 				size += cost
 			}
 		}
-		return p.operation(operation)
-	}, p.contentColorSpace, p.visitor.Warning, true, p.reader)
+		return p.operationArgs(opName, args, offset)
+	}, p.contentColorSpace, p.visitor.Warning, p.reader)
 	return operations, size, err
 }
 
