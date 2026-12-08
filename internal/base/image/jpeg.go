@@ -19,35 +19,57 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"image"
-	"image/jpeg"
 	"slices"
 )
 
-// jpegHuffman 保存规范霍夫曼表及反向编码
+// jpegUnscaledQuant 保存ITU-T T.81 Annex K.1亮度和色度基础量化表（zigzag顺序）
+var jpegUnscaledQuant = [2][64]uint8{
+	{
+		16, 11, 12, 14, 12, 10, 16, 14,
+		13, 14, 18, 17, 16, 19, 24, 40,
+		26, 24, 22, 22, 24, 49, 35, 37,
+		29, 40, 58, 51, 61, 60, 57, 51,
+		56, 55, 64, 72, 92, 78, 64, 68,
+		87, 69, 55, 56, 80, 109, 81, 87,
+		95, 98, 103, 104, 103, 62, 77, 113,
+		121, 112, 100, 120, 92, 101, 103, 99,
+	},
+	{
+		17, 18, 18, 24, 21, 24, 47, 26,
+		26, 47, 99, 66, 56, 66, 99, 99,
+		99, 99, 99, 99, 99, 99, 99, 99,
+		99, 99, 99, 99, 99, 99, 99, 99,
+		99, 99, 99, 99, 99, 99, 99, 99,
+		99, 99, 99, 99, 99, 99, 99, 99,
+		99, 99, 99, 99, 99, 99, 99, 99,
+		99, 99, 99, 99, 99, 99, 99, 99,
+	},
+}
+
+// jpegHuffman 保存规范霍夫曼表、10位主查表及反向编码
 type jpegHuffman struct {
 	counts [16]byte
 	values []byte
 	codes  [256]uint16
 	length [256]uint8
-	lookup [256]uint16
+	lookup [1024]uint16
 	min    [17]int
 	max    [17]int
 	base   [17]int
 }
 
-// jpegEntropy 读取转义后的JPEG扫描位流
+// jpegEntropy 以64位缓冲读取转义后的JPEG扫描位流
 type jpegEntropy struct {
 	data []byte
 	pos  int
-	bits uint32
+	bits uint64
 	n    uint
 }
 
-// jpegBitWriter 写出JPEG扫描位流及字节转义，按需限制候选体积
+// jpegBitWriter 直写本地字节切片的JPEG扫描位流及字节转义器，按需限制候选体积
 type jpegBitWriter struct {
-	bytes.Buffer
-	bits     uint32
+	buf      []byte
+	bits     uint64
 	n        uint
 	limit    int
 	exceeded bool
@@ -95,54 +117,56 @@ func OptimizeJPEG(ctx context.Context, data []byte) ([]byte, error) {
 	if scan == nil {
 		return data, nil
 	}
-	var frequencies [8][256]uint64
-	var bitCount uint64
-	end, err := scan.walk(ctx, data, func(table int, symbol byte, bits uint32, n uint) {
-		frequencies[table][symbol]++
-		bitCount += uint64(n)
-	}, nil)
+	frequencies, bitCount, end, err := scan.countFrequencies(ctx, data)
 	if err != nil {
 		return nil, err
 	}
 	var tables [8]jpegHuffman
-	var dht bytes.Buffer
-	for i, frequency := range frequencies {
-		table := optimalJPEGHuffman(frequency)
+	var dhtBuf [2048]byte
+	dht := dhtBuf[:0]
+	for i := range frequencies {
+		table := optimalJPEGHuffman(frequencies[i])
 		tables[i] = table
 		if len(table.values) == 0 {
 			continue
 		}
-		dht.WriteByte(byte(i%4) | byte(i/4)<<4)
-		dht.Write(table.counts[:])
-		dht.Write(table.values)
+		dht = append(dht, byte(i%4)|byte(i/4)<<4)
+		dht = append(dht, table.counts[:]...)
+		dht = append(dht, table.values...)
 		for _, symbol := range table.values {
-			bitCount += frequency[symbol] * uint64(table.length[symbol])
+			bitCount += frequencies[i][symbol] * uint64(table.length[symbol])
 		}
 	}
-	limit := end - (scan.start - scan.sos) - 4 - dht.Len() - 1
+	prefix := 4 + len(dht) + (scan.start - scan.sos)
 	for _, part := range scan.header {
-		limit -= len(part)
+		prefix += len(part)
 	}
-	if limit <= 0 {
+	entropyLimit := end - prefix - 1
+	if entropyLimit <= 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		return data, nil
 	}
-	output := jpegBitWriter{limit: limit}
+	tailLen := len(data) - end
 	maxEntropy := 2 * ((bitCount + 7) / 8)
 	if scan.restart > 0 {
 		maxEntropy += 4 * uint64((scan.mcus-1)/scan.restart)
 	}
-	overhead := len(data) - 1 - limit
-	capacity := min(uint64(limit), maxEntropy) + min(uint64(overhead), maxEntropy)
-	output.Grow(int(min(uint64(len(data)-1), capacity)))
-	_, err = scan.walk(ctx, data, func(table int, symbol byte, bits uint32, n uint) {
-		code := &tables[table]
-		output.put(uint32(code.codes[symbol]), uint(code.length[symbol]))
-		output.put(bits, n)
-	}, &output)
-	if err != nil {
+	totalCap := uint64(prefix) + min(uint64(entropyLimit), maxEntropy) + uint64(tailLen)
+	if totalCap > uint64(len(data)-1) {
+		totalCap = uint64(len(data) - 1)
+	}
+	buf := make([]byte, 0, int(totalCap))
+	for _, part := range scan.header {
+		buf = append(buf, part...)
+	}
+	dhtLen := len(dht) + 2
+	buf = append(buf, 0xff, 0xc4, byte(dhtLen>>8), byte(dhtLen))
+	buf = append(buf, dht...)
+	buf = append(buf, data[scan.sos:scan.start]...)
+	output := jpegBitWriter{buf: buf, limit: prefix + entropyLimit}
+	if _, err = scan.writeOptimized(ctx, data, &tables, &output); err != nil {
 		return nil, err
 	}
 	output.flush()
@@ -155,21 +179,8 @@ func OptimizeJPEG(ctx context.Context, data []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	entropy := output.Len()
-	output.Grow(overhead)
-	output.Write(output.AvailableBuffer()[:overhead])
-	result := output.Bytes()
-	prefix := overhead - (len(data) - end)
-	copy(result[prefix:], result[:entropy])
-	pos := 0
-	for _, part := range scan.header {
-		pos += copy(result[pos:], part)
-	}
-	pos += copy(result[pos:], []byte{0xff, 0xc4, byte((dht.Len() + 2) >> 8), byte(dht.Len() + 2)})
-	pos += copy(result[pos:], dht.Bytes())
-	pos += copy(result[pos:], data[scan.sos:scan.start])
-	copy(result[pos+entropy:], data[end:])
-	return result, nil
+	output.buf = append(output.buf, data[end:]...)
+	return output.buf, nil
 }
 
 // JPEGQualitySufficient 判断单扫描灰度或标准YCbCr的JPEG量化是否已达目标以避免重复有损编码
@@ -187,13 +198,28 @@ func JPEGQualitySufficient(ctx context.Context, data []byte, quality int) (bool,
 	if !ok || len(components) != 1 && len(components) != 3 {
 		return false, ctx.Err()
 	}
-	var encoded bytes.Buffer
-	if err := jpeg.Encode(&encoded, image.NewYCbCr(image.Rect(0, 0, 1, 1), image.YCbCrSubsampleRatio420), &jpeg.Options{Quality: quality}); err != nil {
-		return false, err
+	if quality < 1 {
+		quality = 1
+	} else if quality > 100 {
+		quality = 100
 	}
-	target, _, ok := jpegQualityTables(ctx, encoded.Bytes())
-	if !ok {
-		return false, ctx.Err()
+	var scale int
+	if quality < 50 {
+		scale = 5000 / quality
+	} else {
+		scale = 200 - quality*2
+	}
+	var target [2][64]uint16
+	for t := range 2 {
+		for i := range 64 {
+			q := (int(jpegUnscaledQuant[t][i])*scale + 50) / 100
+			if q < 1 {
+				q = 1
+			} else if q > 255 {
+				q = 255
+			}
+			target[t][i] = uint16(q)
+		}
 	}
 	var ids byte
 	for _, component := range components {
@@ -208,7 +234,7 @@ func JPEGQualitySufficient(ctx context.Context, data []byte, quality int) (bool,
 			}
 		}
 		for index, value := range tables[component.table] {
-			if value == 0 || target[table][index] == 0 || value < target[table][index] {
+			if value == 0 || value < target[table][index] {
 				return false, nil
 			}
 		}
@@ -398,18 +424,20 @@ func jpegScanTail(ctx context.Context, data []byte, pos int) error {
 	return fmt.Errorf("missing JPEG end marker")
 }
 
-// optimalJPEGHuffman 限制码长至16位并预留全1填充码
+// optimalJPEGHuffman 以双队列O(N log N)算法构造最优霍夫曼树，限制码长至16位并预留全1填充码
 // 入参: frequency 符号频数
 // 返回: jpegHuffman 优化码表
 func optimalJPEGHuffman(frequency [256]uint64) jpegHuffman {
 	var weights [513]uint64
 	var parents [513]int
-	var active []int
-	var symbols []int
+	var leafBuf [257]int
+	var symBuf [256]int
+	leaves := leafBuf[:0]
+	symbols := symBuf[:0]
 	for i, count := range frequency {
 		if count > 0 {
 			weights[i] = count
-			active = append(active, i)
+			leaves = append(leaves, i)
 			symbols = append(symbols, i)
 		}
 	}
@@ -417,29 +445,50 @@ func optimalJPEGHuffman(frequency [256]uint64) jpegHuffman {
 		return jpegHuffman{}
 	}
 	weights[256] = 1
-	active = append(active, 256)
+	leaves = append(leaves, 256)
+	slices.SortFunc(leaves, func(a, b int) int {
+		if weights[a] < weights[b] {
+			return -1
+		}
+		if weights[a] > weights[b] {
+			return 1
+		}
+		return b - a
+	})
+	var q2 [257]int
+	i1, n1 := 0, len(leaves)
+	i2, n2 := 0, 0
 	next := 257
-	for len(active) > 1 {
-		slices.SortFunc(active, func(a, b int) int {
-			if weights[a] < weights[b] {
-				return -1
-			}
-			if weights[a] > weights[b] {
-				return 1
-			}
-			return b - a
-		})
-		a, b := active[0], active[1]
-		weights[next], parents[a], parents[b] = weights[a]+weights[b], next, next
-		active = append(active[2:], next)
+	for (n1-i1)+(n2-i2) > 1 {
+		var a int
+		if i1 < n1 && (i2 >= n2 || weights[leaves[i1]] < weights[q2[i2]]) {
+			a = leaves[i1]
+			i1++
+		} else {
+			a = q2[i2]
+			i2++
+		}
+		var b int
+		if i1 < n1 && (i2 >= n2 || weights[leaves[i1]] < weights[q2[i2]]) {
+			b = leaves[i1]
+			i1++
+		} else {
+			b = q2[i2]
+			i2++
+		}
+		weights[next] = weights[a] + weights[b]
+		parents[a], parents[b] = next, next
+		q2[n2] = next
+		n2++
 		next++
 	}
 	var counts [257]int
-	for _, symbol := range append(slices.Clone(symbols), 256) {
+	for _, symbol := range leaves {
 		depth := 0
-		for parents[symbol] != 0 {
+		cur := symbol
+		for parents[cur] != 0 {
 			depth++
-			symbol = parents[symbol]
+			cur = parents[cur]
 		}
 		counts[depth]++
 	}
@@ -470,18 +519,18 @@ func optimalJPEGHuffman(frequency [256]uint64) jpegHuffman {
 		}
 		return a - b
 	})
-	h := jpegHuffman{}
+	h := jpegHuffman{values: make([]byte, len(symbols))}
 	for i := 1; i <= 16; i++ {
 		h.counts[i-1] = byte(counts[i])
 	}
-	for _, symbol := range symbols {
-		h.values = append(h.values, byte(symbol))
+	for i, symbol := range symbols {
+		h.values[i] = byte(symbol)
 	}
 	_ = h.prepare()
 	return h
 }
 
-// prepare 构造霍夫曼编解码索引
+// prepare 构造霍夫曼编解码索引与10位主查表
 // 返回: error 码表错误
 func (h *jpegHuffman) prepare() error {
 	code, index := 0, 0
@@ -497,10 +546,11 @@ func (h *jpegHuffman) prepare() error {
 				return fmt.Errorf("duplicate JPEG Huffman symbol")
 			}
 			h.codes[symbol], h.length[symbol] = uint16(code), uint8(length+1)
-			if length < 8 {
-				start := code << (7 - length)
-				for suffix := range 1 << (7 - length) {
-					h.lookup[start+suffix] = uint16(symbol)<<8 | uint16(length+1)
+			if length < 10 {
+				start := code << (9 - length)
+				entry := uint16(symbol)<<8 | uint16(length+1)
+				for suffix := range 1 << (9 - length) {
+					h.lookup[start+suffix] = entry
 				}
 			}
 			code++
@@ -511,118 +561,373 @@ func (h *jpegHuffman) prepare() error {
 	return nil
 }
 
-// take 读取扫描位并消费FF转义
+// fill 尽量填满64位缓冲直至遇到非转义标记或流尾，无0xff字节时按64位批量装载
+func (r *jpegEntropy) fill() {
+	data := r.data
+	pos := r.pos
+	bits := r.bits
+	n := r.n
+	if n <= 56 && pos+8 <= len(data) {
+		u := binary.BigEndian.Uint64(data[pos:])
+		if ((^u)-0x0101010101010101)&u&0x8080808080808080 == 0 {
+			k := (64 - n) >> 3
+			shift := k << 3
+			if shift == 64 {
+				bits = u
+			} else {
+				bits = bits<<shift | (u >> (64 - shift))
+			}
+			r.pos = pos + int(k)
+			r.bits = bits
+			r.n = n + shift
+			return
+		}
+	}
+	for n <= 56 && pos < len(data) {
+		b := data[pos]
+		if b == 0xff {
+			if pos+1 >= len(data) || data[pos+1] != 0 {
+				break
+			}
+			pos += 2
+			bits = bits<<8 | 0xff
+			n += 8
+			continue
+		}
+		pos++
+		bits = bits<<8 | uint64(b)
+		n += 8
+	}
+	r.pos = pos
+	r.bits = bits
+	r.n = n
+}
+
+// unreadBytes 在重启点或扫描结束时将预读的未消费整字节精确退回源偏移
+func (r *jpegEntropy) unreadBytes() {
+	for r.n >= 8 {
+		b := byte(r.bits)
+		r.bits >>= 8
+		r.n -= 8
+		if b == 0xff {
+			r.pos -= 2
+		} else {
+			r.pos--
+		}
+	}
+}
+
+// take 读取n位扫描数据并消费FF转义
 // 入参: n 位数
 // 返回: uint32 编码值, error 读取错误
 func (r *jpegEntropy) take(n uint) (uint32, error) {
-	for r.n < n {
-		if r.pos >= len(r.data) {
-			return 0, fmt.Errorf("truncated JPEG scan")
-		}
-		b := r.data[r.pos]
-		r.pos++
-		if b == 0xff {
-			if r.pos >= len(r.data) || r.data[r.pos] != 0 {
-				return 0, fmt.Errorf("unexpected JPEG scan marker")
+	if n == 0 {
+		return 0, nil
+	}
+	if r.n < n {
+		r.fill()
+		if r.n < n {
+			if r.pos >= len(r.data) {
+				return 0, fmt.Errorf("truncated JPEG scan")
 			}
-			r.pos++
+			return 0, fmt.Errorf("unexpected JPEG scan marker")
 		}
-		r.bits = r.bits<<8 | uint32(b)
-		r.n += 8
 	}
 	r.n -= n
-	return r.bits >> r.n & ((1 << n) - 1), nil
+	return uint32(r.bits>>r.n) & ((1 << n) - 1), nil
 }
 
-// symbol 查表解码短码，长码及扫描末尾逐位查找，不提前消费标记
+// skip 跳过n位扫描数据，用于仅统计频数阶段
+// 入参: n 位数
+// 返回: error 读取错误
+func (r *jpegEntropy) skip(n uint) error {
+	if n == 0 {
+		return nil
+	}
+	if r.n < n {
+		r.fill()
+		if r.n < n {
+			if r.pos >= len(r.data) {
+				return fmt.Errorf("truncated JPEG scan")
+			}
+			return fmt.Errorf("unexpected JPEG scan marker")
+		}
+	}
+	r.n -= n
+	return nil
+}
+
+// symbol 使用10位主查表与64位缓冲解码霍夫曼符号，不提前消费标记
 // 入参: h 霍夫曼码表
 // 返回: byte 符号, error 解码错误
 func (r *jpegEntropy) symbol(h *jpegHuffman) (byte, error) {
 	if len(h.values) == 0 {
 		return 0, fmt.Errorf("missing JPEG Huffman table")
 	}
-	code, length := 0, 1
-	bits, available := r.bits, r.n
-	if available < 8 && r.pos < len(r.data) {
-		value := r.data[r.pos]
-		if value != 0xff || r.pos+1 < len(r.data) && r.data[r.pos+1] == 0 {
-			bits = bits<<8 | uint32(value)
-			available += 8
-		}
+	if r.n < 16 {
+		r.fill()
 	}
-	if available >= 8 {
-		prefix := bits >> (available - 8) & 255
-		entry := h.lookup[prefix]
+	if r.n >= 10 {
+		entry := h.lookup[(r.bits>>(r.n-10))&1023]
 		if n := uint(entry & 255); n != 0 {
-			_, err := r.take(n)
-			return byte(entry >> 8), err
+			r.n -= n
+			return byte(entry >> 8), nil
 		}
-		if _, err := r.take(8); err != nil {
-			return 0, err
+		if r.n >= 16 {
+			code := int((r.bits >> (r.n - 10)) & 1023)
+			r.n -= 10
+			for length := 11; length <= 16; length++ {
+				r.n--
+				code = code<<1 | int((r.bits>>r.n)&1)
+				if code <= h.max[length] && h.min[length] <= code {
+					return h.values[h.base[length]+code-h.min[length]], nil
+				}
+			}
+			return 0, fmt.Errorf("invalid JPEG Huffman code")
 		}
-		code, length = int(prefix), 9
 	}
-	for ; length <= 16; length++ {
-		bit, err := r.take(1)
-		if err != nil {
-			return 0, err
+	code := 0
+	for length := 1; length <= 16; length++ {
+		if r.n == 0 {
+			r.fill()
+			if r.n == 0 {
+				if r.pos >= len(r.data) {
+					return 0, fmt.Errorf("truncated JPEG scan")
+				}
+				return 0, fmt.Errorf("unexpected JPEG scan marker")
+			}
 		}
-		code = code<<1 | int(bit)
-		if h.min[length] <= code && code <= h.max[length] {
+		r.n--
+		code = code<<1 | int((r.bits>>r.n)&1)
+		if code <= h.max[length] && h.min[length] <= code {
 			return h.values[h.base[length]+code-h.min[length]], nil
 		}
 	}
 	return 0, fmt.Errorf("invalid JPEG Huffman code")
 }
 
-// walk 遍历量化系数符号，重编码候选超限时提前结束
-// 入参: ctx 取消上下文, data JPEG数据, visit 符号访问回调, output 可选输出
-// 返回: int 扫描后片段偏移, error 扫描错误
-func (s *jpegScan) walk(ctx context.Context, data []byte, visit func(int, byte, uint32, uint), output *jpegBitWriter) (int, error) {
+// consumeRestart 校验并消费扫描中的重启标记
+// 入参: r 位流读取器, data 完整JPEG数据, restart 预期重启序号
+// 返回: error 标记错误
+func consumeRestart(r *jpegEntropy, data []byte, restart byte) error {
+	r.unreadBytes()
+	r.n = 0
+	for r.pos+1 < len(data) && data[r.pos] == 0xff && data[r.pos+1] == 0xff {
+		r.pos++
+	}
+	if r.pos+2 > len(data) || data[r.pos] != 0xff || data[r.pos+1] != 0xd0+restart {
+		return fmt.Errorf("invalid JPEG restart marker")
+	}
+	r.pos += 2
+	return nil
+}
+
+// countFrequencies 无闭包遍历扫描系数并统计各霍夫曼表符号频数与附加位数
+// 入参: ctx 取消Context, data JPEG数据
+// 返回: [8][256]uint64 符号频数, uint64 附加位数总计, int 扫描尾偏移, error 扫描或取消错误
+func (s *jpegScan) countFrequencies(ctx context.Context, data []byte) ([8][256]uint64, uint64, int, error) {
+	var frequencies [8][256]uint64
+	var bitCount uint64
 	r := jpegEntropy{data: data, pos: s.start}
 	restart := byte(0)
+	blocks := s.blocks
 	for mcu := 0; mcu < s.mcus; mcu++ {
-		if output != nil && output.exceeded {
+		if mcu&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return frequencies, 0, 0, err
+			}
+		}
+		if mcu > 0 && s.restart > 0 && mcu%s.restart == 0 {
+			if err := consumeRestart(&r, data, restart); err != nil {
+				return frequencies, 0, 0, err
+			}
+			restart = (restart + 1) & 7
+		}
+		for i := 0; i < len(blocks); i += 2 {
+			dcTable := blocks[i]
+			dcHuff := &s.tables[dcTable]
+			if r.n < 27 {
+				r.fill()
+			}
+			var symbol byte
+			var err error
+			if r.n >= 27 {
+				if entry := dcHuff.lookup[(r.bits>>(r.n-10))&1023]; entry&255 != 0 {
+					symbol = byte(entry >> 8)
+					if symbol > 11 {
+						return frequencies, 0, 0, fmt.Errorf("invalid JPEG DC coefficient")
+					}
+					r.n -= uint(entry&255) + uint(symbol)
+					frequencies[dcTable][symbol]++
+					bitCount += uint64(symbol)
+					goto decodeACCount
+				}
+			}
+			symbol, err = r.symbol(dcHuff)
+			if err != nil || symbol > 11 {
+				return frequencies, 0, 0, fmt.Errorf("invalid JPEG DC coefficient")
+			}
+			if err := r.skip(uint(symbol)); err != nil {
+				return frequencies, 0, 0, err
+			}
+			frequencies[dcTable][symbol]++
+			bitCount += uint64(symbol)
+		decodeACCount:
+			acTable := blocks[i+1]
+			acHuff := &s.tables[acTable]
+			acFreq := &frequencies[acTable]
+			for k := 1; k < 64; {
+				if r.n < 26 {
+					r.fill()
+				}
+				var n uint
+				if r.n >= 26 {
+					if entry := acHuff.lookup[(r.bits>>(r.n-10))&1023]; entry&255 != 0 {
+						symbol = byte(entry >> 8)
+						n = uint(symbol & 15)
+						if n > 10 || n == 0 && symbol != 0 && symbol != 0xf0 {
+							return frequencies, 0, 0, fmt.Errorf("invalid JPEG AC coefficient")
+						}
+						r.n -= uint(entry&255) + n
+						acFreq[symbol]++
+						bitCount += uint64(n)
+						if symbol == 0 {
+							break
+						}
+						k += int(symbol>>4) + 1
+						if k > 64 {
+							return frequencies, 0, 0, fmt.Errorf("invalid JPEG coefficient run")
+						}
+						continue
+					}
+				}
+				symbol, err = r.symbol(acHuff)
+				if err != nil {
+					return frequencies, 0, 0, err
+				}
+				n = uint(symbol & 15)
+				if n > 10 || n == 0 && symbol != 0 && symbol != 0xf0 {
+					return frequencies, 0, 0, fmt.Errorf("invalid JPEG AC coefficient")
+				}
+				if err := r.skip(n); err != nil {
+					return frequencies, 0, 0, err
+				}
+				acFreq[symbol]++
+				bitCount += uint64(n)
+				if symbol == 0 {
+					break
+				}
+				k += int(symbol>>4) + 1
+				if k > 64 {
+					return frequencies, 0, 0, fmt.Errorf("invalid JPEG coefficient run")
+				}
+			}
+		}
+	}
+	r.unreadBytes()
+	if err := jpegScanTail(ctx, data, r.pos); err != nil {
+		return frequencies, 0, 0, err
+	}
+	return frequencies, bitCount, r.pos, nil
+}
+
+// writeOptimized 无闭包按最优霍夫曼表重写扫描熵数据，超限时提前结束
+// 入参: ctx 取消Context, data JPEG数据, tables 优化码表, output 位写入器
+// 返回: int 扫描尾偏移, error 扫描或取消错误
+func (s *jpegScan) writeOptimized(ctx context.Context, data []byte, tables *[8]jpegHuffman, output *jpegBitWriter) (int, error) {
+	r := jpegEntropy{data: data, pos: s.start}
+	restart := byte(0)
+	blocks := s.blocks
+	for mcu := 0; mcu < s.mcus; mcu++ {
+		if output.exceeded {
 			return 0, ctx.Err()
 		}
-		if mcu%256 == 0 {
+		if mcu&255 == 0 {
 			if err := ctx.Err(); err != nil {
 				return 0, err
 			}
 		}
 		if mcu > 0 && s.restart > 0 && mcu%s.restart == 0 {
-			r.n = 0
-			for r.pos+1 < len(data) && data[r.pos] == 0xff && data[r.pos+1] == 0xff {
-				r.pos++
+			if err := consumeRestart(&r, data, restart); err != nil {
+				return 0, err
 			}
-			if r.pos+2 > len(data) || data[r.pos] != 0xff || data[r.pos+1] != 0xd0+restart {
-				return 0, fmt.Errorf("invalid JPEG restart marker")
-			}
-			r.pos += 2
-			if output != nil {
-				output.flush()
-				output.write([]byte{0xff, 0xd0 + restart})
-			}
+			output.flush()
+			output.writeMarker(0xd0 + restart)
 			restart = (restart + 1) & 7
 		}
-		for i := 0; i < len(s.blocks); i += 2 {
-			table := s.blocks[i]
-			symbol, err := r.symbol(&s.tables[table])
+		for i := 0; i < len(blocks); i += 2 {
+			dcTable := blocks[i]
+			dcIn := &s.tables[dcTable]
+			dcOut := &tables[dcTable]
+			if r.n < 27 {
+				r.fill()
+			}
+			var symbol byte
+			var bits uint32
+			var err error
+			if r.n >= 27 {
+				if entry := dcIn.lookup[(r.bits>>(r.n-10))&1023]; entry&255 != 0 {
+					symbol = byte(entry >> 8)
+					if symbol > 11 {
+						return 0, fmt.Errorf("invalid JPEG DC coefficient")
+					}
+					r.n -= uint(entry & 255)
+					if symbol != 0 {
+						r.n -= uint(symbol)
+						bits = uint32(r.bits>>r.n) & ((1 << uint(symbol)) - 1)
+					}
+					output.put(uint64(dcOut.codes[symbol])<<uint(symbol)|uint64(bits), uint(dcOut.length[symbol])+uint(symbol))
+					goto decodeACWrite
+				}
+			}
+			symbol, err = r.symbol(dcIn)
 			if err != nil || symbol > 11 {
 				return 0, fmt.Errorf("invalid JPEG DC coefficient")
 			}
-			bits, err := r.take(uint(symbol))
+			bits, err = r.take(uint(symbol))
 			if err != nil {
 				return 0, err
 			}
-			visit(table, symbol, bits, uint(symbol))
-			table = s.blocks[i+1]
+			output.put(uint64(dcOut.codes[symbol])<<uint(symbol)|uint64(bits), uint(dcOut.length[symbol])+uint(symbol))
+		decodeACWrite:
+			acTable := blocks[i+1]
+			acIn := &s.tables[acTable]
+			acOut := &tables[acTable]
 			for k := 1; k < 64; {
-				symbol, err = r.symbol(&s.tables[table])
+				if r.n < 26 {
+					r.fill()
+				}
+				var n uint
+				if r.n >= 26 {
+					if entry := acIn.lookup[(r.bits>>(r.n-10))&1023]; entry&255 != 0 {
+						symbol = byte(entry >> 8)
+						n = uint(symbol & 15)
+						if n > 10 || n == 0 && symbol != 0 && symbol != 0xf0 {
+							return 0, fmt.Errorf("invalid JPEG AC coefficient")
+						}
+						r.n -= uint(entry & 255)
+						if n != 0 {
+							r.n -= n
+							bits = uint32(r.bits>>r.n) & ((1 << n) - 1)
+						} else {
+							bits = 0
+						}
+						output.put(uint64(acOut.codes[symbol])<<n|uint64(bits), uint(acOut.length[symbol])+n)
+						if symbol == 0 {
+							break
+						}
+						k += int(symbol>>4) + 1
+						if k > 64 {
+							return 0, fmt.Errorf("invalid JPEG coefficient run")
+						}
+						continue
+					}
+				}
+				symbol, err = r.symbol(acIn)
 				if err != nil {
 					return 0, err
 				}
-				n := uint(symbol & 15)
+				n = uint(symbol & 15)
 				if n > 10 || n == 0 && symbol != 0 && symbol != 0xf0 {
 					return 0, fmt.Errorf("invalid JPEG AC coefficient")
 				}
@@ -630,7 +935,7 @@ func (s *jpegScan) walk(ctx context.Context, data []byte, visit func(int, byte, 
 				if err != nil {
 					return 0, err
 				}
-				visit(table, symbol, bits, n)
+				output.put(uint64(acOut.codes[symbol])<<n|uint64(bits), uint(acOut.length[symbol])+n)
 				if symbol == 0 {
 					break
 				}
@@ -641,55 +946,74 @@ func (s *jpegScan) walk(ctx context.Context, data []byte, visit func(int, byte, 
 			}
 		}
 	}
+	r.unreadBytes()
 	if err := jpegScanTail(ctx, data, r.pos); err != nil {
 		return 0, err
 	}
 	return r.pos, nil
 }
 
-// put 写入高位优先的编码位
+// put 写入高位优先的编码位，满32位且无0xff时按4字节批量输出
 // 入参: value 编码值, n 位数
-func (w *jpegBitWriter) put(value uint32, n uint) {
+func (w *jpegBitWriter) put(value uint64, n uint) {
 	if w.exceeded {
 		return
 	}
-	w.bits = w.bits<<n | value&((1<<n)-1)
+	w.bits = w.bits<<n | (value & ((uint64(1) << n) - 1))
 	w.n += n
+	if w.n >= 32 {
+		u := uint32(w.bits >> (w.n - 32))
+		if ((^u)-0x01010101)&u&0x80808080 == 0 && (w.limit == 0 || 4 <= w.limit-len(w.buf)) {
+			w.buf = append(w.buf, byte(u>>24), byte(u>>16), byte(u>>8), byte(u))
+			w.n -= 32
+			return
+		}
+		w.flushBytes()
+	}
+}
+
+// flushBytes 将当前位缓冲中全部整字节按FF转义写出
+func (w *jpegBitWriter) flushBytes() {
 	for w.n >= 8 {
 		w.n -= 8
 		b := byte(w.bits >> w.n)
 		size := 1
 		if b == 0xff {
-			size++
+			size = 2
 		}
-		if w.limit > 0 && size > w.limit-w.Len() {
+		if w.limit > 0 && size > w.limit-len(w.buf) {
 			w.exceeded = true
 			return
 		}
-		w.WriteByte(b)
+		w.buf = append(w.buf, b)
 		if b == 0xff {
-			w.WriteByte(0)
+			w.buf = append(w.buf, 0)
 		}
 	}
 }
 
-// write 写入未转义的标记，超出候选上限时停止输出
-// 入参: data 标记数据
-func (w *jpegBitWriter) write(data []byte) {
+// writeMarker 写入两字节未转义的重启标记，超出候选上限时停止输出
+// 入参: code 标记第二字节
+func (w *jpegBitWriter) writeMarker(code byte) {
 	if w.exceeded {
 		return
 	}
-	if w.limit > 0 && len(data) > w.limit-w.Len() {
+	if w.limit > 0 && 2 > w.limit-len(w.buf) {
 		w.exceeded = true
 		return
 	}
-	w.Write(data)
+	w.buf = append(w.buf, 0xff, code)
 }
 
-// flush 用全1位补齐最后一个字节
+// flush 排空缓冲内全部整字节并用全1位补齐最后一个字节
 func (w *jpegBitWriter) flush() {
-	if w.n > 0 && !w.exceeded {
-		w.put((1<<(8-w.n))-1, 8-w.n)
+	if !w.exceeded {
+		w.flushBytes()
+		if w.n > 0 && !w.exceeded {
+			w.bits = w.bits<<(8-w.n) | ((uint64(1) << (8 - w.n)) - 1)
+			w.n = 8
+			w.flushBytes()
+		}
 	}
 	w.bits = 0
 }

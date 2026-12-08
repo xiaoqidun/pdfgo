@@ -897,6 +897,55 @@ func (r *Reader) readICCProfileData(data []byte, count int) (*iccColorSpace, err
 		return nil, err
 	}
 	key := sha256.Sum256(data)
+	if r.shared != nil {
+		r.shared.iccMu.RLock()
+		cached := r.shared.colorProfiles[key]
+		r.shared.iccMu.RUnlock()
+		if cached != nil {
+			if cached.components() != count {
+				return nil, fmt.Errorf("invalid ICC component count")
+			}
+			return cached, nil
+		}
+		space, err := r.shared.iccFlight.do(nil, key, func() (*iccColorSpace, error) {
+			r.shared.iccMu.RLock()
+			hit := r.shared.colorProfiles[key]
+			r.shared.iccMu.RUnlock()
+			if hit != nil {
+				return hit, nil
+			}
+			parsed, parseErr := parseICCColorSpace(data, count, key)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			spaceBytes := iccProfileCacheBytes(parsed)
+			r.shared.iccMu.Lock()
+			if !r.isClosed() {
+				if r.shared.colorProfiles == nil {
+					r.shared.colorProfiles = make(map[[32]byte]*iccColorSpace)
+				} else if len(r.shared.colorProfiles) >= maxColorProfileCacheEntries || r.shared.iccCacheBytes+spaceBytes > maxICCLUTBytes*2 {
+					clear(r.shared.colorProfiles)
+					r.shared.iccCacheBytes = 0
+				}
+				if spaceBytes <= maxICCLUTBytes*2 {
+					r.shared.colorProfiles[key] = parsed
+					r.shared.iccCacheBytes += spaceBytes
+				}
+				if r.isUnsharedRoot() {
+					r.colorProfiles = r.shared.colorProfiles
+				}
+			}
+			r.shared.iccMu.Unlock()
+			return parsed, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if space.components() != count {
+			return nil, fmt.Errorf("invalid ICC component count")
+		}
+		return space, nil
+	}
 	if cached := r.colorProfiles[key]; cached != nil {
 		if cached.components() != count {
 			return nil, fmt.Errorf("invalid ICC component count")

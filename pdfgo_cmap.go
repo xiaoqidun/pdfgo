@@ -530,16 +530,29 @@ func codeNumber(code []byte) uint64 {
 	return value
 }
 
-// unicodeBytes 严格解析CMap使用的UTF-16BE文本
+// unicodeBytes 严格解析CMap使用的UTF-16BE文本，短序列使用栈缓冲避免多余分配
 // 入参: data UTF-16BE编码数据
 // 返回: string Unicode文本, error 编码错误
 func unicodeBytes(data []byte) (string, error) {
 	if len(data)%2 != 0 {
 		return "", fmt.Errorf("invalid UTF-16BE mapping")
 	}
-	values := make([]uint16, len(data)/2)
-	for n := range values {
-		values[n] = binary.BigEndian.Uint16(data[n*2:])
+	count := len(data) / 2
+	if count == 0 {
+		return "", nil
+	}
+	var unitBuf [8]uint16
+	values := unitBuf[:0]
+	if count > len(unitBuf) {
+		values = make([]uint16, 0, count)
+	}
+	for n := range count {
+		values = append(values, binary.BigEndian.Uint16(data[n*2:]))
+	}
+	var outBuf [32]byte
+	out := outBuf[:0]
+	if count*3 > len(outBuf) {
+		out = make([]byte, 0, count*3)
 	}
 	for n := 0; n < len(values); n++ {
 		v := values[n]
@@ -547,12 +560,15 @@ func unicodeBytes(data []byte) (string, error) {
 			if n+1 == len(values) || values[n+1] < 0xDC00 || values[n+1] > 0xDFFF {
 				return "", errInvalidUnicodeSurrogate
 			}
+			out = utf8.AppendRune(out, utf16.DecodeRune(rune(v), rune(values[n+1])))
 			n++
 		} else if v >= 0xDC00 && v <= 0xDFFF {
 			return "", errInvalidUnicodeSurrogate
+		} else {
+			out = utf8.AppendRune(out, rune(v))
 		}
 	}
-	return string(utf16.Decode(values)), nil
+	return string(out), nil
 }
 
 // makeCIDCodeRange 将原始编码范围压缩为固定字节值类型以便去重和比较
@@ -1236,14 +1252,17 @@ func (c *cidCMap) inherit() {
 	}
 }
 
-// nextContext 按编码范围取出字符并周期性检查取消，防止大编码表长时间阻塞
+// nextContext 按编码范围取出字符并检查取消，防止大编码表长时间阻塞
 // 入参: ctx 取消上下文, data 剩余字符串
 // 返回: int 字节数, bool 是否有效字符码, error 取消错误
 func (c *cidCMap) nextContext(ctx context.Context, data []byte) (int, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
 	return c.nextWithSteps(ctx, data, nil, 0)
 }
 
-// nextWithSteps 按一二级分桶与位图剪枝匹配字符码，可选累计范围扫描步数上限
+// nextWithSteps 按一二级分桶与位图剪枝匹配字符码，长桶扫描周期性检查取消并可选累计步数上限
 // 入参: ctx 取消上下文, data 剩余字符串, steps 累计步数计数器，可为空, limit 最大步数上限
 // 返回: int 字节数, bool 是否有效字符码, error 超限或取消错误
 func (c *cidCMap) nextWithSteps(ctx context.Context, data []byte, steps *int, limit int) (int, bool, error) {
@@ -1257,9 +1276,6 @@ func (c *cidCMap) nextWithSteps(ctx context.Context, data []byte, steps *int, li
 			return min(int(c.minSpace), len(data)), false, nil
 		}
 		return min(5, len(data)), false, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, false, err
 	}
 	singleIdx := int(c.spaceSingle[b0]) - 1
 	if len(data) == 1 {
@@ -1280,7 +1296,7 @@ func (c *cidCMap) nextWithSteps(ctx context.Context, data []byte, steps *int, li
 			sub := sb.bySecond[b1]
 			length, longest := 5, -1
 			for i, idx := range sub {
-				if i&255 == 0 {
+				if i&255 == 255 {
 					if err := ctx.Err(); err != nil {
 						return 0, false, err
 					}
@@ -1315,7 +1331,7 @@ func (c *cidCMap) nextWithSteps(ctx context.Context, data []byte, steps *int, li
 	}
 	length, longest := 5, -1
 	for i, idx := range bucket {
-		if i&255 == 0 {
+		if i&255 == 255 {
 			if err := ctx.Err(); err != nil {
 				return 0, false, err
 			}
@@ -1342,14 +1358,36 @@ func (c *cidCMap) nextWithSteps(ctx context.Context, data []byte, steps *int, li
 	return min(length, len(data)), false, nil
 }
 
+// lookupValidated 单次二分完成CID范围有效性校验与查找，未定义字符回退notdef或CID零
+// 入参: raw 字符码, valid 是否匹配编码范围
+// 返回: uint16 字符标识, error 无效目标错误
+func (c *cidCMap) lookupValidated(raw []byte, valid bool) (uint16, error) {
+	if valid {
+		code := uint64(len(raw))<<32 | codeNumber(raw)
+		for current := c; current != nil; current = current.base {
+			if entry := current.mappedRangeCode(code); entry != nil {
+				if entry.invalid {
+					return 0, fmt.Errorf("invalid CMap CID destination for character %x", raw)
+				}
+				return entry.cid + uint16(uint32(code)-uint32(entry.first)), nil
+			}
+		}
+	}
+	return c.undefined(raw), nil
+}
+
 // lookup 按派生优先规则查找CID，未定义字符使用notdef或CID零
 // 入参: raw 字符码, valid 是否匹配编码范围
 // 返回: uint16 字符标识
 func (c *cidCMap) lookup(raw []byte, valid bool) uint16 {
 	if valid {
+		code := uint64(len(raw))<<32 | codeNumber(raw)
 		for current := c; current != nil; current = current.base {
-			if cid, ok := current.mapped(raw); ok {
-				return cid
+			if entry := current.mappedRangeCode(code); entry != nil {
+				if entry.invalid {
+					return 0
+				}
+				return entry.cid + uint16(uint32(code)-uint32(entry.first))
 			}
 		}
 	}
@@ -1360,26 +1398,42 @@ func (c *cidCMap) lookup(raw []byte, valid bool) uint16 {
 // 入参: raw 字符码
 // 返回: uint16 字符标识, bool 是否存在映射
 func (c *cidCMap) mapped(raw []byte) (uint16, bool) {
-	entry := c.mappedRange(raw)
+	code := uint64(len(raw))<<32 | codeNumber(raw)
+	entry := c.mappedRangeCode(code)
 	if entry == nil {
 		return 0, false
 	}
 	if entry.invalid {
 		return 0, true
 	}
-	return entry.cid + uint16(codeNumber(raw)-uint64(uint32(entry.first))), true
+	return entry.cid + uint16(uint32(code)-uint32(entry.first)), true
+}
+
+// mappedRangeCode 无闭包二分查找规范化后的匹配范围，不将无效目标回退到父映射
+// 入参: code 含字节长度前缀的规范化字符码
+// 返回: *cidMappedRange 范围项，未匹配时为空
+func (c *cidCMap) mappedRangeCode(code uint64) *cidMappedRange {
+	ranges := c.ranges
+	lo, hi := 0, len(ranges)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if ranges[mid].last < code {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(ranges) && ranges[lo].first <= code {
+		return &ranges[lo]
+	}
+	return nil
 }
 
 // mappedRange 二分查找规范化后的匹配范围，不将无效目标回退到父映射
 // 入参: raw 原始字符码
 // 返回: *cidMappedRange 范围项，未匹配时为空
 func (c *cidCMap) mappedRange(raw []byte) *cidMappedRange {
-	code := uint64(len(raw))<<32 | codeNumber(raw)
-	index := sort.Search(len(c.ranges), func(i int) bool { return c.ranges[i].last >= code })
-	if index < len(c.ranges) && c.ranges[index].first <= code {
-		return &c.ranges[index]
-	}
-	return nil
+	return c.mappedRangeCode(uint64(len(raw))<<32 | codeNumber(raw))
 }
 
 // validateCode 拒绝实际使用的无效CID范围，未引用的异常条目不影响已知字形
@@ -1387,8 +1441,9 @@ func (c *cidCMap) mappedRange(raw []byte) *cidMappedRange {
 // 返回: error 无效目标错误
 func (c *cidCMap) validateCode(raw []byte, valid bool) error {
 	if valid {
+		code := uint64(len(raw))<<32 | codeNumber(raw)
 		for current := c; current != nil; current = current.base {
-			if entry := current.mappedRange(raw); entry != nil {
+			if entry := current.mappedRangeCode(code); entry != nil {
 				if entry.invalid {
 					return fmt.Errorf("invalid CMap CID destination for character %x", raw)
 				}

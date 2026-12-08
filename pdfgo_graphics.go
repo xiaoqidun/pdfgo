@@ -19,7 +19,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"maps"
 	"math"
 	"os"
 	"reflect"
@@ -308,6 +307,54 @@ type pageWalkState struct {
 	ocNone           bool
 }
 
+// 外部图形状态快照字段位掩码
+const (
+	extMaskFillAlpha uint32 = 1 << iota
+	extMaskStrokeAlpha
+	extMaskLineWidth
+	extMaskCap
+	extMaskJoin
+	extMaskMiterLimit
+	extMaskBlendMode
+	extMaskAlphaIsShape
+	extMaskStrokeAdjust
+	extMaskStrokeOverprint
+	extMaskFillOverprint
+	extMaskOverprintMode
+	extMaskIntent
+	extMaskTK
+	extMaskBlackPtComp
+	extMaskSmoothness
+	extMaskAntialias
+	extMaskFont
+	extMaskSMaskNone
+	extMaskTRDefault
+)
+
+// extStateSnapshot 保存单资源作用域内可安全重放的外部图形状态快照
+type extStateSnapshot struct {
+	mask            uint32
+	fillAlpha       float64
+	strokeAlpha     float64
+	lineWidth       float64
+	cap             int
+	join            int
+	miterLimit      float64
+	blendMode       Name
+	alphaIsShape    bool
+	strokeAdjust    bool
+	strokeOverprint bool
+	fillOverprint   bool
+	overprintMode   int
+	intent          Name
+	nonKnockout     bool
+	blackPtComp     Name
+	smoothness      *float64
+	antialias       *bool
+	font            *Font
+	fontSize        float64
+}
+
 // pageInterpreter 按内容顺序解释页面或表单
 type pageInterpreter struct {
 	reader                 *Reader
@@ -354,6 +401,7 @@ type pageInterpreter struct {
 	forms                  *formCache
 	content                *formContent
 	walk                   *pageWalkState
+	extStates              map[Name]*extStateSnapshot
 }
 
 // ForkOptions 配置工作视图的数据源、诊断回调与文字整形回调
@@ -510,6 +558,7 @@ func (p *pageInterpreter) resetTransient() {
 	p.shadingPatterns = nil
 	p.forms, p.content = nil, nil
 	p.walk = nil
+	p.extStates = nil
 }
 
 // matrixProductDifference 补偿乘积相减的舍入残差，检查溢出、下溢及严重相消
@@ -562,6 +611,42 @@ func transformedBounds(box Rectangle, matrix Matrix) Rectangle {
 	return result
 }
 
+// numberOperand 无分配读取单个有限数值操作数
+// 入参: obj PDF操作数对象
+// 返回: float64 有限浮点值, error 非数值或非有限错误
+func numberOperand(obj Object) (float64, error) {
+	var value float64
+	switch v := obj.(type) {
+	case Integer:
+		value = float64(v)
+	case Real:
+		value = float64(v)
+	default:
+		return 0, fmt.Errorf("nonnumeric operand")
+	}
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, fmt.Errorf("nonfinite operand")
+	}
+	return value, nil
+}
+
+// numbersInto 校验操作数数量并将有限数值写入调用方提供的栈或复用切片
+// 入参: operands 操作数, dst 目标切片（长度即预期数量）
+// 返回: error 数量不符、非数值或非有限错误
+func numbersInto(operands []Object, dst []float64) error {
+	if len(operands) != len(dst) {
+		return fmt.Errorf("expected %d operands, got %d", len(dst), len(operands))
+	}
+	for n, v := range operands {
+		value, err := numberOperand(v)
+		if err != nil {
+			return err
+		}
+		dst[n] = value
+	}
+	return nil
+}
+
 // numbers 检查操作数数量并读取有限数值
 // 入参: operands 操作数, count 预期数量
 // 返回: []float64 数值列表, error 错误信息
@@ -570,18 +655,8 @@ func numbers(operands []Object, count int) ([]float64, error) {
 		return nil, fmt.Errorf("expected %d operands, got %d", count, len(operands))
 	}
 	values := make([]float64, count)
-	for n, v := range operands {
-		switch v := v.(type) {
-		case Integer:
-			values[n] = float64(v)
-		case Real:
-			values[n] = float64(v)
-		default:
-			return nil, fmt.Errorf("nonnumeric operand")
-		}
-		if math.IsNaN(values[n]) || math.IsInf(values[n], 0) {
-			return nil, fmt.Errorf("nonfinite operand")
-		}
+	if err := numbersInto(operands, values); err != nil {
+		return nil, err
 	}
 	return values, nil
 }
@@ -722,7 +797,9 @@ func (r *Reader) Fork(options ForkOptions) *Reader {
 		size:            r.size,
 		originalSource:  originalSource,
 		originalSize:    r.originalSize,
-		xref:            maps.Clone(r.xref),
+		xref:            r.xrefMap(),
+		xrefData:        r.xrefData,
+		shared:          r.shared,
 		cache:           cache,
 		loading:         make(map[Reference]bool),
 		deviceProfile:   r.deviceProfile,
@@ -1257,6 +1334,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 			return p.operationWarning(op, "color operator in uncolored pattern")
 		}
 	}
+	var numBuf [6]float64
 	var v []float64
 	if n := graphicsOperandCount(op.Operator); n >= 0 {
 		if len(a) > n && p.visitor.Warning != nil {
@@ -1265,9 +1343,8 @@ func (p *pageInterpreter) operation(op Operation) error {
 			}
 			a = a[len(a)-n:]
 		}
-		var err error
-		v, err = numbers(a, n)
-		if err != nil {
+		v = numBuf[:n]
+		if err := numbersInto(a, v); err != nil {
 			return p.operationWarning(op, "invalid operands for "+op.Operator+": "+err.Error())
 		}
 	}
@@ -1419,7 +1496,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 			p.state.style.Dash, p.state.style.DashPhase = nil, 0
 			return p.operationWarning(op, "nonfinite dash cycle; solid line default used")
 		}
-		phase, err := numbers(a[1:], 1)
+		phase, err := numberOperand(a[1])
 		if err != nil {
 			if p.visitor.Warning == nil {
 				return err
@@ -1428,7 +1505,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 			return p.operationWarning(op, "invalid dash phase; solid line default used")
 		}
 		p.state.style.Dash = dash
-		p.state.style.DashPhase = phase[0]
+		p.state.style.DashPhase = phase
 	case "m":
 		pt := point(v[0], v[1])
 		if !pointFinite(pt) {
@@ -1617,14 +1694,21 @@ func (p *pageInterpreter) operation(op Operation) error {
 			}
 		}
 		p.path = Path{}
-		p.pathPoints = nil
 		p.hasPoint = false
 		p.pendingClip = false
 	case "g", "G", "rg", "RG", "k", "K":
 		for n := range v {
 			v[n] = math.Max(0, math.Min(1, v[n]))
 		}
-		name := map[int]Name{1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK"}[len(v)]
+		var name Name
+		switch len(v) {
+		case 1:
+			name = "DeviceGray"
+		case 3:
+			name = "DeviceRGB"
+		case 4:
+			name = "DeviceCMYK"
+		}
 		fill := op.Operator == "g" || op.Operator == "rg" || op.Operator == "k"
 		if p.resources["ColorSpace"] == nil && p.reader.deviceProfile == nil {
 			return p.setDeviceColor(v, name, fill)
@@ -1704,8 +1788,9 @@ func (p *pageInterpreter) operation(op Operation) error {
 			if space == "Indexed" || space == "CalGray" {
 				count = 1
 			}
-			values, err := numbers(a, count)
-			if err != nil {
+			var valBuf [4]float64
+			values := valBuf[:count]
+			if err := numbersInto(a, values); err != nil {
 				return err
 			}
 			paint, err := calibrated.paint(values)
@@ -1722,8 +1807,14 @@ func (p *pageInterpreter) operation(op Operation) error {
 			return nil
 		}
 		if space == "DeviceN" {
-			values, err := numbers(a, deviceN.components)
-			if err != nil {
+			var valBuf [8]float64
+			var values []float64
+			if deviceN.components <= len(valBuf) {
+				values = valBuf[:deviceN.components]
+			} else {
+				values = make([]float64, deviceN.components)
+			}
+			if err := numbersInto(a, values); err != nil {
 				return err
 			}
 			paint, err := deviceN.paint(values, p.state.style.RenderingIntent)
@@ -1740,11 +1831,14 @@ func (p *pageInterpreter) operation(op Operation) error {
 			return nil
 		}
 		if space == "Separation" {
-			values, err := numbers(a, 1)
+			if len(a) != 1 {
+				return fmt.Errorf("expected 1 operands, got %d", len(a))
+			}
+			tint, err := numberOperand(a[0])
 			if err != nil {
 				return err
 			}
-			paint, err := separation.paint(values[0], p.state.style.RenderingIntent)
+			paint, err := separation.paint(tint, p.state.style.RenderingIntent)
 			if err != nil {
 				return err
 			}
@@ -1758,8 +1852,15 @@ func (p *pageInterpreter) operation(op Operation) error {
 			return nil
 		}
 		if space == "ICCBased" {
-			values, err := numbers(a, profile.components())
-			if err != nil {
+			var valBuf [4]float64
+			count := profile.components()
+			var values []float64
+			if count <= len(valBuf) {
+				values = valBuf[:count]
+			} else {
+				values = make([]float64, count)
+			}
+			if err := numbersInto(a, values); err != nil {
 				return err
 			}
 			paint, err := profile.paint(values, p.state.style.RenderingIntent)
@@ -1856,7 +1957,8 @@ func (p *pageInterpreter) operation(op Operation) error {
 		} else if space == "DeviceCMYK" {
 			count = 4
 		}
-		if _, err := numbers(a, count); err != nil {
+		var valBuf [4]float64
+		if err := numbersInto(a, valBuf[:count]); err != nil {
 			return p.operationWarning(op, "invalid color operands: "+err.Error())
 		}
 		return p.deviceColor(a, operator == "g")
@@ -1895,7 +1997,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 		if !ok {
 			return fmt.Errorf("invalid font name")
 		}
-		size, err := numbers(a[1:], 1)
+		size, err := numberOperand(a[1])
 		if err != nil {
 			return err
 		}
@@ -1908,7 +2010,7 @@ func (p *pageInterpreter) operation(op Operation) error {
 			return err
 		}
 		p.state.font = font
-		p.state.fontSize = size[0]
+		p.state.fontSize = size
 	case "Tc":
 		p.state.spacing = v[0]
 	case "Tw":
@@ -1949,8 +2051,8 @@ func (p *pageInterpreter) operation(op Operation) error {
 			if len(a) != 3 {
 				return fmt.Errorf("invalid quoted text")
 			}
-			n, err := numbers(a[:2], 2)
-			if err != nil {
+			var n [2]float64
+			if err := numbersInto(a[:2], n[:]); err != nil {
 				return err
 			}
 			p.state.wordSpacing = n[0]
@@ -1979,29 +2081,47 @@ func (p *pageInterpreter) operation(op Operation) error {
 			return fmt.Errorf("text operand is not an array")
 		}
 		for _, item := range array {
-			if str, ok := item.(String); ok {
-				if err := p.showText(str); err != nil {
+			switch v := item.(type) {
+			case String:
+				if err := p.showText(v); err != nil {
 					return err
 				}
-			} else {
-				adjustment, err := numbers([]Object{item}, 1)
-				if err != nil {
-					return err
-				}
+			case Integer:
 				if err := p.textState(); err != nil {
 					return err
 				}
 				shift := Matrix{1, 0, 0, 1, 0, 0}
 				if p.state.font.Vertical {
-					shift[5] = -adjustment[0] / 1000 * p.state.fontSize
+					shift[5] = -float64(v) / 1000 * p.state.fontSize
 				} else {
-					shift[4] = -adjustment[0] / 1000 * p.state.fontSize * p.state.hscale
+					shift[4] = -float64(v) / 1000 * p.state.fontSize * p.state.hscale
 				}
 				next := p.textMatrix.Mul(shift)
 				if !matrixFinite(next) {
 					return p.operationWarning(op, "nonfinite text matrix")
 				}
 				p.textMatrix = next
+			case Real:
+				adj := float64(v)
+				if math.IsNaN(adj) || math.IsInf(adj, 0) {
+					return fmt.Errorf("nonfinite operand")
+				}
+				if err := p.textState(); err != nil {
+					return err
+				}
+				shift := Matrix{1, 0, 0, 1, 0, 0}
+				if p.state.font.Vertical {
+					shift[5] = -adj / 1000 * p.state.fontSize
+				} else {
+					shift[4] = -adj / 1000 * p.state.fontSize * p.state.hscale
+				}
+				next := p.textMatrix.Mul(shift)
+				if !matrixFinite(next) {
+					return p.operationWarning(op, "nonfinite text matrix")
+				}
+				p.textMatrix = next
+			default:
+				return fmt.Errorf("nonnumeric operand")
 			}
 		}
 	case "sh":
@@ -2030,8 +2150,8 @@ func (p *pageInterpreter) operation(op Operation) error {
 		}
 		p.state.style.RenderingIntent = normalizeRenderingIntent(intent)
 	case "i":
-		n, err := numbers(a, 1)
-		if err != nil {
+		var n [1]float64
+		if err := numbersInto(a, n[:]); err != nil {
 			if p.visitor.Warning == nil {
 				return err
 			}
@@ -2441,6 +2561,7 @@ func (p *pageInterpreter) initFormDefaultColors(stream *Stream) error {
 	} else if dict, ok := resources.(Dictionary); ok {
 		p.resources = dict
 	}
+	p.extStates = nil
 	for _, operator := range []string{"g", "G"} {
 		if err := p.operation(Operation{Operator: operator, Operands: []Object{Integer(0)}}); err != nil {
 			return err
@@ -2764,6 +2885,73 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 	return walk(&child)
 }
 
+// applyExtStateSnapshot 按已校验快照直接覆写当前图形状态，跳过重复Resolve与键排序
+// 入参: s 已缓存的状态快照
+func (p *pageInterpreter) applyExtStateSnapshot(s *extStateSnapshot) {
+	m := s.mask
+	if m&extMaskFillAlpha != 0 {
+		p.state.style.Fill.Alpha = s.fillAlpha
+	}
+	if m&extMaskStrokeAlpha != 0 {
+		p.state.style.Stroke.Alpha = s.strokeAlpha
+	}
+	if m&extMaskLineWidth != 0 {
+		p.state.style.LineWidth = s.lineWidth
+	}
+	if m&extMaskCap != 0 {
+		p.state.style.Cap = s.cap
+	}
+	if m&extMaskJoin != 0 {
+		p.state.style.Join = s.join
+	}
+	if m&extMaskMiterLimit != 0 {
+		p.state.style.MiterLimit = s.miterLimit
+	}
+	if m&extMaskBlendMode != 0 {
+		p.state.style.BlendMode = s.blendMode
+	}
+	if m&extMaskAlphaIsShape != 0 {
+		p.state.style.AlphaIsShape = s.alphaIsShape
+	}
+	if m&extMaskStrokeAdjust != 0 {
+		p.state.style.StrokeAdjust = s.strokeAdjust
+	}
+	if m&extMaskStrokeOverprint != 0 {
+		p.state.style.StrokeOverprint = s.strokeOverprint
+	}
+	if m&extMaskFillOverprint != 0 {
+		p.state.style.FillOverprint = s.fillOverprint
+	}
+	if m&extMaskOverprintMode != 0 {
+		p.state.style.OverprintMode = s.overprintMode
+	}
+	if m&extMaskIntent != 0 {
+		p.state.style.RenderingIntent = s.intent
+	}
+	if m&extMaskTK != 0 {
+		p.state.nonKnockout = s.nonKnockout
+	}
+	if m&extMaskBlackPtComp != 0 {
+		p.state.style.BlackPointCompensation = s.blackPtComp
+	}
+	if m&extMaskSmoothness != 0 {
+		p.state.style.Smoothness = s.smoothness
+	}
+	if m&extMaskAntialias != 0 {
+		p.state.style.Antialias = s.antialias
+	}
+	if m&extMaskFont != 0 {
+		p.state.font = s.font
+		p.state.fontSize = s.fontSize
+	}
+	if m&extMaskSMaskNone != 0 {
+		p.state.style.SoftMask = nil
+	}
+	if m&extMaskTRDefault != 0 {
+		p.state.style.Transfer = nil
+	}
+}
+
 // extState 读取已支持的外部图形状态，未列出的私有或扩展键按规范忽略
 // 入参: a 图形状态操作数, offset 当前内容流中的字节位置
 // 返回: error 错误信息
@@ -2774,6 +2962,13 @@ func (p *pageInterpreter) extState(a []Object, offset int64) error {
 	name, ok := a[0].(Name)
 	if !ok {
 		return fmt.Errorf("invalid graphics state name")
+	}
+	canCache := !p.opaqueGroup && !p.uncoloredPattern && !p.uncoloredType3
+	if canCache && p.extStates != nil {
+		if snap := p.extStates[name]; snap != nil && (snap.mask&extMaskTK == 0 || !p.inText) {
+			p.applyExtStateSnapshot(snap)
+			return nil
+		}
 	}
 	resources, err := p.reader.Resolve(p.resources["ExtGState"])
 	if err != nil {
@@ -2799,35 +2994,62 @@ func (p *pageInterpreter) extState(a []Object, offset int64) error {
 	if !ok {
 		return fmt.Errorf("invalid external graphics state")
 	}
-	return p.applyExtState(dict)
+	var snap *extStateSnapshot
+	if canCache {
+		snap = &extStateSnapshot{}
+	}
+	cacheable, err := p.applyExtStateCapture(dict, snap)
+	if err != nil {
+		return err
+	}
+	if canCache && cacheable {
+		if p.extStates == nil {
+			p.extStates = make(map[Name]*extStateSnapshot, 4)
+		}
+		p.extStates[name] = snap
+	}
+	return nil
 }
 
 // applyExtState 解释图形状态字典，保留间接空值和字段覆盖顺序
 // 入参: dict 图形状态字典
 // 返回: error 参数或资源错误
 func (p *pageInterpreter) applyExtState(dict Dictionary) error {
+	_, err := p.applyExtStateCapture(dict, nil)
+	return err
+}
+
+// applyExtStateCapture 解释图形状态字典并按需记录可复用快照，使用小栈数组排序已知键
+// 入参: dict 图形状态字典, snap 可选快照输出
+// 返回: bool 快照是否可安全复用, error 参数或资源错误
+func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSnapshot) (bool, error) {
 	if p.uncoloredPattern {
-		for _, key := range []Name{"RI", "TR", "TR2", "BG", "BG2", "UCR", "UCR2", "HT"} {
+		for _, key := range [8]Name{"RI", "TR", "TR2", "BG", "BG2", "UCR", "UCR2", "HT"} {
 			value, err := p.reader.Resolve(dict[key])
 			if err != nil {
-				return err
+				return false, err
 			}
 			if value != nil {
-				return fmt.Errorf("color graphics state in uncolored content")
+				return false, fmt.Errorf("color graphics state in uncolored content")
 			}
 		}
 	}
 	nonstrokingOverprint, err := p.reader.Resolve(dict["op"])
 	if err != nil {
-		return err
+		return false, err
 	}
-	for _, key := range slices.Sorted(maps.Keys(dict)) {
-		value := dict[key]
+	var keyBuf [32]Name
+	keys := keyBuf[:0]
+	for key := range dict {
 		switch key {
 		case "Type", "TK", "HT", "HTO", "UseBlackPtComp", "D", "FL", "TR", "TR2", "Font", "RI", "ca", "CA", "LW", "LC", "LJ", "ML", "BM", "SMask", "AIS", "SA", "OP", "op", "OPM", "SM", "AAPL:AA", "BG", "BG2", "UCR", "UCR2":
-		default:
-			continue
+			keys = append(keys, key)
 		}
+	}
+	sortNames(keys)
+	cacheable := snap != nil
+	for _, key := range keys {
+		value := dict[key]
 		if p.uncoloredType3 {
 			switch key {
 			case "RI", "TR", "TR2", "BG", "BG2", "UCR", "UCR2", "HT":
@@ -2837,7 +3059,7 @@ func (p *pageInterpreter) applyExtState(dict Dictionary) error {
 		if key == "TR" || key == "BG" || key == "UCR" {
 			replacement, err := p.reader.Resolve(dict[key+"2"])
 			if err != nil {
-				return err
+				return false, err
 			}
 			if replacement != nil {
 				continue
@@ -2845,7 +3067,7 @@ func (p *pageInterpreter) applyExtState(dict Dictionary) error {
 		}
 		value, err = p.reader.Resolve(value)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if value == nil {
 			continue
@@ -2853,51 +3075,64 @@ func (p *pageInterpreter) applyExtState(dict Dictionary) error {
 		switch key {
 		case "Type":
 			if value != Name("ExtGState") {
+				cacheable = false
 				if err := p.operationWarning(Operation{Operator: "gs"}, "invalid graphics state object type; state entries retained"); err != nil {
-					return err
+					return false, err
 				}
 			}
 		case "TK":
 			flag, ok := value.(Boolean)
 			if !ok || p.inText && p.visitor.Warning == nil {
-				return fmt.Errorf("invalid text knockout state")
+				return false, fmt.Errorf("invalid text knockout state")
 			}
 			if p.inText {
+				cacheable = false
 				if err := p.operationWarning(Operation{Operator: "gs"}, "invalid text knockout state inside text object; subsequent text uses updated state"); err != nil {
-					return err
+					return false, err
 				}
 			}
 			p.state.nonKnockout = !bool(flag)
+			if cacheable {
+				snap.mask |= extMaskTK
+				snap.nonKnockout = p.state.nonKnockout
+			}
 		case "HT":
+			cacheable = false
 			p.state.style.Halftone, err = p.displayHalftone(dict[key])
 			if err != nil {
-				return err
+				return false, err
 			}
 		case "HTO":
+			cacheable = false
 			values, err := p.reader.numberArray(value, 2)
 			if err != nil {
-				return err
+				return false, err
 			}
 			origin := p.state.matrix.Apply(Point{values[0], values[1]})
 			if math.IsNaN(origin.X) || math.IsInf(origin.X, 0) || math.IsNaN(origin.Y) || math.IsInf(origin.Y, 0) {
-				return fmt.Errorf("invalid halftone origin")
+				return false, fmt.Errorf("invalid halftone origin")
 			}
 			p.state.style.HalftoneOrigin = &origin
 		case "UseBlackPtComp":
 			mode, ok := value.(Name)
 			if !ok || mode != "ON" && mode != "OFF" && mode != "Default" {
-				return fmt.Errorf("invalid black point compensation")
+				return false, fmt.Errorf("invalid black point compensation")
 			}
 			p.state.style.BlackPointCompensation = mode
+			if cacheable {
+				snap.mask |= extMaskBlackPtComp
+				snap.blackPtComp = mode
+			}
 		case "D":
 			values, ok := value.(Array)
 			if !ok || len(values) != 2 {
+				cacheable = false
 				if p.visitor.Warning == nil {
-					return fmt.Errorf("invalid graphics state dash pattern")
+					return false, fmt.Errorf("invalid graphics state dash pattern")
 				}
 				p.state.style.Dash, p.state.style.DashPhase = nil, 0
 				if err := p.operationWarning(Operation{Operator: "gs"}, "invalid graphics state dash pattern; solid line default used"); err != nil {
-					return err
+					return false, err
 				}
 				continue
 			}
@@ -2905,190 +3140,314 @@ func (p *pageInterpreter) applyExtState(dict Dictionary) error {
 			for i := range values {
 				values[i], err = p.reader.Resolve(values[i])
 				if err != nil {
-					return err
+					return false, err
 				}
 			}
 			if arr, ok := values[0].(Array); ok {
 				if len(arr) > maxDashElements {
-					return fmt.Errorf("%w: dash array length limit exceeded", ErrStreamLimitExceeded)
+					return false, fmt.Errorf("%w: dash array length limit exceeded", ErrStreamLimitExceeded)
 				}
 				resolved := make(Array, len(arr))
 				for i := range arr {
 					if i&255 == 0 && p.ctx != nil {
 						if err := p.ctx.Err(); err != nil {
-							return err
+							return false, err
 						}
 					}
 					resolved[i], err = p.reader.Resolve(arr[i])
 					if err != nil {
-						return err
+						return false, err
 					}
 				}
 				values[0] = resolved
 			}
+			cacheable = false
 			if err := p.operation(Operation{Operator: "d", Operands: values}); err != nil {
-				return err
+				return false, err
 			}
 		case "FL":
+			cacheable = false
 			if err := p.operation(Operation{Operator: "i", Operands: []Object{value}}); err != nil {
-				return err
+				return false, err
 			}
 		case "TR", "TR2":
 			if value == Name("Default") {
 				if key == "TR" {
+					cacheable = false
 					if err := p.operationWarning(Operation{Operator: "gs"}, "TR Default uses device transfer default"); err != nil {
-						return err
+						return false, err
 					}
 				}
 				p.state.style.Transfer = nil
+				if cacheable {
+					snap.mask |= extMaskTRDefault
+				}
 				continue
 			}
+			cacheable = false
 			p.state.style.Transfer, err = p.reader.readTransferFunctionContext(p.ctx, value)
 			if err != nil {
-				return err
+				return false, err
 			}
 		case "Font":
 			array, ok := value.(Array)
 			if !ok || len(array) != 2 {
-				return fmt.Errorf("invalid graphics state font")
+				return false, fmt.Errorf("invalid graphics state font")
 			}
 			size, err := p.reader.number(array[1])
 			if err != nil {
-				return err
+				return false, err
 			}
 			if math.IsNaN(size) || math.IsInf(size, 0) {
-				return fmt.Errorf("invalid font size")
+				return false, fmt.Errorf("invalid font size")
 			}
 			font, err := p.reader.ReadFontContext(p.ctx, array[0])
 			if err != nil {
-				return err
+				return false, err
 			}
 			p.state.font, p.state.fontSize = font, size
+			if cacheable {
+				snap.mask |= extMaskFont
+				snap.font = font
+				snap.fontSize = size
+			}
 		case "RI":
 			intent, ok := value.(Name)
 			if !ok {
-				return fmt.Errorf("invalid rendering intent")
+				return false, fmt.Errorf("invalid rendering intent")
 			}
-			p.state.style.RenderingIntent = normalizeRenderingIntent(intent)
+			normalized := normalizeRenderingIntent(intent)
+			p.state.style.RenderingIntent = normalized
+			if cacheable {
+				snap.mask |= extMaskIntent
+				snap.intent = normalized
+			}
 		case "ca", "CA":
-			n, err := numbers([]Object{value}, 1)
+			alpha, err := numberOperand(value)
 			if err != nil {
-				return err
+				return false, err
 			}
-			if n[0] < 0 || n[0] > 1 {
+			if alpha < 0 || alpha > 1 {
+				cacheable = false
 				if err := p.operationWarning(Operation{Operator: "gs"}, "invalid alpha; current opacity retained"); err != nil {
-					return err
+					return false, err
 				}
 				continue
 			}
-			if p.opaqueGroup && n[0] != 1 {
-				return &UnsupportedError{Feature: "transparent group content"}
+			if p.opaqueGroup && alpha != 1 {
+				return false, &UnsupportedError{Feature: "transparent group content"}
 			}
 			if key == "ca" {
-				p.state.style.Fill.Alpha = n[0]
+				p.state.style.Fill.Alpha = alpha
+				if cacheable {
+					snap.mask |= extMaskFillAlpha
+					snap.fillAlpha = alpha
+				}
 			} else {
-				p.state.style.Stroke.Alpha = n[0]
+				p.state.style.Stroke.Alpha = alpha
+				if cacheable {
+					snap.mask |= extMaskStrokeAlpha
+					snap.strokeAlpha = alpha
+				}
 			}
 		case "LW", "LC", "LJ", "ML":
-			operator := map[Name]string{"LW": "w", "LC": "J", "LJ": "j", "ML": "M"}[key]
+			num, numErr := numberOperand(value)
+			if numErr == nil {
+				switch key {
+				case "LW":
+					if num >= 0 {
+						p.state.style.LineWidth = num
+						if cacheable {
+							snap.mask |= extMaskLineWidth
+							snap.lineWidth = num
+						}
+						continue
+					}
+				case "LC":
+					if num >= 0 && num <= 2 && num == math.Trunc(num) {
+						p.state.style.Cap = int(num)
+						if cacheable {
+							snap.mask |= extMaskCap
+							snap.cap = int(num)
+						}
+						continue
+					}
+				case "LJ":
+					if num >= 0 && num <= 2 && num == math.Trunc(num) {
+						p.state.style.Join = int(num)
+						if cacheable {
+							snap.mask |= extMaskJoin
+							snap.join = int(num)
+						}
+						continue
+					}
+				case "ML":
+					if num >= 1 {
+						p.state.style.MiterLimit = num
+						if cacheable {
+							snap.mask |= extMaskMiterLimit
+							snap.miterLimit = num
+						}
+						continue
+					}
+				}
+			}
+			cacheable = false
+			var operator string
+			switch key {
+			case "LW":
+				operator = "w"
+			case "LC":
+				operator = "J"
+			case "LJ":
+				operator = "j"
+			case "ML":
+				operator = "M"
+			}
 			if err := p.operation(Operation{Operator: operator, Operands: []Object{value}}); err != nil {
-				return err
+				return false, err
 			}
 		case "BM":
 			mode, err := p.reader.readBlendMode(p.ctx, value)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if p.opaqueGroup && mode != "Normal" && mode != "Compatible" {
-				return &UnsupportedError{Feature: "isolated transparency group"}
+				return false, &UnsupportedError{Feature: "isolated transparency group"}
 			}
 			p.state.style.BlendMode = mode
+			if cacheable {
+				snap.mask |= extMaskBlendMode
+				snap.blendMode = mode
+			}
 		case "SMask":
 			if value == Name("None") {
 				p.state.style.SoftMask = nil
+				if cacheable {
+					snap.mask |= extMaskSMaskNone
+				}
 			} else {
+				cacheable = false
 				mask, err := p.readSoftMask(value)
 				if err != nil {
-					return err
+					return false, err
 				}
 				if p.opaqueGroup {
-					return &UnsupportedError{Feature: "isolated transparency group"}
+					return false, &UnsupportedError{Feature: "isolated transparency group"}
 				}
 				p.state.style.SoftMask = mask
 			}
 		case "AIS":
 			flag, ok := value.(Boolean)
 			if !ok {
-				return fmt.Errorf("invalid graphics state flag %q", key)
+				return false, fmt.Errorf("invalid graphics state flag %q", key)
 			}
 			p.state.style.AlphaIsShape = bool(flag)
+			if cacheable {
+				snap.mask |= extMaskAlphaIsShape
+				snap.alphaIsShape = bool(flag)
+			}
 		case "SA", "OP", "op":
 			flag, ok := value.(Boolean)
 			if !ok {
-				return fmt.Errorf("invalid graphics state flag %q", key)
+				return false, fmt.Errorf("invalid graphics state flag %q", key)
 			}
 			switch key {
 			case "SA":
 				p.state.style.StrokeAdjust = bool(flag)
+				if cacheable {
+					snap.mask |= extMaskStrokeAdjust
+					snap.strokeAdjust = bool(flag)
+				}
 			case "OP":
 				p.state.style.StrokeOverprint = bool(flag)
+				if cacheable {
+					snap.mask |= extMaskStrokeOverprint
+					snap.strokeOverprint = bool(flag)
+				}
 				if nonstrokingOverprint == nil {
 					p.state.style.FillOverprint = bool(flag)
+					if cacheable {
+						snap.mask |= extMaskFillOverprint
+						snap.fillOverprint = bool(flag)
+					}
 				}
 			case "op":
 				p.state.style.FillOverprint = bool(flag)
+				if cacheable {
+					snap.mask |= extMaskFillOverprint
+					snap.fillOverprint = bool(flag)
+				}
 			}
 		case "OPM":
 			if value != Integer(0) && value != Integer(1) {
-				return fmt.Errorf("invalid overprint mode")
+				return false, fmt.Errorf("invalid overprint mode")
 			}
-			p.state.style.OverprintMode = int(value.(Integer))
+			mode := int(value.(Integer))
+			p.state.style.OverprintMode = mode
+			if cacheable {
+				snap.mask |= extMaskOverprintMode
+				snap.overprintMode = mode
+			}
 		case "SM":
-			n, err := numbers([]Object{value}, 1)
+			sm, err := numberOperand(value)
 			if err != nil {
+				cacheable = false
 				if p.visitor.Warning == nil {
-					return fmt.Errorf("invalid smoothness tolerance")
+					return false, fmt.Errorf("invalid smoothness tolerance")
 				}
 				if err := p.operationWarning(Operation{Operator: "gs"}, "invalid smoothness tolerance ignored"); err != nil {
-					return err
+					return false, err
 				}
 				continue
 			}
-			if n[0] < 0 || n[0] > 1 {
+			if sm < 0 || sm > 1 {
+				cacheable = false
 				if p.visitor.Warning == nil {
-					return fmt.Errorf("invalid smoothness tolerance")
+					return false, fmt.Errorf("invalid smoothness tolerance")
 				}
 				if err := p.operationWarning(Operation{Operator: "gs"}, "smoothness tolerance out of range clamped"); err != nil {
-					return err
+					return false, err
 				}
-				clamped := math.Max(0, math.Min(1, n[0]))
+				clamped := math.Max(0, math.Min(1, sm))
 				p.state.style.Smoothness = &clamped
 				continue
 			}
-			p.state.style.Smoothness = &n[0]
+			smCopy := sm
+			p.state.style.Smoothness = &smCopy
+			if cacheable {
+				snap.mask |= extMaskSmoothness
+				snap.smoothness = &smCopy
+			}
 		case "AAPL:AA":
 			flag, ok := value.(Boolean)
 			if !ok {
+				cacheable = false
 				if p.visitor.Warning == nil {
-					return fmt.Errorf("invalid antialias flag")
+					return false, fmt.Errorf("invalid antialias flag")
 				}
 				if err := p.operationWarning(Operation{Operator: "gs"}, "invalid antialias flag ignored"); err != nil {
-					return err
+					return false, err
 				}
 				continue
 			}
 			v := bool(flag)
 			p.state.style.Antialias = &v
+			if cacheable {
+				snap.mask |= extMaskAntialias
+				snap.antialias = &v
+			}
 		case "BG", "BG2", "UCR", "UCR2":
+			cacheable = false
 			var function *ColorFunction
 			if value == Name("Identity") {
 				if err := p.operationWarning(Operation{Operator: "gs"}, "named identity color function uses device default"); err != nil {
-					return err
+					return false, err
 				}
 			} else if (key != "BG2" && key != "UCR2") || value != Name("Default") {
 				function, err = p.reader.readColorFunctionContext(p.ctx, value)
 				if err != nil {
-					return err
+					return false, err
 				}
 			}
 			if key == "BG" || key == "BG2" {
@@ -3098,7 +3457,7 @@ func (p *pageInterpreter) applyExtState(dict Dictionary) error {
 			}
 		}
 	}
-	return nil
+	return cacheable, nil
 }
 
 // readBlendMode 读取标准混合模式，数组按优先顺序选择支持的名称并周期性检查取消

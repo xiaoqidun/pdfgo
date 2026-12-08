@@ -17,11 +17,35 @@ package pdfgo
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"math"
 	"strconv"
 	"strings"
 )
+
+// fastPow10 保存float64精确可表示的10的0..22次幂查找表，保证快速浮点解析逐bit等价于strconv.ParseFloat
+var fastPow10 = [23]float64{
+	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+	1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+	1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+}
+
+// hexNibbleTable 保存十六进制字符到半字节值的映射，非法字符为-1
+var hexNibbleTable = func() [256]int8 {
+	var t [256]int8
+	for i := range t {
+		t[i] = -1
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		t[c] = int8(c - '0')
+	}
+	for c := byte('a'); c <= 'f'; c++ {
+		t[c] = int8(c - 'a' + 10)
+	}
+	for c := byte('A'); c <= 'F'; c++ {
+		t[c] = int8(c - 'A' + 10)
+	}
+	return t
+}()
 
 // objectParser 维护解析位置、嵌套深度及试探读取的窗口耗尽状态
 type objectParser struct {
@@ -78,6 +102,67 @@ func parseFastInt(raw []byte) (int64, bool) {
 		}
 		value = value*10 + int64(b-'0')
 	}
+	if neg {
+		value = -value
+	}
+	return value, true
+}
+
+// parseFastReal 无分配精确解析常见ASCII十进制小数，仅在IEEE 754单次除法逐bit等价于strconv.ParseFloat范围内生效
+// 入参: raw 原始词法字节
+// 返回: float64 浮点值, bool 是否快速解析成功
+func parseFastReal(raw []byte) (float64, bool) {
+	if len(raw) == 0 || len(raw) > 24 {
+		return 0, false
+	}
+	i, neg := 0, false
+	if raw[0] == '-' {
+		neg = true
+		i = 1
+	} else if raw[0] == '+' {
+		i = 1
+	}
+	if i == len(raw) {
+		return 0, false
+	}
+	var mantissa uint64
+	digits := 0
+	sigDigits := 0
+	fracDigits := 0
+	sawDot := false
+	for ; i < len(raw); i++ {
+		b := raw[i]
+		if b >= '0' && b <= '9' {
+			digits++
+			d := uint64(b - '0')
+			if mantissa != 0 || d != 0 {
+				sigDigits++
+				if sigDigits > 15 {
+					return 0, false
+				}
+				mantissa = mantissa*10 + d
+			}
+			if sawDot {
+				fracDigits++
+			}
+			continue
+		}
+		if b == '.' && !sawDot {
+			sawDot = true
+			continue
+		}
+		return 0, false
+	}
+	if !sawDot || digits == 0 || fracDigits > 22 {
+		return 0, false
+	}
+	if mantissa == 0 {
+		if neg {
+			return math.Copysign(0, -1), true
+		}
+		return 0, true
+	}
+	value := float64(mantissa) / fastPow10[fracDigits]
 	if neg {
 		value = -value
 	}
@@ -310,6 +395,9 @@ func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 	if value, ok := parseFastInt(raw); ok {
 		return p.integerOrReference(value), nil
 	}
+	if value, ok := parseFastReal(raw); ok {
+		return Real(value), nil
+	}
 	if len(raw) == 4 && bytes.Equal(raw, []byte("true")) {
 		return Boolean(true), nil
 	}
@@ -396,11 +484,11 @@ func (p *objectParser) name(ctx context.Context) (Object, error) {
 			if p.pos+2 > len(p.data) {
 				return nil, p.fail("incomplete name escape")
 			}
-			var decoded [1]byte
-			if _, err := hex.Decode(decoded[:], p.data[p.pos:p.pos+2]); err != nil {
+			hi, lo := hexNibbleTable[p.data[p.pos]], hexNibbleTable[p.data[p.pos+1]]
+			if hi < 0 || lo < 0 {
 				return nil, p.fail("invalid name escape")
 			}
-			b = decoded[0]
+			b = byte(hi<<4 | lo)
 			p.pos += 2
 		}
 		if b == 0 {
@@ -411,20 +499,50 @@ func (p *objectParser) name(ctx context.Context) (Object, error) {
 	return Name(value), nil
 }
 
-// literalString 读取括号字符串并处理嵌套与转义
+// literalString 读取括号字符串并处理嵌套与转义，普通无转义串走单次切片复制快路
 // 入参: ctx 可选取消上下文
 // 返回: Object 字符串对象, error 语法或取消错误
 func (p *objectParser) literalString(ctx context.Context) (Object, error) {
 	p.pos++
+	start := p.pos
+	data := p.data
+	for p.pos < len(data) {
+		if ctx != nil && (p.pos-start)&4095 == 4095 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		b := data[p.pos]
+		if b == ')' {
+			res := make(String, p.pos-start)
+			copy(res, data[start:p.pos])
+			p.pos++
+			return res, nil
+		}
+		if b == '\\' || b == '(' || b == '\r' {
+			break
+		}
+		p.pos++
+	}
+	if p.pos == len(data) {
+		if p.final && p.warning != nil {
+			res := make(String, p.pos-start)
+			copy(res, data[start:p.pos])
+			p.warning(Diagnostic{Offset: p.base + int64(p.pos), Message: "literal string terminated at source EOF; decoded bytes retained"})
+			return res, nil
+		}
+		return nil, p.fail("unterminated literal string")
+	}
 	level := 1
-	value := String{}
-	for steps := 0; p.pos < len(p.data); steps++ {
+	value := make(String, p.pos-start, (p.pos-start)+16)
+	copy(value, data[start:p.pos])
+	for steps := 0; p.pos < len(data); steps++ {
 		if ctx != nil && steps&255 == 255 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
-		b := p.data[p.pos]
+		b := data[p.pos]
 		p.pos++
 		switch b {
 		case '(':
@@ -435,15 +553,15 @@ func (p *objectParser) literalString(ctx context.Context) (Object, error) {
 				return value, nil
 			}
 		case '\r':
-			if p.pos < len(p.data) && p.data[p.pos] == '\n' {
+			if p.pos < len(data) && data[p.pos] == '\n' {
 				p.pos++
 			}
 			b = '\n'
 		case '\\':
-			if p.pos == len(p.data) {
+			if p.pos == len(data) {
 				return nil, p.fail("incomplete string escape")
 			}
-			b = p.data[p.pos]
+			b = data[p.pos]
 			p.pos++
 			switch b {
 			case 'n':
@@ -459,15 +577,15 @@ func (p *objectParser) literalString(ctx context.Context) (Object, error) {
 			case '\n':
 				continue
 			case '\r':
-				if p.pos < len(p.data) && p.data[p.pos] == '\n' {
+				if p.pos < len(data) && data[p.pos] == '\n' {
 					p.pos++
 				}
 				continue
 			default:
 				if b >= '0' && b <= '7' {
 					v := int(b - '0')
-					for n := 1; n < 3 && p.pos < len(p.data) && p.data[p.pos] >= '0' && p.data[p.pos] <= '7'; n++ {
-						v = v*8 + int(p.data[p.pos]-'0')
+					for n := 1; n < 3 && p.pos < len(data) && data[p.pos] >= '0' && data[p.pos] <= '7'; n++ {
+						v = v*8 + int(data[p.pos]-'0')
 						p.pos++
 					}
 					b = byte(v)
@@ -483,52 +601,83 @@ func (p *objectParser) literalString(ctx context.Context) (Object, error) {
 	return nil, p.fail("unterminated literal string")
 }
 
-// hexString 读取十六进制字符串
+// hexString 单遍解码十六进制字符串，短串复用栈缓冲避免中间切片分配
 // 入参: ctx 可选取消上下文
 // 返回: Object 字符串对象, error 语法或取消错误
 func (p *objectParser) hexString(ctx context.Context) (Object, error) {
 	p.pos++
-	var digits []byte
-	invalid := false
-	for steps := 0; p.pos < len(p.data); steps++ {
+	var stackBuf [64]byte
+	out := stackBuf[:0]
+	onHeap := false
+	var high byte
+	haveHigh := false
+	warnedInvalid := false
+	hasInvalid := false
+	data := p.data
+	for steps := 0; p.pos < len(data); steps++ {
 		if ctx != nil && steps&255 == 255 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
-		b := p.data[p.pos]
+		b := data[p.pos]
 		p.pos++
 		if b == '>' {
-			if len(digits)%2 != 0 {
-				digits = append(digits, '0')
-			}
-			value := make(String, len(digits)/2)
-			if _, err := hex.Decode(value, digits); err != nil {
+			if hasInvalid {
 				return nil, p.fail("invalid hex string")
 			}
-			return value, nil
+			if haveHigh {
+				out = append(out, high<<4)
+			}
+			if !onHeap && len(out) <= len(stackBuf) {
+				res := make(String, len(out))
+				copy(res, out)
+				return res, nil
+			}
+			return String(out), nil
 		}
-		if !isSpace(b) {
-			if p.warning != nil && !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F') {
-				if !invalid {
+		if isSpace(b) {
+			continue
+		}
+		nib := hexNibbleTable[b]
+		if nib < 0 {
+			if p.warning != nil {
+				if !warnedInvalid {
 					p.warning(Diagnostic{Offset: p.base + int64(p.pos-1), Message: "invalid hex string digits ignored; valid nibbles retained"})
-					invalid = true
+					warnedInvalid = true
 				}
 				continue
 			}
-			digits = append(digits, b)
+			hasInvalid = true
+			continue
 		}
+		if !haveHigh {
+			high = byte(nib)
+			haveHigh = true
+			continue
+		}
+		if !onHeap && len(out) == len(stackBuf) {
+			heapBuf := make([]byte, len(out), len(stackBuf)*2)
+			copy(heapBuf, out)
+			out = heapBuf
+			onHeap = true
+		}
+		out = append(out, high<<4|byte(nib))
+		haveHigh = false
 	}
 	if p.final && p.warning != nil {
-		if len(digits)%2 != 0 {
-			digits = append(digits, '0')
+		if haveHigh {
+			out = append(out, high<<4)
 		}
-		value := make(String, len(digits)/2)
-		if _, err := hex.Decode(value, digits); err != nil {
-			return nil, p.fail("invalid hex string")
+		var res String
+		if !onHeap && len(out) <= len(stackBuf) {
+			res = make(String, len(out))
+			copy(res, out)
+		} else {
+			res = String(out)
 		}
 		p.warning(Diagnostic{Offset: p.base + int64(p.pos), Message: "hex string terminated at source EOF; decoded bytes retained"})
-		return value, nil
+		return res, nil
 	}
 	return nil, p.fail("unterminated hex string")
 }

@@ -30,8 +30,11 @@ import (
 	"math/big"
 	"os"
 	"runtime"
+	"sync"
+	"sync/atomic"
 
 	"github.com/xiaoqidun/j2kgo"
+	"github.com/xiaoqidun/jbig2"
 	"golang.org/x/image/draw"
 )
 
@@ -43,6 +46,15 @@ var inv255FloatLUT = func() [256]float64 {
 	var t [256]float64
 	for i := range t {
 		t[i] = float64(i) / 255.0
+	}
+	return t
+}()
+
+// mul257FloatLUT 预计算8位整数扩展到16位后的浮点查找表，与float64(uint16(v)*257)逐bit一致
+var mul257FloatLUT = func() [256]float64 {
+	var t [256]float64
+	for i := range t {
+		t[i] = float64(uint16(i) * 257)
 	}
 	return t
 }()
@@ -78,25 +90,27 @@ type ImageComponents struct {
 
 // imageComponentView 在独立原始样本上应用设备色映射，不展开整幅十六位缓冲
 type imageComponentView struct {
-	source      image.Image
-	mask        *imageResample
-	channels    int
-	ranges      []float64
-	keys        []float64
-	matte       []float64
-	inverted    bool
-	embedded    bool
-	maximum     float64
-	maxima      []float64
-	fastSimple  bool
-	srcNRGBA    *image.NRGBA
-	srcGray     *image.Gray
-	srcYCbCr    *image.YCbCr
-	srcNRGBA64  *image.NRGBA64
-	srcPacked1  *packedGrayImage
-	maskGray    *image.Gray
-	maskPacked1 *packedGrayImage
-	maskDirect  bool
+	source        image.Image
+	mask          *imageResample
+	channels      int
+	ranges        []float64
+	keys          []float64
+	matte         []float64
+	inverted      bool
+	embedded      bool
+	maximum       float64
+	maxima        []float64
+	fastSimple    bool
+	srcNRGBA      *image.NRGBA
+	srcGray       *image.Gray
+	srcYCbCr      *image.YCbCr
+	srcNRGBA64    *image.NRGBA64
+	srcPacked1    *packedGrayImage
+	srcCMYK       *image.CMYK
+	srcPackedCMYK *packedCMYKImage
+	maskGray      *image.Gray
+	maskPacked1   *packedGrayImage
+	maskDirect    bool
 }
 
 // imageComponentSample 保留超过四色的原始图像分量
@@ -611,9 +625,24 @@ func (i *ImageComponents) SampleRow(coords [][2]int, dstValues [][4]float64, dst
 	}
 }
 
-// initFastPath 预解析底层具体像素与遮罩类型，为无色键、无哑光且默认Decode的视图启用零断言快路径
+// CMYK8Bytes 返回无遮罩、无色键且默认Decode的只读8位打包CMYK像素缓冲与行跨度，不复制像素
+// 返回: []byte 按CMYK顺序交错的只读像素切片（对应Rect.Min起算）, int 行字节跨度, bool 是否满足零拷贝8位CMYK视图
+func (i *ImageComponents) CMYK8Bytes() ([]byte, int, bool) {
+	if i == nil || i.view == nil || i.Space == nil || i.Space.Model != "DeviceCMYK" || !i.view.fastSimple || i.view.channels != 4 || i.view.mask != nil || i.view.embedded {
+		return nil, 0, false
+	}
+	if src := i.view.srcCMYK; src != nil && src.Rect == i.Rect {
+		return src.Pix, src.Stride, true
+	}
+	if src := i.view.srcPackedCMYK; src != nil && src.depth == 8 && src.rect == i.Rect {
+		return src.data, src.stride, true
+	}
+	return nil, 0, false
+}
+
+// initFastPath 预解析底层具体像素与遮罩类型，为无色键、无哑光且默认Decode的视图启用零断言快路径（含4通道CMYK）
 func (s *imageComponentView) initFastPath() {
-	if len(s.keys) != 0 || len(s.matte) != 0 || s.channels > 3 {
+	if len(s.keys) != 0 || len(s.matte) != 0 || s.channels > 4 {
 		return
 	}
 	for c := 0; c < s.channels; c++ {
@@ -621,23 +650,38 @@ func (s *imageComponentView) initFastPath() {
 			return
 		}
 	}
-	switch src := s.source.(type) {
-	case *image.NRGBA:
-		s.srcNRGBA = src
-		s.fastSimple = true
-	case *image.Gray:
-		s.srcGray = src
-		s.fastSimple = true
-	case *image.YCbCr:
-		s.srcYCbCr = src
-		s.fastSimple = true
-	case *image.NRGBA64:
-		s.srcNRGBA64 = src
-		s.fastSimple = true
-	case *packedGrayImage:
-		if src.depth == 1 {
-			s.srcPacked1 = src
+	if s.channels == 4 {
+		if !s.embedded {
+			switch src := s.source.(type) {
+			case *image.CMYK:
+				s.srcCMYK = src
+				s.fastSimple = true
+			case *packedCMYKImage:
+				if src.depth == 8 {
+					s.srcPackedCMYK = src
+					s.fastSimple = true
+				}
+			}
+		}
+	} else {
+		switch src := s.source.(type) {
+		case *image.NRGBA:
+			s.srcNRGBA = src
 			s.fastSimple = true
+		case *image.Gray:
+			s.srcGray = src
+			s.fastSimple = true
+		case *image.YCbCr:
+			s.srcYCbCr = src
+			s.fastSimple = true
+		case *image.NRGBA64:
+			s.srcNRGBA64 = src
+			s.fastSimple = true
+		case *packedGrayImage:
+			if src.depth == 1 {
+				s.srcPacked1 = src
+				s.fastSimple = true
+			}
 		}
 	}
 	if s.mask != nil && s.mask.source.Bounds() == s.mask.bounds {
@@ -690,6 +734,23 @@ func (s *imageComponentView) valuesAt(x, y int) ([4]float64, float64) {
 			}
 		}
 		switch {
+		case s.srcCMYK != nil:
+			off := s.srcCMYK.PixOffset(x, y)
+			pix := s.srcCMYK.Pix
+			values[0] = inv255FloatLUT[pix[off]]
+			values[1] = inv255FloatLUT[pix[off+1]]
+			values[2] = inv255FloatLUT[pix[off+2]]
+			values[3] = inv255FloatLUT[pix[off+3]]
+			return values, a
+		case s.srcPackedCMYK != nil:
+			sb := s.srcPackedCMYK.rect
+			off := (y-sb.Min.Y)*s.srcPackedCMYK.stride + (x-sb.Min.X)*4
+			pix := s.srcPackedCMYK.data
+			values[0] = inv255FloatLUT[pix[off]]
+			values[1] = inv255FloatLUT[pix[off+1]]
+			values[2] = inv255FloatLUT[pix[off+2]]
+			values[3] = inv255FloatLUT[pix[off+3]]
+			return values, a
 		case s.srcNRGBA != nil:
 			off := s.srcNRGBA.PixOffset(x, y)
 			pix := s.srcNRGBA.Pix
@@ -1479,7 +1540,12 @@ func ResizeImage(ctx context.Context, src image.Image, size image.Point) (image.
 			src = imageScaleSource{Image: src}
 		}
 	}
-	if int64(width) > optimizationBufferLimit/32/int64(bounds.Dy()) || int64(bounds.Dx()) > optimizationBufferLimit/32 || int64(bounds.Dy()) > optimizationBufferLimit/32 {
+	estSpan := int64(4)*int64(bounds.Dy())/int64(height) + 4
+	estRing := int64(1)
+	for estRing < estSpan && estRing < optimizationBufferLimit {
+		estRing <<= 1
+	}
+	if int64(width) > optimizationBufferLimit/32/estRing || int64(bounds.Dx()) > optimizationBufferLimit/32 || int64(bounds.Dy()) > optimizationBufferLimit/32 {
 		rows := max(1, min(32, 65536/width))
 		cols := 65536
 		sub := dst.(interface {
@@ -1576,8 +1642,427 @@ func catmullRomUint16(value float64) uint16 {
 	return 0
 }
 
-// scaleCatmullRom 执行两遍可分离Catmull-Rom缩放，逐行及长行分段检查上下文取消
-// 入参: ctx 取消上下文, dst 目标图像, src 支持十六位预乘采样的源图像, bounds 源图像边界, width 目标宽度, height 目标高度
+// catmullRomRingSize 计算覆盖垂直滑动窗口最大跨度所需的2的幂行缓冲槽数
+// 入参: vert 垂直权重分布
+// 返回: int 2的幂环缓冲行数
+func catmullRomRingSize(vert *catmullRomDistrib) int {
+	maxSpan := 1
+	for _, span := range vert.spans {
+		if span.end > span.start {
+			lo := vert.contribs[span.start].coord
+			hi := vert.contribs[span.end-1].coord
+			if d := hi - lo + 1; d > maxSpan {
+				maxSpan = d
+			}
+		}
+	}
+	ring := 1
+	for ring < maxSpan {
+		ring <<= 1
+	}
+	return ring
+}
+
+// catmullRomHorizScratch 保存单个工作Goroutine水平解包复用的行缓冲
+type catmullRomHorizScratch struct {
+	premul []uint16
+	rgb16  []uint16
+	gray   []byte
+	rgba64 []color.RGBA64
+}
+
+// computeCatmullRomHorizRow 按源图像具体类型计算单行水平Catmull-Rom滤波结果，严格保持float64累加顺序
+// 入参: ctx 取消Context, dst 目标滤波行, src 源图像, bounds 源图像边界, sy 源行相对偏移, horiz 水平权重分布, scratch 复用行缓冲
+// 返回: error 取消错误
+func computeCatmullRomHorizRow(ctx context.Context, dst [][4]float64, src image.RGBA64Image, bounds image.Rectangle, sy int, horiz *catmullRomDistrib, scratch *catmullRomHorizScratch) error {
+	y := bounds.Min.Y + sy
+	srcW := bounds.Dx()
+	spans := horiz.spans
+	contribs := horiz.contribs
+	switch s := src.(type) {
+	case *image.NRGBA:
+		if cap(scratch.premul) < srcW*4 {
+			scratch.premul = make([]uint16, srcW*4)
+		}
+		pm := scratch.premul[:srcW*4]
+		row := s.Pix[s.PixOffset(bounds.Min.X, y):]
+		for sx := 0; sx < srcW; sx++ {
+			so := sx * 4
+			a := row[so+3]
+			if a == 255 {
+				pm[so] = uint16(row[so]) * 257
+				pm[so+1] = uint16(row[so+1]) * 257
+				pm[so+2] = uint16(row[so+2]) * 257
+				pm[so+3] = 0xffff
+			} else if a == 0 {
+				pm[so], pm[so+1], pm[so+2], pm[so+3] = 0, 0, 0, 0
+			} else {
+				a32 := uint32(a)
+				pm[so] = uint16((uint32(row[so]) * 257 * a32) / 255)
+				pm[so+1] = uint16((uint32(row[so+1]) * 257 * a32) / 255)
+				pm[so+2] = uint16((uint32(row[so+2]) * 257 * a32) / 255)
+				pm[so+3] = uint16(a) * 257
+			}
+		}
+		for dx, span := range spans {
+			hc := contribs[span.start:span.end]
+			var pr, pg, pb, pa float64
+			if len(hc) > 512 {
+				for i, c := range hc {
+					if i&255 == 255 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					off := c.coord * 4
+					w := c.weight
+					pr += float64(pm[off]) * w
+					pg += float64(pm[off+1]) * w
+					pb += float64(pm[off+2]) * w
+					pa += float64(pm[off+3]) * w
+				}
+			} else {
+				for _, c := range hc {
+					off := c.coord * 4
+					w := c.weight
+					pr += float64(pm[off]) * w
+					pg += float64(pm[off+1]) * w
+					pb += float64(pm[off+2]) * w
+					pa += float64(pm[off+3]) * w
+				}
+			}
+			inv := span.invTotalWeightFFFF
+			dst[dx] = [4]float64{pr * inv, pg * inv, pb * inv, pa * inv}
+		}
+	case *image.RGBA:
+		row := s.Pix[s.PixOffset(bounds.Min.X, y):]
+		for dx, span := range spans {
+			hc := contribs[span.start:span.end]
+			var pr, pg, pb, pa float64
+			if len(hc) > 512 {
+				for i, c := range hc {
+					if i&255 == 255 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					off := c.coord * 4
+					w := c.weight
+					pr += mul257FloatLUT[row[off]] * w
+					pg += mul257FloatLUT[row[off+1]] * w
+					pb += mul257FloatLUT[row[off+2]] * w
+					pa += mul257FloatLUT[row[off+3]] * w
+				}
+			} else {
+				for _, c := range hc {
+					off := c.coord * 4
+					w := c.weight
+					pr += mul257FloatLUT[row[off]] * w
+					pg += mul257FloatLUT[row[off+1]] * w
+					pb += mul257FloatLUT[row[off+2]] * w
+					pa += mul257FloatLUT[row[off+3]] * w
+				}
+			}
+			inv := span.invTotalWeightFFFF
+			dst[dx] = [4]float64{pr * inv, pg * inv, pb * inv, pa * inv}
+		}
+	case *image.Gray:
+		row := s.Pix[s.PixOffset(bounds.Min.X, y):]
+		for dx, span := range spans {
+			hc := contribs[span.start:span.end]
+			var pg, pa float64
+			if len(hc) > 512 {
+				for i, c := range hc {
+					if i&255 == 255 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					w := c.weight
+					pg += mul257FloatLUT[row[c.coord]] * w
+					pa += 65535.0 * w
+				}
+			} else {
+				for _, c := range hc {
+					w := c.weight
+					pg += mul257FloatLUT[row[c.coord]] * w
+					pa += 65535.0 * w
+				}
+			}
+			inv := span.invTotalWeightFFFF
+			gv := pg * inv
+			dst[dx] = [4]float64{gv, gv, gv, pa * inv}
+		}
+	case *image.YCbCr:
+		if cap(scratch.rgb16) < srcW*3 {
+			scratch.rgb16 = make([]uint16, srcW*3)
+		}
+		rgb := scratch.rgb16[:srcW*3]
+		yRow := s.Y[s.YOffset(bounds.Min.X, y):]
+		var cRowOff int
+		switch s.SubsampleRatio {
+		case image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio440, image.YCbCrSubsampleRatio410:
+			cRowOff = (y/2 - s.Rect.Min.Y/2) * s.CStride
+		default:
+			cRowOff = (y - s.Rect.Min.Y) * s.CStride
+		}
+		cbRow := s.Cb[cRowOff:]
+		crRow := s.Cr[cRowOff:]
+		switch s.SubsampleRatio {
+		case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+			cMinX := s.Rect.Min.X / 2
+			for sx := 0; sx < srcW; sx++ {
+				ci := (bounds.Min.X+sx)/2 - cMinX
+				yy1 := int32(yRow[sx]) * 0x10101
+				cb1 := int32(cbRow[ci]) - 128
+				cr1 := int32(crRow[ci]) - 128
+				r := yy1 + 91881*cr1
+				if uint32(r)&0xff000000 == 0 {
+					r >>= 8
+				} else {
+					r = ^(r >> 31) & 0xffff
+				}
+				g := yy1 - 22554*cb1 - 46802*cr1
+				if uint32(g)&0xff000000 == 0 {
+					g >>= 8
+				} else {
+					g = ^(g >> 31) & 0xffff
+				}
+				b := yy1 + 116130*cb1
+				if uint32(b)&0xff000000 == 0 {
+					b >>= 8
+				} else {
+					b = ^(b >> 31) & 0xffff
+				}
+				o := sx * 3
+				rgb[o], rgb[o+1], rgb[o+2] = uint16(r), uint16(g), uint16(b)
+			}
+		case image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio440:
+			cOff := bounds.Min.X - s.Rect.Min.X
+			for sx := 0; sx < srcW; sx++ {
+				yy1 := int32(yRow[sx]) * 0x10101
+				cb1 := int32(cbRow[cOff+sx]) - 128
+				cr1 := int32(crRow[cOff+sx]) - 128
+				r := yy1 + 91881*cr1
+				if uint32(r)&0xff000000 == 0 {
+					r >>= 8
+				} else {
+					r = ^(r >> 31) & 0xffff
+				}
+				g := yy1 - 22554*cb1 - 46802*cr1
+				if uint32(g)&0xff000000 == 0 {
+					g >>= 8
+				} else {
+					g = ^(g >> 31) & 0xffff
+				}
+				b := yy1 + 116130*cb1
+				if uint32(b)&0xff000000 == 0 {
+					b >>= 8
+				} else {
+					b = ^(b >> 31) & 0xffff
+				}
+				o := sx * 3
+				rgb[o], rgb[o+1], rgb[o+2] = uint16(r), uint16(g), uint16(b)
+			}
+		case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+			cMinX := s.Rect.Min.X / 4
+			for sx := 0; sx < srcW; sx++ {
+				ci := (bounds.Min.X+sx)/4 - cMinX
+				yy1 := int32(yRow[sx]) * 0x10101
+				cb1 := int32(cbRow[ci]) - 128
+				cr1 := int32(crRow[ci]) - 128
+				r := yy1 + 91881*cr1
+				if uint32(r)&0xff000000 == 0 {
+					r >>= 8
+				} else {
+					r = ^(r >> 31) & 0xffff
+				}
+				g := yy1 - 22554*cb1 - 46802*cr1
+				if uint32(g)&0xff000000 == 0 {
+					g >>= 8
+				} else {
+					g = ^(g >> 31) & 0xffff
+				}
+				b := yy1 + 116130*cb1
+				if uint32(b)&0xff000000 == 0 {
+					b >>= 8
+				} else {
+					b = ^(b >> 31) & 0xffff
+				}
+				o := sx * 3
+				rgb[o], rgb[o+1], rgb[o+2] = uint16(r), uint16(g), uint16(b)
+			}
+		default:
+			for sx := 0; sx < srcW; sx++ {
+				ci := s.COffset(bounds.Min.X+sx, y)
+				yy1 := int32(yRow[sx]) * 0x10101
+				cb1 := int32(s.Cb[ci]) - 128
+				cr1 := int32(s.Cr[ci]) - 128
+				r := yy1 + 91881*cr1
+				if uint32(r)&0xff000000 == 0 {
+					r >>= 8
+				} else {
+					r = ^(r >> 31) & 0xffff
+				}
+				g := yy1 - 22554*cb1 - 46802*cr1
+				if uint32(g)&0xff000000 == 0 {
+					g >>= 8
+				} else {
+					g = ^(g >> 31) & 0xffff
+				}
+				b := yy1 + 116130*cb1
+				if uint32(b)&0xff000000 == 0 {
+					b >>= 8
+				} else {
+					b = ^(b >> 31) & 0xffff
+				}
+				o := sx * 3
+				rgb[o], rgb[o+1], rgb[o+2] = uint16(r), uint16(g), uint16(b)
+			}
+		}
+		for dx, span := range spans {
+			hc := contribs[span.start:span.end]
+			var pr, pg, pb, pa float64
+			if len(hc) > 512 {
+				for i, c := range hc {
+					if i&255 == 255 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					off := c.coord * 3
+					w := c.weight
+					pr += float64(rgb[off]) * w
+					pg += float64(rgb[off+1]) * w
+					pb += float64(rgb[off+2]) * w
+					pa += 65535.0 * w
+				}
+			} else {
+				for _, c := range hc {
+					off := c.coord * 3
+					w := c.weight
+					pr += float64(rgb[off]) * w
+					pg += float64(rgb[off+1]) * w
+					pb += float64(rgb[off+2]) * w
+					pa += 65535.0 * w
+				}
+			}
+			inv := span.invTotalWeightFFFF
+			dst[dx] = [4]float64{pr * inv, pg * inv, pb * inv, pa * inv}
+		}
+	case *jbig2.Image:
+		if cap(scratch.gray) < srcW {
+			scratch.gray = make([]byte, srcW)
+		}
+		gr := scratch.gray[:srcW]
+		rowBits := s.RowBytes(y)
+		if len(rowBits) == 0 {
+			clear(gr)
+		} else if bounds.Min.X == 0 {
+			fullBytes := srcW >> 3
+			for bi := 0; bi < fullBytes; bi++ {
+				b := rowBits[bi]
+				o := bi << 3
+				gr[o] = ((b >> 7) & 1) - 1
+				gr[o+1] = ((b >> 6) & 1) - 1
+				gr[o+2] = ((b >> 5) & 1) - 1
+				gr[o+3] = ((b >> 4) & 1) - 1
+				gr[o+4] = ((b >> 3) & 1) - 1
+				gr[o+5] = ((b >> 2) & 1) - 1
+				gr[o+6] = ((b >> 1) & 1) - 1
+				gr[o+7] = (b & 1) - 1
+			}
+			for sx := fullBytes << 3; sx < srcW; sx++ {
+				gr[sx] = ((rowBits[sx>>3] >> uint(7-(sx&7))) & 1) - 1
+			}
+		} else {
+			for sx := 0; sx < srcW; sx++ {
+				x := bounds.Min.X + sx
+				gr[sx] = ((rowBits[x>>3] >> uint(7-(x&7))) & 1) - 1
+			}
+		}
+		for dx, span := range spans {
+			hc := contribs[span.start:span.end]
+			var pg, pa float64
+			if len(hc) > 512 {
+				for i, c := range hc {
+					if i&255 == 255 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					w := c.weight
+					if gr[c.coord] != 0 {
+						pg += 65535.0 * w
+					}
+					pa += 65535.0 * w
+				}
+			} else {
+				for _, c := range hc {
+					w := c.weight
+					if gr[c.coord] != 0 {
+						pg += 65535.0 * w
+					}
+					pa += 65535.0 * w
+				}
+			}
+			inv := span.invTotalWeightFFFF
+			gv := pg * inv
+			dst[dx] = [4]float64{gv, gv, gv, pa * inv}
+		}
+	default:
+		if len(contribs) <= srcW {
+			for dx, span := range spans {
+				var pr, pg, pb, pa float64
+				for i, c := range contribs[span.start:span.end] {
+					if i&255 == 255 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					pu := src.RGBA64At(bounds.Min.X+c.coord, y)
+					w := c.weight
+					pr += float64(pu.R) * w
+					pg += float64(pu.G) * w
+					pb += float64(pu.B) * w
+					pa += float64(pu.A) * w
+				}
+				inv := span.invTotalWeightFFFF
+				dst[dx] = [4]float64{pr * inv, pg * inv, pb * inv, pa * inv}
+			}
+			return nil
+		}
+		if cap(scratch.rgba64) < srcW {
+			scratch.rgba64 = make([]color.RGBA64, srcW)
+		}
+		line := scratch.rgba64[:srcW]
+		for sx := 0; sx < srcW; sx++ {
+			if sx&255 == 255 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			line[sx] = src.RGBA64At(bounds.Min.X+sx, y)
+		}
+		for dx, span := range spans {
+			var pr, pg, pb, pa float64
+			for _, c := range contribs[span.start:span.end] {
+				pu := line[c.coord]
+				w := c.weight
+				pr += float64(pu.R) * w
+				pg += float64(pu.G) * w
+				pb += float64(pu.B) * w
+				pa += float64(pu.A) * w
+			}
+			inv := span.invTotalWeightFFFF
+			dst[dx] = [4]float64{pr * inv, pg * inv, pb * inv, pa * inv}
+		}
+	}
+	return nil
+}
+
+// scaleCatmullRom 执行滑动窗口行环缓冲与按条带全核并行的Catmull-Rom缩放，保持严格相同float64累加顺序
+// 入参: ctx 取消Context, dst 目标图像, src 支持十六位预乘采样的源图像, bounds 源图像边界, width 目标宽度, height 目标高度
 // 返回: error 取消错误
 func scaleCatmullRom(ctx context.Context, dst draw.Image, src image.RGBA64Image, bounds image.Rectangle, width, height int) error {
 	srcH := bounds.Dy()
@@ -1589,135 +2074,208 @@ func scaleCatmullRom(ctx context.Context, dst draw.Image, src image.RGBA64Image,
 	if err != nil {
 		return err
 	}
-	if grayDst, ok := dst.(*image.Gray); ok {
-		graySrc := src.(*image.Gray)
-		tmp := make([]float64, width*srcH)
-		for sy := 0; sy < srcH; sy++ {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			srcRow := graySrc.Pix[sy*graySrc.Stride:]
-			base := sy * width
-			for dx, span := range horiz.spans {
-				if dx&255 == 255 {
-					if err := ctx.Err(); err != nil {
-						return err
+	ringRows := catmullRomRingSize(&vert)
+	ringMask := ringRows - 1
+	workers := innerWorkersFromContext(ctx)
+	if workers <= 0 {
+		workers = optimizeWorkers(0)
+	}
+	if height < workers*2 || width*height < 32768 {
+		workers = 1
+	}
+	if workers > 1 {
+		perWorker := int64(ringRows) * int64(width) * 32
+		if _, ok := dst.(*image.Gray); ok {
+			perWorker = int64(ringRows) * int64(width) * 8
+		}
+		if perWorker > 0 && int64(workers)*perWorker > optimizationBufferLimit {
+			workers = max(1, int(optimizationBufferLimit/perWorker))
+		}
+	}
+	var canceled atomic.Bool
+	runStripe := func(yStart, yEnd int) {
+		if grayDst, ok := dst.(*image.Gray); ok {
+			if graySrc, srcOK := src.(*image.Gray); srcOK {
+				ring := make([]float64, ringRows*width)
+				computedEnd := -1
+				for dy := yStart; dy < yEnd; dy++ {
+					if canceled.Load() || ctx.Err() != nil {
+						canceled.Store(true)
+						return
 					}
-				}
-				var sum float64
-				for i, c := range horiz.contribs[span.start:span.end] {
-					if i&255 == 255 {
-						if err := ctx.Err(); err != nil {
-							return err
+					span := vert.spans[dy]
+					contribs := vert.contribs[span.start:span.end]
+					if len(contribs) > 0 {
+						minSY := contribs[0].coord
+						maxSY := contribs[len(contribs)-1].coord
+						startSY := minSY
+						if computedEnd > startSY {
+							startSY = computedEnd
+						}
+						for sy := startSY; sy <= maxSY; sy++ {
+							if err := ctx.Err(); err != nil {
+								canceled.Store(true)
+								return
+							}
+							srcRow := graySrc.Pix[graySrc.PixOffset(bounds.Min.X, bounds.Min.Y+sy):]
+							dstRow := ring[(sy&ringMask)*width:]
+							for dx, hSpan := range horiz.spans {
+								hc := horiz.contribs[hSpan.start:hSpan.end]
+								var sum float64
+								if len(hc) > 512 {
+									for i, c := range hc {
+										if i&255 == 255 && ctx.Err() != nil {
+											canceled.Store(true)
+											return
+										}
+										sum += mul257FloatLUT[srcRow[c.coord]] * c.weight
+									}
+								} else {
+									for _, c := range hc {
+										sum += mul257FloatLUT[srcRow[c.coord]] * c.weight
+									}
+								}
+								dstRow[dx] = sum * hSpan.invTotalWeightFFFF
+							}
+						}
+						if maxSY+1 > computedEnd {
+							computedEnd = maxSY + 1
 						}
 					}
-					sum += float64(uint16(srcRow[c.coord])*257) * c.weight
+					outRow := grayDst.Pix[dy*grayDst.Stride:]
+					if len(contribs) > 512 {
+						for dx := 0; dx < width; dx++ {
+							var sum float64
+							for i, c := range contribs {
+								if i&255 == 255 && ctx.Err() != nil {
+									canceled.Store(true)
+									return
+								}
+								sum += ring[(c.coord&ringMask)*width+dx] * c.weight
+							}
+							outRow[dx] = uint8(catmullRomUint16(sum*span.invTotalWeight) >> 8)
+						}
+					} else {
+						for dx := 0; dx < width; dx++ {
+							var sum float64
+							for _, c := range contribs {
+								sum += ring[(c.coord&ringMask)*width+dx] * c.weight
+							}
+							outRow[dx] = uint8(catmullRomUint16(sum*span.invTotalWeight) >> 8)
+						}
+					}
 				}
-				tmp[base+dx] = sum * span.invTotalWeightFFFF
+				return
 			}
 		}
-		for dy, span := range vert.spans {
-			if err := ctx.Err(); err != nil {
-				return err
+		nrgbaDst := dst.(*image.NRGBA)
+		ring := make([][4]float64, ringRows*width)
+		var scratch catmullRomHorizScratch
+		computedEnd := -1
+		for dy := yStart; dy < yEnd; dy++ {
+			if canceled.Load() || ctx.Err() != nil {
+				canceled.Store(true)
+				return
 			}
-			dstRow := grayDst.Pix[dy*grayDst.Stride:]
+			span := vert.spans[dy]
 			contribs := vert.contribs[span.start:span.end]
-			for dx := 0; dx < width; dx++ {
-				if dx&255 == 255 {
+			if len(contribs) > 0 {
+				minSY := contribs[0].coord
+				maxSY := contribs[len(contribs)-1].coord
+				startSY := minSY
+				if computedEnd > startSY {
+					startSY = computedEnd
+				}
+				for sy := startSY; sy <= maxSY; sy++ {
 					if err := ctx.Err(); err != nil {
-						return err
+						canceled.Store(true)
+						return
+					}
+					rowBase := (sy & ringMask) * width
+					if err := computeCatmullRomHorizRow(ctx, ring[rowBase:rowBase+width], src, bounds, sy, &horiz, &scratch); err != nil {
+						canceled.Store(true)
+						return
 					}
 				}
-				var sum float64
-				for i, c := range contribs {
-					if i&255 == 255 {
-						if err := ctx.Err(); err != nil {
-							return err
+				if maxSY+1 > computedEnd {
+					computedEnd = maxSY + 1
+				}
+			}
+			outRow := nrgbaDst.Pix[dy*nrgbaDst.Stride:]
+			invV := span.invTotalWeight
+			longVert := len(contribs) > 512
+			for dx := 0; dx < width; dx++ {
+				var pr, pg, pb, pa float64
+				if longVert {
+					for i, c := range contribs {
+						if i&255 == 255 && ctx.Err() != nil {
+							canceled.Store(true)
+							return
 						}
+						p := &ring[(c.coord&ringMask)*width+dx]
+						w := c.weight
+						pr += p[0] * w
+						pg += p[1] * w
+						pb += p[2] * w
+						pa += p[3] * w
 					}
-					sum += tmp[c.coord*width+dx] * c.weight
+				} else {
+					for _, c := range contribs {
+						p := &ring[(c.coord&ringMask)*width+dx]
+						w := c.weight
+						pr += p[0] * w
+						pg += p[1] * w
+						pb += p[2] * w
+						pa += p[3] * w
+					}
 				}
-				dstRow[dx] = uint8(catmullRomUint16(sum*span.invTotalWeight) >> 8)
+				if pr > pa {
+					pr = pa
+				}
+				if pg > pa {
+					pg = pa
+				}
+				if pb > pa {
+					pb = pa
+				}
+				r16 := catmullRomUint16(pr * invV)
+				g16 := catmullRomUint16(pg * invV)
+				b16 := catmullRomUint16(pb * invV)
+				a16 := catmullRomUint16(pa * invV)
+				di := dx * 4
+				if a16 == 0xffff {
+					outRow[di] = uint8(r16 >> 8)
+					outRow[di+1] = uint8(g16 >> 8)
+					outRow[di+2] = uint8(b16 >> 8)
+					outRow[di+3] = 0xff
+				} else if a16 == 0 {
+					outRow[di], outRow[di+1], outRow[di+2], outRow[di+3] = 0, 0, 0, 0
+				} else {
+					a32 := uint32(a16)
+					outRow[di] = uint8((uint32(r16) * 0xffff / a32) >> 8)
+					outRow[di+1] = uint8((uint32(g16) * 0xffff / a32) >> 8)
+					outRow[di+2] = uint8((uint32(b16) * 0xffff / a32) >> 8)
+					outRow[di+3] = uint8(a16 >> 8)
+				}
 			}
 		}
+	}
+	if workers <= 1 {
+		runStripe(0, height)
 		return ctx.Err()
 	}
-	nrgbaDst := dst.(*image.NRGBA)
-	tmp := make([][4]float64, width*srcH)
-	for sy := 0; sy < srcH; sy++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		y := bounds.Min.Y + sy
-		base := sy * width
-		for dx, span := range horiz.spans {
-			if dx&255 == 255 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			var pr, pg, pb, pa float64
-			for i, c := range horiz.contribs[span.start:span.end] {
-				if i&255 == 255 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-				}
-				pu := src.RGBA64At(bounds.Min.X+c.coord, y)
-				pr += float64(pu.R) * c.weight
-				pg += float64(pu.G) * c.weight
-				pb += float64(pu.B) * c.weight
-				pa += float64(pu.A) * c.weight
-			}
-			tmp[base+dx] = [4]float64{
-				pr * span.invTotalWeightFFFF,
-				pg * span.invTotalWeightFFFF,
-				pb * span.invTotalWeightFFFF,
-				pa * span.invTotalWeightFFFF,
-			}
-		}
+	var wg sync.WaitGroup
+	for w := 0; w < workers-1; w++ {
+		y0 := w * height / workers
+		y1 := (w + 1) * height / workers
+		wg.Add(1)
+		go func(start, end int) {
+			defer wg.Done()
+			runStripe(start, end)
+		}(y0, y1)
 	}
-	for dy, span := range vert.spans {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		contribs := vert.contribs[span.start:span.end]
-		for dx := 0; dx < width; dx++ {
-			if dx&255 == 255 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			var pr, pg, pb, pa float64
-			for i, c := range contribs {
-				if i&255 == 255 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-				}
-				p := &tmp[c.coord*width+dx]
-				pr += p[0] * c.weight
-				pg += p[1] * c.weight
-				pb += p[2] * c.weight
-				pa += p[3] * c.weight
-			}
-			if pr > pa {
-				pr = pa
-			}
-			if pg > pa {
-				pg = pa
-			}
-			if pb > pa {
-				pb = pa
-			}
-			nrgbaDst.SetRGBA64(dx, dy, color.RGBA64{
-				R: catmullRomUint16(pr * span.invTotalWeight),
-				G: catmullRomUint16(pg * span.invTotalWeight),
-				B: catmullRomUint16(pb * span.invTotalWeight),
-				A: catmullRomUint16(pa * span.invTotalWeight),
-			})
-		}
-	}
+	runStripe((workers-1)*height/workers, height)
+	wg.Wait()
 	return ctx.Err()
 }
 
@@ -2230,7 +2788,7 @@ func imageOpaqueContext(ctx context.Context, source image.Image) (bool, error) {
 		return result, err
 	}
 	switch s := source.(type) {
-	case *image.Gray, *image.Gray16, *image.CMYK, *image.YCbCr, *packedGrayImage, *mappedGrayImage, *packedCMYKImage:
+	case *image.Gray, *image.Gray16, *image.CMYK, *image.YCbCr, *jbig2.Image, *packedGrayImage, *mappedGrayImage, *packedCMYKImage:
 		return true, nil
 	case *jpxSampleImage:
 		if s.alpha < 0 {

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"strconv"
 	"sync"
@@ -54,8 +55,11 @@ type Reader struct {
 	originalSize       int64
 	closer             io.Closer
 	xref               map[int64]xrefEntry
+	xrefData           *xrefStore
+	shared             *readerSharedCache
 	cache              *objectCache
 	loading            map[Reference]bool
+	loadingFonts       map[Reference]bool
 	destinations       map[string]Object
 	legacyDestinations Dictionary
 	fonts              map[Reference]*Font
@@ -133,9 +137,68 @@ type objectCacheEntry struct {
 	next  *objectCacheEntry
 }
 
+// flightCall 表示正在执行中的去重加载调用
+type flightCall[V any] struct {
+	done chan struct{}
+	val  V
+	err  error
+}
+
+// singleFlight 为跨Fork并发读取提供泛型去重防惊群调用控制
+type singleFlight[K comparable, V any] struct {
+	mu    sync.Mutex
+	calls map[K]*flightCall[V]
+}
+
+// xrefStore 通过原子快照与写时复制支持无锁并发读取交叉引用表
+type xrefStore struct {
+	mu   sync.Mutex
+	curr atomic.Pointer[map[int64]xrefEntry]
+}
+
+// fontCacheKey 区分字体引用与宽松恢复模式
+type fontCacheKey struct {
+	ref     Reference
+	lenient bool
+}
+
+// cachedFont 保存只读已解析字体及其解析诊断
+type cachedFont struct {
+	font     *Font
+	warnings []Diagnostic
+}
+
+// objStmKey 区分对象流引用与宽松恢复模式
+type objStmKey struct {
+	ref     Reference
+	lenient bool
+}
+
+// cachedObjStm 保存解压后的只读对象流及其解析诊断
+type cachedObjStm struct {
+	stream   *objectStream
+	warnings []Diagnostic
+}
+
+// readerSharedCache 保存可跨Fork安全共享的字体、对象流及ICC配置缓存
+type readerSharedCache struct {
+	fontMu         sync.RWMutex
+	fonts          map[fontCacheKey]cachedFont
+	fontCacheBytes int64
+	fontFlight     singleFlight[fontCacheKey, cachedFont]
+	objStmMu       sync.RWMutex
+	objStms        [8]*cachedObjStm
+	objStmKeys     [8]objStmKey
+	objStmFlight   singleFlight[objStmKey, *cachedObjStm]
+	iccMu          sync.RWMutex
+	colorProfiles  map[[32]byte]*iccColorSpace
+	iccCacheBytes  int64
+	iccFlight      singleFlight[[32]byte, *iccColorSpace]
+}
+
 // objectCache 管理PDF对象缓存，对流对象按字节预算执行LRU淘汰并保持并发安全
 type objectCache struct {
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	shared  atomic.Bool
 	closed  atomic.Bool
 	origin  *objectCache
@@ -146,6 +209,96 @@ type objectCache struct {
 	tail    *objectCacheEntry
 	used    int64
 	budget  int64
+}
+
+// do 合并相同键的并发加载，隔离调用方Context取消错误
+// 入参: ctx 可选取消Context, key 去重键, fn 实际加载函数
+// 返回: V 加载结果, error 加载或取消错误
+func (g *singleFlight[K, V]) do(ctx context.Context, key K, fn func() (V, error)) (V, error) {
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				var zero V
+				return zero, err
+			}
+		}
+		g.mu.Lock()
+		if call, ok := g.calls[key]; ok {
+			g.mu.Unlock()
+			if ctx != nil {
+				select {
+				case <-call.done:
+				case <-ctx.Done():
+					var zero V
+					return zero, ctx.Err()
+				}
+			} else {
+				<-call.done
+			}
+			if call.err != nil && (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) && (ctx == nil || ctx.Err() == nil) {
+				continue
+			}
+			return call.val, call.err
+		}
+		call := &flightCall[V]{done: make(chan struct{})}
+		if g.calls == nil {
+			g.calls = make(map[K]*flightCall[V])
+		}
+		g.calls[key] = call
+		g.mu.Unlock()
+		val, err := g.runCall(key, call, fn)
+		return val, err
+	}
+}
+
+// runCall 执行实际加载回调并确保无论正常返回或异常均清理挂起项并唤醒等待者
+// 入参: key 去重键, call 本次调用节点, fn 加载回调
+// 返回: V 加载结果, error 加载错误
+func (g *singleFlight[K, V]) runCall(key K, call *flightCall[V], fn func() (V, error)) (V, error) {
+	defer func() {
+		g.mu.Lock()
+		delete(g.calls, key)
+		g.mu.Unlock()
+		close(call.done)
+	}()
+	call.val, call.err = fn()
+	return call.val, call.err
+}
+
+// newXrefStore 使用初始交叉引用表创建无锁只读快照存储
+// 入参: entries 交叉引用映射
+// 返回: *xrefStore 快照存储
+func newXrefStore(entries map[int64]xrefEntry) *xrefStore {
+	s := &xrefStore{}
+	s.curr.Store(&entries)
+	return s
+}
+
+// newReaderSharedCache 创建跨Fork共享的并发安全解析缓存
+// 返回: *readerSharedCache 共享缓存实例
+func newReaderSharedCache() *readerSharedCache {
+	return &readerSharedCache{}
+}
+
+// clear 释放共享缓存中保留的全部字体、对象流及ICC配置引用
+func (s *readerSharedCache) clear() {
+	if s == nil {
+		return
+	}
+	s.fontMu.Lock()
+	clear(s.fonts)
+	s.fonts = nil
+	s.fontCacheBytes = 0
+	s.fontMu.Unlock()
+	s.objStmMu.Lock()
+	clear(s.objStms[:])
+	clear(s.objStmKeys[:])
+	s.objStmMu.Unlock()
+	s.iccMu.Lock()
+	clear(s.colorProfiles)
+	s.colorProfiles = nil
+	s.iccCacheBytes = 0
+	s.iccMu.Unlock()
 }
 
 // newObjectCache 创建带流字节预算的对象缓存
@@ -307,7 +460,7 @@ func NewReaderWithOptions(source io.ReaderAt, size int64, options ReaderOptions)
 		options.Warning(Diagnostic{Message: "invalid PDF version " + version + "; using 1.7"})
 		version = "1.7"
 	}
-	r := &Reader{Version: version, source: io.NewSectionReader(source, int64(header), size-int64(header)), size: size - int64(header), xref: map[int64]xrefEntry{}, cache: newObjectCache(streamCacheBudget), loading: map[Reference]bool{}, deviceProfile: deviceProfile, jbig2Globals: newJBIG2GlobalsCache()}
+	r := &Reader{Version: version, source: io.NewSectionReader(source, int64(header), size-int64(header)), size: size - int64(header), xref: map[int64]xrefEntry{}, shared: newReaderSharedCache(), cache: newObjectCache(streamCacheBudget), loading: map[Reference]bool{}, deviceProfile: deviceProfile, jbig2Globals: newJBIG2GlobalsCache()}
 	r.originalSource, r.originalSize = source, size
 	r.warning = options.Warning
 	r.textShaper = options.ShapeText
@@ -328,6 +481,7 @@ func NewReaderWithOptions(source io.ReaderAt, size int64, options ReaderOptions)
 		r.xref, r.Trailer = index, trailer
 		r.warning(Diagnostic{Message: "rebuilt cross-reference from validated object boundaries: " + err.Error()})
 	}
+	r.xrefData = newXrefStore(r.xref)
 	if err := r.openSecurity(options.Password, options.PasswordUTF8); err != nil {
 		return nil, err
 	}
@@ -406,32 +560,48 @@ func (c *objectCache) isClosed() bool {
 	return c.origin != nil && c.origin != c && c.origin.closed.Load()
 }
 
-// get 按流解密模式查询缓存对象，隔离普通流与内嵌文件流缓存
+// get 按流解密模式查询缓存对象，非流对象与流队头命中仅持读锁
 // 入参: ref 对象引用, embedded 是否按内嵌文件流模式查询
 // 返回: Object 缓存对象, bool 是否命中
 func (c *objectCache) get(ref Reference, embedded bool) (Object, bool) {
 	if c == nil {
 		return nil, false
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
 	if c.isClosed() {
+		c.mu.RUnlock()
 		return nil, false
 	}
 	if c.pinned != nil {
 		if value, ok := c.pinned[ref]; ok {
+			c.mu.RUnlock()
 			return value, true
 		}
 	}
 	if value, ok := c.objects[ref]; ok {
+		c.mu.RUnlock()
 		return value, true
 	}
-	if entry, ok := c.streams[streamCacheKey{ref: ref, embedded: embedded}]; ok {
-		c.unlinkLocked(entry)
-		c.pushFrontLocked(entry)
-		return entry.value, true
+	key := streamCacheKey{ref: ref, embedded: embedded}
+	entry, ok := c.streams[key]
+	if !ok {
+		c.mu.RUnlock()
+		return nil, false
 	}
-	return nil, false
+	value := entry.value
+	needMove := entry != c.head
+	c.mu.RUnlock()
+	if needMove {
+		c.mu.Lock()
+		if !c.isClosed() {
+			if cur, exists := c.streams[key]; exists && cur == entry && cur != c.head {
+				c.unlinkLocked(cur)
+				c.pushFrontLocked(cur)
+			}
+		}
+		c.mu.Unlock()
+	}
+	return value, true
 }
 
 // set 按流解密模式写入对象缓存，隔离普通流与内嵌文件流缓存
@@ -489,8 +659,8 @@ func (c *objectCache) has(ref Reference) bool {
 	if c == nil {
 		return false
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	if c.isClosed() {
 		return false
 	}
@@ -534,8 +704,8 @@ func (c *objectCache) snapshot() map[Reference]bool {
 	if c == nil {
 		return map[Reference]bool{}
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	result := make(map[Reference]bool, len(c.objects)+len(c.streams)+len(c.pinned))
 	for ref := range c.pinned {
 		result[ref] = true
@@ -608,8 +778,8 @@ func (c *objectCache) cloneWithPinned(pinned map[Reference]Object) *objectCache 
 		return clone
 	}
 	clone.origin = c.origin
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	if len(c.pinned) > 0 {
 		if clone.pinned == nil {
 			clone.pinned = make(map[Reference]Object, len(c.pinned))
@@ -677,30 +847,64 @@ func (c *objectCache) evictLocked() {
 	}
 }
 
-// xrefEntry 并发安全读取单个交叉引用条目
+// isUnsharedRoot 判断阅读器是否为未派生并发视图的根阅读器
+// 返回: bool 是否为独占根阅读器
+func (r *Reader) isUnsharedRoot() bool {
+	return r != nil && r.owner == nil && (r.cache == nil || !r.cache.shared.Load())
+}
+
+// isShared 判断阅读器是否处于跨Fork共享状态
+// 返回: bool 是否已共享
+func (r *Reader) isShared() bool {
+	return r != nil && (r.owner != nil || r.cache != nil && r.cache.shared.Load())
+}
+
+// xrefMap 无锁获取当前只读交叉引用表快照
+// 返回: map[int64]xrefEntry 只读交叉引用映射
+func (r *Reader) xrefMap() map[int64]xrefEntry {
+	if r == nil {
+		return nil
+	}
+	if r.xrefData != nil {
+		if m := r.xrefData.curr.Load(); m != nil {
+			return *m
+		}
+	}
+	return r.xref
+}
+
+// xrefEntry 无锁读取单个交叉引用条目
 // 入参: number 对象编号
 // 返回: xrefEntry 交叉引用条目, bool 是否存在
 func (r *Reader) xrefEntry(number int64) (xrefEntry, bool) {
-	if r.cache != nil {
-		r.cache.mu.Lock()
-		entry, ok := r.xref[number]
-		r.cache.mu.Unlock()
-		return entry, ok
-	}
-	entry, ok := r.xref[number]
+	entry, ok := r.xrefMap()[number]
 	return entry, ok
 }
 
-// setXrefEntry 并发安全更新单个交叉引用条目，避免与并发Fork克隆冲突
+// setXrefEntry 通过写时复制并发安全更新单个交叉引用条目，不阻塞正常只读路径
 // 入参: number 对象编号, entry 交叉引用条目
 func (r *Reader) setXrefEntry(number int64, entry xrefEntry) {
-	if r.cache != nil {
-		r.cache.mu.Lock()
+	if r.xrefData == nil {
+		if r.xref == nil {
+			r.xref = make(map[int64]xrefEntry)
+		}
 		r.xref[number] = entry
-		r.cache.mu.Unlock()
 		return
 	}
-	r.xref[number] = entry
+	r.xrefData.mu.Lock()
+	var next map[int64]xrefEntry
+	if old := r.xrefData.curr.Load(); old != nil {
+		next = make(map[int64]xrefEntry, len(*old)+1)
+		maps.Copy(next, *old)
+	} else {
+		next = make(map[int64]xrefEntry, 1)
+	}
+	next[number] = entry
+	r.xrefData.curr.Store(&next)
+	if r.isUnsharedRoot() {
+		r.xref = next
+	}
+	r.xrefData.mu.Unlock()
 }
 
 // isClosed 判断阅读器自身或共享源缓存是否已关闭，支持派生视图并发安全检查
@@ -734,6 +938,7 @@ func (r *Reader) Close() error {
 		cache.head = nil
 		cache.tail = nil
 		cache.used = 0
+		r.shared.clear()
 	}
 	if r.security != nil {
 		clear(r.security.key)
@@ -746,7 +951,10 @@ func (r *Reader) Close() error {
 	r.originalSize = 0
 	r.closer = nil
 	r.xref = nil
+	r.xrefData = nil
+	r.shared = nil
 	r.loading = nil
+	r.loadingFonts = nil
 	r.destinations = nil
 	r.legacyDestinations = nil
 	r.fonts = nil
@@ -1017,16 +1225,10 @@ func (r *Reader) recoverObjectOffset(ref Reference, expected int64) (int64, bool
 // 返回: bool 是否落在已索引流内, error 源读取错误
 func (r *Reader) insideIndexedStream(offset int64, target Reference) (bool, error) {
 	previous := int64(-1)
-	if r.cache != nil {
-		r.cache.mu.Lock()
-	}
-	for number, entry := range r.xref {
+	for number, entry := range r.xrefMap() {
 		if number != target.Number && entry.kind == 1 && entry.position >= 0 && entry.position < offset {
 			previous = max(previous, entry.position)
 		}
-	}
-	if r.cache != nil {
-		r.cache.mu.Unlock()
 	}
 	if previous < 0 {
 		return false, nil
@@ -1412,7 +1614,7 @@ func (r *Reader) scanCrossReferences() (map[int64]xrefEntry, Dictionary, error) 
 						}
 					}
 				}
-				_, next, err := r.streamExtent(end, int64(length), ref)
+				_, next, _, err := r.streamExtent(end, int64(length), ref)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1461,16 +1663,10 @@ func (r *Reader) scanCrossReferences() (map[int64]xrefEntry, Dictionary, error) 
 		}
 		trailer["Size"] = Integer(size + 1)
 	}
-	if r.cache != nil {
-		r.cache.mu.Lock()
-	}
-	for id, entry := range r.xref {
+	for id, entry := range r.xrefMap() {
 		if entry.kind == 0 {
 			index[id] = entry
 		}
-	}
-	if r.cache != nil {
-		r.cache.mu.Unlock()
 	}
 	if damagedStreamIndex && hasObjectStreams {
 		if err := r.rebuildCompressedEntries(index, trailer, objectStreams); err != nil {
@@ -1497,7 +1693,9 @@ func (r *Reader) rebuildCompressedEntries(index map[int64]xrefEntry, trailer Dic
 	}
 	local := *r
 	local.xref, local.Trailer = index, trailer
-	local.cache, local.loading = newObjectCache(streamCacheBudget), map[Reference]bool{}
+	local.xrefData = newXrefStore(index)
+	local.shared = nil
+	local.cache, local.loading, local.loadingFonts = newObjectCache(streamCacheBudget), map[Reference]bool{}, nil
 	local.recoveryIndex, local.recoveryTried = index, true
 	clear(local.objectStreams[:])
 	candidates := map[int64]xrefEntry{}
@@ -1702,7 +1900,7 @@ func (r *Reader) indirect(offset int64) (Reference, Object, error) {
 		if !ok {
 			length = -1
 		}
-		actualLength, _, err := r.streamExtent(start, int64(length), ref)
+		actualLength, _, missingEndObj, err := r.streamExtent(start, int64(length), ref)
 		if err != nil {
 			return ref, nil, err
 		}
@@ -1711,25 +1909,10 @@ func (r *Reader) indirect(offset int64) (Reference, Object, error) {
 			return ref, nil, err
 		}
 		value = &Stream{Dictionary: dict, Data: data, Reference: ref, reader: r, cache: r.cache, maxStreamBytes: r.maxStreamBytes, maxFilterChain: r.maxFilterChain, hasWarning: r.warning != nil}
-		err = r.parseAt(start+actualLength, func(tail *objectParser) error {
-			token := tail.token()
-			if token != "endstream" && (r.warning == nil || !streamEndTypo(token)) {
-				return tail.fail("missing endstream")
-			}
-			end := tail.pos
-			if tail.token() != "endobj" {
-				if tail.warning != nil {
-					tail.pos = end
-					if tail.objectBoundary() {
-						tail.warning(Diagnostic{Offset: int64(end), Message: "missing endobj before the next object boundary"})
-						return nil
-					}
-				}
-				return tail.fail("missing endobj")
-			}
-			return nil
-		})
-		return ref, value, err
+		if missingEndObj >= 0 && r.warning != nil {
+			r.warning(Diagnostic{Offset: missingEndObj, Message: "missing endobj before the next object boundary"})
+		}
+		return ref, value, nil
 	}
 	if keyword != "endobj" {
 		if boundary {
@@ -1741,14 +1924,16 @@ func (r *Reader) indirect(offset int64) (Reference, Object, error) {
 	return ref, value, nil
 }
 
-// streamExtent 校验声明的流长度，恢复时只接受有完整结束封装的唯一候选
+// streamExtent 校验声明的流长度并返回尾部封装状态，恢复时只接受有完整结束封装的唯一候选
 // 入参: start 流数据起点, length 声明长度，负值表示缺失, ref 对象引用
-// 返回: int64 实际长度, int64 封装末尾, error 读取或边界错误
-func (r *Reader) streamExtent(start, length int64, ref Reference) (int64, int64, error) {
+// 返回: int64 实际长度, int64 封装末尾, int64 缺失endobj时的偏移（完整为-1）, error 读取或边界错误
+func (r *Reader) streamExtent(start, length int64, ref Reference) (int64, int64, int64, error) {
 	var end int64
+	missingEndObj := int64(-1)
 	var original error
 	if length >= 0 && length < r.size-start {
 		original = r.parseAt(start+length, func(p *objectParser) error {
+			missingEndObj = -1
 			token := p.token()
 			typo := token != "endstream" && r.warning != nil && streamEndTypo(token)
 			if token != "endstream" && !typo {
@@ -1760,6 +1945,7 @@ func (r *Reader) streamExtent(start, length int64, ref Reference) (int64, int64,
 				if r.warning == nil || typo || !p.objectBoundary() {
 					return p.fail("missing endobj")
 				}
+				missingEndObj = start + length + int64(saved)
 				p.pos = saved
 			}
 			end = start + length + int64(p.pos)
@@ -1769,32 +1955,27 @@ func (r *Reader) streamExtent(start, length int64, ref Reference) (int64, int64,
 			return nil
 		})
 		if original == nil {
-			return length, end, nil
+			return length, end, missingEndObj, nil
 		}
 	} else {
 		original = &SyntaxError{Offset: start, Message: "invalid stream length"}
 	}
 	if r.warning == nil || !readerStructuralError(original) {
-		return 0, 0, original
+		return 0, 0, -1, original
 	}
 	limit := min(r.size, start+(16<<20))
 	base := start
 	var expected Reference
 	nextPosition := int64(1<<63 - 1)
-	if r.cache != nil {
-		r.cache.mu.Lock()
-	}
-	if entry, ok := r.xref[ref.Number]; ok && entry.kind == 1 && entry.generation == ref.Generation {
+	xref := r.xrefMap()
+	if entry, ok := xref[ref.Number]; ok && entry.kind == 1 && entry.generation == ref.Generation {
 		base = entry.position
 	}
-	for number, entry := range r.xref {
+	for number, entry := range xref {
 		if entry.kind == 1 && entry.position > base && entry.position < nextPosition {
 			nextPosition = entry.position
 			expected = Reference{number, entry.generation}
 		}
-	}
-	if r.cache != nil {
-		r.cache.mu.Unlock()
 	}
 	if nextPosition > start && nextPosition < limit {
 		limit = min(limit, nextPosition+4096)
@@ -1805,7 +1986,7 @@ func (r *Reader) streamExtent(start, length int64, ref Reference) (int64, int64,
 	for offset := start; offset < limit; {
 		data, err := r.readRange(offset, min(int64(65536), limit-offset))
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, -1, err
 		}
 		for pos := 0; pos < len(data); {
 			found := bytes.Index(data[pos:], []byte("endstream"))
@@ -1816,7 +1997,7 @@ func (r *Reader) streamExtent(start, length int64, ref Reference) (int64, int64,
 			pos = found + 9
 			markers++
 			if markers > 4096 {
-				return 0, 0, fmt.Errorf("stream boundary recovery candidate limit exceeded")
+				return 0, 0, -1, fmt.Errorf("stream boundary recovery candidate limit exceeded")
 			}
 			at := offset + int64(found)
 			var next int64
@@ -1883,12 +2064,12 @@ func (r *Reader) streamExtent(start, length int64, ref Reference) (int64, int64,
 			})
 			if err != nil {
 				if !readerStructuralError(err) {
-					return 0, 0, err
+					return 0, 0, -1, err
 				}
 				continue
 			}
 			if candidate >= 0 && candidate != at {
-				return 0, 0, fmt.Errorf("ambiguous recovered stream boundary")
+				return 0, 0, -1, fmt.Errorf("ambiguous recovered stream boundary")
 			}
 			candidate, candidateEnd = at, next
 		}
@@ -1898,13 +2079,13 @@ func (r *Reader) streamExtent(start, length int64, ref Reference) (int64, int64,
 		offset += int64(len(data)) - 16
 	}
 	if candidate < 0 {
-		return 0, 0, original
+		return 0, 0, -1, original
 	}
 	actual := candidate - start
 	if actual > 0 {
 		data, err := r.readRange(start+max(int64(0), actual-2), min(int64(2), actual))
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, -1, err
 		}
 		if data[len(data)-1] == '\n' {
 			actual--
@@ -1916,7 +2097,7 @@ func (r *Reader) streamExtent(start, length int64, ref Reference) (int64, int64,
 		}
 	}
 	r.warning(Diagnostic{Offset: start, Message: fmt.Sprintf("stream Length %d replaced by validated boundary length %d", length, actual)})
-	return actual, candidateEnd, nil
+	return actual, candidateEnd, -1, nil
 }
 
 // objectBoundary 检查后续对象头或交叉引用边界，不解析后续对象内容
@@ -2140,7 +2321,7 @@ func (r *Reader) xrefClaimsOffset(at, offset, limit int64) (bool, error) {
 		if e != nil {
 			err = e
 		} else if length, ok := value.(Integer); ok {
-			_, end, err = r.streamExtent(start, int64(length), ref)
+			_, end, _, err = r.streamExtent(start, int64(length), ref)
 		} else {
 			err = fmt.Errorf("invalid candidate xref stream length")
 		}
@@ -2346,6 +2527,152 @@ func (r *Reader) readXrefStream(offset int64, limit int64) (Dictionary, map[int6
 	return dict, entries, nil
 }
 
+// objectStreamSnapshot 保存对象流缓存状态供重写或扫描后恢复
+type objectStreamSnapshot struct {
+	local [8]*objectStream
+	stms  [8]*cachedObjStm
+	keys  [8]objStmKey
+}
+
+// snapshotObjectStreams 复制当前对象流缓存状态
+// 返回: objectStreamSnapshot 缓存快照
+func (r *Reader) snapshotObjectStreams() objectStreamSnapshot {
+	snap := objectStreamSnapshot{local: r.objectStreams}
+	if r.shared != nil {
+		r.shared.objStmMu.RLock()
+		snap.stms = r.shared.objStms
+		snap.keys = r.shared.objStmKeys
+		r.shared.objStmMu.RUnlock()
+	}
+	return snap
+}
+
+// restoreObjectStreams 恢复先前保存的对象流缓存状态
+// 入参: snap 先前采集的快照
+func (r *Reader) restoreObjectStreams(snap objectStreamSnapshot) {
+	if r.shared != nil {
+		r.shared.objStmMu.Lock()
+		r.shared.objStms = snap.stms
+		r.shared.objStmKeys = snap.keys
+		r.shared.objStmMu.Unlock()
+	}
+	if r.isUnsharedRoot() || r.shared == nil {
+		r.objectStreams = snap.local
+	}
+}
+
+// syncLocalObjectStreams 在未共享根阅读器上同步本地对象流视图，调用方须持有objStmMu写锁
+func (r *Reader) syncLocalObjectStreams() {
+	if !r.isUnsharedRoot() || r.shared == nil {
+		return
+	}
+	for i, item := range r.shared.objStms {
+		if item != nil {
+			r.objectStreams[i] = item.stream
+		} else {
+			r.objectStreams[i] = nil
+		}
+	}
+}
+
+// lookupSharedObjectStream 从共享缓存按引用与恢复模式查询已解码对象流
+// 入参: key 缓存键
+// 返回: *cachedObjStm 命中条目，未命中返回nil
+func (r *Reader) lookupSharedObjectStream(key objStmKey) *cachedObjStm {
+	s := r.shared
+	s.objStmMu.RLock()
+	for i, item := range s.objStms {
+		if item != nil && s.objStmKeys[i] == key {
+			if i == 0 {
+				s.objStmMu.RUnlock()
+				return item
+			}
+			s.objStmMu.RUnlock()
+			s.objStmMu.Lock()
+			for j, cur := range s.objStms {
+				if cur == item && s.objStmKeys[j] == key {
+					copy(s.objStms[1:j+1], s.objStms[:j])
+					copy(s.objStmKeys[1:j+1], s.objStmKeys[:j])
+					s.objStms[0] = item
+					s.objStmKeys[0] = key
+					r.syncLocalObjectStreams()
+					break
+				}
+			}
+			s.objStmMu.Unlock()
+			return item
+		}
+	}
+	s.objStmMu.RUnlock()
+	return nil
+}
+
+// storeSharedObjectStream 按字节预算将对象流写入共享缓存队头
+// 入参: key 缓存键, entry 对象流缓存项
+func (r *Reader) storeSharedObjectStream(key objStmKey, entry *cachedObjStm) {
+	s := r.shared
+	s.objStmMu.Lock()
+	defer s.objStmMu.Unlock()
+	if r.isClosed() {
+		return
+	}
+	for i, cur := range s.objStms {
+		if cur != nil && s.objStmKeys[i] == key {
+			copy(s.objStms[1:i+1], s.objStms[:i])
+			copy(s.objStmKeys[1:i+1], s.objStmKeys[:i])
+			s.objStms[0] = entry
+			s.objStmKeys[0] = key
+			r.syncLocalObjectStreams()
+			return
+		}
+	}
+	copy(s.objStms[1:], s.objStms[:len(s.objStms)-1])
+	copy(s.objStmKeys[1:], s.objStmKeys[:len(s.objStmKeys)-1])
+	s.objStms[0] = entry
+	s.objStmKeys[0] = key
+	used := entry.stream.bytes
+	kept := 1
+	for i := 1; i < len(s.objStms); i++ {
+		cached := s.objStms[i]
+		if cached == nil {
+			break
+		}
+		if used+cached.stream.bytes <= objectStreamCacheLimit {
+			s.objStms[kept] = cached
+			s.objStmKeys[kept] = s.objStmKeys[i]
+			kept++
+			used += cached.stream.bytes
+		}
+	}
+	clear(s.objStms[kept:])
+	clear(s.objStmKeys[kept:])
+	r.syncLocalObjectStreams()
+}
+
+// readObjectStreamTracked 解码对象流并记录可重放的解析诊断
+// 入参: ref 对象流引用
+// 返回: *cachedObjStm 解码结果及诊断, error 读取或解析错误
+func (r *Reader) readObjectStreamTracked(ref Reference) (*cachedObjStm, error) {
+	var warnings []Diagnostic
+	origWarning := r.warning
+	if origWarning != nil {
+		r.warning = func(d Diagnostic) {
+			warnings = append(warnings, d)
+		}
+		defer func() { r.warning = origWarning }()
+	}
+	stream, err := r.readObjectStream(ref)
+	if err != nil {
+		if origWarning != nil {
+			for _, w := range warnings {
+				origWarning(w)
+			}
+		}
+		return nil, err
+	}
+	return &cachedObjStm{stream: stream, warnings: warnings}, nil
+}
+
 // compressedObject 从对象流读取指定压缩对象
 // 入参: ref 对象引用, entry 对应的交叉引用条目
 // 返回: Object 解压后的对象, error 读取或解析错误
@@ -2356,35 +2683,63 @@ func (r *Reader) compressedObject(ref Reference, entry xrefEntry) (Object, error
 	}
 	container := Reference{entry.position, containerEntry.generation}
 	var stream *objectStream
-	for i, cached := range r.objectStreams {
-		if cached != nil && cached.reference == container {
-			stream = cached
-			copy(r.objectStreams[1:i+1], r.objectStreams[:i])
-			r.objectStreams[0] = stream
-			break
+	if r.shared != nil {
+		key := objStmKey{ref: container, lenient: r.warning != nil}
+		cached := r.lookupSharedObjectStream(key)
+		if cached == nil {
+			var err error
+			cached, err = r.shared.objStmFlight.do(nil, key, func() (*cachedObjStm, error) {
+				if hit := r.lookupSharedObjectStream(key); hit != nil {
+					return hit, nil
+				}
+				loaded, loadErr := r.readObjectStreamTracked(container)
+				if loadErr != nil {
+					return nil, loadErr
+				}
+				r.storeSharedObjectStream(key, loaded)
+				return loaded, nil
+			})
+			if err != nil {
+				return nil, err
+			}
 		}
-	}
-	if stream == nil {
-		var err error
-		stream, err = r.readObjectStream(container)
-		if err != nil {
-			return nil, err
+		if r.warning != nil {
+			for _, w := range cached.warnings {
+				r.warning(w)
+			}
 		}
-		copy(r.objectStreams[1:], r.objectStreams[:len(r.objectStreams)-1])
-		r.objectStreams[0] = stream
-		used := stream.bytes
-		kept := 1
-		for _, cached := range r.objectStreams[1:] {
-			if cached == nil {
+		stream = cached.stream
+	} else {
+		for i, cached := range r.objectStreams {
+			if cached != nil && cached.reference == container {
+				stream = cached
+				copy(r.objectStreams[1:i+1], r.objectStreams[:i])
+				r.objectStreams[0] = stream
 				break
 			}
-			if used+cached.bytes <= objectStreamCacheLimit {
-				r.objectStreams[kept] = cached
-				kept++
-				used += cached.bytes
-			}
 		}
-		clear(r.objectStreams[kept:])
+		if stream == nil {
+			var err error
+			stream, err = r.readObjectStream(container)
+			if err != nil {
+				return nil, err
+			}
+			copy(r.objectStreams[1:], r.objectStreams[:len(r.objectStreams)-1])
+			r.objectStreams[0] = stream
+			used := stream.bytes
+			kept := 1
+			for _, cached := range r.objectStreams[1:] {
+				if cached == nil {
+					break
+				}
+				if used+cached.bytes <= objectStreamCacheLimit {
+					r.objectStreams[kept] = cached
+					kept++
+					used += cached.bytes
+				}
+			}
+			clear(r.objectStreams[kept:])
+		}
 	}
 	index := entry.generation
 	if index < 0 || index >= int64(len(stream.ids)) || stream.ids[index] != ref.Number {

@@ -15,6 +15,7 @@
 package pdfgo
 
 import (
+	"bufio"
 	"bytes"
 	"compress/zlib"
 	"context"
@@ -62,6 +63,31 @@ type OptimizeReport struct {
 	Preserved bool
 }
 
+// pdfOutputBufioPool 跨调用复用256KiB写缓冲，避免小文档反复分配与清零
+var pdfOutputBufioPool sync.Pool
+
+// acquireOutputBufioWriter 从全局池借用256KiB写缓冲并绑定目标流
+// 入参: w 目标输出流
+// 返回: *bufio.Writer 绑定后的写缓冲
+func acquireOutputBufioWriter(w io.Writer) *bufio.Writer {
+	if v := pdfOutputBufioPool.Get(); v != nil {
+		bw := v.(*bufio.Writer)
+		bw.Reset(w)
+		return bw
+	}
+	return bufio.NewWriterSize(w, streamBufferBytes)
+}
+
+// releaseOutputBufioWriter 解除目标流引用并将写缓冲归还全局池
+// 入参: bw 待归还的写缓冲
+func releaseOutputBufioWriter(bw *bufio.Writer) {
+	if bw == nil {
+		return
+	}
+	bw.Reset(io.Discard)
+	pdfOutputBufioPool.Put(bw)
+}
+
 // pdfOutput 写出间接对象并累计文件偏移
 type pdfOutput struct {
 	ctx           context.Context
@@ -73,6 +99,9 @@ type pdfOutput struct {
 	aliases       map[Reference]Reference
 	live          map[Reference]bool
 	count         int64
+	ctxBytes      int
+	ctxChecked    bool
+	scratch       []byte
 }
 
 // smaskOptInfo 缓存共享软遮罩的不透明与预混合检测结果
@@ -291,8 +320,28 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 	}
 	embeddedFiles := make(map[Reference]bool)
 	trackEmbedded := r.security != nil && r.security.embeddedFilter != r.security.streamFilter
-	out := &pdfOutput{ctx: ctx, writer: writer, reader: r, security: r.security, embeddedFiles: embeddedFiles}
+	var buffered *bufio.Writer
+	targetWriter := writer
+	switch writer.(type) {
+	case *bufio.Writer, *bytes.Buffer:
+	default:
+		buffered = acquireOutputBufioWriter(writer)
+		defer releaseOutputBufioWriter(buffered)
+		targetWriter = buffered
+	}
+	out := &pdfOutput{ctx: ctx, writer: targetWriter, reader: r, security: r.security, embeddedFiles: embeddedFiles}
 	defer func() { report.Bytes = out.count }()
+	flushOutput := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if buffered != nil {
+			if err := buffered.Flush(); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
 	progress := func(stage string, done, total int) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -319,6 +368,9 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		}
 		if written != size {
 			return io.ErrUnexpectedEOF
+		}
+		if err := flushOutput(); err != nil {
+			return err
 		}
 		return progress("write", 1, 1)
 	}
@@ -384,8 +436,8 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		return r.isLiveXrefRef(ref)
 	}
 	originalCache := r.cache.snapshot()
-	originalObjectStreams := r.objectStreams
-	defer func() { r.objectStreams = originalObjectStreams }()
+	originalObjectStreams := r.snapshotObjectStreams()
+	defer r.restoreObjectStreams(originalObjectStreams)
 	defer r.cache.prune(originalCache)
 	resolveOptValue := func(val Object) (Object, error) {
 		cur := val
@@ -463,7 +515,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 			}
 		case Dictionary:
 			if ref, ok := v["SMask"].(Reference); ok && (replacements[ref] != nil || lazyImages[ref] != nil) {
-				if _, original := r.xref[ref.Number]; original {
+				if _, original := r.xrefEntry(ref.Number); original {
 					return fmt.Errorf("cannot replace a soft-mask image")
 				}
 			}
@@ -1157,14 +1209,16 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 	groupSize := 0
 	writeObject := func(ref Reference, value Object) error {
 		entries[ref.Number] = entry{1, out.count, ref.Generation}
-		if _, err := fmt.Fprintf(out, "%d %d obj\n", ref.Number, ref.Generation); err != nil {
+		out.scratch = strconv.AppendInt(out.scratch, ref.Number, 10)
+		out.scratch = append(out.scratch, ' ')
+		out.scratch = strconv.AppendInt(out.scratch, ref.Generation, 10)
+		out.scratch = append(out.scratch, " obj\n"...)
+		if err := out.appendObject(value, ref, 0, true); err != nil {
+			out.resetScratch()
 			return err
 		}
-		if err := out.object(value, ref, 0, true); err != nil {
-			return err
-		}
-		_, err := io.WriteString(out, "\nendobj\n")
-		return err
+		out.scratch = append(out.scratch, "\nendobj\n"...)
+		return out.flushScratch()
 	}
 	flush := func() error {
 		if len(group) == 0 {
@@ -1172,7 +1226,10 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		}
 		var header, body bytes.Buffer
 		for i, ref := range group {
-			fmt.Fprintf(&header, "%d %d ", ref.Number, body.Len())
+			header.Write(strconv.AppendInt(header.AvailableBuffer(), ref.Number, 10))
+			header.WriteByte(' ')
+			header.Write(strconv.AppendInt(header.AvailableBuffer(), int64(body.Len()), 10))
+			header.WriteByte(' ')
 			body.Write(values[i])
 			body.WriteByte('\n')
 		}
@@ -1329,7 +1386,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		sharedWarning := syncWarning(origWarning)
 		r.warning = sharedWarning
 		wasShared := r.cache != nil && r.cache.shared.Swap(true)
-		workCtx, workCancel = context.WithCancel(ctx)
+		workCtx, workCancel = context.WithCancel(withInnerWorkers(ctx, 1))
 		taskCh = make(chan *streamOptJob, windowLimit)
 		pendingJobs = make(map[int]*streamOptJob, windowLimit)
 		wg.Add(workers)
@@ -1385,6 +1442,14 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		}
 		return nil
 	}
+	plain := pdfOutput{
+		ctx:           out.ctx,
+		reader:        out.reader,
+		unencrypted:   out.unencrypted,
+		embeddedFiles: out.embeddedFiles,
+		aliases:       out.aliases,
+		live:          out.live,
+	}
 	for i, ref := range refs {
 		if err := progress("write", i, len(refs)); err != nil {
 			return report, err
@@ -1438,7 +1503,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 						return report, err
 					}
 				}
-				r.executeStreamJob(ctx, job)
+				r.executeStreamJob(withInnerWorkers(ctx, workers), job)
 				if job.err != nil {
 					return report, job.err
 				}
@@ -1503,17 +1568,14 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		}
 		value = r.optimizedFontNames(value, fontTags, out.aliases, 0)
 		if _, stream := value.(*Stream); packed && !stream && ref.Generation == 0 && !out.unencrypted[ref] {
-			var buffer bytes.Buffer
-			plain := *out
-			plain.writer = &buffer
-			plain.security = nil
-			plain.count = 0
-			if err := plain.object(value, ref, 0, false); err != nil {
+			plain.resetScratch()
+			if err := plain.appendObject(value, ref, 0, false); err != nil {
 				return report, err
 			}
 			group = append(group, ref)
-			values = append(values, buffer.Bytes())
-			groupSize += buffer.Len()
+			values = append(values, bytes.Clone(plain.scratch))
+			groupSize += len(plain.scratch)
+			plain.resetScratch()
 			if len(group) >= 100 || groupSize >= 1<<20 {
 				if err := flush(); err != nil {
 					return report, err
@@ -1636,6 +1698,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 			xrefBuf.Reset()
 			return err
 		}
+		var line [20]byte
 		if maxID+1 > max(int64(len(entries))*4+1024, 65536) || maxID >= maxXrefEntries {
 			if _, err := io.WriteString(out, "xref\n0 1\n0000000000 65535 f \n"); err != nil {
 				return report, err
@@ -1645,7 +1708,10 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 				for j < len(ids) && ids[j] == ids[j-1]+1 {
 					j++
 				}
-				fmt.Fprintf(&xrefBuf, "%d %d\n", ids[i], j-i)
+				xrefBuf.Write(strconv.AppendInt(xrefBuf.AvailableBuffer(), ids[i], 10))
+				xrefBuf.WriteByte(' ')
+				xrefBuf.Write(strconv.AppendInt(xrefBuf.AvailableBuffer(), int64(j-i), 10))
+				xrefBuf.WriteByte('\n')
 				for k := i; k < j; k++ {
 					if k&4095 == 0 {
 						if err := ctx.Err(); err != nil {
@@ -1656,7 +1722,8 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 					if item.position > 9999999999 {
 						return report, fmt.Errorf("PDF cross-reference offset exceeds classic limit")
 					}
-					fmt.Fprintf(&xrefBuf, "%010d %05d n \n", item.position, item.generation)
+					formatLegacyXRefEntry(&line, uint64(item.position), uint32(item.generation), true)
+					xrefBuf.Write(line[:])
 					if xrefBuf.Len() >= 4096 {
 						if err := flushXref(); err != nil {
 							return report, err
@@ -1691,16 +1758,19 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 					}
 				}
 				if id == 0 {
-					fmt.Fprintf(&xrefBuf, "%010d 65535 f \n", freeNext(0, 1))
+					formatLegacyXRefEntry(&line, uint64(freeNext(0, 1)), 65535, false)
+					xrefBuf.Write(line[:])
 				} else if idx < len(ids) && ids[idx] == id {
 					item := entries[id]
 					idx++
 					if item.position > 9999999999 {
 						return report, fmt.Errorf("PDF cross-reference offset exceeds classic limit")
 					}
-					fmt.Fprintf(&xrefBuf, "%010d %05d n \n", item.position, item.generation)
+					formatLegacyXRefEntry(&line, uint64(item.position), uint32(item.generation), true)
+					xrefBuf.Write(line[:])
 				} else {
-					fmt.Fprintf(&xrefBuf, "%010d 65535 f \n", freeNext(id, idx))
+					formatLegacyXRefEntry(&line, uint64(freeNext(id, idx)), 65535, false)
+					xrefBuf.Write(line[:])
 				}
 				if xrefBuf.Len() >= 4096 {
 					if err := flushXref(); err != nil {
@@ -1720,28 +1790,56 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 			return report, err
 		}
 	}
-	if _, err := fmt.Fprintf(out, "\nstartxref\n%d\n%%%%EOF\n", offset); err != nil {
+	out.scratch = append(out.scratch, "\nstartxref\n"...)
+	out.scratch = strconv.AppendInt(out.scratch, offset, 10)
+	out.scratch = append(out.scratch, "\n%%EOF\n"...)
+	if err := out.flushScratch(); err != nil {
+		return report, err
+	}
+	if err := flushOutput(); err != nil {
 		return report, err
 	}
 	return report, progress("write", len(refs), len(refs))
 }
 
-// Write 写入前后检查取消，保留写入及短写错误
+// Write 按块级节流检查取消并写出字节，保留写入及短写错误
 // 入参: data 待写数据
 // 返回: int 已写字节数, error 写入错误
 func (w *pdfOutput) Write(data []byte) (int, error) {
-	if err := w.ctx.Err(); err != nil {
-		return 0, err
+	if w.ctx != nil && (!w.ctxChecked || w.ctxBytes >= 64<<10) {
+		w.ctxChecked = true
+		w.ctxBytes = 0
+		if err := w.ctx.Err(); err != nil {
+			return 0, err
+		}
 	}
 	n, err := w.writer.Write(data)
 	w.count += int64(n)
+	w.ctxBytes += n
 	if err == nil && n != len(data) {
 		err = io.ErrShortWrite
 	}
-	if err == nil {
-		err = w.ctx.Err()
-	}
 	return n, err
+}
+
+// flushScratch 将暂存字节块一次性写出并重置切片，超大缓冲自动释放
+// 返回: error 写入错误
+func (w *pdfOutput) flushScratch() error {
+	if len(w.scratch) == 0 {
+		return nil
+	}
+	_, err := w.Write(w.scratch)
+	w.resetScratch()
+	return err
+}
+
+// resetScratch 重置暂存切片，容量超过1MiB时交由GC回收
+func (w *pdfOutput) resetScratch() {
+	if cap(w.scratch) > 1<<20 {
+		w.scratch = nil
+		return
+	}
+	w.scratch = w.scratch[:0]
 }
 
 // validPDFName 检查PDF名称对象是否不含标准禁止的空字节
@@ -1751,43 +1849,54 @@ func validPDFName(name Name) bool {
 	return strings.IndexByte(string(name), 0) < 0
 }
 
-// object 编码PDF对象，字符串使用十六进制保持原始字节
+// object 编码PDF对象到复用缓冲并一次性写出，保留aliases、live及加密语义
 // 入参: value 对象, ref 所属间接对象, depth 嵌套深度, encrypt 是否加密
 // 返回: error 编码或写入错误
 func (w *pdfOutput) object(value Object, ref Reference, depth int, encrypt bool) error {
+	if err := w.appendObject(value, ref, depth, encrypt); err != nil {
+		w.resetScratch()
+		return err
+	}
+	return w.flushScratch()
+}
+
+// appendObject 将PDF对象零分配追加到暂存缓冲，超大复合对象分段刷出
+// 入参: value 对象, ref 所属间接对象, depth 嵌套深度, encrypt 是否加密
+// 返回: error 编码或写入错误
+func (w *pdfOutput) appendObject(value Object, ref Reference, depth int, encrypt bool) error {
 	if depth > 256 {
 		return fmt.Errorf("excessive PDF object nesting")
 	}
 	if w.unencrypted[ref] {
 		encrypt = false
 	}
-	var text string
+	if w.writer != nil && len(w.scratch) >= 64<<10 {
+		if err := w.flushScratch(); err != nil {
+			return err
+		}
+	}
 	switch v := value.(type) {
 	case nil:
-		text = "null"
+		w.scratch = append(w.scratch, "null"...)
 	case Boolean:
-		text = strconv.FormatBool(bool(v))
+		if v {
+			w.scratch = append(w.scratch, "true"...)
+		} else {
+			w.scratch = append(w.scratch, "false"...)
+		}
 	case Integer:
-		text = strconv.FormatInt(int64(v), 10)
+		w.scratch = strconv.AppendInt(w.scratch, int64(v), 10)
 	case Real:
-		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+		fv := float64(v)
+		if math.IsNaN(fv) || math.IsInf(fv, 0) {
 			return fmt.Errorf("invalid PDF real")
 		}
-		text = strconv.FormatFloat(float64(v), 'f', -1, 64)
+		w.scratch = AppendNumber(w.scratch, fv, -1)
 	case Name:
 		if !validPDFName(v) {
 			return fmt.Errorf("null byte in PDF name")
 		}
-		var b bytes.Buffer
-		b.WriteByte('/')
-		for _, c := range []byte(v) {
-			if c < 33 || c > 126 || bytes.ContainsRune([]byte("()<>[]{}/%#"), rune(c)) {
-				fmt.Fprintf(&b, "#%02X", c)
-			} else {
-				b.WriteByte(c)
-			}
-		}
-		text = b.String()
+		w.scratch = AppendName(w.scratch, string(v))
 	case String:
 		data := []byte(v)
 		if encrypt && w.security != nil {
@@ -1797,62 +1906,45 @@ func (w *pdfOutput) object(value Object, ref Reference, depth int, encrypt bool)
 				return err
 			}
 		}
-		text = "<" + hex.EncodeToString(data) + ">"
+		w.scratch = append(w.scratch, '<')
+		w.scratch = hex.AppendEncode(w.scratch, data)
+		w.scratch = append(w.scratch, '>')
 	case Reference:
 		if canonical, ok := w.aliases[v]; ok {
 			v = canonical
 		}
 		if w.live != nil && !w.live[v] {
-			text = "null"
-			break
+			w.scratch = append(w.scratch, "null"...)
+			return nil
 		}
-		text = fmt.Sprintf("%d %d R", v.Number, v.Generation)
+		w.scratch = strconv.AppendInt(w.scratch, v.Number, 10)
+		w.scratch = append(w.scratch, ' ')
+		w.scratch = strconv.AppendInt(w.scratch, v.Generation, 10)
+		w.scratch = append(w.scratch, " R"...)
 	case Array:
-		if _, err := io.WriteString(w, "["); err != nil {
-			return err
-		}
+		w.scratch = append(w.scratch, '[')
 		for i, item := range v {
 			if i > 0 {
-				if _, err := io.WriteString(w, " "); err != nil {
-					return err
-				}
+				w.scratch = append(w.scratch, ' ')
 			}
-			if err := w.object(item, ref, depth+1, encrypt); err != nil {
+			if err := w.appendObject(item, ref, depth+1, encrypt); err != nil {
 				return err
 			}
 		}
-		text = "]"
+		w.scratch = append(w.scratch, ']')
 	case Dictionary:
-		if _, err := io.WriteString(w, "<<"); err != nil {
-			return err
-		}
-		for _, key := range slices.Sorted(maps.Keys(v)) {
-			if err := w.object(key, ref, depth+1, false); err != nil {
-				return err
-			}
-			if _, err := io.WriteString(w, " "); err != nil {
-				return err
-			}
-			if err := w.object(v[key], ref, depth+1, encrypt); err != nil {
-				return err
-			}
-			if _, err := io.WriteString(w, "\n"); err != nil {
-				return err
-			}
-		}
-		text = ">>"
+		return w.appendDictionary(v, ref, depth, encrypt, -1)
 	case *Stream:
 		data := v.Data
-		dict := maps.Clone(v.Dictionary)
 		var streamType Name
 		if w.reader != nil {
 			var err error
-			streamType, err = resolveObjectType(w.reader, dict["Type"], ref)
+			streamType, err = resolveObjectType(w.reader, v.Dictionary["Type"], ref)
 			if err != nil {
 				return err
 			}
 		} else {
-			streamType, _ = dict["Type"].(Name)
+			streamType, _ = v.Dictionary["Type"].(Name)
 		}
 		if streamType == Name("XRef") {
 			encrypt = false
@@ -1867,25 +1959,74 @@ func (w *pdfOutput) object(value Object, ref Reference, depth int, encrypt bool)
 				return err
 			}
 		}
-		dict["Length"] = Integer(len(data))
-		if err := w.object(dict, ref, depth+1, encrypt); err != nil {
+		if err := w.appendDictionary(v.Dictionary, ref, depth+1, encrypt, len(data)); err != nil {
 			return err
 		}
-		if _, err := io.WriteString(w, "\nstream\n"); err != nil {
+		w.scratch = append(w.scratch, "\nstream\n"...)
+		if err := w.flushScratch(); err != nil {
 			return err
 		}
-		if _, err := w.Write(data); err != nil {
-			return err
+		if len(data) > 0 {
+			if _, err := w.Write(data); err != nil {
+				return err
+			}
 		}
-		text = "\nendstream"
+		w.scratch = append(w.scratch, "\nendstream"...)
 	default:
 		return fmt.Errorf("unsupported PDF object %T", value)
 	}
-	_, err := io.WriteString(w, text)
-	return err
+	return nil
 }
 
-// workerReader 创建共享底层数据与安全缓存的工作阅读器副本，隔离xref并固定解码并发为1以防竞态与过度订阅
+// appendDictionary 将字典按键序写入暂存缓冲，streamLength非负时原地覆盖Length键避免克隆字典
+// 入参: dict PDF字典, ref 所属间接对象, depth 嵌套深度, encrypt 是否加密, streamLength 流长度或负值
+// 返回: error 编码或写入错误
+func (w *pdfOutput) appendDictionary(dict Dictionary, ref Reference, depth int, encrypt bool, streamLength int) error {
+	if depth > 256 {
+		return fmt.Errorf("excessive PDF object nesting")
+	}
+	var keyBuf [16]Name
+	keys := keyBuf[:0]
+	need := len(dict)
+	if streamLength >= 0 {
+		need++
+	}
+	if need > len(keyBuf) {
+		keys = make([]Name, 0, need)
+	}
+	hasLength := false
+	for k := range dict {
+		if k == "Length" {
+			if streamLength == -2 {
+				continue
+			}
+			hasLength = true
+		}
+		keys = append(keys, k)
+	}
+	if streamLength >= 0 && !hasLength {
+		keys = append(keys, "Length")
+	}
+	sortNames(keys)
+	w.scratch = append(w.scratch, '<', '<')
+	for _, key := range keys {
+		if !validPDFName(key) {
+			return fmt.Errorf("null byte in PDF name")
+		}
+		w.scratch = AppendName(w.scratch, string(key))
+		w.scratch = append(w.scratch, ' ')
+		if streamLength >= 0 && key == "Length" {
+			w.scratch = strconv.AppendInt(w.scratch, int64(streamLength), 10)
+		} else if err := w.appendObject(dict[key], ref, depth+1, encrypt); err != nil {
+			return err
+		}
+		w.scratch = append(w.scratch, '\n')
+	}
+	w.scratch = append(w.scratch, '>', '>')
+	return nil
+}
+
+// workerReader 创建共享底层数据与安全缓存的工作阅读器副本，共享无锁xref快照并固定解码并发为1以防竞态与过度订阅
 // 入参: warning 并发安全的警告回调
 // 返回: *Reader 独立工作阅读器
 func (r *Reader) workerReader(warning func(Diagnostic)) *Reader {
@@ -1906,7 +2047,9 @@ func (r *Reader) workerReader(warning func(Diagnostic)) *Reader {
 		size:            r.size,
 		originalSource:  r.originalSource,
 		originalSize:    r.originalSize,
-		xref:            maps.Clone(r.xref),
+		xref:            r.xrefMap(),
+		xrefData:        r.xrefData,
+		shared:          r.shared,
 		cache:           r.cache,
 		loading:         make(map[Reference]bool),
 		deviceProfile:   r.deviceProfile,
@@ -3438,6 +3581,9 @@ func (r *Reader) optimizationAliases(ctx context.Context, refs []Reference, isSt
 	}
 	dedupStream := func(tag string, match func(Reference, Dictionary) bool) error {
 		seen := make(map[[32]byte]Reference)
+		hash := sha256.New()
+		out := pdfOutput{ctx: ctx, writer: hash, aliases: aliases}
+		var key [32]byte
 		for _, ref := range refs {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -3453,17 +3599,17 @@ func (r *Reader) optimizationAliases(ctx context.Context, refs []Reference, isSt
 			if !ok {
 				continue
 			}
-			clean := maps.Clone(dict)
-			delete(clean, "Length")
-			hash := sha256.New()
+			hash.Reset()
 			hash.Write([]byte(tag))
-			out := pdfOutput{ctx: ctx, writer: hash, aliases: aliases}
-			if err := out.object(clean, Reference{}, 0, false); err != nil {
+			out.resetScratch()
+			if err := out.appendDictionary(dict, Reference{}, 0, false, -2); err != nil {
+				return err
+			}
+			if err := out.flushScratch(); err != nil {
 				return err
 			}
 			hash.Write(dataHash[:])
-			var key [32]byte
-			copy(key[:], hash.Sum(nil))
+			hash.Sum(key[:0])
 			if first, ok := seen[key]; ok {
 				aliases[ref] = canonicalOf(first)
 			} else {
@@ -3512,6 +3658,9 @@ func (r *Reader) optimizationAliases(ctx context.Context, refs []Reference, isSt
 	if !lightOnly {
 		dedupDict := func(tag string, match func(Reference, Dictionary) bool) error {
 			seen := make(map[[32]byte]Reference)
+			hash := sha256.New()
+			out := pdfOutput{ctx: ctx, writer: hash, aliases: aliases}
+			var key [32]byte
 			for _, ref := range refs {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -3523,14 +3672,12 @@ func (r *Reader) optimizationAliases(ctx context.Context, refs []Reference, isSt
 				if !ok || !match(ref, dict) || hasDictIdentityKeys(dict) {
 					continue
 				}
-				hash := sha256.New()
+				hash.Reset()
 				hash.Write([]byte(tag))
-				out := pdfOutput{ctx: ctx, writer: hash, aliases: aliases}
 				if err := out.object(dict, Reference{}, 0, false); err != nil {
 					return err
 				}
-				var key [32]byte
-				copy(key[:], hash.Sum(nil))
+				hash.Sum(key[:0])
 				if first, ok := seen[key]; ok {
 					aliases[ref] = canonicalOf(first)
 				} else {
@@ -3557,6 +3704,9 @@ func (r *Reader) optimizationAliases(ctx context.Context, refs []Reference, isSt
 	}
 	if !lightOnly {
 		seenRes := make(map[[32]byte]Reference)
+		hash := sha256.New()
+		out := pdfOutput{ctx: ctx, writer: hash, aliases: aliases}
+		var key [32]byte
 		for _, ref := range refs {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -3568,14 +3718,12 @@ func (r *Reader) optimizationAliases(ctx context.Context, refs []Reference, isSt
 			if !ok || dict["Type"] != nil || hasDictIdentityKeys(dict) {
 				continue
 			}
-			hash := sha256.New()
+			hash.Reset()
 			hash.Write([]byte("resources2\x00"))
-			out := pdfOutput{ctx: ctx, writer: hash, aliases: aliases}
 			if err := out.object(dict, Reference{}, 0, false); err != nil {
 				return nil, err
 			}
-			var key [32]byte
-			copy(key[:], hash.Sum(nil))
+			hash.Sum(key[:0])
 			if first, ok := seenRes[key]; ok {
 				aliases[ref] = canonicalOf(first)
 			} else {

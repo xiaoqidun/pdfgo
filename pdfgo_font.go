@@ -36,6 +36,15 @@ const maxFontCacheEntries = 256
 // maxFontCacheBytes 限制单个Reader常驻缓存的字体总字节上限
 const maxFontCacheBytes int64 = 128 << 20
 
+// 预定义Unicode官方CMap编码类型枚举
+const (
+	predefinedUnicodeUnset uint8 = iota
+	predefinedUnicodeNone
+	predefinedUnicodeUTF16
+	predefinedUnicodeUTF8
+	predefinedUnicodeUTF32
+)
+
 // Font 保存PDF字体程序、字符映射及字宽（不依赖渲染后端），可由阅读器缓存共享，所有字段及切片均只读
 // Vertical为true时采用竖排度量（字形仍以横排原点描述）；Recovered表示已诊断恢复，Dictionary仍保留原始声明
 // MissingWidths表示非复合未内嵌且非标准核心字体缺失Widths与默认字宽并在诊断模式按标准回退；BoundingBox为非Type3描述符边界，FallbackBoundingBox为未内嵌标准字体AFM保守边界（千分之一文字空间，不用于排版）
@@ -63,6 +72,7 @@ type Font struct {
 	composite            bool
 	cidType2             bool
 	encoding             Name
+	predefinedUnicode    uint8
 	cidMap               *cidCMap
 	cidUnicode           UnicodeMap
 	glyphMap             []byte
@@ -82,6 +92,7 @@ type Font struct {
 	type3Resources       Dictionary
 	reader               *Reader
 	cache                *objectCache
+	hasWarning           bool
 }
 
 // Glyph 保存原始字符码、Unicode文本、字形名称、编号和千分之一字宽
@@ -196,26 +207,56 @@ type ShapedGlyph struct {
 	Width         float64
 }
 
+// classifyPredefinedUnicode 预判定以Unicode编码命名的官方CMap枚举，避免逐字符扫描字符串
+// 入参: name 官方编码名称
+// 返回: uint8 预定义编码枚举值
+func classifyPredefinedUnicode(name Name) uint8 {
+	encoding := string(name)
+	if !strings.HasPrefix(encoding, "Uni") {
+		return predefinedUnicodeNone
+	}
+	if strings.Contains(encoding, "-UCS2-") || strings.Contains(encoding, "-UTF16-") {
+		return predefinedUnicodeUTF16
+	}
+	if strings.Contains(encoding, "-UTF8-") {
+		return predefinedUnicodeUTF8
+	}
+	if strings.Contains(encoding, "-UTF32-") {
+		return predefinedUnicodeUTF32
+	}
+	return predefinedUnicodeNone
+}
+
+// decodePredefinedUnicode 按预判定枚举将官方Unicode CMap字符码转为Unicode文本
+// 入参: kind 预判定编码枚举, name 官方编码名称, raw 字符码
+// 返回: string Unicode文本, bool 是否为有效Unicode编码
+func decodePredefinedUnicode(kind uint8, name Name, raw []byte) (string, bool) {
+	switch kind {
+	case predefinedUnicodeUnset:
+		return predefinedCodeUnicode(name, raw)
+	case predefinedUnicodeNone:
+		return "", false
+	case predefinedUnicodeUTF16:
+		value, err := unicodeBytes(raw)
+		return value, err == nil
+	case predefinedUnicodeUTF8:
+		return string(raw), utf8.Valid(raw)
+	case predefinedUnicodeUTF32:
+		if len(raw) != 4 {
+			return "", false
+		}
+		value := rune(codeNumber(raw))
+		return string(value), utf8.ValidRune(value)
+	default:
+		return predefinedCodeUnicode(name, raw)
+	}
+}
+
 // predefinedCodeUnicode 还原以Unicode编码命名的官方CMap字符，不推测其他编码
 // 入参: name 官方编码名称, raw 字符码
 // 返回: string Unicode文本, bool 是否为有效Unicode编码
 func predefinedCodeUnicode(name Name, raw []byte) (string, bool) {
-	encoding := string(name)
-	if !strings.HasPrefix(encoding, "Uni") {
-		return "", false
-	}
-	if strings.Contains(encoding, "-UCS2-") || strings.Contains(encoding, "-UTF16-") {
-		value, err := unicodeBytes(raw)
-		return value, err == nil
-	}
-	if strings.Contains(encoding, "-UTF8-") {
-		return string(raw), utf8.Valid(raw)
-	}
-	if strings.Contains(encoding, "-UTF32-") && len(raw) == 4 {
-		value := rune(codeNumber(raw))
-		return string(value), utf8.ValidRune(value)
-	}
-	return "", false
+	return decodePredefinedUnicode(classifyPredefinedUnicode(name), name, raw)
 }
 
 // isPredefinedUnicodeCMap 判断名称是否属于以Unicode编码命名的官方CMap
@@ -268,8 +309,8 @@ func (r *Reader) ReadFont(object Object) (*Font, error) {
 	return r.ReadFontContext(context.Background(), object)
 }
 
-// ReadFontContext 读取字体及映射，解码和度量展开使用本次取消上下文
-// 入参: ctx 取消上下文, object 字体字典或引用
+// ReadFontContext 读取字体及映射，解码和度量展开使用本次取消Context并跨Fork共享已解析字体
+// 入参: ctx 取消Context, object 字体字典或引用
 // 返回: *Font 完整字体资源, error 读取、超限或取消错误
 func (r *Reader) ReadFontContext(ctx context.Context, object Object) (*Font, error) {
 	if r == nil || ctx == nil {
@@ -282,9 +323,121 @@ func (r *Reader) ReadFontContext(ctx context.Context, object Object) (*Font, err
 		return nil, os.ErrClosed
 	}
 	ref, indirect := object.(Reference)
-	if indirect && r.fonts[ref] != nil {
-		return r.fonts[ref], nil
+	if !indirect {
+		return r.readFontUncached(ctx, object)
 	}
+	if r.shared == nil {
+		if r.fonts[ref] != nil {
+			return r.fonts[ref], nil
+		}
+		font, err := r.readFontUncached(ctx, object)
+		if err != nil {
+			return nil, err
+		}
+		r.cacheFont(ref, font)
+		return font, nil
+	}
+	key := fontCacheKey{ref: ref, lenient: r.warning != nil}
+	r.shared.fontMu.RLock()
+	cached, hit := r.shared.fonts[key]
+	r.shared.fontMu.RUnlock()
+	if hit {
+		if r.warning != nil {
+			for _, w := range cached.warnings {
+				r.warning(w)
+			}
+		}
+		return cached.font, nil
+	}
+	if r.loadingFonts[ref] {
+		return r.readFontUncached(ctx, object)
+	}
+	loaded, err := r.shared.fontFlight.do(ctx, key, func() (cachedFont, error) {
+		r.shared.fontMu.RLock()
+		if existing, ok := r.shared.fonts[key]; ok {
+			r.shared.fontMu.RUnlock()
+			return existing, nil
+		}
+		r.shared.fontMu.RUnlock()
+		if r.loadingFonts == nil {
+			r.loadingFonts = make(map[Reference]bool)
+		}
+		r.loadingFonts[ref] = true
+		defer delete(r.loadingFonts, ref)
+		var warnings []Diagnostic
+		origWarning := r.warning
+		if origWarning != nil {
+			r.warning = func(d Diagnostic) {
+				warnings = append(warnings, d)
+			}
+			defer func() { r.warning = origWarning }()
+		}
+		font, parseErr := r.readFontUncached(ctx, object)
+		if parseErr != nil {
+			if origWarning != nil {
+				for _, w := range warnings {
+					origWarning(w)
+				}
+			}
+			return cachedFont{}, parseErr
+		}
+		if r.owner != nil {
+			font.reader = r.owner
+		}
+		font.hasWarning = key.lenient
+		entry := cachedFont{font: font, warnings: warnings}
+		r.storeSharedFont(key, entry)
+		return entry, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if r.warning != nil {
+		for _, w := range loaded.warnings {
+			r.warning(w)
+		}
+	}
+	return loaded.font, nil
+}
+
+// storeSharedFont 按条目数与总字节上限将已解析字体存入共享缓存
+// 入参: key 字体缓存键, entry 缓存条目
+func (r *Reader) storeSharedFont(key fontCacheKey, entry cachedFont) {
+	cost := fontMemoryBytes(entry.font)
+	if cost > maxFontCacheBytes {
+		return
+	}
+	s := r.shared
+	s.fontMu.Lock()
+	defer s.fontMu.Unlock()
+	if r.isClosed() {
+		return
+	}
+	if s.fonts == nil {
+		s.fonts = make(map[fontCacheKey]cachedFont)
+	} else if len(s.fonts) >= maxFontCacheEntries || cost > maxFontCacheBytes-s.fontCacheBytes {
+		clear(s.fonts)
+		s.fontCacheBytes = 0
+		if r.isUnsharedRoot() && r.fonts != nil {
+			clear(r.fonts)
+			r.fontCacheBytes = 0
+		}
+	}
+	s.fonts[key] = entry
+	s.fontCacheBytes += cost
+	if r.isUnsharedRoot() {
+		if r.fonts == nil {
+			r.fonts = make(map[Reference]*Font)
+		}
+		r.fonts[key.ref] = entry.font
+		r.fontCacheBytes = s.fontCacheBytes
+	}
+}
+
+// readFontUncached 解析字体字典、映射与内嵌字体程序，不读写缓存
+// 入参: ctx 取消Context, object 字体字典或引用
+// 返回: *Font 解析后的字体资源, error 读取、超限或取消错误
+func (r *Reader) readFontUncached(ctx context.Context, object Object) (*Font, error) {
 	object, err := r.Resolve(object)
 	if err != nil {
 		return nil, err
@@ -301,7 +454,7 @@ func (r *Reader) ReadFontContext(ctx context.Context, object Object) (*Font, err
 	if !ok {
 		return nil, fmt.Errorf("missing font subtype")
 	}
-	font := &Font{Dictionary: dict, Subtype: subtype, widths: map[uint32]float64{}, reader: r, cache: r.cache}
+	font := &Font{Dictionary: dict, Subtype: subtype, widths: map[uint32]float64{}, reader: r, cache: r.cache, hasWarning: r.warning != nil}
 	value, err = r.Resolve(dict["BaseFont"])
 	if err != nil {
 		return nil, err
@@ -1058,11 +1211,9 @@ func (r *Reader) ReadFontContext(ctx context.Context, object Object) (*Font, err
 			font.type3ProcState = state
 		}
 	}
+	font.predefinedUnicode = classifyPredefinedUnicode(font.encoding)
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	if indirect {
-		r.cacheFont(ref, font)
 	}
 	return font, nil
 }
@@ -1211,7 +1362,7 @@ func (f *Font) DecodeContext(ctx context.Context, data []byte) ([]Glyph, error) 
 		valid := true
 		if f.cidMap != nil {
 			var err error
-			step, valid, err = f.cidMap.nextContext(ctx, data[n:])
+			step, valid, err = f.cidMap.nextWithSteps(ctx, data[n:], nil, 0)
 			if err != nil {
 				return nil, err
 			}
@@ -1220,10 +1371,11 @@ func (f *Font) DecodeContext(ctx context.Context, data []byte) ([]Glyph, error) 
 		code := uint32(codeNumber(raw))
 		cid := code
 		if f.cidMap != nil {
-			if err := f.cidMap.validateCode(raw, valid); err != nil {
+			cid16, err := f.cidMap.lookupValidated(raw, valid)
+			if err != nil {
 				return nil, err
 			}
-			cid = uint32(f.cidMap.lookup(raw, valid))
+			cid = uint32(cid16)
 		}
 		if f.composite && len(f.Program) != 0 && !f.hasCIDGlyph(cid) {
 			if f.cidMap != nil {
@@ -1249,7 +1401,7 @@ func (f *Font) DecodeContext(ctx context.Context, data []byte) ([]Glyph, error) 
 			}
 		}
 		if !ok && valid && f.cidMap != nil {
-			text, ok = predefinedCodeUnicode(f.encoding, raw)
+			text, ok = decodePredefinedUnicode(f.predefinedUnicode, f.encoding, raw)
 		}
 		if !ok && !f.composite {
 			if name != "" && name != ".notdef" {
@@ -1280,7 +1432,7 @@ func (f *Font) DecodeContext(ctx context.Context, data []byte) ([]Glyph, error) 
 		if !ok && f.composite && len(f.Program) != 0 && f.cffGlyphs == nil {
 			ok = true
 		}
-		if !ok && f.composite && f.cidType2 && f.reader != nil && f.reader.warning != nil {
+		if !ok && f.composite && f.cidType2 && (f.hasWarning || f.reader != nil && !f.reader.isShared() && f.reader.warning != nil) {
 			ok = true
 		}
 		if !ok {

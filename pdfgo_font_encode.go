@@ -1203,9 +1203,18 @@ func (f *Font) GlyphFontContext(ctx context.Context, glyphs []GlyphWidth) (*Font
 		w = append(w, Integer(cids[start]), values)
 		start = end
 	}
+	var forkOpts ForkOptions
+	if f.hasWarning {
+		if f.reader.cache != nil && f.reader.cache.shared.Load() {
+			forkOpts.Warning = func(Diagnostic) {}
+		} else {
+			forkOpts.Warning = f.reader.warning
+		}
+	}
+	reader := f.reader.Fork(forkOpts)
 	source := f.Dictionary
 	if f.composite {
-		value, err := f.reader.Resolve(source["DescendantFonts"])
+		value, err := reader.Resolve(source["DescendantFonts"])
 		if err != nil {
 			return nil, err
 		}
@@ -1213,7 +1222,7 @@ func (f *Font) GlyphFontContext(ctx context.Context, glyphs []GlyphWidth) (*Font
 		if !ok || len(children) != 1 {
 			return nil, fmt.Errorf("invalid source descendant font")
 		}
-		value, err = f.reader.Resolve(children[0])
+		value, err = reader.Resolve(children[0])
 		if err != nil {
 			return nil, err
 		}
@@ -1222,7 +1231,7 @@ func (f *Font) GlyphFontContext(ctx context.Context, glyphs []GlyphWidth) (*Font
 			return nil, fmt.Errorf("invalid source descendant font")
 		}
 	}
-	value, err := f.reader.Resolve(source["BaseFont"])
+	value, err := reader.Resolve(source["BaseFont"])
 	if err != nil {
 		return nil, err
 	}
@@ -1230,7 +1239,7 @@ func (f *Font) GlyphFontContext(ctx context.Context, glyphs []GlyphWidth) (*Font
 	if !ok || baseName == "" {
 		return nil, fmt.Errorf("missing source base font name")
 	}
-	value, err = f.reader.Resolve(source["FontDescriptor"])
+	value, err = reader.Resolve(source["FontDescriptor"])
 	if err != nil {
 		return nil, err
 	}
@@ -1242,7 +1251,7 @@ func (f *Font) GlyphFontContext(ctx context.Context, glyphs []GlyphWidth) (*Font
 	for _, key := range []Name{"FontFile", "FontFile2", "FontFile3", "CIDSet", "CharSet"} {
 		delete(descriptor, key)
 	}
-	program := &Stream{Data: f.Program, Dictionary: Dictionary{}, reader: f.reader, cache: f.cache}
+	program := &Stream{Data: f.Program, Dictionary: Dictionary{}, reader: reader, cache: reader.cache, hasWarning: f.hasWarning}
 	if subtype == "CIDFontType2" && f.ProgramType != "OpenType" {
 		program.Dictionary["Length1"] = Integer(len(f.Program))
 		descriptor["FontFile2"] = program
@@ -1267,7 +1276,7 @@ func (f *Font) GlyphFontContext(ctx context.Context, glyphs []GlyphWidth) (*Font
 		name += "-Glyph-H"
 	}
 	resource := Dictionary{"Type": Name("Font"), "Subtype": Name("Type0"), "BaseFont": Name(name), "Encoding": encoding, "DescendantFonts": Array{child}}
-	return f.reader.ReadFontContext(ctx, resource)
+	return reader.ReadFontContext(ctx, resource)
 }
 
 // glyphResourceMapping 按字体程序建立GID到CID映射，不沿用原PDF字符编码

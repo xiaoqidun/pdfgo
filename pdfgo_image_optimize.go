@@ -29,13 +29,21 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"sync"
 
 	"github.com/andybalholm/brotli"
+	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/pdfgo/internal/base/image"
 )
 
 // optimizationBufferLimit 限制图片压缩候选的缓冲大小，单位为字节
 const optimizationBufferLimit = 64 << 20
+
+// pngBufferPoolMaxWidth 限制跨调用池化保留的PNG编码缓冲对应的最大图像宽度
+const pngBufferPoolMaxWidth = 8192
+
+// pngEncoderBufferPool 跨调用复用符合尺寸上限的标准库PNG编码缓冲
+var pngEncoderBufferPool sync.Pool
 
 // optimizationBuffer 限制候选编码缓冲，超过上限时终止当前编码
 type optimizationBuffer struct {
@@ -44,27 +52,50 @@ type optimizationBuffer struct {
 	exceeded bool
 }
 
-// pngOptimizationBuffers 在单次图片优化中复用编码缓冲，不跨调用保留像素
+// pngOptimizationBuffers 在图片优化中复用PNG编码缓冲并在尺寸安全时归还全局池
 type pngOptimizationBuffers struct {
 	buffer *png.EncoderBuffer
+	width  int
 }
 
-// pngCompactImage 将灰度或索引色图像作为八位RGB候选编码，不展开像素缓冲
-type pngCompactImage struct {
-	image.Image
-	opaque bool
+// innerWorkersCtxKey 在Context中传递图像缩放与编解码内层并发度上限
+type innerWorkersCtxKey struct{}
+
+// withInnerWorkers 将内层并发度上限绑定到Context，防止外层并行时过度订阅
+// 入参: ctx 父级Context, workers 内层并发度上限
+// 返回: context.Context 携带内层并发度的Context
+func withInnerWorkers(ctx context.Context, workers int) context.Context {
+	if ctx == nil || workers <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, innerWorkersCtxKey{}, workers)
 }
 
-// pngCompactGrayImage 复用已确认灰度且不透明的八位像素，避免另建灰度缓冲
-type pngCompactGrayImage struct {
-	image.Image
+// innerWorkersFromContext 从Context读取内层并发度上限，未设置时返回0
+// 入参: ctx Context
+// 返回: int 并发度上限或0
+func innerWorkersFromContext(ctx context.Context) int {
+	if ctx == nil {
+		return 0
+	}
+	if n, ok := ctx.Value(innerWorkersCtxKey{}).(int); ok && n > 0 {
+		return n
+	}
+	return 0
 }
 
-// pngCompactPaletteImage 按扫描顺序映射已有像素，不分配整幅索引缓冲
-type pngCompactPaletteImage struct {
-	image.Image
-	palette color.Palette
-	indices map[color.NRGBA]uint8
+// palEntryNRGBA 安全将调色板颜色项转换为8位color.NRGBA
+// 入参: entry 调色板颜色项
+// 返回: color.NRGBA 8位非预乘颜色
+func palEntryNRGBA(entry color.Color) color.NRGBA {
+	if entry == nil {
+		return color.NRGBA{}
+	}
+	if c, ok := entry.(color.NRGBA); ok {
+		return c
+	}
+	s := imageNRGBASample(entry)
+	return color.NRGBA{R: uint8(s.R >> 8), G: uint8(s.G >> 8), B: uint8(s.B >> 8), A: uint8(s.A >> 8)}
 }
 
 // jpegOriginImage 将非零起点图像平移至原点，规避标准库JPEG分块步进溢出
@@ -204,12 +235,12 @@ func encodeImage(ctx context.Context, source image.Image, options CompressionOpt
 	}
 	var jpegBest []byte
 	if resource && options.Mode == CompressionLossy {
-		photo, err := photographicImage(ctx, source)
+		photo, allGray, grayKnown, err := photographicImageInfo(ctx, source)
 		if err != nil {
 			return nil, err
 		}
 		if photo {
-			encoded, err := encodePhotoJPEG(ctx, source, options.ImageQuality(), optimizationBufferLimit)
+			encoded, err := encodePhotoJPEGWithGray(ctx, source, options.ImageQuality(), optimizationBufferLimit, allGray, grayKnown)
 			if err != nil {
 				return nil, err
 			}
@@ -227,8 +258,9 @@ func encodeImage(ctx context.Context, source image.Image, options CompressionOpt
 // 入参: ctx 取消上下文, source 源像素图像, best 可选已有更优候选, options 压缩配置
 // 返回: []byte 最优图像编码, error 编码或取消错误
 func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []byte, options CompressionOptions) ([]byte, error) {
-	var buffers pngOptimizationBuffers
 	bounds := source.Bounds()
+	buffers := pngOptimizationBuffers{width: bounds.Dx()}
+	defer buffers.release()
 	img := source
 	if _, _, err := imageBufferSize(bounds.Dx(), bounds.Dy(), 4); err != nil || !pixelsWithinBudget(int64(bounds.Dx()), int64(bounds.Dy()), optimizationBufferLimit/4) {
 		var out bytes.Buffer
@@ -261,12 +293,50 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 				return compactPNGGray(ctx, img, 16, true, best)
 			}
 			if _, gray := img.(*image.Gray16); gray {
-				return compactPNGImage(ctx, img, best, &buffers)
+				return compactPNGImage(ctx, img, best, &buffers, true)
 			}
 			return encodeBestPNG16(ctx, img, best)
 		}
 	}
 	quantize := options.Mode == CompressionLossy && options.ImageQuality() < 100
+	w := bounds.Dx()
+	if graySrc, isGray := img.(*image.Gray); isGray && !quantize {
+		var seen [256]bool
+		depth := 1
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			row := graySrc.Pix[graySrc.PixOffset(bounds.Min.X, y) : graySrc.PixOffset(bounds.Min.X, y)+w]
+			for x, v := range row {
+				if x&4095 == 4095 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				if seen[v] {
+					continue
+				}
+				seen[v] = true
+				if depth < 8 {
+					if v%17 != 0 {
+						depth = 8
+					} else if v%85 != 0 {
+						depth = 4
+					} else if v%255 != 0 && depth < 2 {
+						depth = 2
+					}
+				}
+			}
+			if depth == 8 {
+				break
+			}
+		}
+		if depth < 8 {
+			return compactPNGGray(ctx, graySrc, depth, false, best)
+		}
+		return compactPNGImage(ctx, graySrc, best, &buffers, true)
+	}
 	var pixels image.Image
 	var writable *image.NRGBA
 	reused := false
@@ -276,8 +346,10 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 			pixels, reused = src, true
 		case *image.RGBA:
 			pixels, reused = src, true
-		case *image.Gray, *image.Paletted:
-			pixels, reused = compactPNGView(src, false), true
+		case *image.Paletted:
+			if len(src.Palette) <= 256 {
+				pixels, reused = normalizePalettedPNG(src), true
+			}
 		}
 	}
 	if pixels == nil {
@@ -289,14 +361,16 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 	gray, opaque := true, true
 	levels := (1 << uint(4+options.ImageQuality()*4/100)) - 1
 	quant := func(v uint8) uint8 { return uint8(((int(v)*levels + 127) / 255) * 255 / levels) }
-	w := bounds.Dx()
 	rgbaSrc, isRGBA := img.(*image.RGBA)
 	nrgbaSrc, isNRGBA := img.(*image.NRGBA)
-	graySrc, isGray := img.(*image.Gray)
+	palSrc, isPal := pixels.(*image.Paletted)
 	scanSource := img
-	if writable == nil && !isRGBA && !isNRGBA && !isGray {
+	if writable == nil && !isRGBA && !isNRGBA && !isPal {
 		scanSource = pixels
 	}
+	var lastColor color.NRGBA
+	hasLast := false
+	var palUsed [256]bool
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -327,6 +401,10 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 						A: a,
 					}
 				}
+				if hasLast && c == lastColor {
+					continue
+				}
+				lastColor, hasLast = c, true
 				if gray && (c.R != c.G || c.G != c.B) {
 					gray = false
 				}
@@ -347,6 +425,10 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 				}
 				off := x * 4
 				c := color.NRGBA{R: row[off], G: row[off+1], B: row[off+2], A: row[off+3]}
+				if hasLast && c == lastColor {
+					continue
+				}
+				lastColor, hasLast = c, true
 				if c.A != 255 {
 					opaque = false
 				}
@@ -360,16 +442,28 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 					}
 				}
 			}
-		case isGray && !quantize:
-			row := graySrc.Pix[graySrc.PixOffset(bounds.Min.X, y):]
-			for x := 0; x < w; x++ {
+		case isPal && !quantize:
+			row := palSrc.Pix[palSrc.PixOffset(bounds.Min.X, y) : palSrc.PixOffset(bounds.Min.X, y)+w]
+			for x, idx := range row {
 				if x&4095 == 4095 {
 					if err := ctx.Err(); err != nil {
 						return nil, err
 					}
 				}
-				v := row[x]
-				c := color.NRGBA{R: v, G: v, B: v, A: 255}
+				if palUsed[idx] {
+					continue
+				}
+				palUsed[idx] = true
+				var c color.NRGBA
+				if int(idx) < len(palSrc.Palette) {
+					c = palEntryNRGBA(palSrc.Palette[idx])
+				}
+				if c.A != 255 {
+					opaque = false
+				}
+				if gray && (c.R != c.G || c.G != c.B) {
+					gray = false
+				}
 				if len(palette) <= 256 {
 					if _, ok := indices[c]; !ok {
 						indices[c] = uint8(len(palette))
@@ -396,6 +490,10 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 					off := x * 4
 					dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = c.R, c.G, c.B, c.A
 				}
+				if hasLast && c == lastColor {
+					continue
+				}
+				lastColor, hasLast = c, true
 				if gray && (c.R != c.G || c.G != c.B) {
 					gray = false
 				}
@@ -436,11 +534,11 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 		if depth < 8 {
 			return compactPNGGray(ctx, pixels, depth, false, best)
 		}
-		var g image.Image = &pngCompactGrayImage{Image: pixels}
-		if isGray && !quantize {
-			g = graySrc
+		g, err := buildStandardGray8(ctx, pixels)
+		if err != nil {
+			return nil, err
 		}
-		return compactPNGImage(ctx, g, best, &buffers)
+		return compactPNGImage(ctx, g, best, &buffers, true)
 	}
 	if gray && !opaque {
 		best, err = compactPNGGray(ctx, pixels, 8, true, best)
@@ -448,8 +546,11 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 			return nil, err
 		}
 		if len(palette) <= 256 {
-			p := &pngCompactPaletteImage{Image: pixels, palette: palette, indices: indices}
-			best, err = compactPNGImage(ctx, p, best, &buffers)
+			p, err := buildStandardPaletted(ctx, pixels, palette, indices)
+			if err != nil {
+				return nil, err
+			}
+			best, err = compactPNGImage(ctx, p, best, &buffers, false)
 			if err != nil {
 				return nil, err
 			}
@@ -457,8 +558,11 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 		return best, ctx.Err()
 	}
 	if len(palette) <= 256 {
-		p := &pngCompactPaletteImage{Image: pixels, palette: palette, indices: indices}
-		best, err = compactPNGImage(ctx, p, best, &buffers)
+		p, err := buildStandardPaletted(ctx, pixels, palette, indices)
+		if err != nil {
+			return nil, err
+		}
+		best, err = compactPNGImage(ctx, p, best, &buffers, opaque)
 		if err != nil {
 			return nil, err
 		}
@@ -466,17 +570,11 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 			return best, ctx.Err()
 		}
 	}
-	switch view := pixels.(type) {
-	case *pngCompactImage:
-		view.opaque = opaque
-	case *image.RGBA:
-		pixels = &pngCompactImage{Image: view, opaque: opaque}
-	case *image.NRGBA:
-		if opaque {
-			pixels = &pngCompactImage{Image: view, opaque: true}
-		}
+	trueColor, err := ensureStandardColorImage(ctx, pixels, opaque)
+	if err != nil {
+		return nil, err
 	}
-	return compactPNGImage(ctx, pixels, best, &buffers)
+	return compactPNGImage(ctx, trueColor, best, &buffers, opaque)
 }
 
 // sourceNeeds16BitPNG 判断源图像是否包含超出8位精度的高位深像素
@@ -590,10 +688,10 @@ func encodeBestPNG16(ctx context.Context, img image.Image, best []byte) ([]byte,
 	return best, ctx.Err()
 }
 
-// encodePhotoJPEG 将不透明照片直接编码为优化后的JPEG，灰度图使用单通道编码
-// 入参: ctx 取消上下文, img 图像, quality 有损质量, maxBytes 编码缓冲上限
+// encodePhotoJPEGWithGray 复用已有全灰判定结果并通过gfxgo单遍直出最优霍夫曼表JPEG
+// 入参: ctx 取消Context, img 图像, quality 有损质量, maxBytes 编码缓冲上限, knownGray 已知是否全灰, grayKnown 是否已判定全灰
 // 返回: []byte JPEG编码，超限或超尺寸时为空, error 编码或取消错误
-func encodePhotoJPEG(ctx context.Context, img image.Image, quality, maxBytes int) ([]byte, error) {
+func encodePhotoJPEGWithGray(ctx context.Context, img image.Image, quality, maxBytes int, knownGray, grayKnown bool) ([]byte, error) {
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	if bounds.Empty() || w <= 0 || h <= 0 || w > 65535 || h > 65535 {
@@ -602,9 +700,13 @@ func encodePhotoJPEG(ctx context.Context, img image.Image, quality, maxBytes int
 	if _, total, err := imageBufferSize(w, h, 1); err != nil || total > optimizationBufferLimit {
 		return nil, nil
 	}
-	gray, err := imageAllGray(ctx, img)
-	if err != nil {
-		return nil, err
+	gray := knownGray
+	var err error
+	if !grayKnown {
+		gray, err = imageAllGray(ctx, img)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if gray {
 		img, err = imageToGray8(ctx, img)
@@ -617,13 +719,24 @@ func encodePhotoJPEG(ctx context.Context, img image.Image, quality, maxBytes int
 	img = jpegZeroOrigin(img)
 	var out bytes.Buffer
 	limit := &optimizationBuffer{buffer: &out, limit: maxBytes}
-	if err := jpeg.Encode(&pdfOutput{ctx: ctx, writer: limit}, img, &jpeg.Options{Quality: quality}); err != nil {
+	workers := innerWorkersFromContext(ctx)
+	if workers <= 0 {
+		workers = 1
+		if w*h >= 256*256 {
+			workers = 0
+		}
+	}
+	if err := gfxgo.EncodeJPEGContext(ctx, limit, img, gfxgo.JPEGEncodeOptions{
+		Quality:        quality,
+		Workers:        workers,
+		OptimizeCoding: true,
+	}); err != nil {
 		if limit.exceeded {
 			return nil, ctx.Err()
 		}
 		return nil, err
 	}
-	return OptimizeJPEG(ctx, out.Bytes())
+	return out.Bytes(), ctx.Err()
 }
 
 // jpegZeroOrigin 将非零起点图像无拷贝平移至原点，防止JPEG编码器按块步进时坐标溢出
@@ -679,39 +792,64 @@ func imageToGray8(ctx context.Context, src image.Image) (*image.Gray, error) {
 // 入参: ctx 取消上下文, img 图片
 // 返回: bool 是否适合JPEG, error 取消错误
 func photographicImage(ctx context.Context, img image.Image) (bool, error) {
+	photo, _, _, err := photographicImageInfo(ctx, img)
+	return photo, err
+}
+
+// photographicImageInfo 保守识别连续色调图片并同步返回单次全灰判定结果，消除后续重复扫描
+// 入参: ctx 取消Context, img 图片
+// 返回: bool 是否适合JPEG, bool 是否全灰, bool 全灰结果是否已确定, error 取消错误
+func photographicImageInfo(ctx context.Context, img image.Image) (bool, bool, bool, error) {
 	if _, ok := img.(interface{ Opaque() bool }); !ok {
-		return false, ctx.Err()
+		return false, false, false, ctx.Err()
 	}
 	opaque, err := imageOpaqueContext(ctx, img)
 	if err != nil || !opaque {
-		return false, err
+		return false, false, false, err
 	}
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if b.Empty() || w <= 0 || h <= 0 {
-		return false, ctx.Err()
+		return false, false, false, ctx.Err()
 	}
 	stepX, stepY := max(1, w/128), max(1, h/128)
-	colors := make(map[color.NRGBA]bool)
+	colors := make(map[color.NRGBA]bool, 64)
 	gray := true
 	count, edges := 0, 0
+	var lastColor color.NRGBA
+	hasLast := false
 	for dy := 0; ; {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return false, false, false, err
 		}
 		y := b.Min.Y + dy
 		for dx := 0; ; {
 			x := b.Min.X + dx
 			c := imageNRGBAAt(img, x, y)
-			if gray && (c.R != c.G || c.G != c.B) {
-				gray = false
-			}
-			if len(colors) <= 256 {
-				colors[c] = true
+			if !hasLast || c != lastColor {
+				lastColor, hasLast = c, true
+				if gray && (c.R != c.G || c.G != c.B) {
+					gray = false
+				}
+				if len(colors) <= 256 {
+					colors[c] = true
+				}
 			}
 			if dx < w-1 {
 				d := imageNRGBAAt(img, x+1, y)
-				if math.Abs(float64(c.R)-float64(d.R))+math.Abs(float64(c.G)-float64(d.G))+math.Abs(float64(c.B)-float64(d.B)) > 120 {
+				dr := int(c.R) - int(d.R)
+				if dr < 0 {
+					dr = -dr
+				}
+				dg := int(c.G) - int(d.G)
+				if dg < 0 {
+					dg = -dg
+				}
+				db := int(c.B) - int(d.B)
+				if db < 0 {
+					db = -db
+				}
+				if dr+dg+db > 120 {
 					edges++
 				}
 				count++
@@ -727,15 +865,16 @@ func photographicImage(ctx context.Context, img image.Image) (bool, error) {
 		dy += stepY
 	}
 	if edges*20 >= count {
-		return false, ctx.Err()
+		return false, false, !gray, ctx.Err()
 	}
 	if len(colors) > 256 {
-		return true, ctx.Err()
+		return true, false, !gray, ctx.Err()
 	}
 	if gray && len(colors) > 32 {
-		return imageAllGray(ctx, img)
+		allGray, err := imageAllGray(ctx, img)
+		return allGray, allGray, err == nil, err
 	}
-	return false, ctx.Err()
+	return false, false, !gray, ctx.Err()
 }
 
 // compactPNG 共用一次解码和降采样，优先比较JPEG、索引色和灰度候选
@@ -756,11 +895,12 @@ func compactPNGSource(ctx context.Context, data, best []byte, options Compressio
 // 入参: ctx 取消上下文, data PNG数据, best 已有候选, options 压缩配置, size 像素需求, resource 是否允许更换格式, source 已解码像素或空值, allowGray 允许输出灰度, allowColor 允许输出彩色或调色板
 // 返回: []byte 更小的图片编码, error 编码错误
 func compactPNGSourceMode(ctx context.Context, data, best []byte, options CompressionOptions, size image.Point, resource bool, source image.Image, allowGray, allowColor bool) ([]byte, error) {
-	var buffers pngOptimizationBuffers
 	config, err := png.DecodeConfig(&contextInput{ctx: ctx, reader: bytes.NewReader(data)})
 	if err != nil {
 		return nil, err
 	}
+	buffers := pngOptimizationBuffers{width: config.Width}
+	defer buffers.release()
 	depth16 := data[24] == 16
 	pixelSize := int64(4)
 	if depth16 {
@@ -777,20 +917,27 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 		}
 	}
 	photo := false
+	allGray := false
+	grayKnown := false
 	if resource && options.Mode == CompressionLossy {
-		photo, err = photographicImage(ctx, img)
+		photo, allGray, grayKnown, err = photographicImageInfo(ctx, img)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if options.Mode == CompressionLossy {
-		img, err = ResizeImage(ctx, img, size)
-		if err != nil {
-			return nil, err
+		resized, resizeErr := ResizeImage(ctx, img, size)
+		if resizeErr != nil {
+			return nil, resizeErr
 		}
+		if resized != img {
+			grayKnown = false
+		}
+		img = resized
+		buffers.width = img.Bounds().Dx()
 	}
 	if photo {
-		best, err = compactJPEG(ctx, img, best, options.ImageQuality())
+		best, err = compactJPEGWithGray(ctx, img, best, options.ImageQuality(), allGray, grayKnown)
 		if err != nil {
 			return nil, err
 		}
@@ -806,20 +953,63 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 				return compactPNGGray(ctx, img, 16, true, best)
 			}
 			if _, gray := img.(*image.Gray16); gray || img.Bounds().Dx() != config.Width || img.Bounds().Dy() != config.Height {
-				return compactPNGImage(ctx, img, best, &buffers)
+				return compactPNGImage(ctx, img, best, &buffers, false)
 			}
 			return best, ctx.Err()
 		}
 	}
 	b := img.Bounds()
+	quantize := options.Mode == CompressionLossy && options.ImageQuality() < 100
+	if graySrc, isGray := img.(*image.Gray); isGray && !quantize && allowGray {
+		var seen [256]bool
+		depth := 1
+		w := b.Dx()
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			row := graySrc.Pix[graySrc.PixOffset(b.Min.X, y) : graySrc.PixOffset(b.Min.X, y)+w]
+			for x, v := range row {
+				if x&4095 == 4095 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				if seen[v] {
+					continue
+				}
+				seen[v] = true
+				if depth < 8 {
+					if v%17 != 0 {
+						depth = 8
+					} else if v%85 != 0 {
+						depth = 4
+					} else if v%255 != 0 && depth < 2 {
+						depth = 2
+					}
+				}
+			}
+			if depth == 8 {
+				break
+			}
+		}
+		if depth < 8 {
+			best, err = compactPNGGray(ctx, graySrc, depth, false, best)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return compactPNGImage(ctx, graySrc, best, &buffers, true)
+	}
 	var pixels image.Image
 	var writable *image.NRGBA
 	reused := true
-	quantize := options.Mode == CompressionLossy && options.ImageQuality() < 100
 	if !quantize {
-		switch img.(type) {
-		case *image.Gray, *image.Paletted:
-			pixels = compactPNGView(img, false)
+		switch s := img.(type) {
+		case *image.Gray:
+			pixels = s
+		case *image.Paletted:
+			pixels = normalizePalettedPNG(s)
 		}
 	}
 	if pixels == nil {
@@ -833,17 +1023,19 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 		}
 		pixels = writable
 	}
-	source = img
+	scanSource := img
 	if writable == nil {
-		source = pixels
+		scanSource = pixels
 	}
-	palette := color.Palette{}
-	indices := make(map[color.NRGBA]uint8)
+	palette := make(color.Palette, 0, 16)
+	indices := make(map[color.NRGBA]uint8, 16)
 	gray, opaque := true, true
 	levels := (1 << uint(4+options.ImageQuality()*4/100)) - 1
 	quant := func(v uint8) uint8 { return uint8(((int(v)*levels + 127) / 255) * 255 / levels) }
 	fastAlphaScan := false
 	alphaStartY := b.Min.Y
+	var lastColor color.NRGBA
+	hasLast := false
 	for y := b.Min.Y; y < b.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -854,13 +1046,17 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 					return nil, err
 				}
 			}
-			c := imageNRGBAAt(source, x, y)
+			c := imageNRGBAAt(scanSource, x, y)
 			if quantize {
 				c.R, c.G, c.B = quant(c.R), quant(c.G), quant(c.B)
 			}
 			if !reused || quantize {
 				writable.SetNRGBA(x, y, c)
 			}
+			if hasLast && c == lastColor {
+				continue
+			}
+			lastColor, hasLast = c, true
 			gray = gray && c.R == c.G && c.G == c.B
 			opaque = opaque && c.A == 255
 			if len(palette) <= 256 {
@@ -903,8 +1099,11 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 		}
 	}
 	if allowColor && len(palette) <= 256 {
-		p := &pngCompactPaletteImage{Image: pixels, palette: palette, indices: indices}
-		best, err = compactPNGImage(ctx, p, best, &buffers)
+		p, err := buildStandardPaletted(ctx, pixels, palette, indices)
+		if err != nil {
+			return nil, err
+		}
+		best, err = compactPNGImage(ctx, p, best, &buffers, opaque)
 		if err != nil {
 			return nil, err
 		}
@@ -935,20 +1134,21 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 				return nil, err
 			}
 		}
-		var g image.Image = &pngCompactGrayImage{Image: pixels}
-		if source, ok := img.(*image.Gray); ok && !quantize {
-			g = source
+		g, err := buildStandardGray8(ctx, pixels)
+		if err != nil {
+			return nil, err
 		}
-		best, err = compactPNGImage(ctx, g, best, &buffers)
+		best, err = compactPNGImage(ctx, g, best, &buffers, true)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if allowColor && !(allowGray && gray && opaque) {
-		if writable == nil {
-			pixels.(*pngCompactImage).opaque = opaque
+		trueColor, err := ensureStandardColorImage(ctx, pixels, opaque)
+		if err != nil {
+			return nil, err
 		}
-		best, err = compactPNGImage(ctx, pixels, best, &buffers)
+		best, err = compactPNGImage(ctx, trueColor, best, &buffers, opaque)
 		if err != nil {
 			return nil, err
 		}
@@ -956,20 +1156,308 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 	return best, ctx.Err()
 }
 
-// compactPNGView 复用八位像素并转换调色板，避免RGB编码时逐像素分配颜色
-// 入参: img 灰度或索引色图像, opaque 已检查的不透明状态
-// 返回: image.Image 只读RGB候选
-func compactPNGView(img image.Image, opaque bool) image.Image {
-	if source, ok := img.(*image.Paletted); ok {
-		view := *source
-		view.Palette = make(color.Palette, len(source.Palette))
-		for i, entry := range source.Palette {
-			c := imageNRGBASample(entry)
-			view.Palette[i] = color.NRGBA{R: uint8(c.R >> 8), G: uint8(c.G >> 8), B: uint8(c.B >> 8), A: uint8(c.A >> 8)}
+// normalizePalettedPNG 返回调色板已归一化为8位color.NRGBA的标准*image.Paletted视图，不复制像素缓冲
+// 入参: src 源索引图像
+// 返回: *image.Paletted 归一化视图
+func normalizePalettedPNG(src *image.Paletted) *image.Paletted {
+	needsCopy := false
+	for _, entry := range src.Palette {
+		if _, ok := entry.(color.NRGBA); !ok {
+			needsCopy = true
+			break
 		}
-		img = &view
 	}
-	return &pngCompactImage{Image: img, opaque: opaque}
+	if !needsCopy {
+		return src
+	}
+	view := *src
+	view.Palette = make(color.Palette, len(src.Palette))
+	for i, entry := range src.Palette {
+		c := imageNRGBASample(entry)
+		view.Palette[i] = color.NRGBA{R: uint8(c.R >> 8), G: uint8(c.G >> 8), B: uint8(c.B >> 8), A: uint8(c.A >> 8)}
+	}
+	return &view
+}
+
+// buildStandardPaletted 构造标准*image.Paletted以命中image/png零分配快路径，原始调色板满足条件时零像素拷贝复用
+// 入参: ctx 取消Context, src 源图像, palette 颜色表, indices 颜色到索引映射
+// 返回: *image.Paletted 标准索引图像, error 取消错误
+func buildStandardPaletted(ctx context.Context, src image.Image, palette color.Palette, indices map[color.NRGBA]uint8) (*image.Paletted, error) {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if pal, ok := src.(*image.Paletted); ok && len(pal.Palette) == len(palette) && len(pal.Palette) <= 256 {
+		allInBounds := true
+		if len(pal.Palette) < 256 {
+			for y := 0; y < h && allInBounds; y++ {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				row := pal.Pix[pal.PixOffset(b.Min.X, b.Min.Y+y) : pal.PixOffset(b.Min.X, b.Min.Y+y)+w]
+				for _, idx := range row {
+					if int(idx) >= len(pal.Palette) {
+						allInBounds = false
+						break
+					}
+				}
+			}
+		}
+		if allInBounds {
+			return normalizePalettedPNG(pal), ctx.Err()
+		}
+	}
+	dst := image.NewPaletted(b, palette)
+	var lastColor color.NRGBA
+	var lastIdx uint8
+	hasLast := false
+	switch s := src.(type) {
+	case *image.NRGBA:
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			srcRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+			for x := 0; x < w; x++ {
+				off := x * 4
+				c := color.NRGBA{R: srcRow[off], G: srcRow[off+1], B: srcRow[off+2], A: srcRow[off+3]}
+				if hasLast && c == lastColor {
+					dstRow[x] = lastIdx
+					continue
+				}
+				idx := indices[c]
+				lastColor, lastIdx, hasLast = c, idx, true
+				dstRow[x] = idx
+			}
+		}
+	case *image.RGBA:
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			srcRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+			for x := 0; x < w; x++ {
+				off := x * 4
+				a := srcRow[off+3]
+				var c color.NRGBA
+				if a == 255 {
+					c = color.NRGBA{R: srcRow[off], G: srcRow[off+1], B: srcRow[off+2], A: 255}
+				} else if a != 0 {
+					a32 := uint32(a)
+					c = color.NRGBA{
+						R: uint8(min(uint32(srcRow[off])*65535/a32, 65535) >> 8),
+						G: uint8(min(uint32(srcRow[off+1])*65535/a32, 65535) >> 8),
+						B: uint8(min(uint32(srcRow[off+2])*65535/a32, 65535) >> 8),
+						A: a,
+					}
+				}
+				if hasLast && c == lastColor {
+					dstRow[x] = lastIdx
+					continue
+				}
+				idx := indices[c]
+				lastColor, lastIdx, hasLast = c, idx, true
+				dstRow[x] = idx
+			}
+		}
+	case *image.Paletted:
+		if len(s.Palette) <= 256 {
+			var remap [256]uint8
+			zeroIdx := indices[color.NRGBA{}]
+			for i := range remap {
+				remap[i] = zeroIdx
+			}
+			for i, entry := range s.Palette {
+				remap[i] = indices[palEntryNRGBA(entry)]
+			}
+			for y := 0; y < h; y++ {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				srcRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y) : s.PixOffset(b.Min.X, b.Min.Y+y)+w]
+				dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+				for x, oldIdx := range srcRow {
+					dstRow[x] = remap[oldIdx]
+				}
+			}
+			return dst, ctx.Err()
+		}
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+			for x := 0; x < w; x++ {
+				c := imageNRGBAAt(src, b.Min.X+x, b.Min.Y+y)
+				if hasLast && c == lastColor {
+					dstRow[x] = lastIdx
+					continue
+				}
+				idx := indices[c]
+				lastColor, lastIdx, hasLast = c, idx, true
+				dstRow[x] = idx
+			}
+		}
+	case *image.Gray:
+		var remap [256]uint8
+		for i := range 256 {
+			v := uint8(i)
+			if idx, ok := indices[color.NRGBA{R: v, G: v, B: v, A: 255}]; ok {
+				remap[i] = idx
+			}
+		}
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			srcRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y) : s.PixOffset(b.Min.X, b.Min.Y+y)+w]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+			for x, v := range srcRow {
+				dstRow[x] = remap[v]
+			}
+		}
+	default:
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+			for x := 0; x < w; x++ {
+				c := imageNRGBAAt(src, b.Min.X+x, b.Min.Y+y)
+				if hasLast && c == lastColor {
+					dstRow[x] = lastIdx
+					continue
+				}
+				idx := indices[c]
+				lastColor, lastIdx, hasLast = c, idx, true
+				dstRow[x] = idx
+			}
+		}
+	}
+	return dst, ctx.Err()
+}
+
+// buildStandardGray8 构造标准*image.Gray以命中image/png零分配快路径，原始已是*image.Gray直接透传
+// 入参: ctx 取消Context, src 已确认全灰不透明图像
+// 返回: *image.Gray 标准8位灰度图像, error 取消错误
+func buildStandardGray8(ctx context.Context, src image.Image) (*image.Gray, error) {
+	if g, ok := src.(*image.Gray); ok {
+		return g, ctx.Err()
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := image.NewGray(b)
+	switch s := src.(type) {
+	case *image.NRGBA:
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			srcRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+			for x := 0; x < w; x++ {
+				dstRow[x] = srcRow[x*4]
+			}
+		}
+	case *image.RGBA:
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			srcRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+			for x := 0; x < w; x++ {
+				dstRow[x] = srcRow[x*4]
+			}
+		}
+	case *image.Paletted:
+		if len(s.Palette) <= 256 {
+			var palY [256]uint8
+			for i, entry := range s.Palette {
+				palY[i] = palEntryNRGBA(entry).R
+			}
+			for y := 0; y < h; y++ {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				srcRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y) : s.PixOffset(b.Min.X, b.Min.Y+y)+w]
+				dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+				for x, idx := range srcRow {
+					dstRow[x] = palY[idx]
+				}
+			}
+			return dst, ctx.Err()
+		}
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+			for x := 0; x < w; x++ {
+				dstRow[x] = imageNRGBAAt(src, b.Min.X+x, b.Min.Y+y).R
+			}
+		}
+	default:
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+			for x := 0; x < w; x++ {
+				dstRow[x] = imageNRGBAAt(src, b.Min.X+x, b.Min.Y+y).R
+			}
+		}
+	}
+	return dst, ctx.Err()
+}
+
+// ensureStandardColorImage 返回标准*image.NRGBA或*image.RGBA以启用零分配真彩PNG快路径
+// 入参: ctx 取消Context, src 源图像, opaque 是否全不透明
+// 返回: image.Image 标准真彩图像, error 取消错误
+func ensureStandardColorImage(ctx context.Context, src image.Image, opaque bool) (image.Image, error) {
+	switch s := src.(type) {
+	case *image.NRGBA:
+		return s, nil
+	case *image.RGBA:
+		if opaque {
+			return &image.NRGBA{Pix: s.Pix, Stride: s.Stride, Rect: s.Rect}, nil
+		}
+		return s, nil
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := image.NewNRGBA(b)
+	if pal, ok := src.(*image.Paletted); ok && len(pal.Palette) <= 256 {
+		var lut [256]color.NRGBA
+		for i, entry := range pal.Palette {
+			lut[i] = palEntryNRGBA(entry)
+		}
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			srcRow := pal.Pix[pal.PixOffset(b.Min.X, b.Min.Y+y) : pal.PixOffset(b.Min.X, b.Min.Y+y)+w]
+			dstRow := dst.Pix[y*dst.Stride:]
+			for x, idx := range srcRow {
+				c := lut[idx]
+				off := x * 4
+				dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = c.R, c.G, c.B, c.A
+			}
+		}
+		return dst, ctx.Err()
+	}
+	for y := 0; y < h; y++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		dstRow := dst.Pix[y*dst.Stride:]
+		for x := 0; x < w; x++ {
+			c := imageNRGBAAt(src, b.Min.X+x, b.Min.Y+y)
+			off := x * 4
+			dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = c.R, c.G, c.B, c.A
+		}
+	}
+	return dst, ctx.Err()
 }
 
 // compactPNGStorage 复用非预乘像素或分配独立缓冲，复用的外部输入仅可读取不可原地量化
@@ -1042,18 +1530,34 @@ func compactPNGPrecision(ctx context.Context, img image.Image) (image.Image, boo
 	return result, false, ctx.Err()
 }
 
-// compactPNGImage 限制PNG候选体积，只采用更小的编码
-// 入参: ctx 取消上下文, img 图像, best 已有候选, buffers 本次编码缓冲
+// compactPNGImage 限制PNG候选体积，真彩图优先走gfxgo高速编码，其余标准图像命中image/png零分配快路径
+// 入参: ctx 取消Context, img 标准图像, best 已有候选, buffers 池化编码缓冲, knownOpaque 是否已知全不透明
 // 返回: []byte 更小的编码, error 编码或取消错误
-func compactPNGImage(ctx context.Context, img image.Image, best []byte, buffers *pngOptimizationBuffers) ([]byte, error) {
+func compactPNGImage(ctx context.Context, img image.Image, best []byte, buffers *pngOptimizationBuffers, knownOpaque bool) ([]byte, error) {
 	var out bytes.Buffer
 	maxLen := optimizationBufferLimit
 	if len(best) > 0 {
 		maxLen = min(len(best), optimizationBufferLimit)
 	}
-	encoder := png.Encoder{CompressionLevel: png.BestCompression, BufferPool: buffers}
 	limit := &optimizationBuffer{buffer: &out, limit: maxLen}
-	if err := encoder.Encode(&pdfOutput{ctx: ctx, writer: limit}, img); err != nil {
+	var err error
+	useFastPNG := false
+	switch img.(type) {
+	case *image.NRGBA, *image.RGBA:
+		b := img.Bounds()
+		useFastPNG = int64(b.Dx())*int64(b.Dy()) >= 65536
+	}
+	if useFastPNG {
+		err = gfxgo.EncodePNGContext(ctx, limit, img, gfxgo.PNGEncodeOptions{
+			CompressionLevel: 9,
+			Workers:          innerWorkersFromContext(ctx),
+			KnownOpaque:      knownOpaque,
+		})
+	} else {
+		encoder := png.Encoder{CompressionLevel: png.BestCompression, BufferPool: buffers}
+		err = encoder.Encode(&pdfOutput{ctx: ctx, writer: limit}, img)
+	}
+	if err != nil {
 		if limit.exceeded {
 			if len(best) == 0 {
 				return nil, io.ErrShortBuffer
@@ -1068,11 +1572,11 @@ func compactPNGImage(ctx context.Context, img image.Image, best []byte, buffers 
 	return best, ctx.Err()
 }
 
-// compactJPEG 编码不透明照片并优化熵编码，只采用优于已有候选的结果
-// 入参: ctx 取消上下文, img 图像, best 已有候选, quality 有损质量
+// compactJPEGWithGray 复用全灰判定编码最优JPEG候选，仅采用更小结果
+// 入参: ctx 取消Context, img 图像, best 已有候选, quality 有损质量, knownGray 是否全灰, grayKnown 是否已判定
 // 返回: []byte 更小的编码, error 编码或取消错误
-func compactJPEG(ctx context.Context, img image.Image, best []byte, quality int) ([]byte, error) {
-	encoded, err := encodePhotoJPEG(ctx, img, quality, optimizationBufferLimit)
+func compactJPEGWithGray(ctx context.Context, img image.Image, best []byte, quality int, knownGray, grayKnown bool) ([]byte, error) {
+	encoded, err := encodePhotoJPEGWithGray(ctx, img, quality, optimizationBufferLimit, knownGray, grayKnown)
 	if err != nil {
 		return nil, err
 	}
@@ -1082,73 +1586,38 @@ func compactJPEG(ctx context.Context, img image.Image, best []byte, quality int)
 	return best, ctx.Err()
 }
 
-// ColorModel 返回本次编码的调色板
-// 返回: color.Model 索引色模型
-func (p *pngCompactPaletteImage) ColorModel() color.Model {
-	return p.palette
-}
-
-// ColorIndexAt 读取像素对应的调色板索引
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: uint8 颜色索引，坐标越界时为0
-func (p *pngCompactPaletteImage) ColorIndexAt(x, y int) uint8 {
-	if !image.Pt(x, y).In(p.Bounds()) {
-		return 0
-	}
-	return p.indices[imageNRGBAAt(p.Image, x, y)]
-}
-
-// ColorModel 返回八位灰度模型
-// 返回: color.Model 灰度颜色模型
-func (p *pngCompactGrayImage) ColorModel() color.Model {
-	return color.GrayModel
-}
-
-// At 读取已确认灰度的像素分量
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.Color 八位灰度颜色
-func (p *pngCompactGrayImage) At(x, y int) color.Color {
-	return color.Gray{Y: imageNRGBAAt(p.Image, x, y).R}
-}
-
-// ColorModel 返回候选编码的非预乘颜色模型
-// 返回: color.Model 八位非预乘颜色模型
-func (p *pngCompactImage) ColorModel() color.Model {
-	return color.NRGBAModel
-}
-
-// Opaque 返回颜色扫描得到的不透明状态
-// 返回: bool 图像是否完全不透明
-func (p *pngCompactImage) Opaque() bool {
-	return p.opaque
-}
-
-// At 读取八位非预乘颜色，保证标准库PNG编码复用一致的反预乘与钳位语义
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.Color 八位非预乘颜色
-func (p *pngCompactImage) At(x, y int) color.Color {
-	return imageNRGBAAt(p.Image, x, y)
-}
-
-// NRGBAAt 直接读取原始像素，避免通过颜色接口分配临时值
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.NRGBA 八位非预乘颜色
-func (p *pngCompactImage) NRGBAAt(x, y int) color.NRGBA {
-	return imageNRGBAAt(p.Image, x, y)
-}
-
-// Get 取出本次优化的编码缓冲
+// Get 优先复用本次优化的编码缓冲，未命中且图像宽度符合上限时从全局池获取
 // 返回: *png.EncoderBuffer 可复用缓冲或空值
 func (p *pngOptimizationBuffers) Get() *png.EncoderBuffer {
-	buffer := p.buffer
-	p.buffer = nil
-	return buffer
+	if p.buffer != nil {
+		buffer := p.buffer
+		p.buffer = nil
+		return buffer
+	}
+	if p.width <= pngBufferPoolMaxWidth {
+		if v := pngEncoderBufferPool.Get(); v != nil {
+			return v.(*png.EncoderBuffer)
+		}
+	}
+	return nil
 }
 
-// Put 归还本次优化的编码缓冲
+// Put 暂存本次优化的编码缓冲以供后续候选复用
 // 入参: buffer 编码缓冲
 func (p *pngOptimizationBuffers) Put(buffer *png.EncoderBuffer) {
 	p.buffer = buffer
+}
+
+// release 在优化结束时将未超宽度的编码缓冲归还至全局池
+func (p *pngOptimizationBuffers) release() {
+	if p.buffer == nil {
+		return
+	}
+	buf := p.buffer
+	p.buffer = nil
+	if p.width <= pngBufferPoolMaxWidth {
+		pngEncoderBufferPool.Put(buf)
+	}
 }
 
 // Write 写入受限缓冲区
@@ -3524,7 +3993,7 @@ func optimizePNGSource(ctx context.Context, data []byte, options CompressionOpti
 		}
 		before := image.Pt(config.Width, config.Height)
 		if resource && !hdrColor && !hasMetadata {
-			photo, err := photographicImage(ctx, img)
+			photo, allGray, grayKnown, err := photographicImageInfo(ctx, img)
 			if err != nil {
 				return nil, err
 			}
@@ -3538,7 +4007,10 @@ func optimizePNGSource(ctx context.Context, data []byte, options CompressionOpti
 					if err != nil {
 						return nil, err
 					}
-					encoded, err := encodePhotoJPEG(ctx, resized, options.ImageQuality(), min(len(best), optimizationBufferLimit))
+					if resized != img {
+						grayKnown = false
+					}
+					encoded, err := encodePhotoJPEGWithGray(ctx, resized, options.ImageQuality(), min(len(best), optimizationBufferLimit), allGray, grayKnown)
 					if err != nil {
 						return nil, err
 					}

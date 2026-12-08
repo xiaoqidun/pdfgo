@@ -309,7 +309,7 @@ func compareAnnotationLocation(a, b AnnotationLocation) int {
 // 入参: ref 间接引用
 // 返回: bool 是否为交叉引用表中的存活对象
 func (r *Reader) isLiveXrefRef(ref Reference) bool {
-	entry, ok := r.xref[ref.Number]
+	entry, ok := r.xrefEntry(ref.Number)
 	if !ok || entry.kind == 0 {
 		return false
 	}
@@ -328,7 +328,7 @@ func (r *Reader) baseRewriteObjectID(ctx context.Context) (int64, error) {
 	}
 	maximum := int64(0)
 	xrefSteps := 0
-	for id := range r.xref {
+	for id := range r.xrefMap() {
 		if xrefSteps&255 == 0 {
 			if err := ctx.Err(); err != nil {
 				return 0, err
@@ -342,8 +342,8 @@ func (r *Reader) baseRewriteObjectID(ctx context.Context) (int64, error) {
 	}
 	originalCache := r.cache.snapshot()
 	defer r.cache.prune(originalCache)
-	originalObjectStreams := r.objectStreams
-	defer func() { r.objectStreams = originalObjectStreams }()
+	originalObjectStreams := r.snapshotObjectStreams()
+	defer r.restoreObjectStreams(originalObjectStreams)
 	seen := make(map[Reference]bool)
 	var queue []Reference
 	var dangling []int64
@@ -431,13 +431,14 @@ func (r *Reader) maxRewriteObjectID(ctx context.Context, replacements map[Refere
 	}
 	var maximum int64
 	if cache := r.rewriteMaxID; cache != nil {
-		if !cache.ready || cache.xrefLen != len(r.xref) {
+		xrefLen := len(r.xrefMap())
+		if !cache.ready || cache.xrefLen != xrefLen {
 			baseID, err := r.baseRewriteObjectID(ctx)
 			if err != nil {
 				return 0, err
 			}
 			cache.maxID = baseID
-			cache.xrefLen = len(r.xref)
+			cache.xrefLen = xrefLen
 			cache.ready = true
 		}
 		maximum = cache.maxID
@@ -504,6 +505,7 @@ func (r *Reader) rewriteReader(replacements map[Reference]Object) *Reader {
 	if owner == nil {
 		owner = r
 	}
+	clonedXref := maps.Clone(r.xrefMap())
 	return &Reader{
 		Version:         r.Version,
 		Trailer:         r.Trailer,
@@ -511,7 +513,9 @@ func (r *Reader) rewriteReader(replacements map[Reference]Object) *Reader {
 		size:            r.size,
 		originalSource:  r.originalSource,
 		originalSize:    r.originalSize,
-		xref:            maps.Clone(r.xref),
+		xref:            clonedXref,
+		xrefData:        newXrefStore(clonedXref),
+		shared:          newReaderSharedCache(),
 		cache:           r.cache.cloneWithPinned(replacements),
 		loading:         make(map[Reference]bool),
 		deviceProfile:   r.deviceProfile,

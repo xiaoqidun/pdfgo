@@ -30,6 +30,7 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/xiaoqidun/jbig2"
 	baseimage "github.com/xiaoqidun/pdfgo/internal/base/image"
 )
 
@@ -82,15 +83,71 @@ func isFatalOptimizationReadError(ctx context.Context, err error) bool {
 	return errors.As(err, &readErr) || errors.As(err, &security)
 }
 
-// imageAllGray 检查图像所有像素是否均满足红绿蓝分量相等
+// imageAllGray 检查图像所有像素是否均满足红绿蓝分量相等，常见标准类型走直读快路径
 // 入参: ctx 取消上下文, img 待检测图像
 // 返回: bool 是否全灰, error 取消错误
 func imageAllGray(ctx context.Context, img image.Image) (bool, error) {
-	switch img.(type) {
-	case *image.Gray, *image.Gray16:
-		return true, ctx.Err()
-	}
 	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	switch s := img.(type) {
+	case *image.Gray, *image.Gray16, *jbig2.Image:
+		return true, ctx.Err()
+	case *image.NRGBA:
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			row := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y) : s.PixOffset(b.Min.X, b.Min.Y+y)+w*4]
+			for x := 0; x < len(row); x += 4 {
+				if row[x] != row[x+1] || row[x+1] != row[x+2] {
+					return false, nil
+				}
+			}
+		}
+		return true, ctx.Err()
+	case *image.RGBA:
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			row := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y) : s.PixOffset(b.Min.X, b.Min.Y+y)+w*4]
+			for x := 0; x < len(row); x += 4 {
+				if row[x+3] == 0 {
+					continue
+				}
+				if row[x] != row[x+1] || row[x+1] != row[x+2] {
+					return false, nil
+				}
+			}
+		}
+		return true, ctx.Err()
+	case *image.Paletted:
+		if len(s.Palette) <= 256 {
+			var isGray [256]bool
+			for i := range isGray {
+				isGray[i] = true
+			}
+			for i, entry := range s.Palette {
+				if entry == nil {
+					continue
+				}
+				c := imageNRGBASample(entry)
+				isGray[i] = (c.R>>8) == (c.G>>8) && (c.G>>8) == (c.B>>8)
+			}
+			for y := 0; y < h; y++ {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				row := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y) : s.PixOffset(b.Min.X, b.Min.Y+y)+w]
+				for _, idx := range row {
+					if !isGray[idx] {
+						return false, nil
+					}
+				}
+			}
+			return true, ctx.Err()
+		}
+	}
 	for y := b.Min.Y; y < b.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
 			return false, err
