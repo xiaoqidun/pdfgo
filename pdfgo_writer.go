@@ -32,7 +32,8 @@ import (
 // 流式PDF写出器的结构与缓冲参数
 const (
 	streamPagesTreeDegree = 64
-	streamObjStmBatchSize = 256
+	streamObjStmBatchSize = 512
+	streamObjStmMaxBytes  = 512 << 10
 	streamBufferBytes     = 256 << 10
 )
 
@@ -47,13 +48,23 @@ const (
 // streamPDFHeader 为PDF 1.7标准文件头与二进制标记注释
 var streamPDFHeader = []byte("%PDF-1.7\n%\xE2\xE3\xCF\xD3\n")
 
+// streamEndMarker 为PDF流对象结束标记
+var streamEndMarker = []byte("\nendstream\nendobj\n")
+
 // flateWriterPools 按合法压缩级别[-2..9]分级池化zlib写入器
 var flateWriterPools [12]sync.Pool
+
+// flateScratchPool 复用无外部目标切片时的临时压缩输出缓冲，避免重复扩容与过度预分配
+var flateScratchPool sync.Pool
+
+// flateSliceWriterPool 复用CompressFlateInto借用的sliceWriter句柄以实现复用切片时的零分配压缩
+var flateSliceWriterPool sync.Pool
 
 // StreamWriterOptions 配置底层流式PDF 1.7写出器的页面树、压缩与交叉引用格式
 type StreamWriterOptions struct {
 	PageCount        int
 	PagesMediaBox    Array
+	PagesResources   Reference
 	Compress         *bool
 	CompressionLevel int
 	LegacyXRef       bool
@@ -61,32 +72,39 @@ type StreamWriterOptions struct {
 
 // StreamWriter 提供支持平衡页面树、对象流分批压缩与预测器交叉引用流的PDF 1.7流式写出器
 type StreamWriter struct {
-	ctx           context.Context
-	out           *bufio.Writer
-	pos           int64
-	err           error
-	finished      bool
-	compress      bool
-	compressLevel int
-	legacyXRef    bool
-	xrefMu        sync.Mutex
-	xref          []streamXRefEntry
-	catalogRef    Reference
-	pagesRootRef  Reference
-	pagesMediaBox Array
-	pageCount     int
-	pageRefs      []Reference
-	pageParents   []Reference
-	pageTreeNodes []streamPageTreeNode
-	objStmNums    []int
-	objStmOffsets []int
-	objStmBody    bytes.Buffer
-	scratchBuf    bytes.Buffer
-	zlibBuf       bytes.Buffer
-	zlibWriter    *zlib.Writer
+	ctx            context.Context
+	out            *bufio.Writer
+	pos            int64
+	err            error
+	finished       bool
+	compress       bool
+	compressLevel  int
+	legacyXRef     bool
+	xrefMu         sync.Mutex
+	xref           []streamXRefEntry
+	catalogRef     Reference
+	pagesRootRef   Reference
+	pagesMediaBox  Array
+	pagesResources Reference
+	pageCount      int
+	pageRefs       []Reference
+	pageParents    []Reference
+	pageTreeNodes  []streamPageTreeNode
+	objStmNums     []int
+	objStmOffsets  []int
+	objStmHeader   bytes.Buffer
+	objStmBody     bytes.Buffer
+	scratchBuf     bytes.Buffer
+	zlibBuf        bytes.Buffer
+	zlibWriter     *zlib.Writer
 }
 
-// streamOutputWriter 在写出分块前后检查上下文取消，保留底层IO错误
+// sliceWriter 将压缩输出零拷贝追加到目标字节切片
+type sliceWriter struct {
+	buf []byte
+}
+
+// streamOutputWriter 在写出分块前后检查Context取消，保留底层IO错误
 type streamOutputWriter struct {
 	ctx    context.Context
 	writer io.Writer
@@ -108,7 +126,7 @@ type streamPageTreeNode struct {
 }
 
 // NewStreamWriter 创建PDF 1.7流式写出器并预分配目录、平衡页面树及全部页面引用
-// 入参: ctx 取消上下文, writer 目标输出流, opts 写出配置
+// 入参: ctx 取消Context, writer 目标输出流, opts 写出配置
 // 返回: *StreamWriter 流式写出器, error 参数、写入或取消错误
 func NewStreamWriter(ctx context.Context, writer io.Writer, opts StreamWriterOptions) (*StreamWriter, error) {
 	if ctx == nil {
@@ -131,48 +149,31 @@ func NewStreamWriter(ctx context.Context, writer io.Writer, opts StreamWriterOpt
 	if level == 0 || level < zlib.HuffmanOnly || level > zlib.BestCompression {
 		level = zlib.DefaultCompression
 	}
+	xrefCap := max(16, opts.PageCount*3+16)
+	xref := make([]streamXRefEntry, 1, xrefCap)
+	xref[0] = streamXRefEntry{kind: streamXRefFree, field2: 0, field3: 65535}
 	sw := &StreamWriter{
-		ctx:           ctx,
-		out:           bufio.NewWriterSize(streamOutputWriter{ctx: ctx, writer: writer}, streamBufferBytes),
-		compress:      compress,
-		compressLevel: level,
-		legacyXRef:    opts.LegacyXRef,
-		xref:          []streamXRefEntry{{kind: streamXRefFree, field2: 0, field3: 65535}},
-		pagesMediaBox: opts.PagesMediaBox,
-		pageCount:     opts.PageCount,
-		objStmNums:    make([]int, 0, streamObjStmBatchSize),
-		objStmOffsets: make([]int, 0, streamObjStmBatchSize),
+		ctx:            ctx,
+		out:            acquireOutputBufioWriter(streamOutputWriter{ctx: ctx, writer: writer}),
+		compress:       compress,
+		compressLevel:  level,
+		legacyXRef:     opts.LegacyXRef,
+		xref:           xref,
+		pagesMediaBox:  opts.PagesMediaBox,
+		pagesResources: opts.PagesResources,
+		pageCount:      opts.PageCount,
+		objStmNums:     make([]int, 0, streamObjStmBatchSize),
+		objStmOffsets:  make([]int, 0, streamObjStmBatchSize),
 	}
 	sw.catalogRef = sw.AllocRef()
 	sw.pagesRootRef = sw.AllocRef()
 	sw.initPageTree(opts.PageCount)
 	if err := sw.writeRaw(streamPDFHeader); err != nil {
+		releaseOutputBufioWriter(sw.out)
+		sw.out = nil
 		return nil, err
 	}
 	return sw, nil
-}
-
-// acquireFlateWriter 按规范化后的压缩级别从分级池获取并重置zlib写入器
-// 入参: level 合法zlib压缩级别[-2..9], dst 目标输出流
-// 返回: *zlib.Writer 已重置的写入器, error 初始化错误
-func acquireFlateWriter(level int, dst io.Writer) (*zlib.Writer, error) {
-	pool := &flateWriterPools[level-zlib.HuffmanOnly]
-	if v := pool.Get(); v != nil {
-		zw := v.(*zlib.Writer)
-		zw.Reset(dst)
-		return zw, nil
-	}
-	return zlib.NewWriterLevel(dst, level)
-}
-
-// releaseFlateWriter 断开底层输出引用并将zlib写入器归还至对应级别池
-// 入参: level 合法zlib压缩级别[-2..9], zw 待归还写入器
-func releaseFlateWriter(level int, zw *zlib.Writer) {
-	if zw == nil {
-		return
-	}
-	zw.Reset(io.Discard)
-	flateWriterPools[level-zlib.HuffmanOnly].Put(zw)
 }
 
 // CompressFlate 复用zlib写入器与缓冲区压缩PDF流数据并返回独立切片副本
@@ -180,12 +181,17 @@ func releaseFlateWriter(level int, zw *zlib.Writer) {
 // 入参: zw 可复用zlib写入器（为nil时走内部池）, buf 可复用临时缓冲（可为nil）, level zlib压缩级别, data 原始字节
 // 返回: []byte 压缩后的独立副本, *zlib.Writer 调用方传入的写入器或nil, error 压缩错误
 func CompressFlate(zw *zlib.Writer, buf *bytes.Buffer, level int, data []byte) ([]byte, *zlib.Writer, error) {
-	if level < zlib.HuffmanOnly || level > zlib.BestCompression {
-		level = zlib.DefaultCompression
+	level = normalizeFlateLevel(level)
+	if zw == nil && buf == nil {
+		out, err := CompressFlateInto(nil, level, data)
+		return out, nil, err
 	}
 	ownBuf := buf == nil
 	if ownBuf {
 		buf = &bytes.Buffer{}
+		if est := estimateCompressedCapacity(len(data)); est > 0 {
+			buf.Grow(est)
+		}
 	} else {
 		buf.Reset()
 	}
@@ -225,49 +231,78 @@ func CompressFlate(zw *zlib.Writer, buf *bytes.Buffer, level int, data []byte) (
 	return out, zw, nil
 }
 
-// sortNames 对PDF字典键切片执行字典序排序，小切片使用无额外开销的插入排序
-// 入参: keys 键切片
-func sortNames(keys []Name) {
-	if len(keys) <= 16 {
-		for i := 1; i < len(keys); i++ {
-			cur := keys[i]
-			j := i - 1
-			for j >= 0 && keys[j] > cur {
-				keys[j+1] = keys[j]
-				j--
-			}
-			keys[j+1] = cur
+// CompressFlateInto 使用分级对象池将原始数据压缩为PDF FlateDecode字节并追加到目标切片
+// 入参: dst 可复用目标切片（新数据追加在len(dst)之后）, level zlib压缩级别, data 原始字节
+// 返回: []byte 追加压缩数据后的切片, error 压缩错误
+func CompressFlateInto(dst []byte, level int, data []byte) ([]byte, error) {
+	level = normalizeFlateLevel(level)
+	if dst == nil {
+		var scratch *sliceWriter
+		if v := flateScratchPool.Get(); v != nil {
+			scratch = v.(*sliceWriter)
+			scratch.buf = scratch.buf[:0]
+		} else {
+			scratch = &sliceWriter{buf: make([]byte, 0, 512)}
 		}
-		return
+		zw, err := acquireFlateWriter(level, scratch)
+		if err != nil {
+			flateScratchPool.Put(scratch)
+			return nil, err
+		}
+		_, writeErr := zw.Write(data)
+		closeErr := zw.Close()
+		releaseFlateWriter(level, zw)
+		if writeErr != nil {
+			if cap(scratch.buf) <= 256<<10 {
+				scratch.buf = scratch.buf[:0]
+				flateScratchPool.Put(scratch)
+			}
+			return nil, writeErr
+		}
+		if closeErr != nil {
+			if cap(scratch.buf) <= 256<<10 {
+				scratch.buf = scratch.buf[:0]
+				flateScratchPool.Put(scratch)
+			}
+			return nil, closeErr
+		}
+		out := make([]byte, len(scratch.buf))
+		copy(out, scratch.buf)
+		if cap(scratch.buf) <= 256<<10 {
+			scratch.buf = scratch.buf[:0]
+			flateScratchPool.Put(scratch)
+		}
+		return out, nil
 	}
-	slices.SortFunc(keys, func(a, b Name) int { return cmp.Compare(a, b) })
-}
-
-// formatLegacyXRefEntry 按ISO 32000-1传统交叉引用表定长20字节格式填充条目
-// 入参: dst 20字节目标数组, offset 对象偏移或空闲链表项, gen 代数, inUse 是否在用
-func formatLegacyXRefEntry(dst *[20]byte, offset uint64, gen uint32, inUse bool) {
-	v := offset
-	for i := 9; i >= 0; i-- {
-		dst[i] = byte('0' + v%10)
-		v /= 10
-	}
-	dst[10] = ' '
-	g := gen
-	for i := 15; i >= 11; i-- {
-		dst[i] = byte('0' + g%10)
-		g /= 10
-	}
-	dst[16] = ' '
-	if inUse {
-		dst[17] = 'n'
+	var sw *sliceWriter
+	if v := flateSliceWriterPool.Get(); v != nil {
+		sw = v.(*sliceWriter)
+		sw.buf = dst
 	} else {
-		dst[17] = 'f'
+		sw = &sliceWriter{buf: dst}
 	}
-	dst[18] = ' '
-	dst[19] = '\n'
+	zw, err := acquireFlateWriter(level, sw)
+	if err != nil {
+		sw.buf = nil
+		flateSliceWriterPool.Put(sw)
+		return nil, err
+	}
+	_, writeErr := zw.Write(data)
+	closeErr := zw.Close()
+	releaseFlateWriter(level, zw)
+	out := sw.buf
+	sw.buf = nil
+	flateSliceWriterPool.Put(sw)
+	if writeErr != nil {
+		return nil, writeErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return out, nil
 }
 
-// AppendObject 按ISO 32000-1语法将任意PDF对象序列化并追加到目标字节切片
+// AppendObject 按ISO 32000-2语法将任意PDF对象序列化并追加到目标字节切片
 // 入参: dst 目标切片, obj PDF对象
 // 返回: []byte 追加后的切片
 func AppendObject(dst []byte, obj Object) []byte {
@@ -440,6 +475,12 @@ func (w *StreamWriter) PagesRoot() Reference {
 	return w.pagesRootRef
 }
 
+// SetPagesResources 设置写入根Pages字典的可继承公共Resources引用，Finish时注入供子页面按ISO 32000-2继承
+// 入参: ref 公共资源字典间接引用（零值表示取消设置）
+func (w *StreamWriter) SetPagesResources(ref Reference) {
+	w.pagesResources = ref
+}
+
 // BytesWritten 返回截至目前已提交给缓冲写入器的累计PDF字节数
 // 返回: int64 已写出字节数
 func (w *StreamWriter) BytesWritten() int64 {
@@ -485,7 +526,7 @@ func (w *StreamWriter) WriteObject(ref Reference, obj Object) error {
 	w.objStmOffsets = append(w.objStmOffsets, w.objStmBody.Len())
 	w.objStmNums = append(w.objStmNums, int(ref.Number))
 	w.objStmBody.Write(AppendObject(w.objStmBody.AvailableBuffer(), obj))
-	if len(w.objStmNums) >= streamObjStmBatchSize || w.objStmBody.Len() >= streamBufferBytes {
+	if len(w.objStmNums) >= streamObjStmBatchSize || w.objStmBody.Len() >= streamObjStmMaxBytes {
 		return w.flushObjStm()
 	}
 	return nil
@@ -530,6 +571,11 @@ func (w *StreamWriter) Finish(catalog Dictionary, info Dictionary) error {
 	}
 	customPages := w.pageCount == 0 && catalog["Pages"] != nil
 	if !customPages {
+		if w.pagesResources != (Reference{}) {
+			if err := w.validateRef(w.pagesResources); err != nil {
+				return err
+			}
+		}
 		for i := range w.pageTreeNodes {
 			node := &w.pageTreeNodes[i]
 			kids := make(Array, len(node.kids))
@@ -543,8 +589,13 @@ func (w *StreamWriter) Finish(catalog Dictionary, info Dictionary) error {
 			}
 			if node.parent.Number != 0 {
 				dict["Parent"] = node.parent
-			} else if len(w.pagesMediaBox) > 0 {
-				dict["MediaBox"] = w.pagesMediaBox
+			} else {
+				if len(w.pagesMediaBox) > 0 {
+					dict["MediaBox"] = w.pagesMediaBox
+				}
+				if w.pagesResources != (Reference{}) {
+					dict["Resources"] = w.pagesResources
+				}
 			}
 			if err := w.WriteObject(node.ref, dict); err != nil {
 				return err
@@ -581,8 +632,16 @@ func (w *StreamWriter) Finish(catalog Dictionary, info Dictionary) error {
 	}
 	if err := w.out.Flush(); err != nil {
 		w.err = err
+		releaseOutputBufioWriter(w.out)
+		w.out = nil
+		if w.zlibWriter != nil {
+			releaseFlateWriter(w.compressLevel, w.zlibWriter)
+			w.zlibWriter = nil
+		}
 		return err
 	}
+	releaseOutputBufioWriter(w.out)
+	w.out = nil
 	if w.zlibWriter != nil {
 		releaseFlateWriter(w.compressLevel, w.zlibWriter)
 		w.zlibWriter = nil
@@ -591,7 +650,65 @@ func (w *StreamWriter) Finish(catalog Dictionary, info Dictionary) error {
 	return w.ctx.Err()
 }
 
-// Write 将当前缓冲块写入底层io.Writer并检查上下文取消
+// normalizeFlateLevel 将任意压缩级别规范化到zlib有效区间[-2..9]
+// 入参: level 输入压缩级别
+// 返回: int 合法压缩级别
+func normalizeFlateLevel(level int) int {
+	if level < zlib.HuffmanOnly || level > zlib.BestCompression {
+		return zlib.DefaultCompression
+	}
+	return level
+}
+
+// estimateCompressedCapacity 根据原始数据长度估算Flate输出初始容量以减少扩容
+// 入参: rawLen 原始字节长度
+// 返回: int 建议输出容量
+func estimateCompressedCapacity(rawLen int) int {
+	if rawLen <= 0 {
+		return 32
+	}
+	est := rawLen/2 + 64
+	if rawLen < 256 {
+		est = rawLen + 32
+	}
+	if est > 4<<20 {
+		est = 4 << 20
+	}
+	return est
+}
+
+// acquireFlateWriter 按规范化后的压缩级别从分级池获取并重置zlib写入器
+// 入参: level 合法zlib压缩级别[-2..9], dst 目标输出流
+// 返回: *zlib.Writer 已重置的写入器, error 初始化错误
+func acquireFlateWriter(level int, dst io.Writer) (*zlib.Writer, error) {
+	pool := &flateWriterPools[level-zlib.HuffmanOnly]
+	if v := pool.Get(); v != nil {
+		zw := v.(*zlib.Writer)
+		zw.Reset(dst)
+		return zw, nil
+	}
+	return zlib.NewWriterLevel(dst, level)
+}
+
+// releaseFlateWriter 断开底层输出引用并将zlib写入器归还至对应级别池
+// 入参: level 合法zlib压缩级别[-2..9], zw 待归还写入器
+func releaseFlateWriter(level int, zw *zlib.Writer) {
+	if zw == nil {
+		return
+	}
+	zw.Reset(io.Discard)
+	flateWriterPools[level-zlib.HuffmanOnly].Put(zw)
+}
+
+// Write 将字节切片追加到底层缓冲
+// 入参: p 待追加字节
+// 返回: int 写入字节数, error 错误（恒为nil）
+func (w *sliceWriter) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	return len(p), nil
+}
+
+// Write 将当前缓冲块写入底层io.Writer并检查Context取消
 // 入参: data 待写字节切片
 // 返回: int 已写字节数, error 写入或取消错误
 func (w streamOutputWriter) Write(data []byte) (int, error) {
@@ -605,7 +722,7 @@ func (w streamOutputWriter) Write(data []byte) (int, error) {
 	return n, err
 }
 
-// checkReady 校验写出器未出错、未结束且上下文未取消
+// checkReady 校验写出器未出错、未结束且Context未取消
 // 返回: error 状态或取消错误
 func (w *StreamWriter) checkReady() error {
 	if w.err != nil {
@@ -617,6 +734,19 @@ func (w *StreamWriter) checkReady() error {
 	if err := w.ctx.Err(); err != nil {
 		w.err = err
 		return err
+	}
+	return nil
+}
+
+// validateRef 校验间接对象引用是否已由当前写出器合法分配
+// 入参: ref 待校验引用
+// 返回: error 非法引用错误
+func (w *StreamWriter) validateRef(ref Reference) error {
+	w.xrefMu.Lock()
+	valid := ref.Number > 0 && ref.Generation == 0 && int(ref.Number) < len(w.xref)
+	w.xrefMu.Unlock()
+	if !valid {
+		return fmt.Errorf("invalid PDF object reference %d %d", ref.Number, ref.Generation)
 	}
 	return nil
 }
@@ -694,7 +824,7 @@ func (w *StreamWriter) writeDirectObject(ref Reference, obj Object) error {
 	return w.writeRaw(w.scratchBuf.Bytes())
 }
 
-// flushObjStm 将当前累积的非流对象打入PDF对象流并写出，随后重置缓冲
+// flushObjStm 将当前累积的非流对象打入PDF对象流并写出，避免整块载荷二次拷贝
 // 返回: error 压缩或写入错误
 func (w *StreamWriter) flushObjStm() error {
 	count := len(w.objStmNums)
@@ -702,37 +832,37 @@ func (w *StreamWriter) flushObjStm() error {
 		return nil
 	}
 	stmRef := w.AllocRef()
-	w.scratchBuf.Reset()
+	w.objStmHeader.Reset()
 	for i := range count {
 		if i > 0 {
-			w.scratchBuf.WriteByte(' ')
+			w.objStmHeader.WriteByte(' ')
 		}
-		w.scratchBuf.Write(strconv.AppendInt(w.scratchBuf.AvailableBuffer(), int64(w.objStmNums[i]), 10))
-		w.scratchBuf.WriteByte(' ')
-		w.scratchBuf.Write(strconv.AppendInt(w.scratchBuf.AvailableBuffer(), int64(w.objStmOffsets[i]), 10))
+		w.objStmHeader.Write(strconv.AppendInt(w.objStmHeader.AvailableBuffer(), int64(w.objStmNums[i]), 10))
+		w.objStmHeader.WriteByte(' ')
+		w.objStmHeader.Write(strconv.AppendInt(w.objStmHeader.AvailableBuffer(), int64(w.objStmOffsets[i]), 10))
 	}
-	w.scratchBuf.WriteByte('\n')
-	first := w.scratchBuf.Len()
-	w.scratchBuf.Write(w.objStmBody.Bytes())
+	w.objStmHeader.WriteByte('\n')
+	header := w.objStmHeader.Bytes()
+	body := w.objStmBody.Bytes()
 	dict := Dictionary{
 		"Type":  Name("ObjStm"),
 		"N":     Integer(count),
-		"First": Integer(first),
+		"First": Integer(len(header)),
 	}
-	var payload []byte
 	if w.compress {
-		compressed, err := w.deflate(w.scratchBuf.Bytes())
+		compressed, err := w.deflateParts(header, body)
 		if err != nil {
 			w.err = err
 			return err
 		}
-		payload = compressed
 		dict["Filter"] = Name("FlateDecode")
+		if err := w.writeStreamBytes(stmRef, dict, compressed, false); err != nil {
+			return err
+		}
 	} else {
-		payload = bytes.Clone(w.scratchBuf.Bytes())
-	}
-	if err := w.writeStreamBytes(stmRef, dict, payload, false); err != nil {
-		return err
+		if err := w.writeStreamParts(stmRef, dict, header, body); err != nil {
+			return err
+		}
 	}
 	w.xrefMu.Lock()
 	for i, objNum := range w.objStmNums {
@@ -811,9 +941,10 @@ func (w *StreamWriter) writeXRefStream(infoRef Reference) error {
 	var raw []byte
 	if w.compress {
 		rowStride := 1 + cols
-		raw = make([]byte, xrefSize*rowStride)
-		prev := make([]byte, cols)
-		cur := make([]byte, cols)
+		w.objStmHeader.Reset()
+		w.objStmHeader.Grow(xrefSize * rowStride)
+		raw = w.objStmHeader.AvailableBuffer()[:xrefSize*rowStride]
+		var prev, cur [16]byte
 		for i, entry := range w.xref {
 			cur[0] = entry.kind
 			streamPutBigEndian(cur[1:1+w2], entry.field2)
@@ -823,10 +954,12 @@ func (w *StreamWriter) writeXRefStream(infoRef Reference) error {
 			for j := range cols {
 				dst[1+j] = cur[j] - prev[j]
 			}
-			copy(prev, cur)
+			copy(prev[:cols], cur[:cols])
 		}
 	} else {
-		raw = make([]byte, xrefSize*cols)
+		w.objStmHeader.Reset()
+		w.objStmHeader.Grow(xrefSize * cols)
+		raw = w.objStmHeader.AvailableBuffer()[:xrefSize*cols]
 		for i, entry := range w.xref {
 			dst := raw[i*cols:]
 			dst[0] = entry.kind
@@ -888,6 +1021,44 @@ func (w *StreamWriter) writeStreamBytes(ref Reference, dict Dictionary, payload 
 	return w.writeStreamBody(ref, dict, payload, addFlate)
 }
 
+// writeStreamParts 分两段写出流对象载荷并登记偏移，避免合并复制
+// 入参: ref 流对象引用, dict 流字典, part1 前段载荷, part2 后段载荷
+// 返回: error 写入错误
+func (w *StreamWriter) writeStreamParts(ref Reference, dict Dictionary, part1, part2 []byte) error {
+	w.xrefMu.Lock()
+	valid := ref.Number > 0 && ref.Generation == 0 && int(ref.Number) < len(w.xref)
+	dup := valid && w.xref[ref.Number].kind != streamXRefFree
+	if valid && !dup {
+		w.xref[ref.Number] = streamXRefEntry{kind: streamXRefNormal, field2: uint64(w.pos), field3: 0}
+	}
+	w.xrefMu.Unlock()
+	if !valid {
+		return fmt.Errorf("invalid PDF object reference %d %d", ref.Number, ref.Generation)
+	}
+	if dup {
+		return fmt.Errorf("duplicate PDF object reference %d", ref.Number)
+	}
+	w.scratchBuf.Reset()
+	w.scratchBuf.Write(strconv.AppendInt(w.scratchBuf.AvailableBuffer(), ref.Number, 10))
+	w.scratchBuf.WriteString(" 0 obj\n")
+	w.scratchBuf.Write(appendSerializedStreamDict(w.scratchBuf.AvailableBuffer(), dict, len(part1)+len(part2), false))
+	w.scratchBuf.WriteString("\nstream\n")
+	if err := w.writeRaw(w.scratchBuf.Bytes()); err != nil {
+		return err
+	}
+	if len(part1) > 0 {
+		if err := w.writeRaw(part1); err != nil {
+			return err
+		}
+	}
+	if len(part2) > 0 {
+		if err := w.writeRaw(part2); err != nil {
+			return err
+		}
+	}
+	return w.writeRaw(streamEndMarker)
+}
+
 // writeStreamBody 按已记录的偏移写出流对象字典、载荷与结束标记
 // 入参: ref 流对象引用, dict 流字典, payload 流载荷, addFlate 是否补充FlateDecode过滤器
 // 返回: error 写入错误
@@ -905,14 +1076,24 @@ func (w *StreamWriter) writeStreamBody(ref Reference, dict Dictionary, payload [
 			return err
 		}
 	}
-	return w.writeRaw([]byte("\nendstream\nendobj\n"))
+	return w.writeRaw(streamEndMarker)
 }
 
 // deflate 复用内部zlib写入器压缩字节切片并返回视图
 // 入参: data 原始字节
 // 返回: []byte 压缩视图, error 压缩错误
 func (w *StreamWriter) deflate(data []byte) ([]byte, error) {
+	return w.deflateParts(data, nil)
+}
+
+// deflateParts 复用内部zlib写入器分段压缩字节切片并返回视图
+// 入参: part1 前段字节, part2 后段字节
+// 返回: []byte 压缩视图, error 压缩错误
+func (w *StreamWriter) deflateParts(part1, part2 []byte) ([]byte, error) {
 	w.zlibBuf.Reset()
+	if est := estimateCompressedCapacity(len(part1) + len(part2)); w.zlibBuf.Cap() < est {
+		w.zlibBuf.Grow(est)
+	}
 	if w.zlibWriter == nil {
 		zw, err := acquireFlateWriter(w.compressLevel, &w.zlibBuf)
 		if err != nil {
@@ -922,8 +1103,15 @@ func (w *StreamWriter) deflate(data []byte) ([]byte, error) {
 	} else {
 		w.zlibWriter.Reset(&w.zlibBuf)
 	}
-	if _, err := w.zlibWriter.Write(data); err != nil {
-		return nil, err
+	if len(part1) > 0 {
+		if _, err := w.zlibWriter.Write(part1); err != nil {
+			return nil, err
+		}
+	}
+	if len(part2) > 0 {
+		if _, err := w.zlibWriter.Write(part2); err != nil {
+			return nil, err
+		}
 	}
 	if err := w.zlibWriter.Close(); err != nil {
 		return nil, err
@@ -944,10 +1132,61 @@ func (w *StreamWriter) writeRaw(data []byte) error {
 	return nil
 }
 
+// sortNames 对PDF字典键切片执行字典序排序，小切片使用无额外开销的插入排序
+// 入参: keys 键切片
+func sortNames(keys []Name) {
+	if len(keys) <= 16 {
+		for i := 1; i < len(keys); i++ {
+			cur := keys[i]
+			j := i - 1
+			for j >= 0 && keys[j] > cur {
+				keys[j+1] = keys[j]
+				j--
+			}
+			keys[j+1] = cur
+		}
+		return
+	}
+	slices.SortFunc(keys, func(a, b Name) int { return cmp.Compare(a, b) })
+}
+
+// formatLegacyXRefEntry 按ISO 32000-2传统交叉引用表定长20字节格式填充条目
+// 入参: dst 20字节目标数组, offset 对象偏移或空闲链表项, gen 代数, inUse 是否在用
+func formatLegacyXRefEntry(dst *[20]byte, offset uint64, gen uint32, inUse bool) {
+	v := offset
+	for i := 9; i >= 0; i-- {
+		dst[i] = byte('0' + v%10)
+		v /= 10
+	}
+	dst[10] = ' '
+	g := gen
+	for i := 15; i >= 11; i-- {
+		dst[i] = byte('0' + g%10)
+		g /= 10
+	}
+	dst[16] = ' '
+	if inUse {
+		dst[17] = 'n'
+	} else {
+		dst[17] = 'f'
+	}
+	dst[18] = ' '
+	dst[19] = '\n'
+}
+
 // appendSerializedStreamDict 序列化流字典并追加Length与可选FlateDecode，不修改调用方字典
 // 入参: dst 目标切片, dict 流字典, length 载荷长度, addFlate 是否补充FlateDecode
 // 返回: []byte 追加后的切片
 func appendSerializedStreamDict(dst []byte, dict Dictionary, length int, addFlate bool) []byte {
+	if len(dict) == 0 {
+		if addFlate {
+			dst = append(dst, "<</Filter/FlateDecode/Length "...)
+		} else {
+			dst = append(dst, "<</Length "...)
+		}
+		dst = strconv.AppendInt(dst, int64(length), 10)
+		return append(dst, '>', '>')
+	}
 	var keyBuf [16]Name
 	keys := keyBuf[:0]
 	if len(dict) > len(keyBuf) {

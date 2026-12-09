@@ -877,6 +877,29 @@ func (i *Image) jpegSamplesSizeContext(ctx context.Context, data []byte, params 
 	}
 	dst := boundedSampleSize(config.Width, config.Height, size)
 	downscale := size.X > 0 && size.Y > 0 && (dst.X < config.Width || dst.Y < config.Height)
+	if components == 1 || (components == 3 && transform && config.ColorModel == color.YCbCrModel) {
+		pixelBytes := 4
+		if components == 1 {
+			pixelBytes = 1
+		}
+		if _, _, budgetErr := imageCompositeBufferSize(config.Width, config.Height, pixelBytes, maxBytes); budgetErr == nil {
+			workers := i.Workers
+			if workers <= 0 && i.reader != nil {
+				workers = i.reader.decodeWorkers
+			}
+			result, err := gfxgo.DecodeJPEGContext(ctx, data, gfxgo.JPEGDecodeOptions{Workers: workers})
+			if err != nil {
+				return nil, err
+			}
+			if downscale {
+				if ycbcr, ok := result.(*image.YCbCr); ok {
+					return downsampleYCbCr(ctx, ycbcr, dst, true, maxBytes)
+				}
+				return downsampleDecodedImage(ctx, result, dst, maxBytes)
+			}
+			return result, nil
+		}
+	}
 	if !downscale && (components == 4 || components == 3 && (config.ColorModel != color.YCbCrModel || !transform)) {
 		if _, _, err := imageCompositeBufferSize(config.Width, config.Height, 4, maxBytes); err != nil {
 			return nil, err
@@ -1257,7 +1280,7 @@ func jpxReduction(ctx context.Context, data, stream []byte, size image.Point) (i
 	if err != nil || size == (image.Point{}) {
 		return 0, err
 	}
-	decoder, err := j2kgo.NewDecoder(ctx, bytes.NewReader(stream), &j2kgo.DecodeOptions{Workers: 1})
+	decoder, err := j2kgo.NewDecoderBytes(ctx, stream, &j2kgo.DecodeOptions{Workers: 1})
 	if err != nil {
 		return 0, err
 	}
@@ -1685,7 +1708,7 @@ func (i *Image) JPXLosslessContext(ctx context.Context) (bool, int, error) {
 	}
 	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
 	options := i.jpxDecodeOptions(false, maxBytes)
-	decoder, err := j2kgo.NewDecoder(ctx, bytes.NewReader(stream), options)
+	decoder, err := j2kgo.NewDecoderBytes(ctx, stream, options)
 	if err != nil {
 		return false, 0, wrapJPXError(err)
 	}
@@ -2361,12 +2384,12 @@ func (i *Image) jpxSamplesRowsContext(ctx context.Context, data []byte, cmyk boo
 		decoder = i.jpxSlot.takeDecoder(stream, maxBytes, options.Workers)
 	}
 	if decoder == nil {
-		decoder, err = j2kgo.NewDecoder(ctx, bytes.NewReader(stream), options)
+		decoder, err = j2kgo.NewDecoderBytes(ctx, stream, options)
 		var limitErr *j2kgo.LimitError
 		if err != nil && !errors.As(err, &limitErr) && i.Warning != nil && ctx.Err() == nil {
 			end := bytes.LastIndex(stream, []byte{255, 217}) + 2
 			if end > 2 && end < len(stream) {
-				if recovered, recoveredErr := j2kgo.NewDecoder(ctx, bytes.NewReader(stream[:end]), i.jpxDecodeOptions(false, maxBytes)); recoveredErr == nil {
+				if recovered, recoveredErr := j2kgo.NewDecoderBytes(ctx, stream[:end], i.jpxDecodeOptions(false, maxBytes)); recoveredErr == nil {
 					i.Warning(Diagnostic{Message: fmt.Sprintf("JPEG2000 has %d trailing bytes after a complete EOC; retaining all validated tile-parts", len(stream)-end)})
 					decoder, err = recovered, nil
 				}

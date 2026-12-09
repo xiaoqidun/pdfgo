@@ -27,7 +27,6 @@ import (
 	"math"
 	"os"
 	"slices"
-	"sync"
 )
 
 // ImageWriteOptions 保存图像创建与替换参数
@@ -43,9 +42,6 @@ type lazyReplacementImage struct {
 	interpolate bool
 	options     ImageWriteOptions
 }
-
-// imageCompressionWriters 复用默认级别的图像压缩缓冲，不保留图像或输出流
-var imageCompressionWriters sync.Pool
 
 // encodeReplacementImage 按需编码单个延迟替换图像并与原字典属性合并
 // 入参: ctx 取消上下文, item 延迟替换图像
@@ -1029,20 +1025,16 @@ func (r *Reader) prepareImageReplacements(ctx context.Context, images map[Refere
 	return lazy, nil
 }
 
-// imageCompressor 取得独立的图像压缩器，每次使用后须归还
+// imageCompressor 从统一分级编码器池取得默认级别压缩器，每次使用后须归还
 // 入参: writer 压缩数据输出
 // 返回: *zlib.Writer 默认级别压缩器
 func imageCompressor(writer io.Writer) *zlib.Writer {
-	if cached, ok := imageCompressionWriters.Get().(*zlib.Writer); ok {
-		cached.Reset(writer)
-		return cached
-	}
-	return zlib.NewWriter(writer)
+	zw, _ := acquireFlateWriter(zlib.DefaultCompression, writer)
+	return zw
 }
 
-// releaseImageCompressor 解除输出引用并归还压缩缓冲，允许编码错误后复用
+// releaseImageCompressor 解除输出引用并归还压缩器至统一分级池，允许编码错误后复用
 // 入参: writer 本次独占的压缩器
 func releaseImageCompressor(writer *zlib.Writer) {
-	writer.Reset(io.Discard)
-	imageCompressionWriters.Put(writer)
+	releaseFlateWriter(zlib.DefaultCompression, writer)
 }

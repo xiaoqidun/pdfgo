@@ -103,13 +103,15 @@ type iccToneCurve struct {
 	lut8       *[256]float64
 }
 
-// iccFastCache 缓存按4种渲染意图懒构建的矩阵曲线与3D/4D层级线性快速变换器
+// iccFastCache 缓存按4种渲染意图懒构建的灰度、矩阵曲线与3D/4D层级线性快速变换器
 type iccFastCache struct {
-	mu      sync.RWMutex
-	rgbDone [4]bool
-	rgb     [4]*iccRGBFastLUT
-	lutDone [4]bool
-	lut     [4]*iccLUTFast
+	mu       sync.RWMutex
+	grayDone [4]bool
+	gray     [4]*[256][3]uint8
+	rgbDone  [4]bool
+	rgb      [4]*iccRGBFastLUT
+	lutDone  [4]bool
+	lut      [4]*iccLUTFast
 }
 
 // iccColorSpace 统一灰度、RGB、CMYK与Lab配置文件的绘制颜色变换
@@ -186,6 +188,7 @@ type iccLUTFast struct {
 	pipeMatrix     []float64
 	pipeB          []iccToneCurve
 	pcsXYZ         bool
+	simpleLab      bool
 	labScale       float64
 	d50ToSRGB      [9]float64
 	enc            *srgbEncodeLUT
@@ -1491,10 +1494,9 @@ func (f *iccRGBFastLUT) evalRGB8To8(r, g, b uint8) (uint8, uint8, uint8) {
 	vr, vg, vb := f.rLin[r], f.gLin[g], f.bLin[b]
 	m := f.mat
 	o := f.offset
-	sr := srgbEncodeLinear(f.enc, o[0]+m[0]*vr+m[1]*vg+m[2]*vb)
-	sg := srgbEncodeLinear(f.enc, o[1]+m[3]*vr+m[4]*vg+m[5]*vb)
-	sb := srgbEncodeLinear(f.enc, o[2]+m[6]*vr+m[7]*vg+m[8]*vb)
-	return uint8(math.Round(sr * 255)), uint8(math.Round(sg * 255)), uint8(math.Round(sb * 255))
+	return srgbEncodeLinear8(f.enc, o[0]+m[0]*vr+m[1]*vg+m[2]*vb),
+		srgbEncodeLinear8(f.enc, o[1]+m[3]*vr+m[4]*vg+m[5]*vb),
+		srgbEncodeLinear8(f.enc, o[2]+m[6]*vr+m[7]*vg+m[8]*vb)
 }
 
 // convertRowRGB8 批量将一行连续8位RGB字节转换为8位sRGB字节
@@ -1505,10 +1507,63 @@ func (f *iccRGBFastLUT) convertRowRGB8(dst, src []byte) {
 	enc := f.enc
 	for i := 0; i < len(src); i += 3 {
 		vr, vg, vb := f.rLin[src[i]], f.gLin[src[i+1]], f.bLin[src[i+2]]
-		dst[i] = uint8(math.Round(srgbEncodeLinear(enc, o[0]+m[0]*vr+m[1]*vg+m[2]*vb) * 255))
-		dst[i+1] = uint8(math.Round(srgbEncodeLinear(enc, o[1]+m[3]*vr+m[4]*vg+m[5]*vb) * 255))
-		dst[i+2] = uint8(math.Round(srgbEncodeLinear(enc, o[2]+m[6]*vr+m[7]*vg+m[8]*vb) * 255))
+		dst[i] = srgbEncodeLinear8(enc, o[0]+m[0]*vr+m[1]*vg+m[2]*vb)
+		dst[i+1] = srgbEncodeLinear8(enc, o[1]+m[3]*vr+m[4]*vg+m[5]*vb)
+		dst[i+2] = srgbEncodeLinear8(enc, o[2]+m[6]*vr+m[7]*vg+m[8]*vb)
 	}
+}
+
+// cachedGrayFastLUT 按意图懒缓存并返回1通道灰度ICC的256项8位sRGB查表
+// 入参: intent PDF渲染意图
+// 返回: *[256][3]uint8 8位sRGB查找表, bool 是否可用
+func (s *iccColorSpace) cachedGrayFastLUT(intent Name) (*[256][3]uint8, bool) {
+	if s == nil || s.components() != 1 || s.alternate != nil || s.ranges != nil || s.lab {
+		return nil, false
+	}
+	slot, ok := iccIntentSlot(intent)
+	if !ok {
+		return nil, false
+	}
+	if s.fast != nil {
+		s.fast.mu.RLock()
+		if s.fast.grayDone[slot] {
+			lut := s.fast.gray[slot]
+			s.fast.mu.RUnlock()
+			return lut, lut != nil
+		}
+		s.fast.mu.RUnlock()
+	}
+	var built [256][3]uint8
+	var val [1]float64
+	normIntent := normalizeRenderingIntent(intent)
+	for i := range 256 {
+		val[0] = inv255FloatLUT[i]
+		rgb, err := s.color(val[:], normIntent)
+		if err != nil {
+			if s.fast != nil {
+				s.fast.mu.Lock()
+				s.fast.grayDone[slot] = true
+				s.fast.mu.Unlock()
+			}
+			return nil, false
+		}
+		built[i] = [3]uint8{
+			uint8(rgb[0]*255.0 + 0.5),
+			uint8(rgb[1]*255.0 + 0.5),
+			uint8(rgb[2]*255.0 + 0.5),
+		}
+	}
+	if s.fast == nil {
+		return &built, true
+	}
+	s.fast.mu.Lock()
+	if !s.fast.grayDone[slot] {
+		s.fast.gray[slot] = &built
+		s.fast.grayDone[slot] = true
+	}
+	res := s.fast.gray[slot]
+	s.fast.mu.Unlock()
+	return res, res != nil
 }
 
 // evalRGB16 将单个16位RGB像素按预乘单矩阵快速路径转换为16位sRGB
@@ -1647,6 +1702,7 @@ func (s *iccColorSpace) buildLUTFast(intent Name) (*iccLUTFast, bool) {
 		for i, v := range p.values {
 			f.values[i] = float32(v)
 		}
+		f.simpleLab = !f.pcsXYZ && len(f.pipeM) == 0 && len(f.pipeMatrix) == 0 && len(f.pipeB) == 0
 		return f, true
 	}
 	ch := len(lut.input)
@@ -1685,6 +1741,7 @@ func (s *iccColorSpace) buildLUTFast(intent Name) (*iccLUTFast, bool) {
 	for i, v := range lut.values {
 		f.values[i] = float32(v)
 	}
+	f.simpleLab = !f.pcsXYZ && f.outputIdentity
 	return f, true
 }
 
@@ -1692,6 +1749,39 @@ func (s *iccColorSpace) buildLUTFast(intent Name) (*iccLUTFast, bool) {
 // 入参: p0 第一PCS分量, p1 第二PCS分量, p2 第三PCS分量
 // 返回: uint8 红8位, uint8 绿8位, uint8 蓝8位
 func (f *iccLUTFast) finishPCS(p0, p1, p2 float64) (uint8, uint8, uint8) {
+	if f.simpleLab {
+		l := p0 * 100 * f.labScale
+		if l > 100 {
+			l = 100
+		}
+		a := p1*255*f.labScale - 128
+		b := p2*255*f.labScale - 128
+		fy := (l + 16) * (1.0 / 116.0)
+		fx, fz := fy+a*(1.0/500.0), fy-b*(1.0/200.0)
+		const cut = 6.0 / 29.0
+		const slope = 3 * (6.0 / 29.0) * (6.0 / 29.0)
+		const shift = 4.0 / 29.0
+		var x, y, z float64
+		if fx > cut {
+			x = 0.9642 * fx * fx * fx
+		} else {
+			x = 0.9642 * slope * (fx - shift)
+		}
+		if fy > cut {
+			y = fy * fy * fy
+		} else {
+			y = slope * (fy - shift)
+		}
+		if fz > cut {
+			z = 0.8249 * fz * fz * fz
+		} else {
+			z = 0.8249 * slope * (fz - shift)
+		}
+		m := f.d50ToSRGB
+		return srgbEncodeLinear8(f.enc, m[0]*x+m[1]*y+m[2]*z),
+			srgbEncodeLinear8(f.enc, m[3]*x+m[4]*y+m[5]*z),
+			srgbEncodeLinear8(f.enc, m[6]*x+m[7]*y+m[8]*z)
+	}
 	if !f.outputIdentity {
 		p0 = iccLookupCurve(f.outputCurves[0], p0)
 		p1 = iccLookupCurve(f.outputCurves[1], p1)
@@ -1747,9 +1837,9 @@ func (f *iccLUTFast) finishPCS(p0, p1, p2 float64) (uint8, uint8, uint8) {
 		}
 	}
 	m := f.d50ToSRGB
-	return uint8(math.Round(srgbEncodeLinear(f.enc, m[0]*x+m[1]*y+m[2]*z) * 255)),
-		uint8(math.Round(srgbEncodeLinear(f.enc, m[3]*x+m[4]*y+m[5]*z) * 255)),
-		uint8(math.Round(srgbEncodeLinear(f.enc, m[6]*x+m[7]*y+m[8]*z) * 255))
+	return srgbEncodeLinear8(f.enc, m[0]*x+m[1]*y+m[2]*z),
+		srgbEncodeLinear8(f.enc, m[3]*x+m[4]*y+m[5]*z),
+		srgbEncodeLinear8(f.enc, m[6]*x+m[7]*y+m[8]*z)
 }
 
 // eval3D8 使用紧凑float32零分支层级三线性插值将8位3通道像素转为8位sRGB
@@ -1776,7 +1866,7 @@ func (f *iccLUTFast) eval3D8(c0, c1, c2 uint8) (uint8, uint8, uint8) {
 	return f.finishPCS(float64(l0+dx*(l1-l0)), float64(a0+dx*(a1-a0)), float64(b0+dx*(b1-b0)))
 }
 
-// eval4D8 使用紧凑float32零分支层级四线性插值将8位CMYK像素转为8位sRGB
+// eval4D8 使用紧凑float32层级四线性插值将8位CMYK像素转为8位sRGB，对零小数权重跳过零权顶点保持逐bit等价
 // 入参: c, m, y, k 四通道8位样本
 // 返回: uint8 红, uint8 绿, uint8 蓝
 func (f *iccLUTFast) eval4D8(c, m, y, k uint8) (uint8, uint8, uint8) {
@@ -1787,41 +1877,106 @@ func (f *iccLUTFast) eval4D8(c, m, y, k uint8) (uint8, uint8, uint8) {
 	p1 := p + sY
 	p2 := p + sM
 	p3 := p2 + sY
-	pC := p + sC
-	pC1 := pC + sY
-	pC2 := pC + sM
-	pC3 := pC2 + sY
+	var l0, a0, b0 float32
+	if dk == 0 {
+		q000 := v[p : p+3 : p+3]
+		q001 := v[p1 : p1+3 : p1+3]
+		q010 := v[p2 : p2+3 : p2+3]
+		q011 := v[p3 : p3+3 : p3+3]
+		l00, a00, b00 := q000[0]+dy*(q001[0]-q000[0]), q000[1]+dy*(q001[1]-q000[1]), q000[2]+dy*(q001[2]-q000[2])
+		l01, a01, b01 := q010[0]+dy*(q011[0]-q010[0]), q010[1]+dy*(q011[1]-q010[1]), q010[2]+dy*(q011[2]-q010[2])
+		l0, a0, b0 = l00+dm*(l01-l00), a00+dm*(a01-a00), b00+dm*(b01-b00)
+		if dc == 0 {
+			return f.finishPCS(float64(l0), float64(a0), float64(b0))
+		}
+		pC := p + sC
+		pC1 := pC + sY
+		pC2 := pC + sM
+		pC3 := pC2 + sY
+		q100 := v[pC : pC+3 : pC+3]
+		q101 := v[pC1 : pC1+3 : pC1+3]
+		q110 := v[pC2 : pC2+3 : pC2+3]
+		q111 := v[pC3 : pC3+3 : pC3+3]
+		l10, a10, b10 := q100[0]+dy*(q101[0]-q100[0]), q100[1]+dy*(q101[1]-q100[1]), q100[2]+dy*(q101[2]-q100[2])
+		l11, a11, b11 := q110[0]+dy*(q111[0]-q110[0]), q110[1]+dy*(q111[1]-q110[1]), q110[2]+dy*(q111[2]-q110[2])
+		l1, a1, b1 := l10+dm*(l11-l10), a10+dm*(a11-a10), b10+dm*(b11-b10)
+		return f.finishPCS(float64(l0+dc*(l1-l0)), float64(a0+dc*(a1-a0)), float64(b0+dc*(b1-b0)))
+	}
 	q000 := v[p : p+6 : p+6]
 	q001 := v[p1 : p1+6 : p1+6]
 	q010 := v[p2 : p2+6 : p2+6]
 	q011 := v[p3 : p3+6 : p3+6]
-	q100 := v[pC : pC+6 : pC+6]
-	q101 := v[pC1 : pC1+6 : pC1+6]
-	q110 := v[pC2 : pC2+6 : pC2+6]
-	q111 := v[pC3 : pC3+6 : pC3+6]
 	l000, a000, b000 := q000[0]+dk*(q000[3]-q000[0]), q000[1]+dk*(q000[4]-q000[1]), q000[2]+dk*(q000[5]-q000[2])
 	l001, a001, b001 := q001[0]+dk*(q001[3]-q001[0]), q001[1]+dk*(q001[4]-q001[1]), q001[2]+dk*(q001[5]-q001[2])
 	l010, a010, b010 := q010[0]+dk*(q010[3]-q010[0]), q010[1]+dk*(q010[4]-q010[1]), q010[2]+dk*(q010[5]-q010[2])
 	l011, a011, b011 := q011[0]+dk*(q011[3]-q011[0]), q011[1]+dk*(q011[4]-q011[1]), q011[2]+dk*(q011[5]-q011[2])
+	l00, a00, b00 := l000+dy*(l001-l000), a000+dy*(a001-a000), b000+dy*(b001-b000)
+	l01, a01, b01 := l010+dy*(l011-l010), a010+dy*(a011-a010), b010+dy*(b011-b010)
+	l0, a0, b0 = l00+dm*(l01-l00), a00+dm*(a01-a00), b00+dm*(b01-b00)
+	if dc == 0 {
+		return f.finishPCS(float64(l0), float64(a0), float64(b0))
+	}
+	pC := p + sC
+	pC1 := pC + sY
+	pC2 := pC + sM
+	pC3 := pC2 + sY
+	q100 := v[pC : pC+6 : pC+6]
+	q101 := v[pC1 : pC1+6 : pC1+6]
+	q110 := v[pC2 : pC2+6 : pC2+6]
+	q111 := v[pC3 : pC3+6 : pC3+6]
 	l100, a100, b100 := q100[0]+dk*(q100[3]-q100[0]), q100[1]+dk*(q100[4]-q100[1]), q100[2]+dk*(q100[5]-q100[2])
 	l101, a101, b101 := q101[0]+dk*(q101[3]-q101[0]), q101[1]+dk*(q101[4]-q101[1]), q101[2]+dk*(q101[5]-q101[2])
 	l110, a110, b110 := q110[0]+dk*(q110[3]-q110[0]), q110[1]+dk*(q110[4]-q110[1]), q110[2]+dk*(q110[5]-q110[2])
 	l111, a111, b111 := q111[0]+dk*(q111[3]-q111[0]), q111[1]+dk*(q111[4]-q111[1]), q111[2]+dk*(q111[5]-q111[2])
-	l00, a00, b00 := l000+dy*(l001-l000), a000+dy*(a001-a000), b000+dy*(b001-b000)
-	l01, a01, b01 := l010+dy*(l011-l010), a010+dy*(a011-a010), b010+dy*(b011-b010)
 	l10, a10, b10 := l100+dy*(l101-l100), a100+dy*(a101-a100), b100+dy*(b101-b100)
 	l11, a11, b11 := l110+dy*(l111-l110), a110+dy*(a111-a110), b110+dy*(b111-b110)
-	l0, a0, b0 := l00+dm*(l01-l00), a00+dm*(a01-a00), b00+dm*(b01-b00)
 	l1, a1, b1 := l10+dm*(l11-l10), a10+dm*(a11-a10), b10+dm*(b11-b10)
 	return f.finishPCS(float64(l0+dc*(l1-l0)), float64(a0+dc*(a1-a0)), float64(b0+dc*(b1-b0)))
+}
+
+// convertRowCMYKToNRGBA8 批量将一行8位CMYK像素转换为不透明8位NRGBA行，复用相邻像素结果消除连续纯色重复插值
+// 入参: dst 目标4字节NRGBA行, src 源4字节CMYK行, w 像素宽度, srcXOR 源分量反相掩码
+func (f *iccLUTFast) convertRowCMYKToNRGBA8(dst, src []byte, w int, srcXOR byte) {
+	if w <= 0 {
+		return
+	}
+	dst = dst[:w*4]
+	src = src[:w*4]
+	c0, m0, y0, k0 := src[0]^srcXOR, src[1]^srcXOR, src[2]^srcXOR, src[3]^srcXOR
+	pr, pg, pb := f.eval4D8(c0, m0, y0, k0)
+	dst[0], dst[1], dst[2], dst[3] = pr, pg, pb, 255
+	prevKey := uint32(c0) | uint32(m0)<<8 | uint32(y0)<<16 | uint32(k0)<<24
+	for x := 1; x < w; x++ {
+		off := x * 4
+		c, m, y, k := src[off]^srcXOR, src[off+1]^srcXOR, src[off+2]^srcXOR, src[off+3]^srcXOR
+		key := uint32(c) | uint32(m)<<8 | uint32(y)<<16 | uint32(k)<<24
+		if key != prevKey {
+			pr, pg, pb = f.eval4D8(c, m, y, k)
+			prevKey = key
+		}
+		dst[off], dst[off+1], dst[off+2], dst[off+3] = pr, pg, pb, 255
+	}
 }
 
 // convertRow8 批量将一行8位3通道或4通道像素转换为8位sRGB字节
 // 入参: dst 目标RGB行, src 源3或4通道行
 func (f *iccLUTFast) convertRow8(dst, src []byte) {
 	if f.channels == 4 {
-		for sOff, dOff := 0, 0; sOff < len(src); sOff, dOff = sOff+4, dOff+3 {
-			dst[dOff], dst[dOff+1], dst[dOff+2] = f.eval4D8(src[sOff], src[sOff+1], src[sOff+2], src[sOff+3])
+		if len(src) < 4 {
+			return
+		}
+		c0, m0, y0, k0 := src[0], src[1], src[2], src[3]
+		pr, pg, pb := f.eval4D8(c0, m0, y0, k0)
+		dst[0], dst[1], dst[2] = pr, pg, pb
+		prevKey := uint32(c0) | uint32(m0)<<8 | uint32(y0)<<16 | uint32(k0)<<24
+		for sOff, dOff := 4, 3; sOff < len(src); sOff, dOff = sOff+4, dOff+3 {
+			c, m, y, k := src[sOff], src[sOff+1], src[sOff+2], src[sOff+3]
+			key := uint32(c) | uint32(m)<<8 | uint32(y)<<16 | uint32(k)<<24
+			if key != prevKey {
+				pr, pg, pb = f.eval4D8(c, m, y, k)
+				prevKey = key
+			}
+			dst[dOff], dst[dOff+1], dst[dOff+2] = pr, pg, pb
 		}
 		return
 	}

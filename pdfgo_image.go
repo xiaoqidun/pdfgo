@@ -26,6 +26,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"math/bits"
 	"os"
 	"sync"
 
@@ -505,6 +506,71 @@ func packedSubByteMaskAll(ctx context.Context, src *packedGrayImage, wantByte by
 	return true, nil
 }
 
+// imageSource8Bit 判断样本或遮罩是否为8位及以下精确位深来源，不扫描NRGBA像素透明度
+// 入参: source 样本或遮罩图像
+// 返回: bool 是否为8位及以下来源
+func imageSource8Bit(source image.Image) bool {
+	switch s := source.(type) {
+	case *image.NRGBA, *image.RGBA, *image.Gray, *image.YCbCr, *image.CMYK:
+		return true
+	case *packedGrayImage:
+		return s.depth <= 8
+	case *packedCMYKImage:
+		return s.depth <= 8
+	case *mappedGrayImage:
+		return s.byteExact
+	case *rowGrayImage:
+		return s.byteExact
+	case *deviceSampleImage:
+		return s.byteExact
+	case *jpxSampleImage:
+		if s.ycc {
+			return false
+		}
+		for _, n := range s.channels {
+			if s.precision(n) > 8 {
+				return false
+			}
+		}
+		if s.alpha >= 0 && s.precision(s.alpha) > 8 {
+			return false
+		}
+		return true
+	case *imageResample:
+		return imageSource8Bit(s.source)
+	default:
+		return false
+	}
+}
+
+// ycbcrToRGB8 内联定点整数YCbCr转RGB算法，与标准库color.YCbCrToRGB逐bit一致
+// 入参: y 亮度分量, cb 蓝色差分量, cr 红色差分量
+// 返回: uint8 红, uint8 绿, uint8 蓝
+func ycbcrToRGB8(y, cb, cr uint8) (uint8, uint8, uint8) {
+	yy1 := int32(y) * 0x10101
+	cb1 := int32(cb) - 128
+	cr1 := int32(cr) - 128
+	r := yy1 + 91881*cr1
+	if uint32(r)&0xff000000 == 0 {
+		r >>= 16
+	} else {
+		r = ^(r >> 31)
+	}
+	g := yy1 - 22554*cb1 - 46802*cr1
+	if uint32(g)&0xff000000 == 0 {
+		g >>= 16
+	} else {
+		g = ^(g >> 31)
+	}
+	b := yy1 + 116130*cb1
+	if uint32(b)&0xff000000 == 0 {
+		b >>= 16
+	} else {
+		b = ^(b >> 31)
+	}
+	return uint8(r), uint8(g), uint8(b)
+}
+
 // imageByteExact 判断样本及重采样结果是否可由八位分量无损表达
 // 入参: source 样本图像
 // 返回: bool 是否可无损表达
@@ -922,7 +988,7 @@ func (i *Image) JBIG2FileContext(ctx context.Context) ([]byte, error) {
 		data = append(data, encoded...)
 	}
 	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
-	config, err := jbig2.DecodeConfigWithOptions(&contextInput{ctx: ctx, reader: bytes.NewReader(data)}, i.jbig2DecodeOptions(ctx, maxBytes))
+	config, err := jbig2.DecodeConfigBytesWithOptions(data, i.jbig2DecodeOptions(ctx, maxBytes))
 	if err != nil {
 		return nil, wrapJBIG2Error(err)
 	}
@@ -1216,6 +1282,20 @@ func (i *Image) DecodeImageContext(ctx context.Context) (image.Image, error) {
 		return nil, fmt.Errorf("invalid image context")
 	}
 	result, err := i.decodeImage(ctx, nil, false)
+	if canceled := ctx.Err(); canceled != nil {
+		return nil, canceled
+	}
+	return result, err
+}
+
+// DecodeImage16Context 解码图像及遮罩并保留色彩管理与混合后的16位精度
+// 入参: ctx 取消Context
+// 返回: image.Image 解码图像, error 解码或取消错误
+func (i *Image) DecodeImage16Context(ctx context.Context) (image.Image, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("invalid image context")
+	}
+	result, err := i.decodeImageRows(ctx, nil, false, image.Point{}, nil, nil, nil, true)
 	if canceled := ctx.Err(); canceled != nil {
 		return nil, canceled
 	}
@@ -1950,7 +2030,22 @@ func (i *Image) decodeSamplesRowsContext(ctx context.Context, size image.Point, 
 	}
 	data := i.Stream.Data
 	if terminal == "" || len(filters) != 0 {
-		data, err = (&Stream{Dictionary: Dictionary{"Filter": filters, "DecodeParms": parameters}, Data: data, maxStreamBytes: i.Stream.maxStreamBytes, maxFilterChain: i.Stream.maxFilterChain}).decodeWith(ctx, i.reader, i.Warning, 0)
+		var expectedHint int64
+		if terminal == "" {
+			if comps, cerr := i.rawSampleComponents(); cerr == nil {
+				if _, exp, serr := imageSampleSize(i.Width, i.Height, comps, i.BitsPerComponent); serr == nil {
+					expectedHint = int64(exp)
+					if len(parameters) > 0 {
+						if lastDict, ok := parameters[len(parameters)-1].(Dictionary); ok {
+							if pred, perr := integerDefault(lastDict, "Predictor", 1); perr == nil && pred >= 10 {
+								expectedHint += int64(i.Height)
+							}
+						}
+					}
+				}
+			}
+		}
+		data, err = (&Stream{Dictionary: Dictionary{"Filter": filters, "DecodeParms": parameters}, Data: data, maxStreamBytes: i.Stream.maxStreamBytes, maxFilterChain: i.Stream.maxFilterChain}).decodeWithHint(ctx, i.reader, i.Warning, 0, 0, expectedHint)
 		if err != nil {
 			if errors.Is(err, ErrStreamLimitExceeded) {
 				return nil, err
@@ -2005,32 +2100,44 @@ func (i *Image) decodeSamplesRowsContext(ctx context.Context, size image.Point, 
 				return nil, wrapJBIG2Error(err)
 			}
 		}
-		decoder, err := jbig2.NewDecoderWithParsedGlobalsAndOptions(&contextInput{ctx: ctx, reader: bytes.NewReader(data)}, parsedGlobals, opts)
+		decoder, err := jbig2.NewDecoderBytesWithParsedGlobalsAndOptions(data, parsedGlobals, opts)
 		if err != nil {
 			return nil, wrapJBIG2Error(err)
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		result, err = decoder.DecodeNative()
-		if err != nil {
-			return nil, wrapJBIG2Error(err)
-		}
-		if jbImg, ok := result.(*jbig2.Image); ok {
-			buf := jbImg.Data()
-			idx := 0
-			for ; idx+8 <= len(buf); idx += 8 {
-				binary.LittleEndian.PutUint64(buf[idx:], ^binary.LittleEndian.Uint64(buf[idx:]))
-			}
-			for ; idx < len(buf); idx++ {
-				buf[idx] = ^buf[idx]
+		bm, packErr := decoder.DecodePacked()
+		if packErr == nil {
+			pix := bm.Pix
+			if bm.Inverted {
+				buf := make([]byte, len(pix))
+				idx := 0
+				for ; idx+8 <= len(pix); idx += 8 {
+					binary.LittleEndian.PutUint64(buf[idx:], ^binary.LittleEndian.Uint64(pix[idx:]))
+				}
+				for ; idx < len(pix); idx++ {
+					buf[idx] = ^pix[idx]
+				}
+				pix = buf
 			}
 			result = &packedGrayImage{
-				data:   buf,
-				rect:   image.Rect(0, 0, int(jbImg.Width()), int(jbImg.Height())),
-				stride: int(jbImg.Stride()),
+				data:   pix,
+				rect:   image.Rect(0, 0, bm.Width, bm.Height),
+				stride: bm.Stride,
 				depth:  1,
 			}
+		} else if errors.Is(packErr, jbig2.ErrColorPage) {
+			decoder, err = jbig2.NewDecoderBytesWithParsedGlobalsAndOptions(data, parsedGlobals, opts)
+			if err != nil {
+				return nil, wrapJBIG2Error(err)
+			}
+			result, err = decoder.DecodeNative()
+			if err != nil {
+				return nil, wrapJBIG2Error(err)
+			}
+		} else {
+			return nil, wrapJBIG2Error(packErr)
 		}
 		bounds := result.Bounds()
 		if i.Warning != nil && (bounds.Dx() != i.Width || bounds.Dy() != i.Height) {
@@ -2441,17 +2548,17 @@ func (i *Image) decodeImageSize(ctx context.Context, target *ImageComponents, sa
 }
 
 // decodeImageForRender 面向8位页面光栅化路径解码图像，避免8位常规与色彩管理图像升格16位NRGBA64
-// 入参: ctx 取消上下文, size 可选目标像素尺寸
+// 入参: ctx 取消Context, size 可选目标像素尺寸
 // 返回: image.Image 适配渲染的像素图像, error 解码错误
 func (i *Image) decodeImageForRender(ctx context.Context, size image.Point) (image.Image, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("invalid image context")
 	}
-	return i.decodeImageRows(ctx, nil, false, size, nil, nil, nil, true)
+	return i.decodeImageRows(ctx, nil, false, size, nil, nil, nil, false)
 }
 
 // decodeImageOutput 共用颜色、遮罩及分量解释，可按行写出校准色图像
-// 入参: ctx 取消上下文, target 可选分量输出, sampled 延迟分量采样, size 显式像素需求, writer 可选PNG输出流
+// 入参: ctx 取消Context, target 可选分量输出, sampled 延迟分量采样, size 显式像素需求, writer 可选PNG输出流
 // 返回: image.Image 显示图像，分量或行输出模式下为空, error 解码或写入错误
 func (i *Image) decodeImageOutput(ctx context.Context, target *ImageComponents, sampled bool, size image.Point, writer io.Writer) (image.Image, error) {
 	var rows *imageRowContext
@@ -2467,9 +2574,9 @@ func (i *Image) decodeImageOutput(ctx context.Context, target *ImageComponents, 
 }
 
 // decodeImageRows 共用颜色和遮罩处理，行输出及其遮罩共享解码资源
-// 入参: ctx 取消上下文, target 可选分量输出, sampled 延迟分量采样, size 像素需求, writer 可选PNG输出流, rows 可选行解码资源, probe 可选遮罩不透明单遍探测, render8 是否为8位渲染路径
+// 入参: ctx 取消Context, target 可选分量输出, sampled 延迟分量采样, size 像素需求, writer 可选PNG输出流, rows 可选行解码资源, probe 可选遮罩不透明单遍探测, force16 是否强制保留16位输出精度
 // 返回: image.Image 显示图像，直接输出时为空, error 解码或写入错误
-func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sampled bool, size image.Point, writer io.Writer, rows *imageRowContext, probe *maskOpaqueProbe, render8 bool) (image.Image, error) {
+func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sampled bool, size image.Point, writer io.Writer, rows *imageRowContext, probe *maskOpaqueProbe, force16 bool) (image.Image, error) {
 	if i == nil || i.Stream == nil {
 		return nil, fmt.Errorf("missing image source")
 	}
@@ -2880,23 +2987,35 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 				}
 			}
 		}
-		pixelBytes := 4
-		if !byteExact {
-			pixelBytes = 8
-		}
-		composed := &deviceSampleImage{source: samples, mask: mask, inverted: inverted, palette: palette, maximum: imageSampleMaximum(bits), byteExact: byteExact, embedded: embeddedMask != 0 || sampleHasAlpha}
-		if scaleTarget != (image.Point{}) {
-			if mask != nil {
-				if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
-					return nil, err
+		if palette != nil && !byteExact && writer == nil && !force16 && bits <= 8 && imageSource8Bit(samples) && (mask == nil || imageSource8Bit(mask)) {
+		} else {
+			pixelBytes := 4
+			if !byteExact {
+				pixelBytes = 8
+			}
+			if palette == nil && mask == nil && embeddedMask == 0 && !sampleHasAlpha && scaleTarget == (image.Point{}) && !i.ImageMask && bounds.Min == (image.Point{}) {
+				switch samples.(type) {
+				case *image.NRGBA, *image.RGBA, *image.Gray:
+					if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
+						return nil, err
+					}
+					return samples, nil
 				}
 			}
-			return downsamplePremultipliedImage(ctx, composed, scaleTarget, maxBytes)
+			composed := &deviceSampleImage{source: samples, mask: mask, inverted: inverted, palette: palette, maximum: imageSampleMaximum(bits), byteExact: byteExact, embedded: embeddedMask != 0 || sampleHasAlpha}
+			if scaleTarget != (image.Point{}) {
+				if mask != nil {
+					if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
+						return nil, err
+					}
+				}
+				return downsamplePremultipliedImage(ctx, composed, scaleTarget, maxBytes)
+			}
+			if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
+				return nil, err
+			}
+			return composed, nil
 		}
-		if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
-			return nil, err
-		}
-		return composed, nil
 	}
 	var out *image.NRGBA64
 	var out8 *image.NRGBA
@@ -2909,44 +3028,9 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 	}
 	if target == nil {
 		useOut8 := false
-		if writer == nil {
-			mask8OK := mask == nil || imageByteExact(mask)
-			src8OK := imageByteExact(samples)
-			if !src8OK && components == 4 {
-				switch s := samples.(type) {
-				case *image.CMYK:
-					src8OK = true
-				case *packedCMYKImage:
-					src8OK = s.depth <= 8
-				}
-			}
-			if src8OK && mask8OK {
-				if render8 {
-					useOut8 = true
-				} else if scaleTarget == (image.Point{}) && !(mask != nil && embeddedMask != 0) && calibrated == nil && lab == nil && profile == nil && separation == nil && deviceN == nil && components != 4 && len(matte) == 0 {
-					if palette != nil {
-						if defaultDecode {
-							palExact := true
-							for _, c := range palette.colors {
-								if c.R%257 != 0 || c.G%257 != 0 || c.B%257 != 0 || c.A%257 != 0 {
-									palExact = false
-									break
-								}
-							}
-							useOut8 = palExact
-						}
-					} else {
-						decExact := true
-						for c := 0; c < components; c++ {
-							r0, r1 := ranges[c*2], ranges[c*2+1]
-							if !((r0 == 0 && r1 == 1) || (r0 == 1 && r1 == 0)) {
-								decExact = false
-								break
-							}
-						}
-						useOut8 = decExact
-					}
-				}
+		if writer == nil && !force16 && bits <= 8 && len(matte) == 0 {
+			if imageSource8Bit(samples) && (mask == nil || imageSource8Bit(mask)) {
+				useOut8 = true
 			}
 		}
 		if writer != nil {
@@ -3122,30 +3206,52 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 	if components > len(componentBuffer) {
 		inputs = make([]float64, components)
 	}
-	var colors *imageColorCache
-	if target == nil && palette == nil && deviceN == nil && separation == nil && (profile != nil || calibrated != nil || lab != nil || i.ColorSpace == Name("DeviceCMYK")) && int64(bounds.Dx())*int64(bounds.Dy()) >= 4096 {
-		colors = &imageColorCache{}
-	}
 	var fastICC *iccRGBFastLUT
 	var fastICC16 *iccRGBFastLUT
 	var fastLUT8 *iccLUTFast
 	var fastCalRGB8 *calRGBSpace
+	invertSrc := false
+	simpleDecode := defaultDecode
+	if !defaultDecode && palette == nil && lab == nil && (profile == nil || profile.ranges == nil) && components > 0 && len(ranges) == components*2 {
+		allInv := true
+		for c := range components {
+			if ranges[c*2] != 1 || ranges[c*2+1] != 0 {
+				allInv = false
+				break
+			}
+		}
+		if allInv {
+			simpleDecode = true
+			invertSrc = true
+		}
+	}
 	nrgbaSrc, _ := samples.(*image.NRGBA)
 	rgbaSrc, _ := samples.(*image.RGBA)
-	if target == nil && palette == nil && deviceN == nil && separation == nil && lab == nil && len(keys) == 0 && len(matte) == 0 && defaultDecode {
+	if out8 != nil && components == 1 && len(matte) == 0 && bounds.Min == (image.Point{}) && (palette != nil || calibrated != nil || (profile != nil && !profile.lab && profile.ranges == nil) || separation != nil) {
+		if handled, ferr := decodeImageRowsFastLUT1D8(ctx, out8, samples, mask, bounds, inverted, embeddedMask != 0, bits, maximum, ranges, limits, keys, palette, calibrated, profile, separation, intent, scaleTarget, xStarts, scaleAcc); ferr != nil {
+			return nil, ferr
+		} else if handled {
+			return out8, nil
+		}
+	}
+	if target == nil && palette == nil && deviceN == nil && separation == nil && lab == nil && len(keys) == 0 && len(matte) == 0 && simpleDecode {
 		if components == 3 && profile != nil && !profile.lab {
 			if lut, ok := profile.cachedRGBFastLUT(intent); ok {
-				fastICC16 = lut
-				if bounds.Min == (image.Point{}) && imageByteExact(samples) {
+				if defaultDecode {
+					fastICC16 = lut
+				}
+				if bounds.Min == (image.Point{}) && imageSource8Bit(samples) {
 					if out8 != nil {
 						fastICC = lut
-					} else if _, isYCbCr := samples.(*image.YCbCr); !isYCbCr {
-						fastICC = lut
+					} else if defaultDecode && imageByteExact(samples) {
+						if _, isYCbCr := samples.(*image.YCbCr); !isYCbCr {
+							fastICC = lut
+						}
 					}
 				}
 			}
 		}
-		if out8 != nil && scaleAcc == nil && bounds.Min == (image.Point{}) && fastICC == nil {
+		if out8 != nil && bounds.Min == (image.Point{}) && fastICC == nil {
 			if profile != nil && (components == 3 || components == 4) {
 				if lut, ok := profile.cachedLUTFast(intent); ok && lut.channels == components {
 					fastLUT8 = lut
@@ -3161,12 +3267,16 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 			}
 		}
 	}
-	if out8 != nil && scaleAcc == nil && (fastICC != nil || fastLUT8 != nil || fastCalRGB8 != nil) {
-		if handled, ferr := decodeImageRowsFastColor8(ctx, out8, samples, mask, bounds, inverted, embeddedMask != 0, components, fastICC, fastLUT8, fastCalRGB8); ferr != nil {
+	if out8 != nil && (fastICC != nil || fastLUT8 != nil || fastCalRGB8 != nil) {
+		if handled, ferr := decodeImageRowsFastColor8(ctx, out8, samples, mask, bounds, inverted, embeddedMask != 0, invertSrc, components, fastICC, fastLUT8, fastCalRGB8, scaleTarget, xStarts, scaleAcc); ferr != nil {
 			return nil, ferr
 		} else if handled {
 			return out8, nil
 		}
+	}
+	var colors *imageColorCache
+	if target == nil && palette == nil && deviceN == nil && separation == nil && (profile != nil || calibrated != nil || lab != nil || i.ColorSpace == Name("DeviceCMYK")) && int64(bounds.Dx())*int64(bounds.Dy()) >= 4096 {
+		colors = &imageColorCache{}
 	}
 	unitDirect := defaultDecode && len(keys) == 0 && len(matte) == 0 && palette == nil && lab == nil && (profile == nil || (!profile.lab && profile.ranges == nil))
 	for y := 0; y < bounds.Dy(); y++ {
@@ -3405,12 +3515,12 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 					}
 					inputs[c] = functionValue(inputs[c], ranges[c*2], ranges[c*2+1])
 					if palette == nil {
-						inputs[c] = math.Max(limits[c*2], math.Min(limits[c*2+1], inputs[c]))
+						inputs[c] = max(limits[c*2], min(limits[c*2+1], inputs[c]))
 						if len(matte) != 0 {
 							if alpha == 0 {
-								inputs[c] = math.Max(limits[c*2], math.Min(limits[c*2+1], matte[c]))
+								inputs[c] = max(limits[c*2], min(limits[c*2+1], matte[c]))
 							} else {
-								inputs[c] = math.Max(limits[c*2], math.Min(limits[c*2+1], matte[c]+(inputs[c]-matte[c])*65535/float64(alpha)))
+								inputs[c] = max(limits[c*2], min(limits[c*2+1], matte[c]+(inputs[c]-matte[c])*65535/float64(alpha)))
 							}
 						}
 					}
@@ -3612,10 +3722,149 @@ func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sa
 	return out, nil
 }
 
-// decodeImageRowsFastColor8 为8位ICC矩阵、3D/4D CLUT、DeviceCMYK与CalRGB图像提供直出NRGBA无升格行快路
-// 入参: ctx 取消上下文, out8 目标8位非预乘图像, samples 源样本图像, mask 可选遮罩重采样器, bounds 图像边界, inverted 遮罩是否反相, embedded 是否含内嵌透明通道, components 分量数, fastICC RGB矩阵查找表, fastLUT8 3D/4D层级线性查找表, fastCalRGB CalRGB色彩空间
+// accumulateScaledRow8 将一行8位NRGBA像素按水平桶累加并在垂直桶结束时写出缩放行
+// 入参: out8 目标8位非预乘图像, rowBuf 单行4字节NRGBA源缓冲, xStarts 列区间起止表, scaleAcc 累加器切片, y 当前源行号, srcH 源高, scaleTarget 目标尺寸, scaleDY/scaleY0/scaleY1 垂直缩放游标
+func accumulateScaledRow8(out8 *image.NRGBA, rowBuf []byte, xStarts []int, scaleAcc [][4]uint64, y, srcH int, scaleTarget image.Point, scaleDY, scaleY0, scaleY1 *int) {
+	dstW := scaleTarget.X
+	for dx := range dstW {
+		x0, x1 := xStarts[dx], xStarts[dx+1]
+		var sR, sG, sB, sA uint64
+		for sx := x0; sx < x1; sx++ {
+			off := sx * 4
+			a := uint64(rowBuf[off+3])
+			if a == 0 {
+				continue
+			}
+			sR += uint64(rowBuf[off]) * a
+			sG += uint64(rowBuf[off+1]) * a
+			sB += uint64(rowBuf[off+2]) * a
+			sA += a
+		}
+		scaleAcc[dx][0] += sR
+		scaleAcc[dx][1] += sG
+		scaleAcc[dx][2] += sB
+		scaleAcc[dx][3] += sA
+	}
+	if y+1 == *scaleY1 {
+		rowsCount := uint64(*scaleY1 - *scaleY0)
+		outRow := out8.Pix[*scaleDY*out8.Stride:]
+		for dx := range dstW {
+			sumA := scaleAcc[dx][3]
+			if sumA == 0 {
+				continue
+			}
+			count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
+			di := dx * 4
+			outRow[di] = uint8((scaleAcc[dx][0] + sumA/2) / sumA)
+			outRow[di+1] = uint8((scaleAcc[dx][1] + sumA/2) / sumA)
+			outRow[di+2] = uint8((scaleAcc[dx][2] + sumA/2) / sumA)
+			outRow[di+3] = uint8((sumA + count/2) / count)
+		}
+		*scaleDY++
+		if *scaleDY < scaleTarget.Y {
+			clear(scaleAcc)
+			*scaleY0 = *scaleY1
+			*scaleY1 = int(int64(*scaleDY+1) * int64(srcH) / int64(scaleTarget.Y))
+		}
+	}
+}
+
+// decodeImageRowsFastLUT1D8 为1通道8位及以下Indexed、CalGray、ICCBased灰度与Separation图像构建256项查表并按行直出NRGBA
+// 入参: ctx 取消Context, out8 目标8位非预乘图像, samples 源样本, mask 可选遮罩, bounds 图像边界, inverted 遮罩反相, embedded 是否内嵌Alpha, bits 位深, maximum 最大离散值, ranges/limits Decode与钳位范围, keys 色键范围, palette/calibrated/profile/separation 色彩定义, intent 渲染意图, scaleTarget/xStarts/scaleAcc 可选缩放状态
 // 返回: bool 是否命中快路, error 解码或取消错误
-func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, samples image.Image, mask *imageResample, bounds image.Rectangle, inverted, embedded bool, components int, fastICC *iccRGBFastLUT, fastLUT8 *iccLUTFast, fastCalRGB *calRGBSpace) (bool, error) {
+func decodeImageRowsFastLUT1D8(ctx context.Context, out8 *image.NRGBA, samples image.Image, mask *imageResample, bounds image.Rectangle, inverted, embedded bool, bits int, maximum float64, ranges, limits, keys []float64, palette *imagePalette, calibrated *calRGBSpace, profile *iccColorSpace, separation *separationSpace, intent Name, scaleTarget image.Point, xStarts []int, scaleAcc [][4]uint64) (bool, error) {
+	if embedded || bits <= 0 || bits > 8 {
+		return false, nil
+	}
+	var srcGray *image.Gray
+	var srcPacked *packedGrayImage
+	switch s := samples.(type) {
+	case *image.Gray:
+		if s.Bounds() == bounds && bits == 8 {
+			srcGray = s
+		}
+	case *packedGrayImage:
+		if s.rect == bounds && s.depth == bits {
+			srcPacked = s
+		}
+	}
+	if srcGray == nil && srcPacked == nil {
+		return false, nil
+	}
+	maxVal := (1 << uint(bits)) - 1
+	var lut [256][4]uint8
+	var iccGrayLUT *[256][3]uint8
+	if profile != nil && len(keys) == 0 && ranges[0] == 0 && ranges[1] == 1 {
+		iccGrayLUT, _ = profile.cachedGrayFastLUT(intent)
+	}
+	var calGrayLUT [256][3]uint8
+	useCalGrayLUT := calibrated != nil && len(keys) == 0 && ranges[0] == 0 && ranges[1] == 1 && bits == 8
+	if useCalGrayLUT {
+		calGrayLUT = calibrated.grayLUT8()
+	}
+	normIntent := normalizeRenderingIntent(intent)
+	for n := 0; n <= maxVal; n++ {
+		raw16 := uint16(uint32(n) * 65535 / uint32(maxVal))
+		v := float64(raw16) / 65535
+		transparent := false
+		if len(keys) != 0 {
+			s := math.Round(v * maximum)
+			transparent = s >= keys[0] && s <= keys[1]
+		}
+		mapped := functionValue(v, ranges[0], ranges[1])
+		if palette == nil {
+			mapped = max(limits[0], min(limits[1], mapped))
+		}
+		var r, g, b, a uint8
+		a = 255
+		switch {
+		case palette != nil:
+			idx := int(max(0.0, min(float64(len(palette.colors)-1), math.Round(mapped))))
+			p := palette.colors[idx]
+			r = uint8((uint32(p.R) + 128) / 257)
+			g = uint8((uint32(p.G) + 128) / 257)
+			b = uint8((uint32(p.B) + 128) / 257)
+			a = uint8((uint32(p.A) + 128) / 257)
+		case useCalGrayLUT:
+			c := calGrayLUT[n]
+			r, g, b = c[0], c[1], c[2]
+		case calibrated != nil:
+			p := calibrated.color(mapped, mapped, mapped)
+			r = uint8((uint32(p.R) + 128) / 257)
+			g = uint8((uint32(p.G) + 128) / 257)
+			b = uint8((uint32(p.B) + 128) / 257)
+		case iccGrayLUT != nil:
+			idx := uint8(raw16 >> 8)
+			c := iccGrayLUT[idx]
+			r, g, b = c[0], c[1], c[2]
+		case profile != nil:
+			rgb, err := profile.color([]float64{mapped}, normIntent)
+			if err != nil {
+				return false, err
+			}
+			r = uint8(rgb[0]*255.0 + 0.5)
+			g = uint8(rgb[1]*255.0 + 0.5)
+			b = uint8(rgb[2]*255.0 + 0.5)
+			if profile.alternate != nil && profile.alternate.invisible {
+				a = 0
+			}
+		case separation != nil:
+			paint, err := separation.alternatePaint(mapped, intent)
+			if err != nil {
+				return false, err
+			}
+			r = uint8(paint.RGB[0]*255.0 + 0.5)
+			g = uint8(paint.RGB[1]*255.0 + 0.5)
+			b = uint8(paint.RGB[2]*255.0 + 0.5)
+			if separation.name == "None" || separation.none {
+				a = 0
+			}
+		}
+		if transparent {
+			a = 0
+		}
+		lut[n] = [4]uint8{r, g, b, a}
+	}
 	w, h := bounds.Dx(), bounds.Dy()
 	var maskGray *image.Gray
 	var maskPacked *packedGrayImage
@@ -3638,6 +3887,135 @@ func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, samples i
 		if maskPacked != nil && inverted {
 			bitA0, bitA1 = 255-bitA0, 255-bitA1
 		}
+	}
+	maskXOR := byte(0)
+	if inverted {
+		maskXOR = 0xFF
+	}
+	var rowBuf []byte
+	scaleDY, scaleY0, scaleY1 := 0, 0, 0
+	if scaleAcc != nil {
+		rowBuf = make([]byte, w*4)
+		scaleY1 = int(int64(h) / int64(scaleTarget.Y))
+	}
+	for y := 0; y < h; y++ {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if mask != nil {
+			if err := prepareImageRows(ctx, mask, y, y+1); err != nil {
+				return false, err
+			}
+		}
+		var outRow []byte
+		if scaleAcc != nil {
+			outRow = rowBuf
+		} else {
+			outRow = out8.Pix[y*out8.Stride : y*out8.Stride+w*4]
+		}
+		var mRow []byte
+		if maskGray != nil {
+			mRow = maskGray.Pix[maskGray.PixOffset(0, y) : maskGray.PixOffset(0, y)+w]
+		} else if maskPacked != nil {
+			mRow = maskPacked.data[y*maskPacked.stride:]
+		}
+		if srcGray != nil && mask == nil {
+			sRow := srcGray.Pix[srcGray.PixOffset(0, y) : srcGray.PixOffset(0, y)+w]
+			for x := range w {
+				c := lut[sRow[x]]
+				off := x * 4
+				outRow[off], outRow[off+1], outRow[off+2], outRow[off+3] = c[0], c[1], c[2], c[3]
+			}
+		} else {
+			var sRow []byte
+			if srcGray != nil {
+				sRow = srcGray.Pix[srcGray.PixOffset(0, y) : srcGray.PixOffset(0, y)+w]
+			} else {
+				sRow = srcPacked.data[y*srcPacked.stride:]
+			}
+			for x := range w {
+				var idx byte
+				if srcGray != nil {
+					idx = sRow[x]
+				} else {
+					idx = byte(packedSample(sRow, int64(x), bits))
+				}
+				c := lut[idx]
+				a := c[3]
+				if mask != nil {
+					var ma uint8
+					if maskGray != nil {
+						ma = mRow[x] ^ maskXOR
+					} else if maskPacked != nil {
+						if (mRow[x>>3]>>uint(7-(x&7)))&1 == 0 {
+							ma = bitA0
+						} else {
+							ma = bitA1
+						}
+					} else {
+						v := imageRGBA64At(mask, x, y).R
+						if inverted {
+							v = 65535 - v
+						}
+						ma = uint8((uint32(v) + 128) / 257)
+					}
+					if a == 255 {
+						a = ma
+					} else if ma != 255 {
+						a = uint8((uint32(a)*uint32(ma) + 127) / 255)
+					}
+				}
+				off := x * 4
+				outRow[off], outRow[off+1], outRow[off+2], outRow[off+3] = c[0], c[1], c[2], a
+			}
+		}
+		if scaleAcc != nil {
+			accumulateScaledRow8(out8, rowBuf, xStarts, scaleAcc, y, h, scaleTarget, &scaleDY, &scaleY0, &scaleY1)
+		}
+	}
+	return true, nil
+}
+
+// decodeImageRowsFastColor8 为8位ICC矩阵、3D/4D CLUT、DeviceCMYK与CalRGB图像提供直出NRGBA无升格行快路（支持反相Decode与缩放累加）
+// 入参: ctx 取消Context, out8 目标8位非预乘图像, samples 源样本图像, mask 可选遮罩重采样器, bounds 图像边界, inverted 遮罩反相, embedded 是否含内嵌透明通道, invertSrc 源分量是否整体[1,0]反相, components 分量数, fastICC RGB矩阵查找表, fastLUT8 3D/4D层级线性查找表, fastCalRGB CalRGB色彩空间, scaleTarget/xStarts/scaleAcc 可选缩放状态
+// 返回: bool 是否命中快路, error 解码或取消错误
+func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, samples image.Image, mask *imageResample, bounds image.Rectangle, inverted, embedded, invertSrc bool, components int, fastICC *iccRGBFastLUT, fastLUT8 *iccLUTFast, fastCalRGB *calRGBSpace, scaleTarget image.Point, xStarts []int, scaleAcc [][4]uint64) (bool, error) {
+	w, h := bounds.Dx(), bounds.Dy()
+	var maskGray *image.Gray
+	var maskPacked *packedGrayImage
+	var bitA0, bitA1 uint8
+	if mask != nil && mask.source.Bounds() == bounds {
+		switch ms := mask.source.(type) {
+		case *image.Gray:
+			maskGray = ms
+		case *packedGrayImage:
+			if ms.depth == 1 {
+				maskPacked = ms
+				bitA0, bitA1 = 0, 255
+			}
+		case *mappedGrayImage:
+			if ms.byteExact && ms.source != nil && ms.source.depth == 1 {
+				maskPacked = ms.source
+				bitA0, bitA1 = uint8(ms.lookup[0]>>8), uint8(ms.lookup[1]>>8)
+			}
+		}
+		if maskPacked != nil && inverted {
+			bitA0, bitA1 = 255-bitA0, 255-bitA1
+		}
+	}
+	srcXOR := byte(0)
+	if invertSrc {
+		srcXOR = 0xFF
+	}
+	maskXOR := byte(0)
+	if inverted {
+		maskXOR = 0xFF
+	}
+	var rowBuf []byte
+	scaleDY, scaleY0, scaleY1 := 0, 0, 0
+	if scaleAcc != nil {
+		rowBuf = make([]byte, w*4)
+		scaleY1 = int(int64(h) / int64(scaleTarget.Y))
 	}
 	if components == 4 {
 		if fastLUT8 == nil || embedded {
@@ -3669,32 +4047,36 @@ func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, samples i
 			}
 			var srcRow []byte
 			if cmykImg != nil {
-				srcRow = cmykImg.Pix[cmykImg.PixOffset(0, y):]
+				srcRow = cmykImg.Pix[cmykImg.PixOffset(0, y) : cmykImg.PixOffset(0, y)+w*4]
 			} else {
-				srcRow = packedCMYK.data[y*packedCMYK.stride:]
+				srcRow = packedCMYK.data[y*packedCMYK.stride : y*packedCMYK.stride+w*4]
 			}
-			outRow := out8.Pix[y*out8.Stride:]
-			var mRow []byte
-			if maskGray != nil {
-				mRow = maskGray.Pix[maskGray.PixOffset(0, y):]
-			} else if maskPacked != nil {
-				mRow = maskPacked.data[y*maskPacked.stride:]
+			var outRow []byte
+			if scaleAcc != nil {
+				outRow = rowBuf
+			} else {
+				outRow = out8.Pix[y*out8.Stride : y*out8.Stride+w*4]
 			}
-			for x := 0; x < w; x++ {
-				if x&4095 == 0 {
-					if err := ctx.Err(); err != nil {
-						return false, err
-					}
+			if mask == nil {
+				fastLUT8.convertRowCMYKToNRGBA8(outRow, srcRow, w, srcXOR)
+			} else {
+				var mRow []byte
+				if maskGray != nil {
+					mRow = maskGray.Pix[maskGray.PixOffset(0, y) : maskGray.PixOffset(0, y)+w]
+				} else if maskPacked != nil {
+					mRow = maskPacked.data[y*maskPacked.stride:]
 				}
-				off := x * 4
-				r, g, b := fastLUT8.eval4D8(srcRow[off], srcRow[off+1], srcRow[off+2], srcRow[off+3])
-				a := uint8(255)
-				if mask != nil {
-					if maskGray != nil {
-						a = mRow[x]
-						if inverted {
-							a = 255 - a
+				for x := 0; x < w; x++ {
+					if x&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return false, err
 						}
+					}
+					off := x * 4
+					r, g, b := fastLUT8.eval4D8(srcRow[off]^srcXOR, srcRow[off+1]^srcXOR, srcRow[off+2]^srcXOR, srcRow[off+3]^srcXOR)
+					var a uint8
+					if maskGray != nil {
+						a = mRow[x] ^ maskXOR
 					} else if maskPacked != nil {
 						if (mRow[x>>3]>>uint(7-(x&7)))&1 == 0 {
 							a = bitA0
@@ -3708,8 +4090,11 @@ func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, samples i
 						}
 						a = uint8((uint32(ma) + 128) / 257)
 					}
+					outRow[off], outRow[off+1], outRow[off+2], outRow[off+3] = r, g, b, a
 				}
-				outRow[off], outRow[off+1], outRow[off+2], outRow[off+3] = r, g, b, a
+			}
+			if scaleAcc != nil {
+				accumulateScaledRow8(out8, rowBuf, xStarts, scaleAcc, y, h, scaleTarget, &scaleDY, &scaleY0, &scaleY1)
 			}
 		}
 		return true, nil
@@ -3738,6 +4123,7 @@ func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, samples i
 			shiftX = 2
 		}
 	}
+	srgbTab := srgbHighPrecTable()
 	for y := 0; y < h; y++ {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -3750,7 +4136,116 @@ func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, samples i
 				return false, err
 			}
 		}
-		outRow := out8.Pix[y*out8.Stride:]
+		var outRow []byte
+		if scaleAcc != nil {
+			outRow = rowBuf
+		} else {
+			outRow = out8.Pix[y*out8.Stride : y*out8.Stride+w*4]
+		}
+		if mask == nil && !embedded && (nrgbaSrc != nil || rgbaSrc != nil || ycbcrSrc != nil) {
+			switch {
+			case nrgbaSrc != nil:
+				srcRow := nrgbaSrc.Pix[nrgbaSrc.PixOffset(0, y) : nrgbaSrc.PixOffset(0, y)+w*4]
+				switch {
+				case fastICC != nil:
+					for x := range w {
+						off := x * 4
+						r, g, b := fastICC.evalRGB8To8(srcRow[off]^srcXOR, srcRow[off+1]^srcXOR, srcRow[off+2]^srcXOR)
+						outRow[off], outRow[off+1], outRow[off+2], outRow[off+3] = r, g, b, 255
+					}
+				case fastLUT8 != nil:
+					for x := range w {
+						off := x * 4
+						r, g, b := fastLUT8.eval3D8(srcRow[off]^srcXOR, srcRow[off+1]^srcXOR, srcRow[off+2]^srcXOR)
+						outRow[off], outRow[off+1], outRow[off+2], outRow[off+3] = r, g, b, 255
+					}
+				default:
+					for x := range w {
+						off := x * 4
+						r, g, b := fastCalRGB.color8With(srgbTab, srcRow[off]^srcXOR, srcRow[off+1]^srcXOR, srcRow[off+2]^srcXOR)
+						outRow[off], outRow[off+1], outRow[off+2], outRow[off+3] = r, g, b, 255
+					}
+				}
+			case rgbaSrc != nil:
+				srcRow := rgbaSrc.Pix[rgbaSrc.PixOffset(0, y) : rgbaSrc.PixOffset(0, y)+w*4]
+				switch {
+				case fastICC != nil:
+					for x := range w {
+						off := x * 4
+						var sr, sg, sb uint8
+						if srcRow[off+3] == 255 {
+							sr, sg, sb = srcRow[off]^srcXOR, srcRow[off+1]^srcXOR, srcRow[off+2]^srcXOR
+						} else {
+							sp := imageNRGBA64At(samples, x, y)
+							sr, sg, sb = uint8(sp.R>>8)^srcXOR, uint8(sp.G>>8)^srcXOR, uint8(sp.B>>8)^srcXOR
+						}
+						r, g, b := fastICC.evalRGB8To8(sr, sg, sb)
+						outRow[off], outRow[off+1], outRow[off+2], outRow[off+3] = r, g, b, 255
+					}
+				case fastLUT8 != nil:
+					for x := range w {
+						off := x * 4
+						var sr, sg, sb uint8
+						if srcRow[off+3] == 255 {
+							sr, sg, sb = srcRow[off]^srcXOR, srcRow[off+1]^srcXOR, srcRow[off+2]^srcXOR
+						} else {
+							sp := imageNRGBA64At(samples, x, y)
+							sr, sg, sb = uint8(sp.R>>8)^srcXOR, uint8(sp.G>>8)^srcXOR, uint8(sp.B>>8)^srcXOR
+						}
+						r, g, b := fastLUT8.eval3D8(sr, sg, sb)
+						outRow[off], outRow[off+1], outRow[off+2], outRow[off+3] = r, g, b, 255
+					}
+				default:
+					for x := range w {
+						off := x * 4
+						var sr, sg, sb uint8
+						if srcRow[off+3] == 255 {
+							sr, sg, sb = srcRow[off]^srcXOR, srcRow[off+1]^srcXOR, srcRow[off+2]^srcXOR
+						} else {
+							sp := imageNRGBA64At(samples, x, y)
+							sr, sg, sb = uint8(sp.R>>8)^srcXOR, uint8(sp.G>>8)^srcXOR, uint8(sp.B>>8)^srcXOR
+						}
+						r, g, b := fastCalRGB.color8With(srgbTab, sr, sg, sb)
+						outRow[off], outRow[off+1], outRow[off+2], outRow[off+3] = r, g, b, 255
+					}
+				}
+			default:
+				yRow := ycbcrSrc.Y[ycbcrSrc.YOffset(0, y):]
+				cOff := ycbcrSrc.COffset(0, y)
+				cbRow := ycbcrSrc.Cb[cOff:]
+				crRow := ycbcrSrc.Cr[cOff:]
+				switch {
+				case fastICC != nil:
+					for x := range w {
+						ci := x >> shiftX
+						sr, sg, sb := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+						r, g, b := fastICC.evalRGB8To8(sr^srcXOR, sg^srcXOR, sb^srcXOR)
+						off := x * 4
+						outRow[off], outRow[off+1], outRow[off+2], outRow[off+3] = r, g, b, 255
+					}
+				case fastLUT8 != nil:
+					for x := range w {
+						ci := x >> shiftX
+						sr, sg, sb := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+						r, g, b := fastLUT8.eval3D8(sr^srcXOR, sg^srcXOR, sb^srcXOR)
+						off := x * 4
+						outRow[off], outRow[off+1], outRow[off+2], outRow[off+3] = r, g, b, 255
+					}
+				default:
+					for x := range w {
+						ci := x >> shiftX
+						sr, sg, sb := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+						r, g, b := fastCalRGB.color8With(srgbTab, sr^srcXOR, sg^srcXOR, sb^srcXOR)
+						off := x * 4
+						outRow[off], outRow[off+1], outRow[off+2], outRow[off+3] = r, g, b, 255
+					}
+				}
+			}
+			if scaleAcc != nil {
+				accumulateScaledRow8(out8, rowBuf, xStarts, scaleAcc, y, h, scaleTarget, &scaleDY, &scaleY0, &scaleY1)
+			}
+			continue
+		}
 		var nrgbaRow, rgbaRow, yRow, cbRow, crRow, mRow []byte
 		if nrgbaSrc != nil {
 			nrgbaRow = nrgbaSrc.Pix[nrgbaSrc.PixOffset(0, y):]
@@ -3778,27 +4273,28 @@ func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, samples i
 			switch {
 			case nrgbaRow != nil:
 				off := x * 4
-				sr, sg, sb = nrgbaRow[off], nrgbaRow[off+1], nrgbaRow[off+2]
+				sr, sg, sb = nrgbaRow[off]^srcXOR, nrgbaRow[off+1]^srcXOR, nrgbaRow[off+2]^srcXOR
 				if embedded {
 					a = nrgbaRow[off+3]
 				}
 			case rgbaRow != nil:
 				off := x * 4
 				if rgbaRow[off+3] == 255 {
-					sr, sg, sb = rgbaRow[off], rgbaRow[off+1], rgbaRow[off+2]
+					sr, sg, sb = rgbaRow[off]^srcXOR, rgbaRow[off+1]^srcXOR, rgbaRow[off+2]^srcXOR
 				} else {
 					sp := imageNRGBA64At(samples, x, y)
-					sr, sg, sb = uint8(sp.R>>8), uint8(sp.G>>8), uint8(sp.B>>8)
+					sr, sg, sb = uint8(sp.R>>8)^srcXOR, uint8(sp.G>>8)^srcXOR, uint8(sp.B>>8)^srcXOR
 					if embedded {
 						a = uint8(sp.A >> 8)
 					}
 				}
 			case yRow != nil:
 				ci := x >> shiftX
-				sr, sg, sb = color.YCbCrToRGB(yRow[x], cbRow[ci], crRow[ci])
+				sr, sg, sb = ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+				sr, sg, sb = sr^srcXOR, sg^srcXOR, sb^srcXOR
 			default:
 				sp := imageNRGBA64At(samples, x, y)
-				sr, sg, sb = uint8(sp.R>>8), uint8(sp.G>>8), uint8(sp.B>>8)
+				sr, sg, sb = uint8(sp.R>>8)^srcXOR, uint8(sp.G>>8)^srcXOR, uint8(sp.B>>8)^srcXOR
 				if embedded {
 					a = uint8(sp.A >> 8)
 				}
@@ -3806,10 +4302,7 @@ func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, samples i
 			if mask != nil {
 				var ma uint8
 				if maskGray != nil {
-					ma = mRow[x]
-					if inverted {
-						ma = 255 - ma
-					}
+					ma = mRow[x] ^ maskXOR
 				} else if maskPacked != nil {
 					if (mRow[x>>3]>>uint(7-(x&7)))&1 == 0 {
 						ma = bitA0
@@ -3836,10 +4329,13 @@ func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, samples i
 			case fastLUT8 != nil:
 				r, g, b = fastLUT8.eval3D8(sr, sg, sb)
 			default:
-				r, g, b = fastCalRGB.color8(sr, sg, sb)
+				r, g, b = fastCalRGB.color8With(srgbTab, sr, sg, sb)
 			}
 			off := x * 4
 			outRow[off], outRow[off+1], outRow[off+2], outRow[off+3] = r, g, b, a
+		}
+		if scaleAcc != nil {
+			accumulateScaledRow8(out8, rowBuf, xStarts, scaleAcc, y, h, scaleTarget, &scaleDY, &scaleY0, &scaleY1)
 		}
 	}
 	return true, nil
@@ -3929,7 +4425,7 @@ func downsamplePremultipliedImage(ctx context.Context, src *deviceSampleImage, t
 }
 
 // downsamplePremultipliedMask8 为8位精确且含同尺寸灰度或1位紧凑遮罩的图像提供零装箱预乘降采样快路径
-// 入参: ctx 取消上下文, src 设备样本源图像, out 目标8位非预乘图像, xStarts 列区间起止表, b 源边界, srcH 源高, dstW 目标宽, dstH 目标高
+// 入参: ctx 取消Context, src 设备样本源图像, out 目标8位非预乘图像, xStarts 列区间起止表, b 源边界, srcH 源高, dstW 目标宽, dstH 目标高
 // 返回: image.Image 输出图像, bool 是否命中快路径, error 取消错误
 func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, out *image.NRGBA, xStarts []int, b image.Rectangle, srcH, dstW, dstH int) (image.Image, bool, error) {
 	maskGray, isGrayMask := src.mask.source.(*image.Gray)
@@ -3960,6 +4456,7 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 	srcW := b.Dx()
 	var ycbcrSrc *image.YCbCr
 	var nrgbaSrc *image.NRGBA
+	var rgbaSrc *image.RGBA
 	var graySrc *image.Gray
 	var smallLUT [][4]uint8
 	var smallW int
@@ -3969,11 +4466,13 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 			ycbcrSrc = ys
 		} else if ns, ok := src.source.(*image.NRGBA); ok && ns.Bounds() == b {
 			nrgbaSrc = ns
+		} else if rs, ok := src.source.(*image.RGBA); ok && rs.Bounds() == b {
+			rgbaSrc = rs
 		} else if gs, ok := src.source.(*image.Gray); ok && gs.Bounds() == b {
 			graySrc = gs
 		}
 	}
-	if ycbcrSrc == nil && nrgbaSrc == nil && graySrc == nil {
+	if ycbcrSrc == nil && nrgbaSrc == nil && rgbaSrc == nil && graySrc == nil {
 		if rs, ok := src.source.(*imageResample); ok && !rs.interpolate {
 			ob := rs.source.Bounds()
 			ow, oh := ob.Dx(), ob.Dy()
@@ -4003,11 +4502,18 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 		switch {
 		case ycbcrSrc != nil:
 			px, py := b.Min.X+sx, b.Min.Y+sy
-			r, g, bl := color.YCbCrToRGB(ycbcrSrc.Y[ycbcrSrc.YOffset(px, py)], ycbcrSrc.Cb[ycbcrSrc.COffset(px, py)], ycbcrSrc.Cr[ycbcrSrc.COffset(px, py)])
+			r, g, bl := ycbcrToRGB8(ycbcrSrc.Y[ycbcrSrc.YOffset(px, py)], ycbcrSrc.Cb[ycbcrSrc.COffset(px, py)], ycbcrSrc.Cr[ycbcrSrc.COffset(px, py)])
 			return uint64(r), uint64(g), uint64(bl), maskA
 		case nrgbaSrc != nil:
 			off := nrgbaSrc.PixOffset(b.Min.X+sx, b.Min.Y+sy)
 			return uint64(nrgbaSrc.Pix[off]), uint64(nrgbaSrc.Pix[off+1]), uint64(nrgbaSrc.Pix[off+2]), maskA
+		case rgbaSrc != nil:
+			off := rgbaSrc.PixOffset(b.Min.X+sx, b.Min.Y+sy)
+			if rgbaSrc.Pix[off+3] == 255 {
+				return uint64(rgbaSrc.Pix[off]), uint64(rgbaSrc.Pix[off+1]), uint64(rgbaSrc.Pix[off+2]), maskA
+			}
+			p := imageNRGBA64At(rgbaSrc, b.Min.X+sx, b.Min.Y+sy)
+			return uint64(p.R >> 8), uint64(p.G >> 8), uint64(p.B >> 8), maskA
 		case graySrc != nil:
 			v := uint64(graySrc.Pix[graySrc.PixOffset(b.Min.X+sx, b.Min.Y+sy)])
 			return v, v, v, maskA
@@ -4024,9 +4530,44 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 		}
 	}
 	inv := src.inverted
+	maskXOR := byte(0)
+	skip4 := uint32(0)
+	if inv {
+		maskXOR = 0xFF
+		skip4 = 0xFFFFFFFF
+	}
 	skipZeroByte := isPacked1Mask && bitA0 == 0
 	skipFullByte := isPacked1Mask && bitA1 == 0
-	acc := make([][4]uint64, dstW)
+	binary01 := isPacked1Mask && ((bitA0 == 0 && bitA1 == 255) || (bitA0 == 255 && bitA1 == 0)) && (ycbcrSrc != nil || nrgbaSrc != nil || rgbaSrc != nil || graySrc != nil)
+	byteXOR := byte(0)
+	if bitA0 == 255 {
+		byteXOR = 0xFF
+	}
+	shiftX := uint(0)
+	if ycbcrSrc != nil {
+		switch ycbcrSrc.SubsampleRatio {
+		case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+			shiftX = 1
+		case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+			shiftX = 2
+		}
+	}
+	cBaseX := b.Min.X >> shiftX
+	maxDX := 0
+	for dx := 0; dx < dstW; dx++ {
+		if span := xStarts[dx+1] - xStarts[dx]; span > maxDX {
+			maxDX = span
+		}
+	}
+	maxDY := (srcH + dstH - 1) / dstH
+	useU32Div := uint64(maxDX)*uint64(maxDY) <= 65535
+	var accStack [1024][4]uint64
+	var acc [][4]uint64
+	if dstW <= len(accStack) {
+		acc = accStack[:dstW]
+	} else {
+		acc = make([][4]uint64, dstW)
+	}
 	for dy := 0; dy < dstH; dy++ {
 		if err := ctx.Err(); err != nil {
 			return nil, true, err
@@ -4038,40 +4579,33 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 				if err := ctx.Err(); err != nil {
 					return nil, true, err
 				}
-				mRow := maskGray.Pix[maskGray.PixOffset(b.Min.X, b.Min.Y+sy):]
+				mOff := maskGray.PixOffset(b.Min.X, b.Min.Y+sy)
+				mRow := maskGray.Pix[mOff : mOff+srcW]
 				switch {
 				case ycbcrSrc != nil:
 					py := b.Min.Y + sy
-					yOff := ycbcrSrc.YOffset(b.Min.X, py)
+					yRow := ycbcrSrc.Y[ycbcrSrc.YOffset(b.Min.X, py):]
 					cOff := ycbcrSrc.COffset(b.Min.X, py)
-					yRow := ycbcrSrc.Y[yOff:]
 					cbRow := ycbcrSrc.Cb[cOff:]
 					crRow := ycbcrSrc.Cr[cOff:]
-					shiftX := uint(0)
-					switch ycbcrSrc.SubsampleRatio {
-					case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
-						shiftX = 1
-					case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
-						shiftX = 2
-					}
-					cBaseX := b.Min.X >> shiftX
 					for dx := 0; dx < dstW; dx++ {
 						x0, x1 := xStarts[dx], xStarts[dx+1]
 						var sR, sG, sB, sA uint64
-						for sx := x0; sx < x1; sx++ {
-							a := uint64(mRow[sx])
-							if inv {
-								a = 255 - a
-							}
-							if a == 0 {
+						for sx := x0; sx < x1; {
+							if sx+4 <= x1 && binary.LittleEndian.Uint32(mRow[sx:]) == skip4 {
+								sx += 4
 								continue
 							}
-							ci := ((b.Min.X + sx) >> shiftX) - cBaseX
-							r, g, bl := color.YCbCrToRGB(yRow[sx], cbRow[ci], crRow[ci])
-							sR += uint64(r) * a
-							sG += uint64(g) * a
-							sB += uint64(bl) * a
-							sA += a
+							a := uint64(mRow[sx] ^ maskXOR)
+							if a != 0 {
+								ci := ((b.Min.X + sx) >> shiftX) - cBaseX
+								r, g, bl := ycbcrToRGB8(yRow[sx], cbRow[ci], crRow[ci])
+								sR += uint64(r) * a
+								sG += uint64(g) * a
+								sB += uint64(bl) * a
+								sA += a
+							}
+							sx++
 						}
 						acc[dx][0] += sR
 						acc[dx][1] += sG
@@ -4079,23 +4613,101 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 						acc[dx][3] += sA
 					}
 				case nrgbaSrc != nil:
-					sRow := nrgbaSrc.Pix[nrgbaSrc.PixOffset(b.Min.X, b.Min.Y+sy):]
+					sOff := nrgbaSrc.PixOffset(b.Min.X, b.Min.Y+sy)
+					sRow := nrgbaSrc.Pix[sOff : sOff+srcW*4]
 					for dx := 0; dx < dstW; dx++ {
 						x0, x1 := xStarts[dx], xStarts[dx+1]
 						var sR, sG, sB, sA uint64
-						for sx := x0; sx < x1; sx++ {
-							a := uint64(mRow[sx])
-							if inv {
-								a = 255 - a
+						sx := x0
+						for ; sx+4 <= x1; sx += 4 {
+							mv := binary.LittleEndian.Uint32(mRow[sx:])
+							if mv == skip4 {
+								continue
 							}
-							if a == 0 {
+							a0 := uint64(byte(mv) ^ maskXOR)
+							a1 := uint64(byte(mv>>8) ^ maskXOR)
+							a2 := uint64(byte(mv>>16) ^ maskXOR)
+							a3 := uint64(byte(mv>>24) ^ maskXOR)
+							off := sx * 4
+							sR += uint64(sRow[off])*a0 + uint64(sRow[off+4])*a1 + uint64(sRow[off+8])*a2 + uint64(sRow[off+12])*a3
+							sG += uint64(sRow[off+1])*a0 + uint64(sRow[off+5])*a1 + uint64(sRow[off+9])*a2 + uint64(sRow[off+13])*a3
+							sB += uint64(sRow[off+2])*a0 + uint64(sRow[off+6])*a1 + uint64(sRow[off+10])*a2 + uint64(sRow[off+14])*a3
+							sA += a0 + a1 + a2 + a3
+						}
+						for ; sx < x1; sx++ {
+							a := uint64(mRow[sx] ^ maskXOR)
+							if a != 0 {
+								off := sx * 4
+								sR += uint64(sRow[off]) * a
+								sG += uint64(sRow[off+1]) * a
+								sB += uint64(sRow[off+2]) * a
+								sA += a
+							}
+						}
+						acc[dx][0] += sR
+						acc[dx][1] += sG
+						acc[dx][2] += sB
+						acc[dx][3] += sA
+					}
+				case rgbaSrc != nil:
+					sOff := rgbaSrc.PixOffset(b.Min.X, b.Min.Y+sy)
+					sRow := rgbaSrc.Pix[sOff : sOff+srcW*4]
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						var sR, sG, sB, sA uint64
+						sx := x0
+						for ; sx+4 <= x1; sx += 4 {
+							mv := binary.LittleEndian.Uint32(mRow[sx:])
+							if mv == skip4 {
 								continue
 							}
 							off := sx * 4
-							sR += uint64(sRow[off]) * a
-							sG += uint64(sRow[off+1]) * a
-							sB += uint64(sRow[off+2]) * a
-							sA += a
+							if sRow[off+3]&sRow[off+7]&sRow[off+11]&sRow[off+15] == 255 {
+								a0 := uint64(byte(mv) ^ maskXOR)
+								a1 := uint64(byte(mv>>8) ^ maskXOR)
+								a2 := uint64(byte(mv>>16) ^ maskXOR)
+								a3 := uint64(byte(mv>>24) ^ maskXOR)
+								sR += uint64(sRow[off])*a0 + uint64(sRow[off+4])*a1 + uint64(sRow[off+8])*a2 + uint64(sRow[off+12])*a3
+								sG += uint64(sRow[off+1])*a0 + uint64(sRow[off+5])*a1 + uint64(sRow[off+9])*a2 + uint64(sRow[off+13])*a3
+								sB += uint64(sRow[off+2])*a0 + uint64(sRow[off+6])*a1 + uint64(sRow[off+10])*a2 + uint64(sRow[off+14])*a3
+								sA += a0 + a1 + a2 + a3
+								continue
+							}
+							for k := range 4 {
+								a := uint64(mRow[sx+k] ^ maskXOR)
+								if a == 0 {
+									continue
+								}
+								o := off + k*4
+								if sRow[o+3] == 255 {
+									sR += uint64(sRow[o]) * a
+									sG += uint64(sRow[o+1]) * a
+									sB += uint64(sRow[o+2]) * a
+								} else {
+									p := imageNRGBA64At(rgbaSrc, b.Min.X+sx+k, b.Min.Y+sy)
+									sR += uint64(p.R>>8) * a
+									sG += uint64(p.G>>8) * a
+									sB += uint64(p.B>>8) * a
+								}
+								sA += a
+							}
+						}
+						for ; sx < x1; sx++ {
+							a := uint64(mRow[sx] ^ maskXOR)
+							if a != 0 {
+								off := sx * 4
+								if sRow[off+3] == 255 {
+									sR += uint64(sRow[off]) * a
+									sG += uint64(sRow[off+1]) * a
+									sB += uint64(sRow[off+2]) * a
+								} else {
+									p := imageNRGBA64At(rgbaSrc, b.Min.X+sx, b.Min.Y+sy)
+									sR += uint64(p.R>>8) * a
+									sG += uint64(p.G>>8) * a
+									sB += uint64(p.B>>8) * a
+								}
+								sA += a
+							}
 						}
 						acc[dx][0] += sR
 						acc[dx][1] += sG
@@ -4103,20 +4715,30 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 						acc[dx][3] += sA
 					}
 				case graySrc != nil:
-					sRow := graySrc.Pix[graySrc.PixOffset(b.Min.X, b.Min.Y+sy):]
+					sOff := graySrc.PixOffset(b.Min.X, b.Min.Y+sy)
+					sRow := graySrc.Pix[sOff : sOff+srcW]
 					for dx := 0; dx < dstW; dx++ {
 						x0, x1 := xStarts[dx], xStarts[dx+1]
 						var sV, sA uint64
-						for sx := x0; sx < x1; sx++ {
-							a := uint64(mRow[sx])
-							if inv {
-								a = 255 - a
-							}
-							if a == 0 {
+						sx := x0
+						for ; sx+4 <= x1; sx += 4 {
+							mv := binary.LittleEndian.Uint32(mRow[sx:])
+							if mv == skip4 {
 								continue
 							}
-							sV += uint64(sRow[sx]) * a
-							sA += a
+							a0 := uint64(byte(mv) ^ maskXOR)
+							a1 := uint64(byte(mv>>8) ^ maskXOR)
+							a2 := uint64(byte(mv>>16) ^ maskXOR)
+							a3 := uint64(byte(mv>>24) ^ maskXOR)
+							sV += uint64(sRow[sx])*a0 + uint64(sRow[sx+1])*a1 + uint64(sRow[sx+2])*a2 + uint64(sRow[sx+3])*a3
+							sA += a0 + a1 + a2 + a3
+						}
+						for ; sx < x1; sx++ {
+							a := uint64(mRow[sx] ^ maskXOR)
+							if a != 0 {
+								sV += uint64(sRow[sx]) * a
+								sA += a
+							}
 						}
 						acc[dx][0] += sV
 						acc[dx][1] += sV
@@ -4128,26 +4750,26 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 					for dx := 0; dx < dstW; dx++ {
 						x0, x1 := xStarts[dx], xStarts[dx+1]
 						var sR, sG, sB, sA uint64
-						for sx := x0; sx < x1; sx++ {
-							a := uint64(mRow[sx])
-							if inv {
-								a = 255 - a
-							}
-							if a == 0 {
+						for sx := x0; sx < x1; {
+							if sx+4 <= x1 && binary.LittleEndian.Uint32(mRow[sx:]) == skip4 {
+								sx += 4
 								continue
 							}
-							c := lutRow[smallXMap[sx]]
-							effA := a
-							if c[3] != 255 {
-								effA = uint64(uint16(uint32(c[3])*257*uint32(a)*257/65535) >> 8)
-								if effA == 0 {
-									continue
+							a := uint64(mRow[sx] ^ maskXOR)
+							if a != 0 {
+								c := lutRow[smallXMap[sx]]
+								effA := a
+								if c[3] != 255 {
+									effA = uint64(uint16(uint32(c[3])*257*uint32(a)*257/65535) >> 8)
+								}
+								if effA != 0 {
+									sR += uint64(c[0]) * effA
+									sG += uint64(c[1]) * effA
+									sB += uint64(c[2]) * effA
+									sA += effA
 								}
 							}
-							sR += uint64(c[0]) * effA
-							sG += uint64(c[1]) * effA
-							sB += uint64(c[2]) * effA
-							sA += effA
+							sx++
 						}
 						acc[dx][0] += sR
 						acc[dx][1] += sG
@@ -4158,27 +4780,300 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 					for dx := 0; dx < dstW; dx++ {
 						x0, x1 := xStarts[dx], xStarts[dx+1]
 						var sR, sG, sB, sA uint64
-						for sx := x0; sx < x1; sx++ {
-							a := uint64(mRow[sx])
-							if inv {
-								a = 255 - a
-							}
-							if a == 0 {
+						for sx := x0; sx < x1; {
+							if sx+4 <= x1 && binary.LittleEndian.Uint32(mRow[sx:]) == skip4 {
+								sx += 4
 								continue
 							}
-							r, g, bl, effA := samplePixel(sx, sy, a)
-							if effA == 0 {
-								continue
+							a := uint64(mRow[sx] ^ maskXOR)
+							if a != 0 {
+								r, g, bl, effA := samplePixel(sx, sy, a)
+								if effA != 0 {
+									sR += r * effA
+									sG += g * effA
+									sB += bl * effA
+									sA += effA
+								}
 							}
-							sR += r * effA
-							sG += g * effA
-							sB += bl * effA
-							sA += effA
+							sx++
 						}
 						acc[dx][0] += sR
 						acc[dx][1] += sG
 						acc[dx][2] += sB
 						acc[dx][3] += sA
+					}
+				}
+			}
+		} else if binary01 {
+			for sy := y0; sy < y1; sy++ {
+				if err := ctx.Err(); err != nil {
+					return nil, true, err
+				}
+				mRow := maskPacked.data[sy*maskPacked.stride:]
+				switch {
+				case ycbcrSrc != nil:
+					py := b.Min.Y + sy
+					yRow := ycbcrSrc.Y[ycbcrSrc.YOffset(b.Min.X, py):]
+					cOff := ycbcrSrc.COffset(b.Min.X, py)
+					cbRow := ycbcrSrc.Cb[cOff:]
+					crRow := ycbcrSrc.Cr[cOff:]
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						var sR, sG, sB, cnt uint64
+						sx := x0
+						for sx < x1 && sx&7 != 0 {
+							if ((mRow[sx>>3]^byteXOR)>>uint(7-(sx&7)))&1 != 0 {
+								ci := ((b.Min.X + sx) >> shiftX) - cBaseX
+								r, g, bl := ycbcrToRGB8(yRow[sx], cbRow[ci], crRow[ci])
+								sR += uint64(r)
+								sG += uint64(g)
+								sB += uint64(bl)
+								cnt++
+							}
+							sx++
+						}
+						for sx+8 <= x1 {
+							bv := mRow[sx>>3] ^ byteXOR
+							if bv == 0 {
+								sx += 8
+								continue
+							}
+							if bv == 0xFF {
+								for k := range 8 {
+									p := sx + k
+									ci := ((b.Min.X + p) >> shiftX) - cBaseX
+									r, g, bl := ycbcrToRGB8(yRow[p], cbRow[ci], crRow[ci])
+									sR += uint64(r)
+									sG += uint64(g)
+									sB += uint64(bl)
+								}
+								cnt += 8
+								sx += 8
+								continue
+							}
+							for bv != 0 {
+								bit := bits.LeadingZeros8(bv)
+								bv &^= byte(0x80) >> uint(bit)
+								p := sx + bit
+								ci := ((b.Min.X + p) >> shiftX) - cBaseX
+								r, g, bl := ycbcrToRGB8(yRow[p], cbRow[ci], crRow[ci])
+								sR += uint64(r)
+								sG += uint64(g)
+								sB += uint64(bl)
+								cnt++
+							}
+							sx += 8
+						}
+						for sx < x1 {
+							if ((mRow[sx>>3]^byteXOR)>>uint(7-(sx&7)))&1 != 0 {
+								ci := ((b.Min.X + sx) >> shiftX) - cBaseX
+								r, g, bl := ycbcrToRGB8(yRow[sx], cbRow[ci], crRow[ci])
+								sR += uint64(r)
+								sG += uint64(g)
+								sB += uint64(bl)
+								cnt++
+							}
+							sx++
+						}
+						acc[dx][0] += sR
+						acc[dx][1] += sG
+						acc[dx][2] += sB
+						acc[dx][3] += cnt
+					}
+				case nrgbaSrc != nil:
+					sOff := nrgbaSrc.PixOffset(b.Min.X, b.Min.Y+sy)
+					sRow := nrgbaSrc.Pix[sOff : sOff+srcW*4]
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						var sR, sG, sB, cnt uint64
+						sx := x0
+						for sx < x1 && sx&7 != 0 {
+							if ((mRow[sx>>3]^byteXOR)>>uint(7-(sx&7)))&1 != 0 {
+								off := sx * 4
+								sR += uint64(sRow[off])
+								sG += uint64(sRow[off+1])
+								sB += uint64(sRow[off+2])
+								cnt++
+							}
+							sx++
+						}
+						for sx+8 <= x1 {
+							bv := mRow[sx>>3] ^ byteXOR
+							if bv == 0 {
+								sx += 8
+								continue
+							}
+							if bv == 0xFF {
+								base := sx * 4
+								for k := 0; k < 32; k += 4 {
+									sR += uint64(sRow[base+k])
+									sG += uint64(sRow[base+k+1])
+									sB += uint64(sRow[base+k+2])
+								}
+								cnt += 8
+								sx += 8
+								continue
+							}
+							for bv != 0 {
+								bit := bits.LeadingZeros8(bv)
+								bv &^= byte(0x80) >> uint(bit)
+								off := (sx + bit) * 4
+								sR += uint64(sRow[off])
+								sG += uint64(sRow[off+1])
+								sB += uint64(sRow[off+2])
+								cnt++
+							}
+							sx += 8
+						}
+						for sx < x1 {
+							if ((mRow[sx>>3]^byteXOR)>>uint(7-(sx&7)))&1 != 0 {
+								off := sx * 4
+								sR += uint64(sRow[off])
+								sG += uint64(sRow[off+1])
+								sB += uint64(sRow[off+2])
+								cnt++
+							}
+							sx++
+						}
+						acc[dx][0] += sR
+						acc[dx][1] += sG
+						acc[dx][2] += sB
+						acc[dx][3] += cnt
+					}
+				case rgbaSrc != nil:
+					sOff := rgbaSrc.PixOffset(b.Min.X, b.Min.Y+sy)
+					sRow := rgbaSrc.Pix[sOff : sOff+srcW*4]
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						var sR, sG, sB, cnt uint64
+						sx := x0
+						for sx < x1 && sx&7 != 0 {
+							if ((mRow[sx>>3]^byteXOR)>>uint(7-(sx&7)))&1 != 0 {
+								off := sx * 4
+								if sRow[off+3] == 255 {
+									sR += uint64(sRow[off])
+									sG += uint64(sRow[off+1])
+									sB += uint64(sRow[off+2])
+								} else {
+									p := imageNRGBA64At(rgbaSrc, b.Min.X+sx, b.Min.Y+sy)
+									sR += uint64(p.R >> 8)
+									sG += uint64(p.G >> 8)
+									sB += uint64(p.B >> 8)
+								}
+								cnt++
+							}
+							sx++
+						}
+						for sx+8 <= x1 {
+							bv := mRow[sx>>3] ^ byteXOR
+							if bv == 0 {
+								sx += 8
+								continue
+							}
+							if bv == 0xFF {
+								for k := range 8 {
+									off := (sx + k) * 4
+									if sRow[off+3] == 255 {
+										sR += uint64(sRow[off])
+										sG += uint64(sRow[off+1])
+										sB += uint64(sRow[off+2])
+									} else {
+										p := imageNRGBA64At(rgbaSrc, b.Min.X+sx+k, b.Min.Y+sy)
+										sR += uint64(p.R >> 8)
+										sG += uint64(p.G >> 8)
+										sB += uint64(p.B >> 8)
+									}
+								}
+								cnt += 8
+								sx += 8
+								continue
+							}
+							for bv != 0 {
+								bit := bits.LeadingZeros8(bv)
+								bv &^= byte(0x80) >> uint(bit)
+								off := (sx + bit) * 4
+								if sRow[off+3] == 255 {
+									sR += uint64(sRow[off])
+									sG += uint64(sRow[off+1])
+									sB += uint64(sRow[off+2])
+								} else {
+									p := imageNRGBA64At(rgbaSrc, b.Min.X+sx+bit, b.Min.Y+sy)
+									sR += uint64(p.R >> 8)
+									sG += uint64(p.G >> 8)
+									sB += uint64(p.B >> 8)
+								}
+								cnt++
+							}
+							sx += 8
+						}
+						for sx < x1 {
+							if ((mRow[sx>>3]^byteXOR)>>uint(7-(sx&7)))&1 != 0 {
+								off := sx * 4
+								if sRow[off+3] == 255 {
+									sR += uint64(sRow[off])
+									sG += uint64(sRow[off+1])
+									sB += uint64(sRow[off+2])
+								} else {
+									p := imageNRGBA64At(rgbaSrc, b.Min.X+sx, b.Min.Y+sy)
+									sR += uint64(p.R >> 8)
+									sG += uint64(p.G >> 8)
+									sB += uint64(p.B >> 8)
+								}
+								cnt++
+							}
+							sx++
+						}
+						acc[dx][0] += sR
+						acc[dx][1] += sG
+						acc[dx][2] += sB
+						acc[dx][3] += cnt
+					}
+				default:
+					sOff := graySrc.PixOffset(b.Min.X, b.Min.Y+sy)
+					sRow := graySrc.Pix[sOff : sOff+srcW]
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						var sV, cnt uint64
+						sx := x0
+						for sx < x1 && sx&7 != 0 {
+							if ((mRow[sx>>3]^byteXOR)>>uint(7-(sx&7)))&1 != 0 {
+								sV += uint64(sRow[sx])
+								cnt++
+							}
+							sx++
+						}
+						for sx+8 <= x1 {
+							bv := mRow[sx>>3] ^ byteXOR
+							if bv == 0 {
+								sx += 8
+								continue
+							}
+							if bv == 0xFF {
+								sV += uint64(sRow[sx]) + uint64(sRow[sx+1]) + uint64(sRow[sx+2]) + uint64(sRow[sx+3]) +
+									uint64(sRow[sx+4]) + uint64(sRow[sx+5]) + uint64(sRow[sx+6]) + uint64(sRow[sx+7])
+								cnt += 8
+								sx += 8
+								continue
+							}
+							for bv != 0 {
+								bit := bits.LeadingZeros8(bv)
+								bv &^= byte(0x80) >> uint(bit)
+								sV += uint64(sRow[sx+bit])
+								cnt++
+							}
+							sx += 8
+						}
+						for sx < x1 {
+							if ((mRow[sx>>3]^byteXOR)>>uint(7-(sx&7)))&1 != 0 {
+								sV += uint64(sRow[sx])
+								cnt++
+							}
+							sx++
+						}
+						acc[dx][0] += sV
+						acc[dx][1] += sV
+						acc[dx][2] += sV
+						acc[dx][3] += cnt
 					}
 				}
 			}
@@ -4191,19 +5086,10 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 				switch {
 				case ycbcrSrc != nil:
 					py := b.Min.Y + sy
-					yOff := ycbcrSrc.YOffset(b.Min.X, py)
+					yRow := ycbcrSrc.Y[ycbcrSrc.YOffset(b.Min.X, py):]
 					cOff := ycbcrSrc.COffset(b.Min.X, py)
-					yRow := ycbcrSrc.Y[yOff:]
 					cbRow := ycbcrSrc.Cb[cOff:]
 					crRow := ycbcrSrc.Cr[cOff:]
-					shiftX := uint(0)
-					switch ycbcrSrc.SubsampleRatio {
-					case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
-						shiftX = 1
-					case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
-						shiftX = 2
-					}
-					cBaseX := b.Min.X >> shiftX
 					for dx := 0; dx < dstW; dx++ {
 						x0, x1 := xStarts[dx], xStarts[dx+1]
 						var sR, sG, sB, sA uint64
@@ -4221,7 +5107,7 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 							}
 							if a != 0 {
 								ci := ((b.Min.X + sx) >> shiftX) - cBaseX
-								r, g, bl := color.YCbCrToRGB(yRow[sx], cbRow[ci], crRow[ci])
+								r, g, bl := ycbcrToRGB8(yRow[sx], cbRow[ci], crRow[ci])
 								sR += uint64(r) * a
 								sG += uint64(g) * a
 								sB += uint64(bl) * a
@@ -4331,18 +5217,99 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 			}
 		}
 		rows := uint64(y1 - y0)
-		row8 := out.Pix[dy*out.Stride:]
-		for dx := 0; dx < dstW; dx++ {
-			sumA := acc[dx][3]
-			if sumA == 0 {
-				continue
+		row8 := out.Pix[dy*out.Stride : dy*out.Stride+dstW*4]
+		if binary01 {
+			if useU32Div {
+				var prevCount, prevCountInv uint64
+				for dx := 0; dx < dstW; dx++ {
+					cnt := acc[dx][3]
+					if cnt == 0 {
+						continue
+					}
+					count := uint64(xStarts[dx+1]-xStarts[dx]) * rows
+					di := dx * 4
+					if cnt == 1 {
+						row8[di] = uint8(acc[dx][0])
+						row8[di+1] = uint8(acc[dx][1])
+						row8[di+2] = uint8(acc[dx][2])
+					} else {
+						inv := (^uint64(0))/cnt + 1
+						half := cnt >> 1
+						r, _ := bits.Mul64(acc[dx][0]+half, inv)
+						g, _ := bits.Mul64(acc[dx][1]+half, inv)
+						bl, _ := bits.Mul64(acc[dx][2]+half, inv)
+						row8[di], row8[di+1], row8[di+2] = uint8(r), uint8(g), uint8(bl)
+					}
+					if count == 1 {
+						row8[di+3] = uint8(cnt * 255)
+					} else {
+						if count != prevCount {
+							prevCount = count
+							prevCountInv = (^uint64(0))/count + 1
+						}
+						a, _ := bits.Mul64(cnt*255+(count>>1), prevCountInv)
+						row8[di+3] = uint8(a)
+					}
+				}
+			} else {
+				for dx := 0; dx < dstW; dx++ {
+					cnt := acc[dx][3]
+					if cnt == 0 {
+						continue
+					}
+					count := uint64(xStarts[dx+1]-xStarts[dx]) * rows
+					di := dx * 4
+					row8[di] = uint8((acc[dx][0] + cnt/2) / cnt)
+					row8[di+1] = uint8((acc[dx][1] + cnt/2) / cnt)
+					row8[di+2] = uint8((acc[dx][2] + cnt/2) / cnt)
+					row8[di+3] = uint8((cnt*255 + count/2) / count)
+				}
 			}
-			count := uint64(xStarts[dx+1]-xStarts[dx]) * rows
-			di := dx * 4
-			row8[di] = uint8((acc[dx][0] + sumA/2) / sumA)
-			row8[di+1] = uint8((acc[dx][1] + sumA/2) / sumA)
-			row8[di+2] = uint8((acc[dx][2] + sumA/2) / sumA)
-			row8[di+3] = uint8((sumA + count/2) / count)
+		} else if useU32Div {
+			var prevCount, prevCountInv uint64
+			for dx := 0; dx < dstW; dx++ {
+				sumA := acc[dx][3]
+				if sumA == 0 {
+					continue
+				}
+				count := uint64(xStarts[dx+1]-xStarts[dx]) * rows
+				di := dx * 4
+				if sumA == 1 {
+					row8[di] = uint8(acc[dx][0])
+					row8[di+1] = uint8(acc[dx][1])
+					row8[di+2] = uint8(acc[dx][2])
+				} else {
+					inv := (^uint64(0))/sumA + 1
+					half := sumA >> 1
+					r, _ := bits.Mul64(acc[dx][0]+half, inv)
+					g, _ := bits.Mul64(acc[dx][1]+half, inv)
+					bl, _ := bits.Mul64(acc[dx][2]+half, inv)
+					row8[di], row8[di+1], row8[di+2] = uint8(r), uint8(g), uint8(bl)
+				}
+				if count == 1 {
+					row8[di+3] = uint8(sumA)
+				} else {
+					if count != prevCount {
+						prevCount = count
+						prevCountInv = (^uint64(0))/count + 1
+					}
+					a, _ := bits.Mul64(sumA+(count>>1), prevCountInv)
+					row8[di+3] = uint8(a)
+				}
+			}
+		} else {
+			for dx := 0; dx < dstW; dx++ {
+				sumA := acc[dx][3]
+				if sumA == 0 {
+					continue
+				}
+				count := uint64(xStarts[dx+1]-xStarts[dx]) * rows
+				di := dx * 4
+				row8[di] = uint8((acc[dx][0] + sumA/2) / sumA)
+				row8[di+1] = uint8((acc[dx][1] + sumA/2) / sumA)
+				row8[di+2] = uint8((acc[dx][2] + sumA/2) / sumA)
+				row8[di+3] = uint8((sumA + count/2) / count)
+			}
 		}
 	}
 	return out, true, nil
@@ -4896,14 +5863,18 @@ func (i *Image) rawSamplesSize(ctx context.Context, data []byte, target image.Po
 			return nil, err
 		}
 		out := image.NewNRGBA(image.Rect(0, 0, i.Width, i.Height))
+		w := i.Width
 		for y := 0; y < i.Height; y++ {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			input, output := data[y*stride:], out.Pix[y*out.Stride:]
-			for x := 0; x < i.Width; x++ {
-				copy(output[x*4:x*4+3], input[x*3:x*3+3])
-				output[x*4+3] = 255
+			input := data[y*stride : y*stride+w*3]
+			output := out.Pix[y*out.Stride : y*out.Stride+w*4]
+			for x, si, di := 0, 0, 0; x < w; x, si, di = x+1, si+3, di+4 {
+				output[di] = input[si]
+				output[di+1] = input[si+1]
+				output[di+2] = input[si+2]
+				output[di+3] = 255
 			}
 		}
 		return out, nil

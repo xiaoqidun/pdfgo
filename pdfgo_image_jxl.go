@@ -438,12 +438,10 @@ func jxlEncodedDimensions(ctx context.Context, data []byte, maxBytes int64) (int
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
-	decoder, err := jxlgo.NewDecoderBytes(ctx, data, &jxlgo.DecodeOptions{Limits: jxlLimits(maxBytes), SkipPreview: true})
+	info, err := jxlgo.DecodeInfoBytes(ctx, data, &jxlgo.DecodeOptions{Limits: jxlLimits(maxBytes), SkipPreview: true})
 	if err != nil {
 		return 0, 0, wrapJXLError(err)
 	}
-	info := decoder.Info()
-	_ = decoder.Close()
 	if info.Width <= 0 || info.Height <= 0 || info.Width > jpegRecoveryPixelLimit/info.Height {
 		return 0, 0, fmt.Errorf("JXL dimension recovery exceeds sample budget")
 	}
@@ -658,13 +656,11 @@ func (r *Reader) jxlStreamHasAlpha(ctx context.Context, stream *Stream) (bool, e
 		}
 	}
 	maxBytes, _ := effectiveStreamLimits(r, stream)
-	decoder, err := jxlgo.NewDecoderBytes(ctx, data, &jxlgo.DecodeOptions{Limits: jxlLimits(maxBytes), SkipPreview: true})
+	info, err := jxlgo.DecodeInfoBytes(ctx, data, &jxlgo.DecodeOptions{Limits: jxlLimits(maxBytes), SkipPreview: true})
 	if err != nil {
 		return false, ctx.Err()
 	}
-	hasAlpha := jxlInfoAlphaIndex(decoder.Info()) >= 0
-	_ = decoder.Close()
-	return hasAlpha, ctx.Err()
+	return jxlInfoAlphaIndex(info) >= 0, ctx.Err()
 }
 
 // jxlSameICCProfile 判断PDF显式ICCBased空间字节是否与JXL内嵌ICC配置一致

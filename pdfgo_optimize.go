@@ -126,12 +126,6 @@ var pdfOutputBufioPool sync.Pool
 // embeddedFileSpecKeys 定义文件说明及EF字典中的规范文件键顺序
 var embeddedFileSpecKeys = [5]Name{"UF", "F", "DOS", "Mac", "Unix"}
 
-// optimizationWriters 复用最高无损级别的流编码缓冲，不保留输出流
-var optimizationWriters sync.Pool
-
-// defaultOptimizationWriters 复用默认级别的流编码缓冲，用于原始写出模式的新增或重写流
-var defaultOptimizationWriters sync.Pool
-
 // acquireOutputBufioWriter 从全局池借用256KiB写缓冲并绑定目标流
 // 入参: w 目标输出流
 // 返回: *bufio.Writer 绑定后的写缓冲
@@ -2772,33 +2766,24 @@ func releaseOptimizationCompressor(writer *zlib.Writer) {
 	releaseOptimizationCompressorLevel(writer, zlib.BestCompression)
 }
 
-// optimizationCompressorLevel 按压缩级别取得独占的zlib编码器，每次使用后须按同级别归还
+// optimizationCompressorLevel 从统一分级编码器池按压缩级别取得独占zlib编码器，每次使用后须按同级别归还
 // 入参: writer 压缩数据输出, level zlib压缩级别
 // 返回: *zlib.Writer 对应级别的编码器
 func optimizationCompressorLevel(writer io.Writer, level int) *zlib.Writer {
-	pool := &optimizationWriters
-	if level == zlib.DefaultCompression {
-		pool = &defaultOptimizationWriters
-	} else {
+	if level != zlib.DefaultCompression {
 		level = zlib.BestCompression
 	}
-	if cached, ok := pool.Get().(*zlib.Writer); ok {
-		cached.Reset(writer)
-		return cached
-	}
-	compressor, _ := zlib.NewWriterLevel(writer, level)
+	compressor, _ := acquireFlateWriter(level, writer)
 	return compressor
 }
 
-// releaseOptimizationCompressorLevel 解除输出引用并按级别归还zlib编码缓冲
+// releaseOptimizationCompressorLevel 解除输出引用并按级别归还zlib编码器至统一分级池
 // 入参: writer 本次独占的压缩器, level 获取时指定的压缩级别
 func releaseOptimizationCompressorLevel(writer *zlib.Writer, level int) {
-	writer.Reset(io.Discard)
-	if level == zlib.DefaultCompression {
-		defaultOptimizationWriters.Put(writer)
-		return
+	if level != zlib.DefaultCompression {
+		level = zlib.BestCompression
 	}
-	optimizationWriters.Put(writer)
+	releaseFlateWriter(level, writer)
 }
 
 // buildBalancedPageTree 在页面树过宽过深时重建度为64的平衡Pages树并下推可继承属性，有外部引用或未知键时保守跳过
@@ -3204,7 +3189,7 @@ func (r *Reader) optimizeImagePixels(ctx context.Context, stream *Stream) (*Stre
 		if err != nil {
 			return stream, nil
 		}
-		pixels, err = readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1), estimateFlateCapacity(len(pixels), int64(limit)))
+		pixels, err = readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1), estimateFlateCapacityHint(len(pixels), int64(limit), int64(limit)))
 		input.Close()
 		releaseZlibReader(input)
 		if err != nil || len(pixels) > limit {

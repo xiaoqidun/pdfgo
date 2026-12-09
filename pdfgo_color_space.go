@@ -436,6 +436,111 @@ func (s *ColorSpace) SRGB(values []float64, intent Name) ([3]float64, error) {
 	return s.srgb(values, intent)
 }
 
+// SRGBRow8 批量将一行紧凑8位源像素转换为8位3通道sRGB字节，常见设备色与ICC空间直走无装箱查找表快路
+// 入参: dst 目标3字节交错RGB行, src 源分量行, intent 渲染意图
+// 返回: error 空间或切片长度错误
+func (s *ColorSpace) SRGBRow8(dst, src []byte, intent Name) error {
+	if s == nil {
+		return fmt.Errorf("invalid source color space")
+	}
+	comp := s.Components()
+	if comp <= 0 {
+		return &UnsupportedError{Feature: "source color space " + string(s.Model)}
+	}
+	if len(src)%comp != 0 {
+		return fmt.Errorf("invalid source row length %d for %d components", len(src), comp)
+	}
+	nPix := len(src) / comp
+	if len(dst) != nPix*3 {
+		return fmt.Errorf("invalid destination row length %d, want %d", len(dst), nPix*3)
+	}
+	if nPix == 0 {
+		return nil
+	}
+	normIntent := normalizeRenderingIntent(intent)
+	if s.profile != nil {
+		if comp == 1 {
+			if lut, ok := s.profile.cachedGrayFastLUT(normIntent); ok {
+				for i := range nPix {
+					c := lut[src[i]]
+					off := i * 3
+					dst[off], dst[off+1], dst[off+2] = c[0], c[1], c[2]
+				}
+				return nil
+			}
+		} else if comp == 3 {
+			if normIntent != "AbsoluteColorimetric" && s.profile.exactSRGB8() {
+				copy(dst, src)
+				return nil
+			}
+			if lut, ok := s.profile.cachedRGBFastLUT(normIntent); ok {
+				lut.convertRowRGB8(dst, src)
+				return nil
+			}
+			if lut, ok := s.profile.cachedLUTFast(normIntent); ok && lut.channels == 3 {
+				lut.convertRow8(dst, src)
+				return nil
+			}
+		} else if comp == 4 {
+			if lut, ok := s.profile.cachedLUTFast(normIntent); ok && lut.channels == 4 {
+				lut.convertRow8(dst, src)
+				return nil
+			}
+		}
+		var vals [4]float64
+		for i := range nPix {
+			sOff := i * comp
+			for c := range comp {
+				vals[c] = inv255FloatLUT[src[sOff+c]]
+			}
+			rgb, err := s.profile.color(vals[:comp], normIntent)
+			if err != nil {
+				return err
+			}
+			dOff := i * 3
+			dst[dOff] = uint8(rgb[0]*255.0 + 0.5)
+			dst[dOff+1] = uint8(rgb[1]*255.0 + 0.5)
+			dst[dOff+2] = uint8(rgb[2]*255.0 + 0.5)
+		}
+		return nil
+	}
+	switch s.Model {
+	case "DeviceGray":
+		for i := range nPix {
+			v := src[i]
+			off := i * 3
+			dst[off], dst[off+1], dst[off+2] = v, v, v
+		}
+		return nil
+	case "DeviceRGB":
+		copy(dst, src)
+		return nil
+	case "DeviceCMYK":
+		if prof := defaultCMYKSpace(); prof != nil {
+			if lut, ok := prof.cachedLUTFast("Perceptual"); ok && lut.channels == 4 {
+				lut.convertRow8(dst, src)
+				return nil
+			}
+		}
+		var vals [4]float64
+		for i := range nPix {
+			sOff := i * 4
+			vals[0] = inv255FloatLUT[src[sOff]]
+			vals[1] = inv255FloatLUT[src[sOff+1]]
+			vals[2] = inv255FloatLUT[src[sOff+2]]
+			vals[3] = inv255FloatLUT[src[sOff+3]]
+			rgb := deviceCMYKRGB(vals[:4])
+			dOff := i * 3
+			dst[dOff] = uint8(rgb[0]*255.0 + 0.5)
+			dst[dOff+1] = uint8(rgb[1]*255.0 + 0.5)
+			dst[dOff+2] = uint8(rgb[2]*255.0 + 0.5)
+		}
+		return nil
+	default:
+		return &UnsupportedError{Feature: "source color space " + string(s.Model)}
+	}
+}
+
 // srgb 转换已验证的源分量，不重复检查分量数量及范围
 // 入参: values 源分量, intent 渲染意图
 // 返回: [3]float64 sRGB颜色, error 变换错误

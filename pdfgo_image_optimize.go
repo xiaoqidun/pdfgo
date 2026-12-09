@@ -2783,46 +2783,54 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 		}
 		xStarts := downsampleBounds(srcW, dstW)
 		out := image.NewNRGBA(rect)
+		acc := make([][4]uint64, dstW)
 		for dy := 0; dy < dstH; dy++ {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
+			clear(acc)
+			for sy := y0; sy < y1; sy++ {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+sy):]
+				for dx := 0; dx < dstW; dx++ {
+					x0, x1 := xStarts[dx], xStarts[dx+1]
+					var sR, sG, sB, sA uint64
+					for sx := x0; sx < x1; sx++ {
+						pos := sx * 4
+						sR += uint64(sRow[pos])
+						sG += uint64(sRow[pos+1])
+						sB += uint64(sRow[pos+2])
+						sA += uint64(sRow[pos+3])
+					}
+					acc[dx][0] += sR
+					acc[dx][1] += sG
+					acc[dx][2] += sB
+					acc[dx][3] += sA
+				}
+			}
+			rows := uint64(y1 - y0)
 			outRow := out.Pix[dy*out.Stride:]
 			for dx := 0; dx < dstW; dx++ {
-				if dx&255 == 255 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				x0, x1 := xStarts[dx], xStarts[dx+1]
-				var sumR, sumG, sumB, sumA uint64
-				for sy := y0; sy < y1; sy++ {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					off := s.PixOffset(b.Min.X+x0, b.Min.Y+sy)
-					for sx := 0; sx < x1-x0; sx++ {
-						if sx&255 == 255 {
-							if err := ctx.Err(); err != nil {
-								return nil, err
-							}
-						}
-						pos := off + sx*4
-						sumR += uint64(s.Pix[pos])
-						sumG += uint64(s.Pix[pos+1])
-						sumB += uint64(s.Pix[pos+2])
-						sumA += uint64(s.Pix[pos+3])
-					}
-				}
-				count := uint64(x1-x0) * uint64(y1-y0)
+				sumA := acc[dx][3]
 				if sumA == 0 {
 					continue
 				}
-				outRow[dx*4] = uint8(min(255, (sumR*255+sumA/2)/sumA))
-				outRow[dx*4+1] = uint8(min(255, (sumG*255+sumA/2)/sumA))
-				outRow[dx*4+2] = uint8(min(255, (sumB*255+sumA/2)/sumA))
-				outRow[dx*4+3] = uint8((sumA + count/2) / count)
+				count := uint64(xStarts[dx+1]-xStarts[dx]) * rows
+				di := dx * 4
+				if sumA == count*255 {
+					outRow[di] = uint8((acc[dx][0] + count/2) / count)
+					outRow[di+1] = uint8((acc[dx][1] + count/2) / count)
+					outRow[di+2] = uint8((acc[dx][2] + count/2) / count)
+					outRow[di+3] = 255
+					continue
+				}
+				outRow[di] = uint8(min(255, (acc[dx][0]*255+sumA/2)/sumA))
+				outRow[di+1] = uint8(min(255, (acc[dx][1]*255+sumA/2)/sumA))
+				outRow[di+2] = uint8(min(255, (acc[dx][2]*255+sumA/2)/sumA))
+				outRow[di+3] = uint8((sumA + count/2) / count)
 			}
 		}
 		return out, nil
@@ -4158,7 +4166,12 @@ func OptimizeImage(ctx context.Context, data []byte, options CompressionOptions,
 	if int64(config.Width)*int64(config.Height) > optimizationBufferLimit/pixelBytes || frame.sampleSize(optimizationBufferLimit/8) != nil {
 		return best, nil
 	}
-	img, err := jpeg.Decode(&contextInput{ctx: ctx, reader: bytes.NewReader(data)})
+	var img image.Image
+	if !cmykSource && (frame.components == 1 || (frame.components == 3 && config.ColorModel == color.YCbCrModel)) {
+		img, err = gfxgo.DecodeJPEGContext(ctx, data, gfxgo.JPEGDecodeOptions{})
+	} else {
+		img, err = jpeg.Decode(&contextInput{ctx: ctx, reader: bytes.NewReader(data)})
+	}
 	if err != nil {
 		return nil, err
 	}

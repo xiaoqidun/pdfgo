@@ -429,8 +429,10 @@ type pageInterpreter struct {
 	inText                 bool
 	implicitText           bool
 	textObject             *TextObject
-	path                   Path
-	pathPoints             []Point
+	pathBuildOps           []byte
+	pathBuildPts           []Point
+	pathSegArena           []Segment
+	pathPointArena         []Point
 	current, start         Point
 	hasPoint               bool
 	pendingClip            bool
@@ -625,8 +627,10 @@ func (p *pageInterpreter) resetTransient() {
 	p.textMatrix, p.lineMatrix = Identity(), Identity()
 	p.inText, p.implicitText = false, false
 	p.textObject = nil
-	p.path = Path{}
-	p.pathPoints = nil
+	p.pathBuildOps = nil
+	p.pathBuildPts = nil
+	p.pathSegArena = nil
+	p.pathPointArena = nil
 	p.current, p.start = Point{}, Point{}
 	p.hasPoint = false
 	p.pendingClip, p.clipEvenOdd = false, false
@@ -1413,19 +1417,94 @@ func (p *pageInterpreter) markedContentArgs(op string, operands []contentArg, of
 	return nil
 }
 
-// addPathSegment 分块保存路径坐标，各段限制容量且不复用已交付的存储
-// 入参: name 路径操作, points 坐标点
-func (p *pageInterpreter) addPathSegment(name string, points ...Point) {
-	var stored []Point
-	if n := len(points); n != 0 {
-		if len(p.pathPoints) < n {
-			p.pathPoints = make([]Point, max(n, min(256, max(4, len(p.path.Segments)*2))))
-		}
-		stored = p.pathPoints[:n:n]
-		copy(stored, points)
-		p.pathPoints = p.pathPoints[n:]
+// allocPathSegments 从页级分块Arena分配只读受限容量的路径段切片，超大路径独立分配避免钉住大块内存
+// 入参: n 所需路径段数
+// 返回: []Segment 容量锁定为n的切片
+func (p *pageInterpreter) allocPathSegments(n int) []Segment {
+	if n > 256 {
+		return make([]Segment, n)
 	}
-	p.path.Segments = append(p.path.Segments, Segment{name, stored})
+	if len(p.pathSegArena) < n {
+		p.pathSegArena = make([]Segment, 256)
+	}
+	segs := p.pathSegArena[:n:n]
+	p.pathSegArena = p.pathSegArena[n:]
+	return segs
+}
+
+// allocPathPoints 从页级分块Arena分配只读受限容量的坐标点切片，超大路径独立分配避免钉住大块内存
+// 入参: n 所需坐标点数
+// 返回: []Point 容量锁定为n的切片
+func (p *pageInterpreter) allocPathPoints(n int) []Point {
+	if n > 512 {
+		return make([]Point, n)
+	}
+	if len(p.pathPointArena) < n {
+		p.pathPointArena = make([]Point, 512)
+	}
+	pts := p.pathPointArena[:n:n]
+	p.pathPointArena = p.pathPointArena[n:]
+	return pts
+}
+
+// buildDeliveredPath 将当前路径构建缓冲一次性物化为只读不可变Path，各段共享单块平铺点存储且容量锁定
+// 入参: evenOdd 是否使用奇偶填充规则
+// 返回: Path 物化后的路径
+func (p *pageInterpreter) buildDeliveredPath(evenOdd bool) Path {
+	nSeg := len(p.pathBuildOps)
+	if nSeg == 0 {
+		return Path{EvenOdd: evenOdd}
+	}
+	segs := p.allocPathSegments(nSeg)
+	var pts []Point
+	if nPt := len(p.pathBuildPts); nPt > 0 {
+		pts = p.allocPathPoints(nPt)
+		copy(pts, p.pathBuildPts)
+	}
+	ptOff := 0
+	for i, op := range p.pathBuildOps {
+		switch op {
+		case 'M':
+			segs[i] = Segment{Operator: "M", Points: pts[ptOff : ptOff+1 : ptOff+1]}
+			ptOff++
+		case 'L':
+			segs[i] = Segment{Operator: "L", Points: pts[ptOff : ptOff+1 : ptOff+1]}
+			ptOff++
+		case 'B':
+			segs[i] = Segment{Operator: "B", Points: pts[ptOff : ptOff+3 : ptOff+3]}
+			ptOff += 3
+		default:
+			segs[i] = Segment{Operator: "C"}
+		}
+	}
+	return Path{Segments: segs, EvenOdd: evenOdd}
+}
+
+// addPathOp 将无点路径操作符追加到当前可复用路径构建缓冲
+// 入参: op 操作符字节（'C'）
+func (p *pageInterpreter) addPathOp(op byte) {
+	p.pathBuildOps = append(p.pathBuildOps, op)
+}
+
+// addPathPoint1 追加单点路径段到当前路径构建缓冲
+// 入参: op 操作符字节（'M'/'L'）, pt 页面用户空间坐标
+func (p *pageInterpreter) addPathPoint1(op byte, pt Point) {
+	p.pathBuildOps = append(p.pathBuildOps, op)
+	p.pathBuildPts = append(p.pathBuildPts, pt)
+}
+
+// addPathCubic 追加三次贝塞尔曲线段到当前路径构建缓冲
+// 入参: c1 第一控制点, c2 第二控制点, end 终点
+func (p *pageInterpreter) addPathCubic(c1, c2, end Point) {
+	p.pathBuildOps = append(p.pathBuildOps, 'B')
+	p.pathBuildPts = append(p.pathBuildPts, c1, c2, end)
+}
+
+// addPathRect 一次性将PDF矩形操作追加到当前路径构建缓冲
+// 入参: p0, p1, p2, p3 矩形四个顶点
+func (p *pageInterpreter) addPathRect(p0, p1, p2, p3 Point) {
+	p.pathBuildOps = append(p.pathBuildOps, 'M', 'L', 'L', 'L', 'C')
+	p.pathBuildPts = append(p.pathBuildPts, p0, p1, p2, p3)
 }
 
 // operation 执行内容操作，将公开Operation转换为值类型操作数后委托给operationArgs
@@ -1656,7 +1735,6 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		}
 	}
 	point := func(x, y float64) Point { return p.state.matrix.Apply(Point{x, y}) }
-	add := p.addPathSegment
 	switch opName {
 	case "BX":
 		p.compatibility++
@@ -1821,7 +1899,7 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		p.current = pt
 		p.start = pt
 		p.hasPoint = true
-		add("M", pt)
+		p.addPathPoint1('M', pt)
 	case "l":
 		if !p.hasPoint {
 			return p.operationWarningOp(offset, "line without current point")
@@ -1831,7 +1909,7 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 			return p.operationWarningOp(offset, "nonfinite path coordinate")
 		}
 		p.current = pt
-		add("L", pt)
+		p.addPathPoint1('L', pt)
 	case "c", "v", "y":
 		if !p.hasPoint {
 			return p.operationWarningOp(offset, "curve without current point")
@@ -1855,13 +1933,13 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		if !pointFinite(c1) || !pointFinite(c2) || !pointFinite(end) {
 			return p.operationWarningOp(offset, "nonfinite path coordinate")
 		}
-		add("B", c1, c2, end)
+		p.addPathCubic(c1, c2, end)
 		p.current = end
 	case "h":
 		if !p.hasPoint {
 			return p.operationWarningOp(offset, "close without current point")
 		}
-		add("C")
+		p.addPathOp('C')
 		p.current = p.start
 	case "re":
 		x2, y2 := v[0]+v[2], v[1]+v[3]
@@ -1872,23 +1950,19 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		p.start = p0
 		p.current = p0
 		p.hasPoint = true
-		add("M", p0)
-		add("L", p1)
-		add("L", p2)
-		add("L", p3)
-		add("C")
+		p.addPathRect(p0, p1, p2, p3)
 	case "W", "W*":
 		p.pendingClip = true
 		p.clipEvenOdd = opName == "W*"
 	case "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n":
 		if (opName == "s" || opName == "b" || opName == "b*") && p.hasPoint {
-			add("C")
+			p.addPathOp('C')
 		}
 		fill := opName == "f" || opName == "F" || opName == "f*" || opName == "B" || opName == "B*" || opName == "b" || opName == "b*"
 		stroke := opName == "S" || opName == "s" || opName == "B" || opName == "B*" || opName == "b" || opName == "b*"
-		p.path.EvenOdd = opName == "f*" || opName == "B*" || opName == "b*"
+		evenOdd := opName == "f*" || opName == "B*" || opName == "b*"
 		fill, stroke = p.visiblePaint(fill, stroke)
-		if (fill || stroke) && len(p.path.Segments) != 0 && !p.hasPoint {
+		if (fill || stroke) && len(p.pathBuildOps) != 0 && !p.hasPoint {
 			if p.visitor.Warning == nil {
 				return fmt.Errorf("empty painted path")
 			}
@@ -1898,7 +1972,9 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 			}
 			fill, stroke = false, false
 		}
-		if (fill || stroke) && len(p.path.Segments) > 0 {
+		var delivered Path
+		deliveredReady := false
+		if (fill || stroke) && len(p.pathBuildOps) > 0 {
 			if err := p.validatePaint(fill, stroke); err != nil {
 				return err
 			}
@@ -1988,19 +2064,27 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 				if p.visitor.Path == nil {
 					return fmt.Errorf("path visitor missing")
 				}
-				if err := p.visitor.Path(PathMark{Sequence: p.sequence, Path: p.path, Style: style, Fill: fill, Stroke: stroke, StrokeMatrix: strokeMatrix}); err != nil {
+				delivered = p.buildDeliveredPath(evenOdd)
+				deliveredReady = true
+				if err := p.visitor.Path(PathMark{Sequence: p.sequence, Path: delivered, Style: style, Fill: fill, Stroke: stroke, StrokeMatrix: strokeMatrix}); err != nil {
 					return err
 				}
 			}
 		}
 		if p.pendingClip {
-			clip := p.path
-			clip.EvenOdd = p.clipEvenOdd
+			var clip Path
+			if deliveredReady {
+				clip = delivered
+				clip.EvenOdd = p.clipEvenOdd
+			} else {
+				clip = p.buildDeliveredPath(p.clipEvenOdd)
+			}
 			if err := p.appendClip(clip); err != nil {
 				return err
 			}
 		}
-		p.path = Path{}
+		p.pathBuildOps = p.pathBuildOps[:0]
+		p.pathBuildPts = p.pathBuildPts[:0]
 		p.hasPoint = false
 		p.pendingClip = false
 	case "g", "G", "rg", "RG", "k", "K":

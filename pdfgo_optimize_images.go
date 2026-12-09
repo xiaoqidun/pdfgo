@@ -3427,7 +3427,7 @@ func (r *Reader) optimizePDFDCTImage(ctx context.Context, orig *Stream, dict, dc
 			if !pixelsWithinBudget(int64(config.Width), int64(config.Height), optimizationBufferLimit/4) {
 				return losslessResult, ctx.Err()
 			}
-			img, err := jpeg.Decode(&contextInput{ctx: ctx, reader: bytes.NewReader(bestData)})
+			img, err := gfxgo.DecodeJPEGContext(ctx, bestData, gfxgo.JPEGDecodeOptions{Workers: r.decodeWorkers})
 			if err != nil {
 				return losslessResult, ctx.Err()
 			}

@@ -28,6 +28,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"math/bits"
 	"os"
 	"runtime"
 	"sync"
@@ -85,6 +86,7 @@ type imageComponentView struct {
 	maxima        []float64
 	fastSimple    bool
 	srcNRGBA      *image.NRGBA
+	srcRGBA       *image.RGBA
 	srcGray       *image.Gray
 	srcYCbCr      *image.YCbCr
 	srcNRGBA64    *image.NRGBA64
@@ -530,7 +532,7 @@ func (i *ImageComponents) TintsAt(x, y int) []uint16 {
 // 返回: [4]float64 非预乘颜色, float64 透明度
 func (i *ImageComponents) ValuesAt(x, y int) ([4]float64, float64) {
 	var values [4]float64
-	if i == nil || !(image.Point{X: x, Y: y}).In(i.Rect) {
+	if i == nil || x < i.Rect.Min.X || x >= i.Rect.Max.X || y < i.Rect.Min.Y || y >= i.Rect.Max.Y {
 		return values, 0
 	}
 	if i.view != nil {
@@ -541,25 +543,39 @@ func (i *ImageComponents) ValuesAt(x, y int) ([4]float64, float64) {
 		return values, 0
 	}
 	stride := channels + 1
-	if len(i.Pix) < stride {
+	w := uint64(i.Rect.Max.X - i.Rect.Min.X)
+	dy := uint64(y - i.Rect.Min.Y)
+	dx := uint64(x - i.Rect.Min.X)
+	hi, prod := bits.Mul64(dy, w)
+	if hi != 0 || prod > math.MaxUint64-dx {
 		return values, 0
 	}
-	width := int64(i.Rect.Dx())
-	maxPixel := int64((len(i.Pix) - stride) / stride)
-	dy := int64(y) - int64(i.Rect.Min.Y)
-	dx := int64(x) - int64(i.Rect.Min.X)
-	if width <= 0 || dy < 0 || dx < 0 || dy > maxPixel/width {
+	hi2, off := bits.Mul64(prod+dx, uint64(stride))
+	if hi2 != 0 || off+uint64(stride) > uint64(len(i.Pix)) {
 		return values, 0
 	}
-	pixel := dy*width + dx
-	if pixel < 0 || pixel > maxPixel {
-		return values, 0
+	pix := i.Pix[off : off+uint64(stride) : off+uint64(stride)]
+	switch channels {
+	case 3:
+		values[0] = float64(pix[0]) / 65535
+		values[1] = float64(pix[1]) / 65535
+		values[2] = float64(pix[2]) / 65535
+		return values, float64(pix[3]) / 65535
+	case 4:
+		values[0] = float64(pix[0]) / 65535
+		values[1] = float64(pix[1]) / 65535
+		values[2] = float64(pix[2]) / 65535
+		values[3] = float64(pix[3]) / 65535
+		return values, float64(pix[4]) / 65535
+	case 1:
+		values[0] = float64(pix[0]) / 65535
+		return values, float64(pix[1]) / 65535
+	default:
+		for c := range channels {
+			values[c] = float64(pix[c]) / 65535
+		}
+		return values, float64(pix[channels]) / 65535
 	}
-	offset := int(pixel) * stride
-	for c := 0; c < channels; c++ {
-		values[c] = float64(i.Pix[offset+c]) / 65535
-	}
-	return values, float64(i.Pix[offset+channels]) / 65535
 }
 
 // DecodeComponents 读取已映射分量，专色保留备用空间及浓度，Lab映射为RGB
@@ -616,22 +632,207 @@ func (i *ImageComponents) SampleRow(coords [][2]int, dstValues [][4]float64, dst
 		return
 	}
 	n := min(len(coords), min(len(dstValues), len(dstAlpha)))
+	if n == 0 {
+		return
+	}
+	b := i.Rect
 	if i.view != nil {
-		b := i.Rect
-		for k := 0; k < n; k++ {
+		v := i.view
+		if v.fastSimple && v.mask == nil && !v.embedded {
+			switch {
+			case v.srcNRGBA != nil:
+				src := v.srcNRGBA
+				ch := v.channels
+				for k := range n {
+					x, y := coords[k][0], coords[k][1]
+					if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
+						dstValues[k] = [4]float64{}
+						dstAlpha[k] = 0
+						continue
+					}
+					off := (y-src.Rect.Min.Y)*src.Stride + (x-src.Rect.Min.X)*4
+					if ch > 1 {
+						dstValues[k] = [4]float64{inv255FloatLUT[src.Pix[off]], inv255FloatLUT[src.Pix[off+1]], inv255FloatLUT[src.Pix[off+2]], 0}
+					} else {
+						dstValues[k] = [4]float64{inv255FloatLUT[src.Pix[off]], 0, 0, 0}
+					}
+					dstAlpha[k] = 1
+				}
+				return
+			case v.srcRGBA != nil:
+				src := v.srcRGBA
+				ch := v.channels
+				for k := range n {
+					x, y := coords[k][0], coords[k][1]
+					if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
+						dstValues[k] = [4]float64{}
+						dstAlpha[k] = 0
+						continue
+					}
+					off := (y-src.Rect.Min.Y)*src.Stride + (x-src.Rect.Min.X)*4
+					a := src.Pix[off+3]
+					if a == 255 {
+						if ch > 1 {
+							dstValues[k] = [4]float64{inv255FloatLUT[src.Pix[off]], inv255FloatLUT[src.Pix[off+1]], inv255FloatLUT[src.Pix[off+2]], 0}
+						} else {
+							dstValues[k] = [4]float64{inv255FloatLUT[src.Pix[off]], 0, 0, 0}
+						}
+						dstAlpha[k] = 1
+					} else {
+						dstValues[k], dstAlpha[k] = v.valuesAt(x, y)
+					}
+				}
+				return
+			case v.srcGray != nil:
+				src := v.srcGray
+				ch := v.channels
+				for k := range n {
+					x, y := coords[k][0], coords[k][1]
+					if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
+						dstValues[k] = [4]float64{}
+						dstAlpha[k] = 0
+						continue
+					}
+					g := inv255FloatLUT[src.Pix[(y-src.Rect.Min.Y)*src.Stride+(x-src.Rect.Min.X)]]
+					if ch > 1 {
+						dstValues[k] = [4]float64{g, g, g, 0}
+					} else {
+						dstValues[k] = [4]float64{g, 0, 0, 0}
+					}
+					dstAlpha[k] = 1
+				}
+				return
+			case v.srcCMYK != nil:
+				src := v.srcCMYK
+				for k := range n {
+					x, y := coords[k][0], coords[k][1]
+					if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
+						dstValues[k] = [4]float64{}
+						dstAlpha[k] = 0
+						continue
+					}
+					off := (y-src.Rect.Min.Y)*src.Stride + (x-src.Rect.Min.X)*4
+					dstValues[k] = [4]float64{inv255FloatLUT[src.Pix[off]], inv255FloatLUT[src.Pix[off+1]], inv255FloatLUT[src.Pix[off+2]], inv255FloatLUT[src.Pix[off+3]]}
+					dstAlpha[k] = 1
+				}
+				return
+			case v.srcPackedCMYK != nil:
+				src := v.srcPackedCMYK
+				sb := src.rect
+				for k := range n {
+					x, y := coords[k][0], coords[k][1]
+					if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
+						dstValues[k] = [4]float64{}
+						dstAlpha[k] = 0
+						continue
+					}
+					off := (y-sb.Min.Y)*src.stride + (x-sb.Min.X)*4
+					dstValues[k] = [4]float64{inv255FloatLUT[src.data[off]], inv255FloatLUT[src.data[off+1]], inv255FloatLUT[src.data[off+2]], inv255FloatLUT[src.data[off+3]]}
+					dstAlpha[k] = 1
+				}
+				return
+			}
+		}
+		for k := range n {
 			x, y := coords[k][0], coords[k][1]
 			if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
 				dstValues[k] = [4]float64{}
 				dstAlpha[k] = 0
 				continue
 			}
-			dstValues[k], dstAlpha[k] = i.view.valuesAt(x, y)
+			dstValues[k], dstAlpha[k] = v.valuesAt(x, y)
 		}
 		return
 	}
-	for k := 0; k < n; k++ {
+	channels := i.Space.Components()
+	if channels <= 0 || b.Empty() {
+		for k := range n {
+			dstValues[k] = [4]float64{}
+			dstAlpha[k] = 0
+		}
+		return
+	}
+	stride := channels + 1
+	w, h := b.Dx(), b.Dy()
+	hi1, px := bits.Mul64(uint64(w), uint64(h))
+	hi2, total := bits.Mul64(px, uint64(stride))
+	if hi1 == 0 && hi2 == 0 && total <= uint64(len(i.Pix)) {
+		pix := i.Pix
+		switch channels {
+		case 3:
+			for k := range n {
+				x, y := coords[k][0], coords[k][1]
+				if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
+					dstValues[k] = [4]float64{}
+					dstAlpha[k] = 0
+					continue
+				}
+				off := ((y-b.Min.Y)*w + (x - b.Min.X)) * 4
+				p := pix[off : off+4 : off+4]
+				dstValues[k] = [4]float64{float64(p[0]) / 65535, float64(p[1]) / 65535, float64(p[2]) / 65535, 0}
+				dstAlpha[k] = float64(p[3]) / 65535
+			}
+			return
+		case 4:
+			for k := range n {
+				x, y := coords[k][0], coords[k][1]
+				if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
+					dstValues[k] = [4]float64{}
+					dstAlpha[k] = 0
+					continue
+				}
+				off := ((y-b.Min.Y)*w + (x - b.Min.X)) * 5
+				p := pix[off : off+5 : off+5]
+				dstValues[k] = [4]float64{float64(p[0]) / 65535, float64(p[1]) / 65535, float64(p[2]) / 65535, float64(p[3]) / 65535}
+				dstAlpha[k] = float64(p[4]) / 65535
+			}
+			return
+		case 1:
+			for k := range n {
+				x, y := coords[k][0], coords[k][1]
+				if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
+					dstValues[k] = [4]float64{}
+					dstAlpha[k] = 0
+					continue
+				}
+				off := ((y-b.Min.Y)*w + (x - b.Min.X)) * 2
+				p := pix[off : off+2 : off+2]
+				dstValues[k] = [4]float64{float64(p[0]) / 65535, 0, 0, 0}
+				dstAlpha[k] = float64(p[1]) / 65535
+			}
+			return
+		}
+	}
+	for k := range n {
 		dstValues[k], dstAlpha[k] = i.ValuesAt(coords[k][0], coords[k][1])
 	}
+}
+
+// RGBA8Bytes 返回无遮罩、无色键且默认Decode的只读不透明8位RGBA像素缓冲与行跨度，不复制像素
+// 返回: []byte 按RGBA顺序交错的只读像素切片（对应Rect.Min起算）, int 行字节跨度, bool 是否满足零拷贝视图
+func (i *ImageComponents) RGBA8Bytes() ([]byte, int, bool) {
+	if i == nil || i.view == nil || i.Space == nil || i.Space.Model != "DeviceRGB" || !i.view.fastSimple || i.view.channels != 3 || i.view.mask != nil || i.view.embedded {
+		return nil, 0, false
+	}
+	if src := i.view.srcNRGBA; src != nil && src.Rect == i.Rect {
+		return src.Pix, src.Stride, true
+	}
+	if src := i.view.srcRGBA; src != nil && src.Rect == i.Rect && src.Opaque() {
+		return src.Pix, src.Stride, true
+	}
+	return nil, 0, false
+}
+
+// Gray8Bytes 返回无遮罩、无色键且默认Decode的只读8位灰度像素缓冲与行跨度，不复制像素
+// 返回: []byte 只读8位灰度像素切片（对应Rect.Min起算）, int 行字节跨度, bool 是否满足零拷贝视图
+func (i *ImageComponents) Gray8Bytes() ([]byte, int, bool) {
+	if i == nil || i.view == nil || i.Space == nil || i.Space.Model != "DeviceGray" || !i.view.fastSimple || i.view.channels != 1 || i.view.mask != nil || i.view.embedded {
+		return nil, 0, false
+	}
+	if src := i.view.srcGray; src != nil && src.Rect == i.Rect {
+		return src.Pix, src.Stride, true
+	}
+	return nil, 0, false
 }
 
 // CMYK8Bytes 返回无遮罩、无色键且默认Decode的只读8位打包CMYK像素缓冲与行跨度，不复制像素
@@ -676,6 +877,9 @@ func (s *imageComponentView) initFastPath() {
 		switch src := s.source.(type) {
 		case *image.NRGBA:
 			s.srcNRGBA = src
+			s.fastSimple = true
+		case *image.RGBA:
+			s.srcRGBA = src
 			s.fastSimple = true
 		case *image.Gray:
 			s.srcGray = src
@@ -770,6 +974,28 @@ func (s *imageComponentView) valuesAt(x, y int) ([4]float64, float64) {
 			}
 			if s.embedded {
 				a = inv255FloatLUT[pix[off+3]]
+			}
+			return values, a
+		case s.srcRGBA != nil:
+			off := s.srcRGBA.PixOffset(x, y)
+			pix := s.srcRGBA.Pix
+			ra := pix[off+3]
+			if ra == 255 {
+				values[0] = inv255FloatLUT[pix[off]]
+				if s.channels > 1 {
+					values[1] = inv255FloatLUT[pix[off+1]]
+					values[2] = inv255FloatLUT[pix[off+2]]
+				}
+				return values, a
+			}
+			p := imageNRGBA64At(s.srcRGBA, x, y)
+			values[0] = float64(p.R) / 65535
+			if s.channels > 1 {
+				values[1] = float64(p.G) / 65535
+				values[2] = float64(p.B) / 65535
+			}
+			if s.embedded {
+				a = float64(p.A) / 65535
 			}
 			return values, a
 		case s.srcGray != nil:
@@ -2411,6 +2637,26 @@ func (i *Image) DecodeImageSizeContext(ctx context.Context, size image.Point) (i
 		return nil, os.ErrClosed
 	}
 	decoded, err := i.decodeImageSize(ctx, nil, false, size)
+	if err != nil {
+		return nil, err
+	}
+	return ResizeImage(ctx, decoded, size)
+}
+
+// DecodeImageSize16Context 按显式像素需求解码并保留色彩管理与混合后的16位精度
+// 入参: ctx 取消Context, size 两轴像素需求
+// 返回: image.Image 显示图像, error 参数、解码或取消错误
+func (i *Image) DecodeImageSize16Context(ctx context.Context, size image.Point) (image.Image, error) {
+	if ctx == nil || i == nil || i.Stream == nil {
+		return nil, fmt.Errorf("missing image decode context or source")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if i.reader != nil && i.reader.isClosed() {
+		return nil, os.ErrClosed
+	}
+	decoded, err := i.decodeImageRows(ctx, nil, false, size, nil, nil, nil, true)
 	if err != nil {
 		return nil, err
 	}

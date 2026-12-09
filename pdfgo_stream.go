@@ -2029,15 +2029,35 @@ func releaseBrotliReaderWith(reader *brotli.Reader, decodedBytes int64, failed b
 	}
 }
 
-// estimateFlateCapacity 根据压缩数据长度预估解压输出缓冲容量，忽略不可信的字典Length
+// estimateFlateCapacity 根据压缩数据长度估算解压输出缓冲容量，忽略不可信的字典Length
 // 入参: encodedLen 压缩数据长度, limit 解码字节上限
 // 返回: int 建议初始容量
 func estimateFlateCapacity(encodedLen int, limit int64) int {
+	return estimateFlateCapacityHint(encodedLen, limit, 0)
+}
+
+// estimateFlateCapacityHint 根据压缩数据长度与可选预期大小估算解压输出缓冲容量，结合DEFLATE最大压缩比防止畸形字典过度预分配
+// 入参: encodedLen 压缩数据长度, limit 解码字节上限, expectedHint 可选精确预期解码字节数
+// 返回: int 建议初始容量
+func estimateFlateCapacityHint(encodedLen int, limit, expectedHint int64) int {
 	hint := 512
-	if encodedLen > (1<<20)/3 {
-		hint = 1 << 20
-	} else if encodedLen*3 > hint {
-		hint = encodedLen * 3
+	if expectedHint > 0 {
+		maxPossible := int64(encodedLen)*1032 + 4096
+		if expectedHint > maxPossible {
+			expectedHint = maxPossible
+		}
+		if expectedHint > 64<<20 {
+			expectedHint = 64 << 20
+		}
+		if expectedHint > int64(hint) {
+			hint = int(expectedHint)
+		}
+	} else {
+		if encodedLen > (16<<20)/3 {
+			hint = 16 << 20
+		} else if encodedLen*3 > hint {
+			hint = encodedLen * 3
+		}
 	}
 	if limit > 0 && int64(hint) > limit {
 		hint = int(limit)
@@ -2045,23 +2065,52 @@ func estimateFlateCapacity(encodedLen int, limit int64) int {
 	return hint
 }
 
-// readAllEstimated 按预估容量一次性读取全部数据，减少切片倍增扩容
+// readAllEstimated 按预估容量一次性读取全部数据，在缓冲满额时先探测EOF避免尾部倍增扩容
 // 入参: input 数据源, hint 预估字节数
 // 返回: []byte 完整数据, error 读取错误
 func readAllEstimated(input io.Reader, hint int) ([]byte, error) {
-	var buf bytes.Buffer
-	if hint > 0 {
-		buf.Grow(hint)
+	if hint < 512 {
+		hint = 512
 	}
-	_, err := buf.ReadFrom(input)
-	return buf.Bytes(), err
+	buf := make([]byte, 0, hint)
+	for {
+		if len(buf) == cap(buf) {
+			var probe [512]byte
+			n, err := input.Read(probe[:])
+			if n > 0 {
+				nextCap := cap(buf) * 2
+				if nextCap < len(buf)+n {
+					nextCap = len(buf) + n
+				}
+				grown := make([]byte, len(buf)+n, nextCap)
+				copy(grown, buf)
+				copy(grown[len(buf):], probe[:n])
+				buf = grown
+			}
+			if err == io.EOF {
+				return buf, nil
+			}
+			if err != nil {
+				return buf, err
+			}
+			continue
+		}
+		n, err := input.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err == io.EOF {
+			return buf, nil
+		}
+		if err != nil {
+			return buf, err
+		}
+	}
 }
 
 // readAllEstimatedPooled 使用池化临时缓冲区读取多级过滤器中间数据
 // 入参: input 数据源, hint 预估字节数
 // 返回: *bytes.Buffer 池化缓冲, []byte 读取数据切片, error 读取错误
 func readAllEstimatedPooled(input io.Reader, hint int) (*bytes.Buffer, []byte, error) {
-	buf := acquireStreamBuffer(hint)
+	buf := acquireStreamBuffer(hint + 512)
 	_, err := buf.ReadFrom(input)
 	return buf, buf.Bytes(), err
 }
@@ -2171,9 +2220,16 @@ func (s *Stream) fastSingleFilter(reader *Reader) (Name, Dictionary, bool) {
 }
 
 // decodeWithLimit 按调用方阅读器、诊断策略及可选上限覆盖解码通用流，不修改阅读器状态
-// 入参: ctx 取消上下文, reader 解析间接过滤器用的阅读器, warning 恢复诊断, limit 恢复数据上限，零值沿用通用解码, maxBytesLimit 当前流解压字节上限覆盖
+// 入参: ctx 取消Context, reader 解析间接过滤器用的阅读器, warning 恢复诊断, limit 恢复数据上限，零值沿用通用解码, maxBytesLimit 当前流解压字节上限覆盖
 // 返回: []byte 独立解码数据, error 解码、超限或取消错误
 func (s *Stream) decodeWithLimit(ctx context.Context, reader *Reader, warning func(Diagnostic), limit, maxBytesLimit int64) ([]byte, error) {
+	return s.decodeWithHint(ctx, reader, warning, limit, maxBytesLimit, 0)
+}
+
+// decodeWithHint 按调用方阅读器、诊断策略、上限覆盖与末级预期字节数解码通用流，减少大流解码扩容
+// 入参: ctx 取消Context, reader 解析间接过滤器用的阅读器, warning 恢复诊断, limit 恢复数据上限, maxBytesLimit 解压上限覆盖, expectedHint 末级解码预期字节数
+// 返回: []byte 独立解码数据, error 解码、超限或取消错误
+func (s *Stream) decodeWithHint(ctx context.Context, reader *Reader, warning func(Diagnostic), limit, maxBytesLimit, expectedHint int64) ([]byte, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("invalid stream context")
 	}
@@ -2244,7 +2300,11 @@ func (s *Stream) decodeWithLimit(ctx context.Context, reader *Reader, warning fu
 			reader, err = acquireZlibReader(bytes.NewReader(data))
 			if err == nil {
 				input := limitStreamReader(&contextInput{ctx: ctx, reader: reader}, maxBytes)
-				hint := estimateFlateCapacity(len(encoded), maxBytes)
+				finalHint := int64(0)
+				if !isIntermediate {
+					finalHint = expectedHint
+				}
+				hint := estimateFlateCapacityHint(len(encoded), maxBytes, finalHint)
 				if isIntermediate {
 					nextPooled, data, err = readAllEstimatedPooled(input, hint)
 				} else {
@@ -2285,7 +2345,11 @@ func (s *Stream) decodeWithLimit(ctx context.Context, reader *Reader, warning fu
 			}
 			reader := acquireBrotliReaderWith(&contextInput{ctx: ctx, reader: brotliInput}, largeWindow)
 			input := limitStreamReader(&contextInput{ctx: ctx, reader: reader}, maxBytes)
-			hint := estimateFlateCapacity(len(encoded), maxBytes)
+			finalHint := int64(0)
+			if !isIntermediate {
+				finalHint = expectedHint
+			}
+			hint := estimateFlateCapacityHint(len(encoded), maxBytes, finalHint)
 			if isIntermediate {
 				nextPooled, data, err = readAllEstimatedPooled(input, hint)
 			} else {

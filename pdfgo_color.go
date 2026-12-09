@@ -197,6 +197,33 @@ func srgbEncodeLinear(t *srgbEncodeLUT, v float64) float64 {
 	return a + (x-float64(i))*(t.high[i+1]-a)
 }
 
+// srgbEncodeLinear8 使用高精度两段式查表将线性分量直接映射到8位sRGB值，消除逐像素math.Round开销
+// 入参: t 高精度查找表, v 线性颜色分量
+// 返回: uint8 8位sRGB分量
+func srgbEncodeLinear8(t *srgbEncodeLUT, v float64) uint8 {
+	if !(v > 0) {
+		return 0
+	}
+	if v >= 1 {
+		return 255
+	}
+	var s float64
+	if v <= 0.0031308 {
+		s = 12.92 * v
+	} else if v < 0.0625 {
+		x := (v - 0.0031308) * (2048.0 / (0.0625 - 0.0031308))
+		i := int(x)
+		a := t.low[i]
+		s = a + (x-float64(i))*(t.low[i+1]-a)
+	} else {
+		x := (v - 0.0625) * (4096.0 / (1.0 - 0.0625))
+		i := int(x)
+		a := t.high[i]
+		s = a + (x-float64(i))*(t.high[i+1]-a)
+	}
+	return uint8(s*255.0 + 0.5)
+}
+
 // mulMat3 计算两个行主序3x3矩阵的乘积
 // 入参: a 左矩阵, b 右矩阵
 // 返回: [9]float64 乘积矩阵
@@ -700,19 +727,30 @@ func (s *calRGBSpace) color(a, b, c float64) color.NRGBA64 {
 	}
 }
 
-// color8 使用预建8位Gamma表与预乘矩阵将8位CalRGB像素转换为8位sRGB颜色
-// 入参: r 8位第一分量, g 8位第二分量, b 8位第三分量
+// color8With 使用调用方缓存的sRGB编码表将8位CalRGB像素转换为8位sRGB颜色，消除每像素OnceValue调用
+// 入参: t 高精度sRGB编码表, r 8位第一分量, g 8位第二分量, b 8位第三分量
 // 返回: uint8 红, uint8 绿, uint8 蓝
-func (s *calRGBSpace) color8(r, g, b uint8) (uint8, uint8, uint8) {
+func (s *calRGBSpace) color8With(t *srgbEncodeLUT, r, g, b uint8) (uint8, uint8, uint8) {
 	a := s.gamma8[0][r]
 	v := s.gamma8[1][g]
 	c := s.gamma8[2][b]
 	m := s.toLinearSRGB
 	o := s.toLinearSRGBOffset
+	return srgbEncodeLinear8(t, m[0]*a+m[1]*v+m[2]*c+o[0]),
+		srgbEncodeLinear8(t, m[3]*a+m[4]*v+m[5]*c+o[1]),
+		srgbEncodeLinear8(t, m[6]*a+m[7]*v+m[8]*c+o[2])
+}
+
+// grayLUT8 为CalGray单通道空间一次性构建256项8位sRGB查找表
+// 返回: [256][3]uint8 8位sRGB查找表
+func (s *calRGBSpace) grayLUT8() [256][3]uint8 {
+	var lut [256][3]uint8
 	t := srgbHighPrecTable()
-	return uint8(math.Round(srgbEncodeLinear(t, m[0]*a+m[1]*v+m[2]*c+o[0]) * 255)),
-		uint8(math.Round(srgbEncodeLinear(t, m[3]*a+m[4]*v+m[5]*c+o[1]) * 255)),
-		uint8(math.Round(srgbEncodeLinear(t, m[6]*a+m[7]*v+m[8]*c+o[2]) * 255))
+	for i := range 256 {
+		r, g, b := s.color8With(t, uint8(i), uint8(i), uint8(i))
+		lut[i] = [3]uint8{r, g, b}
+	}
+	return lut
 }
 
 // linearXYZ 将已线性化分量变换为色度，保留黑点补偿的偏移
