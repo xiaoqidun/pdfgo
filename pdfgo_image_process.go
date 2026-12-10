@@ -37,7 +37,6 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/j2kgo"
 	"github.com/xiaoqidun/jbig2"
-	"golang.org/x/image/draw"
 )
 
 // jpxRowMemoryLimit 设置条带样本与小波重建缓冲的估算内存目标
@@ -1855,7 +1854,7 @@ func ResizeImage(ctx context.Context, src image.Image, size image.Point) (image.
 		return src, nil
 	}
 	rect := image.Rect(0, 0, width, height)
-	var dst draw.Image
+	var dst image.Image
 	if _, ok := src.(*image.Gray); ok {
 		dst = image.NewGray(rect)
 	} else {
@@ -1875,25 +1874,127 @@ func ResizeImage(ctx context.Context, src image.Image, size image.Point) (image.
 		estRing <<= 1
 	}
 	if int64(width) > optimizationBufferLimit/32/estRing || int64(bounds.Dx()) > optimizationBufferLimit/32 || int64(bounds.Dy()) > optimizationBufferLimit/32 {
-		rows := max(1, min(32, 65536/width))
-		cols := 65536
-		sub := dst.(interface {
-			SubImage(image.Rectangle) image.Image
-		})
-		for y := 0; y < height; y += rows {
-			endY := min(height, y+rows)
-			for x := 0; x < width; x += cols {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				stripe := sub.SubImage(image.Rect(x, y, min(width, x+cols), endY))
-				draw.ApproxBiLinear.Scale(stripe.(draw.Image), rect, src, bounds, draw.Src, nil)
-			}
+		if err := scaleApproxBiLinear(ctx, dst, src.(image.RGBA64Image), bounds, width, height); err != nil {
+			return nil, err
 		}
 	} else if err := scaleCatmullRom(ctx, dst, src.(image.RGBA64Image), bounds, width, height); err != nil {
 		return nil, err
 	}
 	return dst, ctx.Err()
+}
+
+// scaleApproxBiLinear 以常量内存执行近似双线性缩放并周期响应上下文取消，用于超大尺寸回退
+// 入参: ctx 取消Context, dst 目标图像, src 支持十六位预乘采样的源图像, bounds 源图像边界, width 目标宽度, height 目标高度
+// 返回: error 取消错误
+func scaleApproxBiLinear(ctx context.Context, dst image.Image, src image.RGBA64Image, bounds image.Rectangle, width, height int) error {
+	srcW, srcH := bounds.Dx(), bounds.Dy()
+	scaleX := float64(srcW) / float64(width)
+	scaleY := float64(srcH) / float64(height)
+	maxX, maxY := float64(srcW-1), float64(srcH-1)
+	if grayDst, ok := dst.(*image.Gray); ok {
+		if graySrc, srcOK := src.(*image.Gray); srcOK {
+			for dy := 0; dy < height; dy++ {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				fy := (float64(dy)+0.5)*scaleY - 0.5
+				var y0, y1 int
+				var wy float64
+				if fy >= maxY {
+					y0, y1 = srcH-1, srcH-1
+				} else if fy > 0 {
+					y0 = int(fy)
+					y1 = y0 + 1
+					wy = fy - float64(y0)
+				}
+				invWy := 1 - wy
+				row0 := graySrc.Pix[graySrc.PixOffset(bounds.Min.X, bounds.Min.Y+y0):]
+				row1 := graySrc.Pix[graySrc.PixOffset(bounds.Min.X, bounds.Min.Y+y1):]
+				outRow := grayDst.Pix[dy*grayDst.Stride:]
+				for dx := 0; dx < width; dx++ {
+					if dx&1023 == 1023 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					fx := (float64(dx)+0.5)*scaleX - 0.5
+					var x0, x1 int
+					var wx float64
+					if fx >= maxX {
+						x0, x1 = srcW-1, srcW-1
+					} else if fx > 0 {
+						x0 = int(fx)
+						x1 = x0 + 1
+						wx = fx - float64(x0)
+					}
+					invWx := 1 - wx
+					v := float64(row0[x0])*invWx*invWy + float64(row0[x1])*wx*invWy + float64(row1[x0])*invWx*wy + float64(row1[x1])*wx*wy
+					outRow[dx] = uint8(v + 0.5)
+				}
+			}
+			return ctx.Err()
+		}
+	}
+	nrgbaDst := dst.(*image.NRGBA)
+	for dy := 0; dy < height; dy++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		fy := (float64(dy)+0.5)*scaleY - 0.5
+		var y0, y1 int
+		var wy float64
+		if fy >= maxY {
+			y0, y1 = srcH-1, srcH-1
+		} else if fy > 0 {
+			y0 = int(fy)
+			y1 = y0 + 1
+			wy = fy - float64(y0)
+		}
+		sy0, sy1 := bounds.Min.Y+y0, bounds.Min.Y+y1
+		invWy := 1 - wy
+		outRow := nrgbaDst.Pix[dy*nrgbaDst.Stride:]
+		for dx := 0; dx < width; dx++ {
+			if dx&1023 == 1023 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			fx := (float64(dx)+0.5)*scaleX - 0.5
+			var x0, x1 int
+			var wx float64
+			if fx >= maxX {
+				x0, x1 = srcW-1, srcW-1
+			} else if fx > 0 {
+				x0 = int(fx)
+				x1 = x0 + 1
+				wx = fx - float64(x0)
+			}
+			sx0, sx1 := bounds.Min.X+x0, bounds.Min.X+x1
+			invWx := 1 - wx
+			w00, w10, w01, w11 := invWx*invWy, wx*invWy, invWx*wy, wx*wy
+			c00, c10 := src.RGBA64At(sx0, sy0), src.RGBA64At(sx1, sy0)
+			c01, c11 := src.RGBA64At(sx0, sy1), src.RGBA64At(sx1, sy1)
+			pr := float64(c00.R)*w00 + float64(c10.R)*w10 + float64(c01.R)*w01 + float64(c11.R)*w11
+			pg := float64(c00.G)*w00 + float64(c10.G)*w10 + float64(c01.G)*w01 + float64(c11.G)*w11
+			pb := float64(c00.B)*w00 + float64(c10.B)*w10 + float64(c01.B)*w01 + float64(c11.B)*w11
+			pa := float64(c00.A)*w00 + float64(c10.A)*w10 + float64(c01.A)*w01 + float64(c11.A)*w11
+			r16, g16, b16, a16 := uint16(pr+0.5), uint16(pg+0.5), uint16(pb+0.5), uint16(pa+0.5)
+			r16, g16, b16 = min(r16, a16), min(g16, a16), min(b16, a16)
+			di := dx * 4
+			if a16 == 0xffff {
+				outRow[di], outRow[di+1], outRow[di+2], outRow[di+3] = uint8(r16>>8), uint8(g16>>8), uint8(b16>>8), 0xff
+			} else if a16 == 0 {
+				outRow[di], outRow[di+1], outRow[di+2], outRow[di+3] = 0, 0, 0, 0
+			} else {
+				a32 := uint32(a16)
+				outRow[di] = uint8((uint32(r16) * 0xffff / a32) >> 8)
+				outRow[di+1] = uint8((uint32(g16) * 0xffff / a32) >> 8)
+				outRow[di+2] = uint8((uint32(b16) * 0xffff / a32) >> 8)
+				outRow[di+3] = uint8(a16 >> 8)
+			}
+		}
+	}
+	return ctx.Err()
 }
 
 // newCatmullRomDistrib 构建一维Catmull-Rom核权重表并响应上下文取消
@@ -2385,7 +2486,7 @@ func computeCatmullRomHorizRow(ctx context.Context, dst [][4]float64, src image.
 // scaleCatmullRom 执行滑动窗口行环缓冲与按条带全核并行的Catmull-Rom缩放，保持严格相同float64累加顺序
 // 入参: ctx 取消Context, dst 目标图像, src 支持十六位预乘采样的源图像, bounds 源图像边界, width 目标宽度, height 目标高度
 // 返回: error 取消错误
-func scaleCatmullRom(ctx context.Context, dst draw.Image, src image.RGBA64Image, bounds image.Rectangle, width, height int) error {
+func scaleCatmullRom(ctx context.Context, dst image.Image, src image.RGBA64Image, bounds image.Rectangle, width, height int) error {
 	srcH := bounds.Dy()
 	horiz, err := newCatmullRomDistrib(ctx, width, bounds.Dx())
 	if err != nil {
