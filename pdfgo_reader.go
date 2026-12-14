@@ -348,6 +348,173 @@ type objectStreamSnapshot struct {
 	shared []objStmSnapshotEntry
 }
 
+// Open 打开PDF文件并读取交叉引用
+// 入参: path 文件路径
+// 返回: *Reader 阅读器, error 错误信息
+func Open(path string) (*Reader, error) {
+	return OpenWithPassword(path, nil)
+}
+
+// OpenWithPassword 使用已编码密码打开PDF，编码规则见NewReaderWithPassword
+// 入参: path 文件路径, password 用户或所有者密码，nil表示空密码
+// 返回: *Reader 阅读器, error 错误信息
+func OpenWithPassword(path string, password []byte) (*Reader, error) {
+	return OpenWithOptions(path, ReaderOptions{Password: password})
+}
+
+// OpenWithUTF8Password 自动按安全处理器版本转换UTF-8密码并打开PDF文件
+// 入参: path 文件路径, password 用户或所有者密码的UTF-8字节，nil表示空密码
+// 返回: *Reader 阅读器, error 错误信息
+func OpenWithUTF8Password(path string, password []byte) (*Reader, error) {
+	return OpenWithOptions(path, ReaderOptions{Password: password, PasswordUTF8: true})
+}
+
+// OpenWithOptions 按读取选项打开PDF文件并读取交叉引用
+// 入参: path 文件路径, options 读取及外观选项
+// 返回: *Reader 阅读器, error 错误信息
+func OpenWithOptions(path string, options ReaderOptions) (*Reader, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	r, err := NewReaderWithOptions(f, info.Size(), options)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	r.closer = f
+	return r, nil
+}
+
+// NewReader 从随机读取器读取PDF，源读取器仍由调用方管理
+// 按交叉引用读取对象，源读取器须在使用期间保持可读
+// 入参: source 随机读取器, size 文件字节数
+// 返回: *Reader 阅读器, error 错误信息
+func NewReader(source io.ReaderAt, size int64) (*Reader, error) {
+	return NewReaderWithPassword(source, size, nil)
+}
+
+// NewReaderWithPassword 使用密码读取PDF，源读取器仍由调用方管理
+// 支持RC4、AES-128和AES-256；R2至R4使用PDFDocEncoding，R5/R6使用经SASLprep处理的UTF-8
+// 入参: source 随机读取器, size 文件字节数, password 用户或所有者密码
+// 返回: *Reader 阅读器, error 错误信息
+func NewReaderWithPassword(source io.ReaderAt, size int64, password []byte) (*Reader, error) {
+	return NewReaderWithOptions(source, size, ReaderOptions{Password: password})
+}
+
+// NewReaderWithUTF8Password 自动按安全处理器版本转换UTF-8密码并读取PDF
+// 入参: source 随机读取器, size 文件字节数, password 用户或所有者密码的UTF-8字节
+// 返回: *Reader 阅读器, error 错误信息
+func NewReaderWithUTF8Password(source io.ReaderAt, size int64, password []byte) (*Reader, error) {
+	return NewReaderWithOptions(source, size, ReaderOptions{Password: password, PasswordUTF8: true})
+}
+
+// NewReaderWithOptions 按读取选项打开PDF，源读取器仍由调用方管理
+// 入参: source 随机读取器, size 文件字节数, options 读取及外观选项
+// 返回: *Reader 阅读器, error 错误信息
+func NewReaderWithOptions(source io.ReaderAt, size int64, options ReaderOptions) (*Reader, error) {
+	if source == nil {
+		return nil, fmt.Errorf("nil source")
+	}
+	if size < 8 {
+		return nil, fmt.Errorf("invalid file size")
+	}
+	deviceProfile, err := buildDeviceColorProfile(options.DeviceColorProfile)
+	if err != nil {
+		return nil, err
+	}
+	data := make([]byte, min(size, 1024))
+	if _, err := io.ReadFull(io.NewSectionReader(source, 0, size), data); err != nil {
+		return nil, err
+	}
+	header := bytes.Index(data, []byte("%PDF-"))
+	if header < 0 {
+		if options.Warning == nil || !bytes.HasPrefix(data, []byte("%")) {
+			return nil, fmt.Errorf("missing PDF header")
+		}
+		header = 0
+		options.Warning(Diagnostic{Message: "missing PDF header; validating document structure"})
+	}
+	data = data[header:]
+	end := bytes.IndexAny(data[:min(len(data), 32)], "\r\n")
+	if end < 0 {
+		return nil, fmt.Errorf("invalid PDF header")
+	}
+	version := "1.7"
+	if end >= 5 && bytes.HasPrefix(data, []byte("%PDF-")) {
+		version = string(bytes.Trim(data[5:end], "\x00\t\n\f\r "))
+	}
+	if !validPDFVersion(version) {
+		if options.Warning == nil {
+			return nil, &UnsupportedError{Feature: "PDF version " + version}
+		}
+		options.Warning(Diagnostic{Message: "invalid PDF version " + version + "; using 1.7"})
+		version = "1.7"
+	}
+	objBudget, streamBudget := resolveCacheBudgets(options)
+	r := &Reader{Version: version, source: io.NewSectionReader(source, int64(header), size-int64(header)), size: size - int64(header), shared: newReaderSharedCache(), cache: newObjectCacheWithOptions(streamBudget, objBudget, objectCacheSmallShards), loading: map[Reference]bool{}, deviceProfile: deviceProfile, jbig2Globals: newJBIG2GlobalsCache()}
+	r.originalSource, r.originalSize = source, size
+	r.warning = options.Warning
+	r.textShaper = options.ShapeText
+	if options.Workers > 0 {
+		r.decodeWorkers = options.Workers
+	}
+	r.maxStreamBytes = normalizeMaxStreamBytes(options.MaxStreamBytes)
+	r.maxFilterChain = normalizeMaxFilterChain(options.MaxFilterChain)
+	err = r.loadCrossReferences()
+	if err != nil {
+		if options.Warning == nil || !readerStructuralError(err) {
+			return nil, err
+		}
+		index, trailer, scanErr := r.scanCrossReferences()
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		r.xref, r.Trailer = buildXrefTable(index), trailer
+		r.warning(Diagnostic{Message: "rebuilt cross-reference from validated object boundaries: " + err.Error()})
+	}
+	r.xrefData = newXrefStore(r.xref)
+	if r.xref.len() >= objectCacheSmallThreshold {
+		r.cache = newObjectCacheWithOptions(streamBudget, objBudget, objectCacheShards)
+	}
+	if err := r.openSecurity(options.Password, options.PasswordUTF8); err != nil {
+		return nil, err
+	}
+	root, err := r.Resolve(r.Trailer["Root"])
+	if err != nil {
+		r.Close()
+		return nil, err
+	}
+	catalog, ok := root.(Dictionary)
+	if ok && catalog["Type"] == nil && catalog["Pages"] != nil && r.warning != nil {
+		r.warning(Diagnostic{Message: "missing catalog Type inferred from trailer Root and Pages"})
+	} else if !ok || catalog["Type"] != Name("Catalog") {
+		r.Close()
+		return nil, fmt.Errorf("missing document catalog")
+	}
+	if versionObj, err := r.Resolve(catalog["Version"]); err != nil {
+		r.Close()
+		return nil, err
+	} else if versionObj != nil {
+		v, ok := versionObj.(Name)
+		if !ok || !validPDFVersion(string(v)) {
+			if r.warning == nil {
+				r.Close()
+				return nil, fmt.Errorf("invalid catalog PDF version")
+			}
+			r.warning(Diagnostic{Message: "invalid catalog Version ignored"})
+		} else if string(v) > r.Version {
+			r.Version = string(v)
+		}
+	}
+	return r, nil
+}
+
 // buildXrefTable 从临时交叉引用映射构建稠密无指针表，降低大文档内存与GC扫描开销
 // 入参: entries 临时交叉引用映射
 // 返回: *xrefTable 紧凑交叉引用表
@@ -384,159 +551,6 @@ func buildXrefTable(entries map[int64]xrefEntry) *xrefTable {
 	return t
 }
 
-// get 查询指定对象编号的交叉引用条目
-// 入参: id 对象编号
-// 返回: xrefEntry 交叉引用条目, bool 是否存在
-func (t *xrefTable) get(id int64) (xrefEntry, bool) {
-	if t == nil {
-		return xrefEntry{}, false
-	}
-	if id >= 0 && id < int64(len(t.dense)) {
-		e := t.dense[id]
-		return e, e.present
-	}
-	if t.sparse != nil {
-		e, ok := t.sparse[id]
-		return e, ok
-	}
-	return xrefEntry{}, false
-}
-
-// set 写入或更新单个交叉引用条目（仅在独占构建或写时复制后调用）
-// 入参: id 对象编号, entry 交叉引用条目
-func (t *xrefTable) set(id int64, entry xrefEntry) {
-	entry.present = true
-	if id >= 0 && id < int64(len(t.dense)) {
-		if !t.dense[id].present {
-			t.count++
-		}
-		t.dense[id] = entry
-		return
-	}
-	if t.sparse == nil {
-		t.sparse = make(map[int64]xrefEntry)
-	}
-	if _, existed := t.sparse[id]; !existed {
-		t.count++
-	}
-	t.sparse[id] = entry
-}
-
-// len 返回交叉引用表中有效条目总数
-// 返回: int 条目数
-func (t *xrefTable) len() int {
-	if t == nil {
-		return 0
-	}
-	return t.count
-}
-
-// forEach 遍历全部交叉引用条目，回调返回false提前终止
-// 入参: fn 遍历回调函数
-func (t *xrefTable) forEach(fn func(id int64, entry xrefEntry) bool) {
-	if t == nil {
-		return
-	}
-	for id, e := range t.dense {
-		if e.present {
-			if !fn(int64(id), e) {
-				return
-			}
-		}
-	}
-	for id, e := range t.sparse {
-		if !fn(id, e) {
-			return
-		}
-	}
-}
-
-// clone 复制交叉引用表供写时复制或独立重写视图使用
-// 返回: *xrefTable 独立副本
-func (t *xrefTable) clone() *xrefTable {
-	if t == nil {
-		return &xrefTable{}
-	}
-	out := &xrefTable{count: t.count}
-	if len(t.dense) > 0 {
-		out.dense = make([]xrefEntry, len(t.dense))
-		copy(out.dense, t.dense)
-	}
-	if len(t.sparse) > 0 {
-		out.sparse = maps.Clone(t.sparse)
-	}
-	return out
-}
-
-// lookupIndex 在异常恢复路径按需懒构建对象号到槽位映射，避免常规读取分配大map
-// 入参: id 对象编号
-// 返回: int64 槽位索引, bool 是否存在
-func (s *objectStream) lookupIndex(id int64) (int64, bool) {
-	s.indicesOnce.Do(func() {
-		m := make(map[int64]int64, len(s.ids))
-		for i, num := range s.ids {
-			m[num] = int64(i)
-		}
-		s.indices = m
-	})
-	idx, ok := s.indices[id]
-	return idx, ok
-}
-
-// do 合并相同键的并发加载，隔离调用方Context取消错误
-// 入参: ctx 可选取消Context, key 去重键, fn 实际加载函数
-// 返回: V 加载结果, error 加载或取消错误
-func (g *singleFlight[K, V]) do(ctx context.Context, key K, fn func() (V, error)) (V, error) {
-	for {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				var zero V
-				return zero, err
-			}
-		}
-		g.mu.Lock()
-		if call, ok := g.calls[key]; ok {
-			g.mu.Unlock()
-			if ctx != nil {
-				select {
-				case <-call.done:
-				case <-ctx.Done():
-					var zero V
-					return zero, ctx.Err()
-				}
-			} else {
-				<-call.done
-			}
-			if call.err != nil && (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) && (ctx == nil || ctx.Err() == nil) {
-				continue
-			}
-			return call.val, call.err
-		}
-		call := &flightCall[V]{done: make(chan struct{})}
-		if g.calls == nil {
-			g.calls = make(map[K]*flightCall[V])
-		}
-		g.calls[key] = call
-		g.mu.Unlock()
-		val, err := g.runCall(key, call, fn)
-		return val, err
-	}
-}
-
-// runCall 执行实际加载回调并确保无论正常返回或异常均清理挂起项并唤醒等待者
-// 入参: key 去重键, call 本次调用节点, fn 加载回调
-// 返回: V 加载结果, error 加载错误
-func (g *singleFlight[K, V]) runCall(key K, call *flightCall[V], fn func() (V, error)) (V, error) {
-	defer func() {
-		g.mu.Lock()
-		delete(g.calls, key)
-		g.mu.Unlock()
-		close(call.done)
-	}()
-	call.val, call.err = fn()
-	return call.val, call.err
-}
-
 // newXrefStore 使用初始交叉引用表创建无锁只读快照存储
 // 入参: table 紧凑交叉引用表
 // 返回: *xrefStore 快照存储
@@ -553,40 +567,6 @@ func newXrefStore(table *xrefTable) *xrefStore {
 // 返回: *readerSharedCache 共享缓存实例
 func newReaderSharedCache() *readerSharedCache {
 	return &readerSharedCache{}
-}
-
-// clear 释放共享缓存中保留的全部字体、对象流及ICC配置引用
-func (s *readerSharedCache) clear() {
-	if s == nil {
-		return
-	}
-	s.fontMu.Lock()
-	clear(s.fonts)
-	s.fonts = nil
-	s.fontHand = nil
-	s.fontCacheBytes = 0
-	s.fontMu.Unlock()
-	s.objStmMu.Lock()
-	clear(s.objStms)
-	s.objStms = nil
-	s.objStmHand = nil
-	s.objStmUsed = 0
-	s.objStmMu.Unlock()
-	s.iccMu.Lock()
-	clear(s.colorProfiles)
-	s.colorProfiles = nil
-	clear(s.iccByRef)
-	s.iccByRef = nil
-	s.iccCacheBytes = 0
-	s.iccMu.Unlock()
-}
-
-// shardIndex 计算对象引用在当前缓存分片数组中的下标
-// 入参: ref 对象引用
-// 返回: uint32 分片下标
-func (c *objectCache) shardIndex(ref Reference) uint32 {
-	h := uint64(ref.Number)*0x9e3779b97f4a7c15 ^ uint64(ref.Generation)*0xbf58476d1ce4e5b9
-	return uint32(h^(h>>32)) & c.shardMask
 }
 
 // resolveCacheBudgets 按缓存策略与显式覆写值计算非流对象与流对象的字节预算
@@ -669,203 +649,21 @@ func sameObjectCache(a, b *objectCache) bool {
 	return a != nil && b != nil && a.origin == b.origin
 }
 
-// ownsObject 判断已归属阅读器的对象是否属于当前阅读器或同源视图，不访问对象原阅读器字段
-// 入参: objReader 对象原阅读器, objCache 对象构造时缓存
-// 返回: bool 是否属于当前阅读器
-func (r *Reader) ownsObject(objReader *Reader, objCache *objectCache) bool {
-	if objReader == nil {
-		return true
+// buildDeviceColorProfile 校验默认设备色ICC配置文件并构造内部流对象，nil表示清除配置
+// 入参: profile ICC配置文件字节
+// 返回: *Stream 设备色配置流, error 校验错误
+func buildDeviceColorProfile(profile []byte) (*Stream, error) {
+	if profile == nil {
+		return nil, nil
 	}
-	if r == nil {
-		return false
-	}
-	return objReader == r || sameObjectCache(objCache, r.cache)
-}
-
-// rootHasWarning 返回根阅读器是否配置诊断回调，子视图读取不可变副本避免并发竞态
-// 返回: bool 根阅读器是否启用诊断
-func (r *Reader) rootHasWarning() bool {
-	if r == nil {
-		return false
-	}
-	if r.owner != nil {
-		return r.ownerHasWarning
-	}
-	return r.warning != nil
-}
-
-// Open 打开PDF文件并读取交叉引用
-// 入参: path 文件路径
-// 返回: *Reader 阅读器, error 错误信息
-func Open(path string) (*Reader, error) {
-	return OpenWithPassword(path, nil)
-}
-
-// OpenWithPassword 使用已编码密码打开PDF，编码规则见NewReaderWithPassword
-// 入参: path 文件路径, password 用户或所有者密码，nil表示空密码
-// 返回: *Reader 阅读器, error 错误信息
-func OpenWithPassword(path string, password []byte) (*Reader, error) {
-	return OpenWithOptions(path, ReaderOptions{Password: password})
-}
-
-// OpenWithUTF8Password 自动按安全处理器版本转换UTF-8密码并打开PDF文件
-// 入参: path 文件路径, password 用户或所有者密码的UTF-8字节，nil表示空密码
-// 返回: *Reader 阅读器, error 错误信息
-func OpenWithUTF8Password(path string, password []byte) (*Reader, error) {
-	return OpenWithOptions(path, ReaderOptions{Password: password, PasswordUTF8: true})
-}
-
-// OpenWithOptions 按读取选项打开PDF文件并读取交叉引用
-// 入参: path 文件路径, options 读取及外观选项
-// 返回: *Reader 阅读器, error 错误信息
-func OpenWithOptions(path string, options ReaderOptions) (*Reader, error) {
-	f, err := os.Open(path)
+	space, err := NewICCColorSpace(profile)
 	if err != nil {
 		return nil, err
 	}
-	info, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, err
+	if space.profile == nil || space.profile.lab {
+		return nil, fmt.Errorf("invalid device color profile")
 	}
-	r, err := NewReaderWithOptions(f, info.Size(), options)
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	r.closer = f
-	return r, nil
-}
-
-// NewReader 从随机读取器读取PDF，源读取器仍由调用方管理
-// 按交叉引用读取对象，源读取器须在使用期间保持可读
-// 入参: source 随机读取器, size 文件字节数
-// 返回: *Reader 阅读器, error 错误信息
-func NewReader(source io.ReaderAt, size int64) (*Reader, error) {
-	return NewReaderWithPassword(source, size, nil)
-}
-
-// NewReaderWithPassword 使用密码读取PDF，源读取器仍由调用方管理
-// 支持RC4、AES-128和AES-256；R2至R4使用PDFDocEncoding，R5/R6使用经SASLprep处理的UTF-8
-// 入参: source 随机读取器, size 文件字节数, password 用户或所有者密码
-// 返回: *Reader 阅读器, error 错误信息
-func NewReaderWithPassword(source io.ReaderAt, size int64, password []byte) (*Reader, error) {
-	return NewReaderWithOptions(source, size, ReaderOptions{Password: password})
-}
-
-// NewReaderWithUTF8Password 自动按安全处理器版本转换UTF-8密码并读取PDF
-// 入参: source 随机读取器, size 文件字节数, password 用户或所有者密码的UTF-8字节
-// 返回: *Reader 阅读器, error 错误信息
-func NewReaderWithUTF8Password(source io.ReaderAt, size int64, password []byte) (*Reader, error) {
-	return NewReaderWithOptions(source, size, ReaderOptions{Password: password, PasswordUTF8: true})
-}
-
-// NewReaderWithOptions 按读取选项打开PDF，源读取器仍由调用方管理
-// 入参: source 随机读取器, size 文件字节数, options 读取及外观选项
-// 返回: *Reader 阅读器, error 错误信息
-func NewReaderWithOptions(source io.ReaderAt, size int64, options ReaderOptions) (*Reader, error) {
-	if source == nil {
-		return nil, fmt.Errorf("nil source")
-	}
-	if size < 8 {
-		return nil, fmt.Errorf("invalid file size")
-	}
-	var deviceProfile *Stream
-	if options.DeviceColorProfile != nil {
-		space, err := NewICCColorSpace(options.DeviceColorProfile)
-		if err != nil {
-			return nil, err
-		}
-		if space.profile == nil || space.profile.lab {
-			return nil, fmt.Errorf("invalid device color profile")
-		}
-		deviceProfile = &Stream{Dictionary: Dictionary{"N": Integer(space.Components())}, Data: bytes.Clone(options.DeviceColorProfile)}
-	}
-	data := make([]byte, min(size, 1024))
-	if _, err := io.ReadFull(io.NewSectionReader(source, 0, size), data); err != nil {
-		return nil, err
-	}
-	header := bytes.Index(data, []byte("%PDF-"))
-	if header < 0 {
-		if options.Warning == nil || !bytes.HasPrefix(data, []byte("%")) {
-			return nil, fmt.Errorf("missing PDF header")
-		}
-		header = 0
-		options.Warning(Diagnostic{Message: "missing PDF header; validating document structure"})
-	}
-	data = data[header:]
-	end := bytes.IndexAny(data[:min(len(data), 32)], "\r\n")
-	if end < 0 {
-		return nil, fmt.Errorf("invalid PDF header")
-	}
-	version := "1.7"
-	if end >= 5 && bytes.HasPrefix(data, []byte("%PDF-")) {
-		version = string(bytes.Trim(data[5:end], "\x00\t\n\f\r "))
-	}
-	if !validPDFVersion(version) {
-		if options.Warning == nil {
-			return nil, &UnsupportedError{Feature: "PDF version " + version}
-		}
-		options.Warning(Diagnostic{Message: "invalid PDF version " + version + "; using 1.7"})
-		version = "1.7"
-	}
-	objBudget, streamBudget := resolveCacheBudgets(options)
-	r := &Reader{Version: version, source: io.NewSectionReader(source, int64(header), size-int64(header)), size: size - int64(header), shared: newReaderSharedCache(), cache: newObjectCacheWithOptions(streamBudget, objBudget, objectCacheSmallShards), loading: map[Reference]bool{}, deviceProfile: deviceProfile, jbig2Globals: newJBIG2GlobalsCache()}
-	r.originalSource, r.originalSize = source, size
-	r.warning = options.Warning
-	r.textShaper = options.ShapeText
-	if options.Workers > 0 {
-		r.decodeWorkers = options.Workers
-	}
-	r.maxStreamBytes = normalizeMaxStreamBytes(options.MaxStreamBytes)
-	r.maxFilterChain = normalizeMaxFilterChain(options.MaxFilterChain)
-	err := r.loadCrossReferences()
-	if err != nil {
-		if options.Warning == nil || !readerStructuralError(err) {
-			return nil, err
-		}
-		index, trailer, scanErr := r.scanCrossReferences()
-		if scanErr != nil {
-			return nil, scanErr
-		}
-		r.xref, r.Trailer = buildXrefTable(index), trailer
-		r.warning(Diagnostic{Message: "rebuilt cross-reference from validated object boundaries: " + err.Error()})
-	}
-	r.xrefData = newXrefStore(r.xref)
-	if r.xref.len() >= objectCacheSmallThreshold {
-		r.cache = newObjectCacheWithOptions(streamBudget, objBudget, objectCacheShards)
-	}
-	if err := r.openSecurity(options.Password, options.PasswordUTF8); err != nil {
-		return nil, err
-	}
-	root, err := r.Resolve(r.Trailer["Root"])
-	if err != nil {
-		r.Close()
-		return nil, err
-	}
-	catalog, ok := root.(Dictionary)
-	if ok && catalog["Type"] == nil && catalog["Pages"] != nil && r.warning != nil {
-		r.warning(Diagnostic{Message: "missing catalog Type inferred from trailer Root and Pages"})
-	} else if !ok || catalog["Type"] != Name("Catalog") {
-		r.Close()
-		return nil, fmt.Errorf("missing document catalog")
-	}
-	if versionObj, err := r.Resolve(catalog["Version"]); err != nil {
-		r.Close()
-		return nil, err
-	} else if versionObj != nil {
-		v, ok := versionObj.(Name)
-		if !ok || !validPDFVersion(string(v)) {
-			if r.warning == nil {
-				r.Close()
-				return nil, fmt.Errorf("invalid catalog PDF version")
-			}
-			r.warning(Diagnostic{Message: "invalid catalog Version ignored"})
-		} else if string(v) > r.Version {
-			r.Version = string(v)
-		}
-	}
-	return r, nil
+	return &Stream{Dictionary: Dictionary{"N": Integer(space.Components())}, Data: bytes.Clone(profile)}, nil
 }
 
 // validPDFVersion 判断版本字符串是否为ISO 32000允许的PDF版本格式
@@ -901,637 +699,29 @@ func streamEndTypo(token string) bool {
 	return false
 }
 
-// isClosed 检查对象缓存或其原始缓存是否已随根阅读器关闭
-// 返回: bool 是否已关闭
-func (c *objectCache) isClosed() bool {
-	if c == nil {
-		return false
-	}
-	if c.closed.Load() {
+// ownsObject 判断已归属阅读器的对象是否属于当前阅读器或同源视图，不访问对象原阅读器字段
+// 入参: objReader 对象原阅读器, objCache 对象构造时缓存
+// 返回: bool 是否属于当前阅读器
+func (r *Reader) ownsObject(objReader *Reader, objCache *objectCache) bool {
+	if objReader == nil {
 		return true
 	}
-	return c.origin != nil && c.origin != c && c.origin.closed.Load()
-}
-
-// linkStreamLocked 将流缓存节点插入分片Clock循环链表，调用方须持有分片写锁
-// 入参: entry 待插入节点
-func (s *objectCacheShard) linkStreamLocked(entry *objectCacheEntry) {
-	if s.hand == nil {
-		entry.prev = entry
-		entry.next = entry
-		s.hand = entry
-		return
-	}
-	prev := s.hand.prev
-	entry.prev = prev
-	entry.next = s.hand
-	prev.next = entry
-	s.hand.prev = entry
-}
-
-// unlinkStreamLocked 将流缓存节点从分片Clock循环链表摘除，调用方须持有分片写锁
-// 入参: entry 待摘除节点
-func (s *objectCacheShard) unlinkStreamLocked(entry *objectCacheEntry) {
-	if entry.next == entry {
-		s.hand = nil
-	} else {
-		entry.prev.next = entry.next
-		entry.next.prev = entry.prev
-		if s.hand == entry {
-			s.hand = entry.next
-		}
-	}
-	entry.prev = nil
-	entry.next = nil
-}
-
-// evictOneClockLocked 在分片内按Clock算法淘汰一个流节点并返回释放字节数，调用方须持有分片写锁
-// 入参: skip 不允许淘汰的当前节点，可为nil
-// 返回: int64 释放的字节数
-func (s *objectCacheShard) evictOneClockLocked(skip *objectCacheEntry) int64 {
-	if s.hand == nil {
-		return 0
-	}
-	maxSteps := len(s.streams)*2 + 2
-	for range maxSteps {
-		cur := s.hand
-		if cur == nil {
-			return 0
-		}
-		if cur == skip {
-			if cur.next == cur {
-				return 0
-			}
-			s.hand = cur.next
-			continue
-		}
-		if cur.refBit.Load() != 0 {
-			cur.refBit.Store(0)
-			s.hand = cur.next
-			continue
-		}
-		s.unlinkStreamLocked(cur)
-		delete(s.streams, cur.key)
-		s.used -= cur.size
-		return cur.size
-	}
-	return 0
-}
-
-// linkObjectLocked 将非流对象节点插入分片Clock循环链表，调用方须持有分片写锁
-// 入参: entry 待插入节点
-func (s *objectCacheShard) linkObjectLocked(entry *objectValueEntry) {
-	if s.objHand == nil {
-		entry.prev = entry
-		entry.next = entry
-		s.objHand = entry
-		return
-	}
-	prev := s.objHand.prev
-	entry.prev = prev
-	entry.next = s.objHand
-	prev.next = entry
-	s.objHand.prev = entry
-}
-
-// unlinkObjectLocked 将非流对象节点从分片Clock循环链表摘除，调用方须持有分片写锁
-// 入参: entry 待摘除节点
-func (s *objectCacheShard) unlinkObjectLocked(entry *objectValueEntry) {
-	if entry.next == entry {
-		s.objHand = nil
-	} else {
-		entry.prev.next = entry.next
-		entry.next.prev = entry.prev
-		if s.objHand == entry {
-			s.objHand = entry.next
-		}
-	}
-	entry.prev = nil
-	entry.next = nil
-}
-
-// evictOneObjectClockLocked 在分片内按Clock算法淘汰一个非流对象节点并返回释放字节数，调用方须持有分片写锁
-// 入参: skip 不允许淘汰的当前节点，可为nil
-// 返回: int64 释放的字节数
-func (s *objectCacheShard) evictOneObjectClockLocked(skip *objectValueEntry) int64 {
-	if s.objHand == nil {
-		return 0
-	}
-	maxSteps := len(s.objects)*2 + 2
-	for range maxSteps {
-		cur := s.objHand
-		if cur == nil {
-			return 0
-		}
-		if cur == skip {
-			if cur.next == cur {
-				return 0
-			}
-			s.objHand = cur.next
-			continue
-		}
-		if cur.refBit.Load() != 0 {
-			cur.refBit.Store(0)
-			s.objHand = cur.next
-			continue
-		}
-		s.unlinkObjectLocked(cur)
-		delete(s.objects, cur.key)
-		s.objUsed -= cur.size
-		return cur.size
-	}
-	return 0
-}
-
-// get 按流解密模式查询缓存对象，非流对象与流命中均仅持单分片读锁
-// 入参: ref 对象引用, embedded 是否按内嵌文件流模式查询
-// 返回: Object 缓存对象, bool 是否命中
-func (c *objectCache) get(ref Reference, embedded bool) (Object, bool) {
-	if c == nil || c.isClosed() || len(c.shards) == 0 {
-		return nil, false
-	}
-	s := &c.shards[c.shardIndex(ref)]
-	s.mu.RLock()
-	if c.isClosed() {
-		s.mu.RUnlock()
-		return nil, false
-	}
-	if s.pinned != nil {
-		if value, ok := s.pinned[ref]; ok {
-			s.mu.RUnlock()
-			return value, true
-		}
-	}
-	if s.objects != nil {
-		if entry, ok := s.objects[ref]; ok {
-			if entry.refBit.Load() == 0 {
-				entry.refBit.Store(1)
-			}
-			value := entry.value
-			s.mu.RUnlock()
-			return value, true
-		}
-	}
-	if s.streams != nil {
-		if entry, ok := s.streams[streamCacheKey{ref: ref, embedded: embedded}]; ok {
-			if entry.refBit.Load() == 0 {
-				entry.refBit.Store(1)
-			}
-			value := entry.value
-			s.mu.RUnlock()
-			return value, true
-		}
-	}
-	s.mu.RUnlock()
-	return nil, false
-}
-
-// set 按流解密模式写入对象缓存，非流对象与流对象均受独立字节预算与Clock淘汰约束
-// 入参: ref 对象引用, value 对象值, embedded 是否为内嵌文件流解密结果
-func (c *objectCache) set(ref Reference, value Object, embedded bool) {
-	if c == nil || c.isClosed() || len(c.shards) == 0 {
-		return
-	}
-	idx := c.shardIndex(ref)
-	s := &c.shards[idx]
-	s.mu.Lock()
-	if c.isClosed() {
-		s.mu.Unlock()
-		return
-	}
-	if s.pinned != nil {
-		if _, ok := s.pinned[ref]; ok {
-			s.pinned[ref] = value
-			s.mu.Unlock()
-			return
-		}
-	}
-	stream, isStream := value.(*Stream)
-	if !isStream {
-		if s.streams != nil {
-			for _, mode := range [2]bool{false, true} {
-				key := streamCacheKey{ref: ref, embedded: mode}
-				if entry, ok := s.streams[key]; ok {
-					s.unlinkStreamLocked(entry)
-					delete(s.streams, key)
-					s.used -= entry.size
-					c.used.Add(-entry.size)
-				}
-			}
-		}
-		if s.objects != nil {
-			if prev, ok := s.objects[ref]; ok {
-				s.unlinkObjectLocked(prev)
-				delete(s.objects, ref)
-				s.objUsed -= prev.size
-				c.objUsed.Add(-prev.size)
-				c.objCount.Add(-1)
-			}
-		}
-		if c.objBudget <= 0 {
-			s.mu.Unlock()
-			return
-		}
-		size := estimateObjectBytes(value, 0) + 64
-		if size > c.objBudget {
-			s.mu.Unlock()
-			return
-		}
-		if s.objects == nil {
-			s.objects = make(map[Reference]*objectValueEntry)
-		}
-		entry := &objectValueEntry{key: ref, value: value, size: size}
-		entry.refBit.Store(1)
-		s.objects[ref] = entry
-		s.linkObjectLocked(entry)
-		s.objUsed += size
-		c.objCount.Add(1)
-		totalObjUsed := c.objUsed.Add(size)
-		for totalObjUsed > c.objBudget {
-			freed := s.evictOneObjectClockLocked(entry)
-			if freed == 0 {
-				break
-			}
-			c.objCount.Add(-1)
-			totalObjUsed = c.objUsed.Add(-freed)
-		}
-		s.mu.Unlock()
-		if totalObjUsed > c.objBudget {
-			c.evictObjectsAcrossShards(idx, entry)
-		}
-		return
-	}
-	if s.objects != nil {
-		if prev, existed := s.objects[ref]; existed {
-			s.unlinkObjectLocked(prev)
-			delete(s.objects, ref)
-			s.objUsed -= prev.size
-			c.objUsed.Add(-prev.size)
-			c.objCount.Add(-1)
-		}
-	}
-	key := streamCacheKey{ref: ref, embedded: embedded}
-	size := int64(len(stream.Data)) + 256
-	if s.streams != nil {
-		if entry, ok := s.streams[key]; ok {
-			s.unlinkStreamLocked(entry)
-			delete(s.streams, key)
-			s.used -= entry.size
-			c.used.Add(-entry.size)
-		}
-	}
-	if c.budget <= 0 || size > c.budget {
-		s.mu.Unlock()
-		return
-	}
-	if s.streams == nil {
-		s.streams = make(map[streamCacheKey]*objectCacheEntry)
-	}
-	entry := &objectCacheEntry{key: key, value: stream, size: size}
-	entry.refBit.Store(1)
-	s.streams[key] = entry
-	s.linkStreamLocked(entry)
-	s.used += size
-	totalUsed := c.used.Add(size)
-	for totalUsed > c.budget {
-		freed := s.evictOneClockLocked(entry)
-		if freed == 0 {
-			break
-		}
-		totalUsed = c.used.Add(-freed)
-	}
-	s.mu.Unlock()
-	if totalUsed > c.budget {
-		c.evictAcrossShards(idx, entry)
-	}
-}
-
-// evictObjectsAcrossShards 按跨分片Clock轮询公平释放非流对象缓存直至总字节不超过预算
-// 入参: skipShard 跳过起始分片, skipEntry 不允许淘汰的新写入节点
-func (c *objectCache) evictObjectsAcrossShards(skipShard uint32, skipEntry *objectValueEntry) {
-	nShards := len(c.shards)
-	for round := 0; !c.isClosed() && c.objUsed.Load() > c.objBudget; round++ {
-		progressed := false
-		for step := 0; step < nShards && !c.isClosed() && c.objUsed.Load() > c.objBudget; step++ {
-			idx := c.objEvictCursor.Add(1) & c.shardMask
-			if round == 0 && idx == skipShard {
-				continue
-			}
-			s := &c.shards[idx]
-			s.mu.Lock()
-			if c.isClosed() {
-				s.mu.Unlock()
-				return
-			}
-			if c.objUsed.Load() > c.objBudget {
-				if freed := s.evictOneObjectClockLocked(skipEntry); freed > 0 {
-					c.objCount.Add(-1)
-					c.objUsed.Add(-freed)
-					progressed = true
-				}
-			}
-			s.mu.Unlock()
-		}
-		if !progressed && (round > 0 || nShards <= 1) {
-			return
-		}
-	}
-}
-
-// evictAcrossShards 按跨分片Clock轮询公平释放流缓存直至总字节不超过预算
-// 入参: skipShard 跳过起始分片, skipEntry 不允许淘汰的新写入节点
-func (c *objectCache) evictAcrossShards(skipShard uint32, skipEntry *objectCacheEntry) {
-	nShards := len(c.shards)
-	for round := 0; !c.isClosed() && c.used.Load() > c.budget; round++ {
-		progressed := false
-		for step := 0; step < nShards && !c.isClosed() && c.used.Load() > c.budget; step++ {
-			idx := c.evictCursor.Add(1) & c.shardMask
-			if round == 0 && idx == skipShard {
-				continue
-			}
-			s := &c.shards[idx]
-			s.mu.Lock()
-			if c.isClosed() {
-				s.mu.Unlock()
-				return
-			}
-			if c.used.Load() > c.budget {
-				if freed := s.evictOneClockLocked(skipEntry); freed > 0 {
-					c.used.Add(-freed)
-					progressed = true
-				}
-			}
-			s.mu.Unlock()
-		}
-		if !progressed && (round > 0 || nShards <= 1) {
-			return
-		}
-	}
-}
-
-// has 检查引用是否已在缓存中，不改变淘汰顺序
-// 入参: ref 对象引用
-// 返回: bool 是否已缓存
-func (c *objectCache) has(ref Reference) bool {
-	if c == nil || c.isClosed() || len(c.shards) == 0 {
+	if r == nil {
 		return false
 	}
-	s := &c.shards[c.shardIndex(ref)]
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if c.isClosed() {
+	return objReader == r || sameObjectCache(objCache, r.cache)
+}
+
+// rootHasWarning 返回根阅读器是否配置诊断回调，子视图读取不可变副本避免并发竞态
+// 返回: bool 根阅读器是否启用诊断
+func (r *Reader) rootHasWarning() bool {
+	if r == nil {
 		return false
 	}
-	if s.pinned != nil {
-		if _, ok := s.pinned[ref]; ok {
-			return true
-		}
+	if r.owner != nil {
+		return r.ownerHasWarning
 	}
-	if s.objects != nil {
-		if _, ok := s.objects[ref]; ok {
-			return true
-		}
-	}
-	if s.streams != nil {
-		if _, ok := s.streams[streamCacheKey{ref: ref, embedded: false}]; ok {
-			return true
-		}
-		if _, ok := s.streams[streamCacheKey{ref: ref, embedded: true}]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-// delete 移除非固定缓存条目
-// 入参: ref 对象引用
-func (c *objectCache) delete(ref Reference) {
-	if c == nil || len(c.shards) == 0 {
-		return
-	}
-	s := &c.shards[c.shardIndex(ref)]
-	s.mu.Lock()
-	if s.objects != nil {
-		if prev, existed := s.objects[ref]; existed {
-			s.unlinkObjectLocked(prev)
-			delete(s.objects, ref)
-			s.objUsed -= prev.size
-			c.objUsed.Add(-prev.size)
-			c.objCount.Add(-1)
-		}
-	}
-	if s.streams != nil {
-		for _, mode := range [2]bool{false, true} {
-			key := streamCacheKey{ref: ref, embedded: mode}
-			if entry, ok := s.streams[key]; ok {
-				s.unlinkStreamLocked(entry)
-				delete(s.streams, key)
-				s.used -= entry.size
-				c.used.Add(-entry.size)
-			}
-		}
-	}
-	s.mu.Unlock()
-}
-
-// snapshot 复制当前全部缓存引用集合
-// 返回: map[Reference]bool 已缓存引用集合
-func (c *objectCache) snapshot() map[Reference]bool {
-	if c == nil {
-		return map[Reference]bool{}
-	}
-	result := make(map[Reference]bool, max(0, int(c.objCount.Load())))
-	for i := range c.shards {
-		s := &c.shards[i]
-		s.mu.RLock()
-		for ref := range s.pinned {
-			result[ref] = true
-		}
-		for ref := range s.objects {
-			result[ref] = true
-		}
-		for key := range s.streams {
-			result[key.ref] = true
-		}
-		s.mu.RUnlock()
-	}
-	return result
-}
-
-// pruneObjectsIfOver 当非流对象缓存超过上限时清理不在保留集合中的条目
-// 入参: keep 需要保留的引用集合, limit 非流对象条目上限
-func (c *objectCache) pruneObjectsIfOver(keep map[Reference]bool, limit int) {
-	if c == nil || c.objCount.Load() <= int64(limit) {
-		return
-	}
-	for i := range c.shards {
-		s := &c.shards[i]
-		s.mu.Lock()
-		if len(s.objects) > 0 {
-			removed := int64(0)
-			freed := int64(0)
-			for ref, entry := range s.objects {
-				if !keep[ref] {
-					s.unlinkObjectLocked(entry)
-					delete(s.objects, ref)
-					s.objUsed -= entry.size
-					freed += entry.size
-					removed++
-				}
-			}
-			if removed > 0 {
-				c.objCount.Add(-removed)
-				c.objUsed.Add(-freed)
-			}
-		}
-		s.mu.Unlock()
-	}
-}
-
-// prune 删除不在保留集合中的非固定缓存条目
-// 入参: keep 需要保留的引用集合
-func (c *objectCache) prune(keep map[Reference]bool) {
-	if c == nil {
-		return
-	}
-	for i := range c.shards {
-		s := &c.shards[i]
-		s.mu.Lock()
-		removedObjs := int64(0)
-		freedObjs := int64(0)
-		for ref, entry := range s.objects {
-			if !keep[ref] {
-				s.unlinkObjectLocked(entry)
-				delete(s.objects, ref)
-				s.objUsed -= entry.size
-				freedObjs += entry.size
-				removedObjs++
-			}
-		}
-		if removedObjs > 0 {
-			c.objCount.Add(-removedObjs)
-			c.objUsed.Add(-freedObjs)
-		}
-		freedBytes := int64(0)
-		for key, entry := range s.streams {
-			if !keep[key.ref] {
-				s.unlinkStreamLocked(entry)
-				delete(s.streams, key)
-				s.used -= entry.size
-				freedBytes += entry.size
-			}
-		}
-		if freedBytes > 0 {
-			c.used.Add(-freedBytes)
-		}
-		s.mu.Unlock()
-	}
-}
-
-// cloneWithPinned 复制缓存并附加不参与淘汰的固定替换对象
-// 入参: pinned 固定替换对象映射
-// 返回: *objectCache 独立缓存副本
-func (c *objectCache) cloneWithPinned(pinned map[Reference]Object) *objectCache {
-	budget := int64(streamCacheBudget)
-	objBudget := int64(objectCacheBudget)
-	shardCount := objectCacheShards
-	if c != nil {
-		budget = c.budget
-		objBudget = c.objBudget
-		if len(c.shards) > 0 {
-			shardCount = len(c.shards)
-		}
-	}
-	clone := newObjectCacheWithOptions(budget, objBudget, shardCount)
-	for ref, value := range pinned {
-		s := &clone.shards[clone.shardIndex(ref)]
-		if s.pinned == nil {
-			s.pinned = make(map[Reference]Object)
-		}
-		s.pinned[ref] = value
-	}
-	if c == nil {
-		return clone
-	}
-	clone.origin = c.origin
-	for i := range c.shards {
-		src := &c.shards[i]
-		dst := &clone.shards[i]
-		src.mu.RLock()
-		if len(src.pinned) > 0 {
-			if dst.pinned == nil {
-				dst.pinned = make(map[Reference]Object, len(src.pinned))
-			}
-			for ref, value := range src.pinned {
-				if _, overridden := dst.pinned[ref]; !overridden {
-					dst.pinned[ref] = value
-				}
-			}
-		}
-		if src.objHand != nil {
-			dst.objects = make(map[Reference]*objectValueEntry, len(src.objects))
-			for cur := src.objHand; ; {
-				if _, overridden := dst.pinned[cur.key]; !overridden {
-					item := &objectValueEntry{key: cur.key, value: cur.value, size: cur.size}
-					item.refBit.Store(cur.refBit.Load())
-					dst.objects[item.key] = item
-					dst.linkObjectLocked(item)
-					dst.objUsed += item.size
-					clone.objUsed.Add(item.size)
-					clone.objCount.Add(1)
-				}
-				cur = cur.next
-				if cur == src.objHand {
-					break
-				}
-			}
-		}
-		if src.hand != nil {
-			dst.streams = make(map[streamCacheKey]*objectCacheEntry, len(src.streams))
-			for cur := src.hand; ; {
-				if _, overridden := dst.pinned[cur.key.ref]; !overridden {
-					item := &objectCacheEntry{key: cur.key, value: cur.value, size: cur.size}
-					item.refBit.Store(cur.refBit.Load())
-					dst.streams[item.key] = item
-					dst.linkStreamLocked(item)
-					dst.used += item.size
-					clone.used.Add(item.size)
-				}
-				cur = cur.next
-				if cur == src.hand {
-					break
-				}
-			}
-		}
-		src.mu.RUnlock()
-	}
-	return clone
-}
-
-// closeAll 标记缓存关闭并逐分片清空全部缓存条目
-func (c *objectCache) closeAll() {
-	if c == nil {
-		return
-	}
-	c.closed.Store(true)
-	for i := range c.shards {
-		s := &c.shards[i]
-		s.mu.Lock()
-		clear(s.objects)
-		clear(s.pinned)
-		clear(s.streams)
-		s.objects = nil
-		s.objHand = nil
-		s.objUsed = 0
-		s.pinned = nil
-		s.streams = nil
-		s.hand = nil
-		s.used = 0
-		s.mu.Unlock()
-	}
-	c.used.Store(0)
-	c.objUsed.Store(0)
-	c.objCount.Store(0)
+	return r.warning != nil
 }
 
 // isUnsharedRoot 判断阅读器是否为未派生并发视图的根阅读器
@@ -1585,6 +775,42 @@ func (r *Reader) setXrefEntry(number int64, entry xrefEntry) {
 		r.xref = next
 	}
 	r.xrefData.mu.Unlock()
+}
+
+// SetDeviceColorProfile 就地更新默认设备色ICC配置文件并清理颜色空间缓存，传nil清除配置，校验失败时保持原配置不变
+// 入参: profile ICC配置文件字节，nil表示清除配置
+// 返回: error 校验或阅读器关闭错误
+func (r *Reader) SetDeviceColorProfile(profile []byte) error {
+	if r == nil {
+		return fmt.Errorf("invalid reader")
+	}
+	if r.isClosed() {
+		return os.ErrClosed
+	}
+	nextProfile, err := buildDeviceColorProfile(profile)
+	if err != nil {
+		return err
+	}
+	cache := r.cache
+	if cache != nil {
+		cache.lifeMu.Lock()
+		defer cache.lifeMu.Unlock()
+		if r.closed || cache.isClosed() {
+			return os.ErrClosed
+		}
+	}
+	r.deviceProfile = nextProfile
+	if r.shared != nil {
+		r.shared.iccMu.Lock()
+		clear(r.shared.colorProfiles)
+		r.shared.colorProfiles = nil
+		clear(r.shared.iccByRef)
+		r.shared.iccByRef = nil
+		r.shared.iccCacheBytes = 0
+		r.shared.iccMu.Unlock()
+	}
+	r.colorProfiles = nil
+	return nil
 }
 
 // isClosed 判断阅读器自身或共享源缓存是否已关闭，支持派生视图并发安全检查
@@ -1948,25 +1174,6 @@ func (r *Reader) insideIndexedStream(offset int64, target Reference) (bool, erro
 	}
 	length, ok := lengthObject.(Integer)
 	return !ok || length < 0 || offset-start < int64(length), nil
-}
-
-// Error 返回原始对象解密错误描述
-// 返回: string 错误描述
-func (e *objectSecurityError) Error() string {
-	return e.err.Error()
-}
-
-// Unwrap 保留原始对象解密错误供调用方检查
-// 返回: error 原始错误
-func (e *objectSecurityError) Unwrap() error {
-	return e.err
-}
-
-// Is 使对象安全错误匹配导出哨兵错误ErrDecrypt
-// 入参: target 目标错误
-// 返回: bool 是否匹配ErrDecrypt
-func (e *objectSecurityError) Is(target error) bool {
-	return target == ErrDecrypt
 }
 
 // loadCrossReferences 按文件尾声明读取交叉引用链并保留最新条目
@@ -2849,21 +2056,6 @@ func (r *Reader) streamExtent(start, length int64, ref Reference) (int64, int64,
 	return actual, candidateEnd, -1, nil
 }
 
-// objectBoundary 检查后续对象头或交叉引用边界，不解析后续对象内容
-// 返回: bool 是否位于明确的对象边界
-func (p *objectParser) objectBoundary() bool {
-	token := p.token()
-	if token == "xref" || token == "trailer" || token == "startxref" {
-		return true
-	}
-	number, err := strconv.ParseInt(token, 10, 64)
-	if err != nil || number <= 0 {
-		return false
-	}
-	generation, err := strconv.ParseInt(p.token(), 10, 64)
-	return err == nil && generation >= 0 && generation <= 65535 && p.token() == "obj"
-}
-
 // readXref 读取传统或流式交叉引用区段，并返回实际定位的区段偏移与嵌入基址
 // 入参: offset 交叉引用区段的字节偏移, limit 剩余允许加载的最大条目数, allowRebase 是否允许探测嵌入PDF基址
 // 返回: Dictionary 尾字典或交叉引用流字典, map[int64]xrefEntry 交叉引用条目, int64 实际区段偏移, int64 嵌入PDF基址, error 读取或解析错误
@@ -3286,71 +2478,6 @@ func (r *Reader) readXrefStream(offset int64, limit int64) (Dictionary, map[int6
 	return dict, entries, nil
 }
 
-// linkObjStmLocked 将对象流缓存节点插入共享Clock循环链表，调用方须持有objStmMu写锁
-// 入参: node 待插入节点
-func (s *readerSharedCache) linkObjStmLocked(node *objStmCacheNode) {
-	if s.objStmHand == nil {
-		node.prev = node
-		node.next = node
-		s.objStmHand = node
-		return
-	}
-	prev := s.objStmHand.prev
-	node.prev = prev
-	node.next = s.objStmHand
-	prev.next = node
-	s.objStmHand.prev = node
-}
-
-// unlinkObjStmLocked 将对象流缓存节点从共享Clock循环链表摘除，调用方须持有objStmMu写锁
-// 入参: node 待摘除节点
-func (s *readerSharedCache) unlinkObjStmLocked(node *objStmCacheNode) {
-	if node.next == node {
-		s.objStmHand = nil
-	} else {
-		node.prev.next = node.next
-		node.next.prev = node.prev
-		if s.objStmHand == node {
-			s.objStmHand = node.next
-		}
-	}
-	node.prev = nil
-	node.next = nil
-}
-
-// evictOneObjStmLocked 按Clock算法淘汰共享缓存中一个非skip对象流，调用方须持有objStmMu写锁
-// 入参: skip 保留不淘汰的新插入节点
-// 返回: bool 是否成功淘汰节点
-func (s *readerSharedCache) evictOneObjStmLocked(skip *objStmCacheNode) bool {
-	if s.objStmHand == nil {
-		return false
-	}
-	maxSteps := len(s.objStms)*2 + 2
-	for range maxSteps {
-		cur := s.objStmHand
-		if cur == nil {
-			return false
-		}
-		if cur == skip {
-			if cur.next == cur {
-				return false
-			}
-			s.objStmHand = cur.next
-			continue
-		}
-		if cur.refBit.Load() != 0 {
-			cur.refBit.Store(0)
-			s.objStmHand = cur.next
-			continue
-		}
-		s.unlinkObjStmLocked(cur)
-		delete(s.objStms, cur.key)
-		s.objStmUsed -= cur.entry.stream.bytes
-		return true
-	}
-	return false
-}
-
 // snapshotObjectStreams 复制当前对象流缓存状态
 // 返回: objectStreamSnapshot 缓存快照
 func (r *Reader) snapshotObjectStreams() objectStreamSnapshot {
@@ -3694,4 +2821,923 @@ func (r *Reader) readObjectStreamLimit(ref Reference, limit int64) (*objectStrea
 	}
 	offsets = append(offsets, int64(len(data))-first)
 	return &objectStream{reference: ref, data: data[first:], ids: ids, offsets: offsets, bytes: int64(cap(data)) + 8*(count*2+1)}, nil
+}
+
+// get 查询指定对象编号的交叉引用条目
+// 入参: id 对象编号
+// 返回: xrefEntry 交叉引用条目, bool 是否存在
+func (t *xrefTable) get(id int64) (xrefEntry, bool) {
+	if t == nil {
+		return xrefEntry{}, false
+	}
+	if id >= 0 && id < int64(len(t.dense)) {
+		e := t.dense[id]
+		return e, e.present
+	}
+	if t.sparse != nil {
+		e, ok := t.sparse[id]
+		return e, ok
+	}
+	return xrefEntry{}, false
+}
+
+// set 写入或更新单个交叉引用条目（仅在独占构建或写时复制后调用）
+// 入参: id 对象编号, entry 交叉引用条目
+func (t *xrefTable) set(id int64, entry xrefEntry) {
+	entry.present = true
+	if id >= 0 && id < int64(len(t.dense)) {
+		if !t.dense[id].present {
+			t.count++
+		}
+		t.dense[id] = entry
+		return
+	}
+	if t.sparse == nil {
+		t.sparse = make(map[int64]xrefEntry)
+	}
+	if _, existed := t.sparse[id]; !existed {
+		t.count++
+	}
+	t.sparse[id] = entry
+}
+
+// len 返回交叉引用表中有效条目总数
+// 返回: int 条目数
+func (t *xrefTable) len() int {
+	if t == nil {
+		return 0
+	}
+	return t.count
+}
+
+// forEach 遍历全部交叉引用条目，回调返回false提前终止
+// 入参: fn 遍历回调函数
+func (t *xrefTable) forEach(fn func(id int64, entry xrefEntry) bool) {
+	if t == nil {
+		return
+	}
+	for id, e := range t.dense {
+		if e.present {
+			if !fn(int64(id), e) {
+				return
+			}
+		}
+	}
+	for id, e := range t.sparse {
+		if !fn(id, e) {
+			return
+		}
+	}
+}
+
+// clone 复制交叉引用表供写时复制或独立重写视图使用
+// 返回: *xrefTable 独立副本
+func (t *xrefTable) clone() *xrefTable {
+	if t == nil {
+		return &xrefTable{}
+	}
+	out := &xrefTable{count: t.count}
+	if len(t.dense) > 0 {
+		out.dense = make([]xrefEntry, len(t.dense))
+		copy(out.dense, t.dense)
+	}
+	if len(t.sparse) > 0 {
+		out.sparse = maps.Clone(t.sparse)
+	}
+	return out
+}
+
+// lookupIndex 在异常恢复路径按需懒构建对象号到槽位映射，避免常规读取分配大map
+// 入参: id 对象编号
+// 返回: int64 槽位索引, bool 是否存在
+func (s *objectStream) lookupIndex(id int64) (int64, bool) {
+	s.indicesOnce.Do(func() {
+		m := make(map[int64]int64, len(s.ids))
+		for i, num := range s.ids {
+			m[num] = int64(i)
+		}
+		s.indices = m
+	})
+	idx, ok := s.indices[id]
+	return idx, ok
+}
+
+// do 合并相同键的并发加载，隔离调用方Context取消错误
+// 入参: ctx 可选取消Context, key 去重键, fn 实际加载函数
+// 返回: V 加载结果, error 加载或取消错误
+func (g *singleFlight[K, V]) do(ctx context.Context, key K, fn func() (V, error)) (V, error) {
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				var zero V
+				return zero, err
+			}
+		}
+		g.mu.Lock()
+		if call, ok := g.calls[key]; ok {
+			g.mu.Unlock()
+			if ctx != nil {
+				select {
+				case <-call.done:
+				case <-ctx.Done():
+					var zero V
+					return zero, ctx.Err()
+				}
+			} else {
+				<-call.done
+			}
+			if call.err != nil && (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) && (ctx == nil || ctx.Err() == nil) {
+				continue
+			}
+			return call.val, call.err
+		}
+		call := &flightCall[V]{done: make(chan struct{})}
+		if g.calls == nil {
+			g.calls = make(map[K]*flightCall[V])
+		}
+		g.calls[key] = call
+		g.mu.Unlock()
+		val, err := g.runCall(key, call, fn)
+		return val, err
+	}
+}
+
+// runCall 执行实际加载回调并确保无论正常返回或异常均清理挂起项并唤醒等待者
+// 入参: key 去重键, call 本次调用节点, fn 加载回调
+// 返回: V 加载结果, error 加载错误
+func (g *singleFlight[K, V]) runCall(key K, call *flightCall[V], fn func() (V, error)) (V, error) {
+	defer func() {
+		g.mu.Lock()
+		delete(g.calls, key)
+		g.mu.Unlock()
+		close(call.done)
+	}()
+	call.val, call.err = fn()
+	return call.val, call.err
+}
+
+// clear 释放共享缓存中保留的全部字体、对象流及ICC配置引用
+func (s *readerSharedCache) clear() {
+	if s == nil {
+		return
+	}
+	s.fontMu.Lock()
+	clear(s.fonts)
+	s.fonts = nil
+	s.fontHand = nil
+	s.fontCacheBytes = 0
+	s.fontMu.Unlock()
+	s.objStmMu.Lock()
+	clear(s.objStms)
+	s.objStms = nil
+	s.objStmHand = nil
+	s.objStmUsed = 0
+	s.objStmMu.Unlock()
+	s.iccMu.Lock()
+	clear(s.colorProfiles)
+	s.colorProfiles = nil
+	clear(s.iccByRef)
+	s.iccByRef = nil
+	s.iccCacheBytes = 0
+	s.iccMu.Unlock()
+}
+
+// linkObjStmLocked 将对象流缓存节点插入共享Clock循环链表，调用方须持有objStmMu写锁
+// 入参: node 待插入节点
+func (s *readerSharedCache) linkObjStmLocked(node *objStmCacheNode) {
+	if s.objStmHand == nil {
+		node.prev = node
+		node.next = node
+		s.objStmHand = node
+		return
+	}
+	prev := s.objStmHand.prev
+	node.prev = prev
+	node.next = s.objStmHand
+	prev.next = node
+	s.objStmHand.prev = node
+}
+
+// unlinkObjStmLocked 将对象流缓存节点从共享Clock循环链表摘除，调用方须持有objStmMu写锁
+// 入参: node 待摘除节点
+func (s *readerSharedCache) unlinkObjStmLocked(node *objStmCacheNode) {
+	if node.next == node {
+		s.objStmHand = nil
+	} else {
+		node.prev.next = node.next
+		node.next.prev = node.prev
+		if s.objStmHand == node {
+			s.objStmHand = node.next
+		}
+	}
+	node.prev = nil
+	node.next = nil
+}
+
+// evictOneObjStmLocked 按Clock算法淘汰共享缓存中一个非skip对象流，调用方须持有objStmMu写锁
+// 入参: skip 保留不淘汰的新插入节点
+// 返回: bool 是否成功淘汰节点
+func (s *readerSharedCache) evictOneObjStmLocked(skip *objStmCacheNode) bool {
+	if s.objStmHand == nil {
+		return false
+	}
+	maxSteps := len(s.objStms)*2 + 2
+	for range maxSteps {
+		cur := s.objStmHand
+		if cur == nil {
+			return false
+		}
+		if cur == skip {
+			if cur.next == cur {
+				return false
+			}
+			s.objStmHand = cur.next
+			continue
+		}
+		if cur.refBit.Load() != 0 {
+			cur.refBit.Store(0)
+			s.objStmHand = cur.next
+			continue
+		}
+		s.unlinkObjStmLocked(cur)
+		delete(s.objStms, cur.key)
+		s.objStmUsed -= cur.entry.stream.bytes
+		return true
+	}
+	return false
+}
+
+// linkStreamLocked 将流缓存节点插入分片Clock循环链表，调用方须持有分片写锁
+// 入参: entry 待插入节点
+func (s *objectCacheShard) linkStreamLocked(entry *objectCacheEntry) {
+	if s.hand == nil {
+		entry.prev = entry
+		entry.next = entry
+		s.hand = entry
+		return
+	}
+	prev := s.hand.prev
+	entry.prev = prev
+	entry.next = s.hand
+	prev.next = entry
+	s.hand.prev = entry
+}
+
+// unlinkStreamLocked 将流缓存节点从分片Clock循环链表摘除，调用方须持有分片写锁
+// 入参: entry 待摘除节点
+func (s *objectCacheShard) unlinkStreamLocked(entry *objectCacheEntry) {
+	if entry.next == entry {
+		s.hand = nil
+	} else {
+		entry.prev.next = entry.next
+		entry.next.prev = entry.prev
+		if s.hand == entry {
+			s.hand = entry.next
+		}
+	}
+	entry.prev = nil
+	entry.next = nil
+}
+
+// evictOneClockLocked 在分片内按Clock算法淘汰一个流节点并返回释放字节数，调用方须持有分片写锁
+// 入参: skip 不允许淘汰的当前节点，可为nil
+// 返回: int64 释放的字节数
+func (s *objectCacheShard) evictOneClockLocked(skip *objectCacheEntry) int64 {
+	if s.hand == nil {
+		return 0
+	}
+	maxSteps := len(s.streams)*2 + 2
+	for range maxSteps {
+		cur := s.hand
+		if cur == nil {
+			return 0
+		}
+		if cur == skip {
+			if cur.next == cur {
+				return 0
+			}
+			s.hand = cur.next
+			continue
+		}
+		if cur.refBit.Load() != 0 {
+			cur.refBit.Store(0)
+			s.hand = cur.next
+			continue
+		}
+		s.unlinkStreamLocked(cur)
+		delete(s.streams, cur.key)
+		s.used -= cur.size
+		return cur.size
+	}
+	return 0
+}
+
+// linkObjectLocked 将非流对象节点插入分片Clock循环链表，调用方须持有分片写锁
+// 入参: entry 待插入节点
+func (s *objectCacheShard) linkObjectLocked(entry *objectValueEntry) {
+	if s.objHand == nil {
+		entry.prev = entry
+		entry.next = entry
+		s.objHand = entry
+		return
+	}
+	prev := s.objHand.prev
+	entry.prev = prev
+	entry.next = s.objHand
+	prev.next = entry
+	s.objHand.prev = entry
+}
+
+// unlinkObjectLocked 将非流对象节点从分片Clock循环链表摘除，调用方须持有分片写锁
+// 入参: entry 待摘除节点
+func (s *objectCacheShard) unlinkObjectLocked(entry *objectValueEntry) {
+	if entry.next == entry {
+		s.objHand = nil
+	} else {
+		entry.prev.next = entry.next
+		entry.next.prev = entry.prev
+		if s.objHand == entry {
+			s.objHand = entry.next
+		}
+	}
+	entry.prev = nil
+	entry.next = nil
+}
+
+// evictOneObjectClockLocked 在分片内按Clock算法淘汰一个非流对象节点并返回释放字节数，调用方须持有分片写锁
+// 入参: skip 不允许淘汰的当前节点，可为nil
+// 返回: int64 释放的字节数
+func (s *objectCacheShard) evictOneObjectClockLocked(skip *objectValueEntry) int64 {
+	if s.objHand == nil {
+		return 0
+	}
+	maxSteps := len(s.objects)*2 + 2
+	for range maxSteps {
+		cur := s.objHand
+		if cur == nil {
+			return 0
+		}
+		if cur == skip {
+			if cur.next == cur {
+				return 0
+			}
+			s.objHand = cur.next
+			continue
+		}
+		if cur.refBit.Load() != 0 {
+			cur.refBit.Store(0)
+			s.objHand = cur.next
+			continue
+		}
+		s.unlinkObjectLocked(cur)
+		delete(s.objects, cur.key)
+		s.objUsed -= cur.size
+		return cur.size
+	}
+	return 0
+}
+
+// shardIndex 计算对象引用在当前缓存分片数组中的下标
+// 入参: ref 对象引用
+// 返回: uint32 分片下标
+func (c *objectCache) shardIndex(ref Reference) uint32 {
+	h := uint64(ref.Number)*0x9e3779b97f4a7c15 ^ uint64(ref.Generation)*0xbf58476d1ce4e5b9
+	return uint32(h^(h>>32)) & c.shardMask
+}
+
+// isClosed 检查对象缓存或其原始缓存是否已随根阅读器关闭
+// 返回: bool 是否已关闭
+func (c *objectCache) isClosed() bool {
+	if c == nil {
+		return false
+	}
+	if c.closed.Load() {
+		return true
+	}
+	return c.origin != nil && c.origin != c && c.origin.closed.Load()
+}
+
+// get 按流解密模式查询缓存对象，非流对象与流命中均仅持单分片读锁
+// 入参: ref 对象引用, embedded 是否按内嵌文件流模式查询
+// 返回: Object 缓存对象, bool 是否命中
+func (c *objectCache) get(ref Reference, embedded bool) (Object, bool) {
+	if c == nil || c.isClosed() || len(c.shards) == 0 {
+		return nil, false
+	}
+	s := &c.shards[c.shardIndex(ref)]
+	s.mu.RLock()
+	if c.isClosed() {
+		s.mu.RUnlock()
+		return nil, false
+	}
+	if s.pinned != nil {
+		if value, ok := s.pinned[ref]; ok {
+			s.mu.RUnlock()
+			return value, true
+		}
+	}
+	if s.objects != nil {
+		if entry, ok := s.objects[ref]; ok {
+			if entry.refBit.Load() == 0 {
+				entry.refBit.Store(1)
+			}
+			value := entry.value
+			s.mu.RUnlock()
+			return value, true
+		}
+	}
+	if s.streams != nil {
+		if entry, ok := s.streams[streamCacheKey{ref: ref, embedded: embedded}]; ok {
+			if entry.refBit.Load() == 0 {
+				entry.refBit.Store(1)
+			}
+			value := entry.value
+			s.mu.RUnlock()
+			return value, true
+		}
+	}
+	s.mu.RUnlock()
+	return nil, false
+}
+
+// set 按流解密模式写入对象缓存，非流对象与流对象均受独立字节预算与Clock淘汰约束
+// 入参: ref 对象引用, value 对象值, embedded 是否为内嵌文件流解密结果
+func (c *objectCache) set(ref Reference, value Object, embedded bool) {
+	if c == nil || c.isClosed() || len(c.shards) == 0 {
+		return
+	}
+	idx := c.shardIndex(ref)
+	s := &c.shards[idx]
+	s.mu.Lock()
+	if c.isClosed() {
+		s.mu.Unlock()
+		return
+	}
+	if s.pinned != nil {
+		if _, ok := s.pinned[ref]; ok {
+			s.pinned[ref] = value
+			s.mu.Unlock()
+			return
+		}
+	}
+	stream, isStream := value.(*Stream)
+	if !isStream {
+		if s.streams != nil {
+			for _, mode := range [2]bool{false, true} {
+				key := streamCacheKey{ref: ref, embedded: mode}
+				if entry, ok := s.streams[key]; ok {
+					s.unlinkStreamLocked(entry)
+					delete(s.streams, key)
+					s.used -= entry.size
+					c.used.Add(-entry.size)
+				}
+			}
+		}
+		if s.objects != nil {
+			if prev, ok := s.objects[ref]; ok {
+				s.unlinkObjectLocked(prev)
+				delete(s.objects, ref)
+				s.objUsed -= prev.size
+				c.objUsed.Add(-prev.size)
+				c.objCount.Add(-1)
+			}
+		}
+		if c.objBudget <= 0 {
+			s.mu.Unlock()
+			return
+		}
+		size := estimateObjectBytes(value, 0) + 64
+		if size > c.objBudget {
+			s.mu.Unlock()
+			return
+		}
+		if s.objects == nil {
+			s.objects = make(map[Reference]*objectValueEntry)
+		}
+		entry := &objectValueEntry{key: ref, value: value, size: size}
+		entry.refBit.Store(1)
+		s.objects[ref] = entry
+		s.linkObjectLocked(entry)
+		s.objUsed += size
+		c.objCount.Add(1)
+		totalObjUsed := c.objUsed.Add(size)
+		for totalObjUsed > c.objBudget {
+			freed := s.evictOneObjectClockLocked(entry)
+			if freed == 0 {
+				break
+			}
+			c.objCount.Add(-1)
+			totalObjUsed = c.objUsed.Add(-freed)
+		}
+		s.mu.Unlock()
+		if totalObjUsed > c.objBudget {
+			c.evictObjectsAcrossShards(idx, entry)
+		}
+		return
+	}
+	if s.objects != nil {
+		if prev, existed := s.objects[ref]; existed {
+			s.unlinkObjectLocked(prev)
+			delete(s.objects, ref)
+			s.objUsed -= prev.size
+			c.objUsed.Add(-prev.size)
+			c.objCount.Add(-1)
+		}
+	}
+	key := streamCacheKey{ref: ref, embedded: embedded}
+	size := int64(len(stream.Data)) + 256
+	if s.streams != nil {
+		if entry, ok := s.streams[key]; ok {
+			s.unlinkStreamLocked(entry)
+			delete(s.streams, key)
+			s.used -= entry.size
+			c.used.Add(-entry.size)
+		}
+	}
+	if c.budget <= 0 || size > c.budget {
+		s.mu.Unlock()
+		return
+	}
+	if s.streams == nil {
+		s.streams = make(map[streamCacheKey]*objectCacheEntry)
+	}
+	entry := &objectCacheEntry{key: key, value: stream, size: size}
+	entry.refBit.Store(1)
+	s.streams[key] = entry
+	s.linkStreamLocked(entry)
+	s.used += size
+	totalUsed := c.used.Add(size)
+	for totalUsed > c.budget {
+		freed := s.evictOneClockLocked(entry)
+		if freed == 0 {
+			break
+		}
+		totalUsed = c.used.Add(-freed)
+	}
+	s.mu.Unlock()
+	if totalUsed > c.budget {
+		c.evictAcrossShards(idx, entry)
+	}
+}
+
+// evictObjectsAcrossShards 按跨分片Clock轮询公平释放非流对象缓存直至总字节不超过预算
+// 入参: skipShard 跳过起始分片, skipEntry 不允许淘汰的新写入节点
+func (c *objectCache) evictObjectsAcrossShards(skipShard uint32, skipEntry *objectValueEntry) {
+	nShards := len(c.shards)
+	for round := 0; !c.isClosed() && c.objUsed.Load() > c.objBudget; round++ {
+		progressed := false
+		for step := 0; step < nShards && !c.isClosed() && c.objUsed.Load() > c.objBudget; step++ {
+			idx := c.objEvictCursor.Add(1) & c.shardMask
+			if round == 0 && idx == skipShard {
+				continue
+			}
+			s := &c.shards[idx]
+			s.mu.Lock()
+			if c.isClosed() {
+				s.mu.Unlock()
+				return
+			}
+			if c.objUsed.Load() > c.objBudget {
+				if freed := s.evictOneObjectClockLocked(skipEntry); freed > 0 {
+					c.objCount.Add(-1)
+					c.objUsed.Add(-freed)
+					progressed = true
+				}
+			}
+			s.mu.Unlock()
+		}
+		if !progressed && (round > 0 || nShards <= 1) {
+			return
+		}
+	}
+}
+
+// evictAcrossShards 按跨分片Clock轮询公平释放流缓存直至总字节不超过预算
+// 入参: skipShard 跳过起始分片, skipEntry 不允许淘汰的新写入节点
+func (c *objectCache) evictAcrossShards(skipShard uint32, skipEntry *objectCacheEntry) {
+	nShards := len(c.shards)
+	for round := 0; !c.isClosed() && c.used.Load() > c.budget; round++ {
+		progressed := false
+		for step := 0; step < nShards && !c.isClosed() && c.used.Load() > c.budget; step++ {
+			idx := c.evictCursor.Add(1) & c.shardMask
+			if round == 0 && idx == skipShard {
+				continue
+			}
+			s := &c.shards[idx]
+			s.mu.Lock()
+			if c.isClosed() {
+				s.mu.Unlock()
+				return
+			}
+			if c.used.Load() > c.budget {
+				if freed := s.evictOneClockLocked(skipEntry); freed > 0 {
+					c.used.Add(-freed)
+					progressed = true
+				}
+			}
+			s.mu.Unlock()
+		}
+		if !progressed && (round > 0 || nShards <= 1) {
+			return
+		}
+	}
+}
+
+// has 检查引用是否已在缓存中，不改变淘汰顺序
+// 入参: ref 对象引用
+// 返回: bool 是否已缓存
+func (c *objectCache) has(ref Reference) bool {
+	if c == nil || c.isClosed() || len(c.shards) == 0 {
+		return false
+	}
+	s := &c.shards[c.shardIndex(ref)]
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if c.isClosed() {
+		return false
+	}
+	if s.pinned != nil {
+		if _, ok := s.pinned[ref]; ok {
+			return true
+		}
+	}
+	if s.objects != nil {
+		if _, ok := s.objects[ref]; ok {
+			return true
+		}
+	}
+	if s.streams != nil {
+		if _, ok := s.streams[streamCacheKey{ref: ref, embedded: false}]; ok {
+			return true
+		}
+		if _, ok := s.streams[streamCacheKey{ref: ref, embedded: true}]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// delete 移除非固定缓存条目
+// 入参: ref 对象引用
+func (c *objectCache) delete(ref Reference) {
+	if c == nil || len(c.shards) == 0 {
+		return
+	}
+	s := &c.shards[c.shardIndex(ref)]
+	s.mu.Lock()
+	if s.objects != nil {
+		if prev, existed := s.objects[ref]; existed {
+			s.unlinkObjectLocked(prev)
+			delete(s.objects, ref)
+			s.objUsed -= prev.size
+			c.objUsed.Add(-prev.size)
+			c.objCount.Add(-1)
+		}
+	}
+	if s.streams != nil {
+		for _, mode := range [2]bool{false, true} {
+			key := streamCacheKey{ref: ref, embedded: mode}
+			if entry, ok := s.streams[key]; ok {
+				s.unlinkStreamLocked(entry)
+				delete(s.streams, key)
+				s.used -= entry.size
+				c.used.Add(-entry.size)
+			}
+		}
+	}
+	s.mu.Unlock()
+}
+
+// snapshot 复制当前全部缓存引用集合
+// 返回: map[Reference]bool 已缓存引用集合
+func (c *objectCache) snapshot() map[Reference]bool {
+	if c == nil {
+		return map[Reference]bool{}
+	}
+	result := make(map[Reference]bool, max(0, int(c.objCount.Load())))
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.RLock()
+		for ref := range s.pinned {
+			result[ref] = true
+		}
+		for ref := range s.objects {
+			result[ref] = true
+		}
+		for key := range s.streams {
+			result[key.ref] = true
+		}
+		s.mu.RUnlock()
+	}
+	return result
+}
+
+// pruneObjectsIfOver 当非流对象缓存超过上限时清理不在保留集合中的条目
+// 入参: keep 需要保留的引用集合, limit 非流对象条目上限
+func (c *objectCache) pruneObjectsIfOver(keep map[Reference]bool, limit int) {
+	if c == nil || c.objCount.Load() <= int64(limit) {
+		return
+	}
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		if len(s.objects) > 0 {
+			removed := int64(0)
+			freed := int64(0)
+			for ref, entry := range s.objects {
+				if !keep[ref] {
+					s.unlinkObjectLocked(entry)
+					delete(s.objects, ref)
+					s.objUsed -= entry.size
+					freed += entry.size
+					removed++
+				}
+			}
+			if removed > 0 {
+				c.objCount.Add(-removed)
+				c.objUsed.Add(-freed)
+			}
+		}
+		s.mu.Unlock()
+	}
+}
+
+// prune 删除不在保留集合中的非固定缓存条目
+// 入参: keep 需要保留的引用集合
+func (c *objectCache) prune(keep map[Reference]bool) {
+	if c == nil {
+		return
+	}
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		removedObjs := int64(0)
+		freedObjs := int64(0)
+		for ref, entry := range s.objects {
+			if !keep[ref] {
+				s.unlinkObjectLocked(entry)
+				delete(s.objects, ref)
+				s.objUsed -= entry.size
+				freedObjs += entry.size
+				removedObjs++
+			}
+		}
+		if removedObjs > 0 {
+			c.objCount.Add(-removedObjs)
+			c.objUsed.Add(-freedObjs)
+		}
+		freedBytes := int64(0)
+		for key, entry := range s.streams {
+			if !keep[key.ref] {
+				s.unlinkStreamLocked(entry)
+				delete(s.streams, key)
+				s.used -= entry.size
+				freedBytes += entry.size
+			}
+		}
+		if freedBytes > 0 {
+			c.used.Add(-freedBytes)
+		}
+		s.mu.Unlock()
+	}
+}
+
+// cloneWithPinned 复制缓存并附加不参与淘汰的固定替换对象
+// 入参: pinned 固定替换对象映射
+// 返回: *objectCache 独立缓存副本
+func (c *objectCache) cloneWithPinned(pinned map[Reference]Object) *objectCache {
+	budget := int64(streamCacheBudget)
+	objBudget := int64(objectCacheBudget)
+	shardCount := objectCacheShards
+	if c != nil {
+		budget = c.budget
+		objBudget = c.objBudget
+		if len(c.shards) > 0 {
+			shardCount = len(c.shards)
+		}
+	}
+	clone := newObjectCacheWithOptions(budget, objBudget, shardCount)
+	for ref, value := range pinned {
+		s := &clone.shards[clone.shardIndex(ref)]
+		if s.pinned == nil {
+			s.pinned = make(map[Reference]Object)
+		}
+		s.pinned[ref] = value
+	}
+	if c == nil {
+		return clone
+	}
+	clone.origin = c.origin
+	for i := range c.shards {
+		src := &c.shards[i]
+		dst := &clone.shards[i]
+		src.mu.RLock()
+		if len(src.pinned) > 0 {
+			if dst.pinned == nil {
+				dst.pinned = make(map[Reference]Object, len(src.pinned))
+			}
+			for ref, value := range src.pinned {
+				if _, overridden := dst.pinned[ref]; !overridden {
+					dst.pinned[ref] = value
+				}
+			}
+		}
+		if src.objHand != nil {
+			dst.objects = make(map[Reference]*objectValueEntry, len(src.objects))
+			for cur := src.objHand; ; {
+				if _, overridden := dst.pinned[cur.key]; !overridden {
+					item := &objectValueEntry{key: cur.key, value: cur.value, size: cur.size}
+					item.refBit.Store(cur.refBit.Load())
+					dst.objects[item.key] = item
+					dst.linkObjectLocked(item)
+					dst.objUsed += item.size
+					clone.objUsed.Add(item.size)
+					clone.objCount.Add(1)
+				}
+				cur = cur.next
+				if cur == src.objHand {
+					break
+				}
+			}
+		}
+		if src.hand != nil {
+			dst.streams = make(map[streamCacheKey]*objectCacheEntry, len(src.streams))
+			for cur := src.hand; ; {
+				if _, overridden := dst.pinned[cur.key.ref]; !overridden {
+					item := &objectCacheEntry{key: cur.key, value: cur.value, size: cur.size}
+					item.refBit.Store(cur.refBit.Load())
+					dst.streams[item.key] = item
+					dst.linkStreamLocked(item)
+					dst.used += item.size
+					clone.used.Add(item.size)
+				}
+				cur = cur.next
+				if cur == src.hand {
+					break
+				}
+			}
+		}
+		src.mu.RUnlock()
+	}
+	return clone
+}
+
+// closeAll 标记缓存关闭并逐分片清空全部缓存条目
+func (c *objectCache) closeAll() {
+	if c == nil {
+		return
+	}
+	c.closed.Store(true)
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		clear(s.objects)
+		clear(s.pinned)
+		clear(s.streams)
+		s.objects = nil
+		s.objHand = nil
+		s.objUsed = 0
+		s.pinned = nil
+		s.streams = nil
+		s.hand = nil
+		s.used = 0
+		s.mu.Unlock()
+	}
+	c.used.Store(0)
+	c.objUsed.Store(0)
+	c.objCount.Store(0)
+}
+
+// Error 返回原始对象解密错误描述
+// 返回: string 错误描述
+func (e *objectSecurityError) Error() string {
+	return e.err.Error()
+}
+
+// Unwrap 保留原始对象解密错误供调用方检查
+// 返回: error 原始错误
+func (e *objectSecurityError) Unwrap() error {
+	return e.err
+}
+
+// Is 使对象安全错误匹配导出哨兵错误ErrDecrypt
+// 入参: target 目标错误
+// 返回: bool 是否匹配ErrDecrypt
+func (e *objectSecurityError) Is(target error) bool {
+	return target == ErrDecrypt
+}
+
+// objectBoundary 检查后续对象头或交叉引用边界，不解析后续对象内容
+// 返回: bool 是否位于明确的对象边界
+func (p *objectParser) objectBoundary() bool {
+	token := p.token()
+	if token == "xref" || token == "trailer" || token == "startxref" {
+		return true
+	}
+	number, err := strconv.ParseInt(token, 10, 64)
+	if err != nil || number <= 0 {
+		return false
+	}
+	generation, err := strconv.ParseInt(p.token(), 10, 64)
+	return err == nil && generation >= 0 && generation <= 65535 && p.token() == "obj"
 }
