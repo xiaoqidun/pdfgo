@@ -163,6 +163,7 @@ type sceneBuilder struct {
 	tilingScenes    map[tilingSceneKey]*gfxgo.Scene
 	transferFilters map[*TransferFunction]*pdfTransferFilter
 	type3Scenes     map[type3SceneKey]*gfxgo.Scene
+	activeClipNode  *ClipNode
 	activeClips     []Path
 	knockoutObj     *TextObject
 	knockoutOpen    bool
@@ -718,6 +719,7 @@ func (b *sceneBuilder) visitor() Visitor {
 		MarkedContent:   b.visitMarkedContent,
 		OptionalContent: b.oc,
 		Warning:         b.warn,
+		BorrowPaths:     true,
 	}
 }
 
@@ -744,6 +746,7 @@ func (b *sceneBuilder) resetTransientLayers() {
 		b.rec.PopClip()
 		b.activeClips = b.activeClips[:len(b.activeClips)-1]
 	}
+	b.activeClipNode = nil
 }
 
 // closeKnockout 关闭正在进行的TextObject挖空图层
@@ -772,12 +775,28 @@ func (b *sceneBuilder) syncKnockout(obj *TextObject) {
 }
 
 // syncClips 按最长公共前缀增量更新当前裁剪图层栈
-// 入参: clips 目标裁剪路径序列
+// 入参: clips 目标裁剪链表尾节点
 // 返回: error 取消错误
-func (b *sceneBuilder) syncClips(clips []Path) error {
+func (b *sceneBuilder) syncClips(clips *ClipNode) error {
+	if clips == b.activeClipNode {
+		return nil
+	}
+	n := clips.Len()
+	var stackBuf [32]Path
+	var target []Path
+	if n > 0 {
+		if n <= len(stackBuf) {
+			target = stackBuf[:n]
+		} else {
+			target = make([]Path, n)
+		}
+		for cur, idx := clips, n-1; cur != nil && idx >= 0; cur, idx = cur.Parent, idx-1 {
+			target[idx] = cur.Path
+		}
+	}
 	common := 0
-	limit := min(len(b.activeClips), len(clips))
-	for common < limit && pathsEqual(b.activeClips[common], clips[common]) {
+	limit := min(len(b.activeClips), len(target))
+	for common < limit && pathsEqual(b.activeClips[common], target[common]) {
 		common++
 	}
 	if common < len(b.activeClips) {
@@ -787,18 +806,20 @@ func (b *sceneBuilder) syncClips(clips []Path) error {
 			b.activeClips = b.activeClips[:len(b.activeClips)-1]
 		}
 	}
-	for i := common; i < len(clips); i++ {
-		gp, err := b.convertClipPath(clips[i])
+	for i := common; i < len(target); i++ {
+		gp, err := b.convertClipPath(target[i])
 		if err != nil {
+			b.activeClipNode = nil
 			return err
 		}
 		rule := gfxgo.FillNonZero
-		if clips[i].EvenOdd {
+		if target[i].EvenOdd {
 			rule = gfxgo.FillEvenOdd
 		}
 		b.rec.PushClip(gp, rule)
-		b.activeClips = append(b.activeClips, clips[i])
+		b.activeClips = append(b.activeClips, target[i])
 	}
+	b.activeClipNode = clips
 	return nil
 }
 
@@ -806,12 +827,13 @@ func (b *sceneBuilder) syncClips(clips []Path) error {
 // 入参: a 路径A, b 路径B
 // 返回: bool 是否一致
 func pathsEqual(a, b Path) bool {
-	if a.EvenOdd != b.EvenOdd || len(a.Segments) != len(b.Segments) || len(a.Text) != len(b.Text) {
+	if a.EvenOdd != b.EvenOdd || len(a.Ops) != len(b.Ops) || len(a.Points) != len(b.Points) || len(a.Text) != len(b.Text) {
 		return false
 	}
-	sameSegs := len(a.Segments) == 0 || &a.Segments[0] == &b.Segments[0]
+	sameOps := len(a.Ops) == 0 || &a.Ops[0] == &b.Ops[0]
+	samePts := len(a.Points) == 0 || &a.Points[0] == &b.Points[0]
 	sameText := len(a.Text) == 0 || &a.Text[0] == &b.Text[0]
-	if sameSegs && sameText {
+	if sameOps && samePts && sameText {
 		return true
 	}
 	if !sameText {
@@ -821,19 +843,17 @@ func pathsEqual(a, b Path) bool {
 			}
 		}
 	}
-	if !sameSegs {
-		for i := range a.Segments {
-			sa, sb := a.Segments[i], b.Segments[i]
-			if sa.Operator != sb.Operator || len(sa.Points) != len(sb.Points) {
+	if !sameOps {
+		for i := range a.Ops {
+			if a.Ops[i] != b.Ops[i] {
 				return false
 			}
-			if len(sa.Points) > 0 && &sa.Points[0] == &sb.Points[0] {
-				continue
-			}
-			for k := range sa.Points {
-				if sa.Points[k] != sb.Points[k] {
-					return false
-				}
+		}
+	}
+	if !samePts {
+		for i := range a.Points {
+			if a.Points[i] != b.Points[i] {
+				return false
 			}
 		}
 	}
@@ -1220,6 +1240,7 @@ func (b *sceneBuilder) visitGroup(mark GroupMark, walk func(Visitor) error) erro
 			b.rec.PopClip()
 			b.activeClips = b.activeClips[:len(b.activeClips)-1]
 		}
+		b.activeClipNode = nil
 	}
 	var mask *gfxgo.SoftMask
 	if mark.SoftMask != nil && b.softMaskDepth < 8 {
@@ -1367,11 +1388,12 @@ func (b *sceneBuilder) renderType3Glyph(mark TextMark, index int) error {
 	localMark.Style.SoftMask = nil
 	localMark.Style.Transfer = nil
 	if mark.state != nil {
-		stCopy := *mark.state
-		stCopy.style.Clips = nil
-		stCopy.style.BlendMode = "Normal"
-		stCopy.style.SoftMask = nil
-		stCopy.style.Transfer = nil
+		stCopy := mark.state.detach()
+		stCopy.clips = nil
+		ex := stCopy.editExtra()
+		ex.blendMode = "Normal"
+		ex.softMask = nil
+		ex.transfer = nil
 		localMark.state = &stCopy
 	}
 	glyphRec := gfxgo.NewRecorder()
@@ -1806,7 +1828,9 @@ func (b *sceneBuilder) buildTilingPaint(p Paint, alpha float64) (gfxgo.Paint, bo
 	if !isZeroMatrix(tp.Matrix) {
 		mat = pdfMatrixToGFX(tp.Matrix)
 	}
-	canCache := tp.stream != nil && b.tilingScenes != nil && tp.initial.style.Transfer == nil && tp.initial.style.SoftMask == nil && len(tp.initial.style.Dash) == 0 && tp.initial.style.LineWidth == 1 && tp.initial.style.Cap == 0 && tp.initial.style.Join == 0 && tp.initial.style.MiterLimit == 10 && tp.initial.fillSpace == "DeviceGray" && tp.initial.strokeSpace == "DeviceGray" && tp.initial.style.Fill.RGB == ([3]float64{}) && tp.initial.style.Stroke.RGB == ([3]float64{})
+	tpPaint := tp.initial.readPaint()
+	tpExtra := tp.initial.readExtra()
+	canCache := tp.stream != nil && b.tilingScenes != nil && tpExtra.transfer == nil && tpExtra.softMask == nil && len(tpExtra.dash) == 0 && tp.initial.lineWidth == 1 && tp.initial.lineCap == 0 && tp.initial.lineJoin == 0 && tpExtra.miterLimit == 10 && tpPaint.fillSpace == "DeviceGray" && tpPaint.strokeSpace == "DeviceGray" && tpPaint.fill.RGB == ([3]float64{}) && tpPaint.stroke.RGB == ([3]float64{})
 	var key tilingSceneKey
 	if canCache {
 		key = tilingSceneKey{
@@ -1814,7 +1838,7 @@ func (b *sceneBuilder) buildTilingPaint(p Paint, alpha float64) (gfxgo.Paint, bo
 			paintType:    tp.PaintType,
 			bbox:         bbox,
 			alpha:        alpha,
-			intent:       tp.initial.style.RenderingIntent,
+			intent:       tpExtra.renderingIntent,
 			blending:     tp.blendingSpace,
 			pageResPtr:   dictPtrValue(tp.pageResources),
 			renderScale:  b.renderScale,
@@ -2345,45 +2369,32 @@ func (f *pdfTransferFilter) Apply(ctx context.Context, src *gfxgo.Surface) (*gfx
 	return dst, nil
 }
 
-// appendPDFPath 将PDF路径段写入gfxgo.PathBuilder
+// appendPDFPath 将PDF扁平路径写入gfxgo.PathBuilder
 // 入参: pb 路径构造器, p PDF路径
 func appendPDFPath(pb *gfxgo.PathBuilder, p Path) {
-	for _, seg := range p.Segments {
-		switch seg.Operator {
-		case "M":
-			if len(seg.Points) >= 1 {
-				pb.MoveTo(gfxgo.Pt(seg.Points[0].X, seg.Points[0].Y))
+	ptOff := 0
+	for _, op := range p.Ops {
+		switch op {
+		case PathMoveTo:
+			if ptOff < len(p.Points) {
+				pb.MoveTo(gfxgo.Pt(p.Points[ptOff].X, p.Points[ptOff].Y))
+				ptOff++
 			}
-		case "L":
-			if len(seg.Points) >= 1 {
-				pb.LineTo(gfxgo.Pt(seg.Points[0].X, seg.Points[0].Y))
+		case PathLineTo:
+			if ptOff < len(p.Points) {
+				pb.LineTo(gfxgo.Pt(p.Points[ptOff].X, p.Points[ptOff].Y))
+				ptOff++
 			}
-		case "B":
-			if len(seg.Points) >= 3 {
+		case PathCurveTo:
+			if ptOff+2 < len(p.Points) {
 				pb.CubicTo(
-					gfxgo.Pt(seg.Points[0].X, seg.Points[0].Y),
-					gfxgo.Pt(seg.Points[1].X, seg.Points[1].Y),
-					gfxgo.Pt(seg.Points[2].X, seg.Points[2].Y),
+					gfxgo.Pt(p.Points[ptOff].X, p.Points[ptOff].Y),
+					gfxgo.Pt(p.Points[ptOff+1].X, p.Points[ptOff+1].Y),
+					gfxgo.Pt(p.Points[ptOff+2].X, p.Points[ptOff+2].Y),
 				)
+				ptOff += 3
 			}
-		case "Q":
-			if len(seg.Points) >= 2 {
-				pb.QuadTo(
-					gfxgo.Pt(seg.Points[0].X, seg.Points[0].Y),
-					gfxgo.Pt(seg.Points[1].X, seg.Points[1].Y),
-				)
-			}
-		case "C":
-			if len(seg.Points) >= 3 {
-				pb.CubicTo(
-					gfxgo.Pt(seg.Points[0].X, seg.Points[0].Y),
-					gfxgo.Pt(seg.Points[1].X, seg.Points[1].Y),
-					gfxgo.Pt(seg.Points[2].X, seg.Points[2].Y),
-				)
-			} else {
-				pb.Close()
-			}
-		case "Z":
+		case PathClose:
 			pb.Close()
 		}
 	}

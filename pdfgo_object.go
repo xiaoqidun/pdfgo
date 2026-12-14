@@ -520,20 +520,17 @@ func (r *Reader) ReferenceIDMatches(reference ReferenceXObject) (bool, error) {
 // copyUncoloredGraphicsState 复制无色图案或无色Type3字形需保留的全部颜色及相关图形状态
 // 入参: dst 目标图形状态, src 源图形状态
 func copyUncoloredGraphicsState(dst *graphicsState, src graphicsState) {
-	dst.style.Fill, dst.style.Stroke = src.style.Fill, src.style.Stroke
-	dst.fillSpace, dst.strokeSpace = src.fillSpace, src.strokeSpace
-	dst.fillPatternBase, dst.strokePatternBase = src.fillPatternBase, src.strokePatternBase
-	dst.fillICC, dst.strokeICC = src.fillICC, src.strokeICC
-	dst.fillICCValues, dst.strokeICCValues = src.fillICCValues, src.strokeICCValues
-	dst.fillSeparation, dst.strokeSeparation = src.fillSeparation, src.strokeSeparation
-	dst.fillDeviceN, dst.strokeDeviceN = src.fillDeviceN, src.strokeDeviceN
-	dst.fillColor, dst.strokeColor = src.fillColor, src.strokeColor
-	dst.style.RenderingIntent = src.style.RenderingIntent
-	dst.style.BlackPointCompensation = src.style.BlackPointCompensation
-	dst.style.Halftone = src.style.Halftone
-	dst.style.HalftoneOrigin = src.style.HalftoneOrigin
-	dst.style.Transfer = src.style.Transfer
-	dst.style.ColorConversion = src.style.ColorConversion
+	sp := src.readPaint()
+	dp := dst.editPaint()
+	*dp = *sp
+	se := src.readExtra()
+	de := dst.editExtra()
+	de.renderingIntent = se.renderingIntent
+	de.blackPointCompensation = se.blackPointCompensation
+	de.halftone = se.halftone
+	de.halftoneOrigin = se.halftoneOrigin
+	de.transfer = se.transfer
+	de.colorConversion = se.colorConversion
 }
 
 // referencePage 重置目标页面独立初始图形状态并绘制内容及可打印注解外观，保留引用表单的变换、裁剪及外层透明合成属性
@@ -541,31 +538,29 @@ func copyUncoloredGraphicsState(dst *graphicsState, src graphicsState) {
 // 返回: error 内容、注解或访问错误
 func (p *pageInterpreter) referencePage(page *Page) error {
 	prev := p.state
-	p.state = graphicsState{
-		matrix: prev.matrix,
-		hscale: 1,
-		style: Style{
-			Clips:        prev.style.Clips,
-			LineWidth:    1,
-			MiterLimit:   10,
-			BlendMode:    prev.style.BlendMode,
-			AlphaIsShape: prev.style.AlphaIsShape,
-			SoftMask:     prev.style.SoftMask,
-		},
-	}
+	prevExtra := prev.readExtra()
+	prevPaint := prev.readPaint()
+	p.state = newDefaultGraphicsState(prev.matrix)
+	p.state.clips = prev.clips
+	ex := p.state.editExtra()
+	ex.blendMode = prevExtra.blendMode
+	ex.alphaIsShape = prevExtra.alphaIsShape
+	ex.softMask = prevExtra.softMask
 	p.textMatrix, p.lineMatrix = Identity(), Identity()
 	if p.uncoloredPattern || p.uncoloredType3 {
 		copyUncoloredGraphicsState(&p.state, prev)
 	} else {
-		p.state.fillSpace, p.state.strokeSpace = "DeviceGray", "DeviceGray"
-		p.state.style.Fill = Paint{SourceSpace: "DeviceGray", Alpha: prev.style.Fill.Alpha}
-		p.state.style.Stroke = Paint{SourceSpace: "DeviceGray", Alpha: prev.style.Stroke.Alpha}
+		ps := p.state.editPaint()
+		ps.fillSpace, ps.strokeSpace = "DeviceGray", "DeviceGray"
+		ps.fill = Paint{SourceSpace: "DeviceGray", Space: deviceGraySpace, Alpha: prevPaint.fill.Alpha}
+		ps.stroke = Paint{SourceSpace: "DeviceGray", Space: deviceGraySpace, Alpha: prevPaint.stroke.Alpha}
 		for _, operator := range []string{"g", "G"} {
 			if err := p.operation(Operation{Operator: operator, Operands: []Object{Integer(0)}}); err != nil {
 				return err
 			}
 		}
 	}
+	p.state.detach()
 	initial := *p
 	data, err := page.readContentBytes(p.ctx)
 	if err != nil {

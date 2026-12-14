@@ -30,6 +30,32 @@ import (
 // maxAnnotationRichNodes 限制单次富文本XML解析允许的累计元素、属性、段落和文本片段数量
 const maxAnnotationRichNodes = 65536
 
+// maxAnnotationRichCSSParts 限制单次富文本CSS属性或列表切分的最大项数
+const maxAnnotationRichCSSParts = 4096
+
+// maxAnnotationRichFamilies 限制富文本单条样式允许声明的唯一字体家族数量上限
+const maxAnnotationRichFamilies = 64
+
+// annotationRichGlyphCapacity 限制单段字形缓冲的初始容量，超出后按需增长
+const annotationRichGlyphCapacity = 1 << 16
+
+// maxAnnotationRichLines 限制单次富文本排版允许生成的最大行数或列数
+const maxAnnotationRichLines = 65536
+
+// 富文本装饰类型
+const (
+	annotationRichUnderline uint8 = 1 << iota
+	annotationRichStrike
+)
+
+// 富文本嵌套与装饰上限
+const (
+	maxAnnotationRichDepth           = 64
+	maxAnnotationRichDecorations     = 16
+	maxAnnotationRichDecorationSpans = 65536
+	maxAnnotationRichContentBytes    = 16 << 20
+)
+
 // annotationRichStyle 保存富文本继承样式，未指定字号、字体和颜色时沿用默认外观
 type annotationRichStyle struct {
 	families    []annotationRichFamilyName
@@ -61,26 +87,6 @@ type annotationRichParagraph struct {
 	style annotationRichStyle
 	runs  []annotationRichRun
 }
-
-// maxAnnotationRichCSSParts 限制单次富文本CSS属性或列表切分的最大项数
-const maxAnnotationRichCSSParts = 4096
-
-// maxAnnotationRichFamilies 限制富文本单条样式允许声明的唯一字体家族数量上限
-const maxAnnotationRichFamilies = 64
-
-// 富文本装饰类型
-const (
-	annotationRichUnderline uint8 = 1 << iota
-	annotationRichStrike
-)
-
-// 富文本嵌套与装饰上限
-const (
-	maxAnnotationRichDepth           = 64
-	maxAnnotationRichDecorations     = 16
-	maxAnnotationRichDecorationSpans = 65536
-	maxAnnotationRichContentBytes    = 16 << 20
-)
 
 // annotationRichDecoration 保留声明元素的装饰样式，后代颜色和基线不改变祖先装饰
 type annotationRichDecoration struct {
@@ -132,12 +138,6 @@ type annotationRichFontSelection struct {
 	generation int
 	cache      map[rune]*annotationRichFont
 }
-
-// annotationRichGlyphCapacity 限制单段字形缓冲的初始容量，超出后按需增长
-const annotationRichGlyphCapacity = 1 << 16
-
-// maxAnnotationRichLines 限制单次富文本排版允许生成的最大行数或列数
-const maxAnnotationRichLines = 65536
 
 // annotationRichGlyph 保存富文本字符及实际选用的字体和样式
 type annotationRichGlyph struct {
@@ -966,7 +966,7 @@ func (d *annotationRichDecorations) add(ctx context.Context, glyph annotationRic
 			fontSize = *origin.size
 		}
 		if fontSize != 0 {
-			baseline := y + state.rise + origin.rise
+			baseline := y + state.readExtra().rise + origin.rise
 			if index, ok := d.last[origin]; ok {
 				previous := &d.spans[index]
 				if previous.y == baseline && previous.size == fontSize && previous.x+previous.width == x && previous.width*width > 0 {
@@ -1641,11 +1641,12 @@ func writeAnnotationRichHorizontalRun(ctx context.Context, content *strings.Buil
 		}
 		n := annotationRichSize(glyph, size) / 1000
 		origin := glyph.letter.vertical.Origin
+		ex := state.readExtra()
 		var err error
 		if i == 0 {
-			err = writeAnnotationRichRun(ctx, content, glyphs[i:i+1], state, defaults, matrix, size, x+origin.X*n*state.hscale, y+origin.Y*n, contentLimit)
+			err = writeAnnotationRichRun(ctx, content, glyphs[i:i+1], state, defaults, matrix, size, x+origin.X*n*ex.hscale, y+origin.Y*n, contentLimit)
 		} else {
-			err = writeAnnotationRichCodesLimited(ctx, content, glyphs[i:i+1], matrix, x+origin.X*n*state.hscale, y+origin.Y*n, contentLimit)
+			err = writeAnnotationRichCodesLimited(ctx, content, glyphs[i:i+1], matrix, x+origin.X*n*ex.hscale, y+origin.Y*n, contentLimit)
 		}
 		if err != nil {
 			return err
@@ -1664,7 +1665,7 @@ func writeAnnotationRichRun(ctx context.Context, content *strings.Builder, glyph
 	}
 	glyph := glyphs[0]
 	fontSize := annotationRichSize(glyph, size)
-	rise := state.rise + glyph.style.rise
+	rise := state.readExtra().rise + glyph.style.rise
 	if !finiteFloats([]float64{fontSize, rise}) {
 		return fmt.Errorf("rich text state exceeds coordinate range")
 	}
@@ -1725,14 +1726,15 @@ func annotationRichSize(glyph annotationRichGlyph, size float64) float64 {
 // 入参: glyph 字符, state 文字状态, size 默认字号, following 后续是否有字符
 // 返回: float64 推进量
 func annotationRichAdvance(glyph annotationRichGlyph, state graphicsState, size float64, following bool) float64 {
+	ex := state.readExtra()
 	advance := glyph.letter.width / 1000 * annotationRichSize(glyph, size)
 	if following {
-		advance += state.spacing
+		advance += ex.spacing
 		if glyph.letter.word {
-			advance += state.wordSpacing
+			advance += ex.wordSpacing
 		}
 	}
-	return advance * state.hscale
+	return advance * ex.hscale
 }
 
 // annotationRichLayout 按段落、词边界及混合字号计算排版行
@@ -1788,6 +1790,7 @@ func annotationRichLayout(ctx context.Context, paragraphs [][]annotationRichGlyp
 		}
 		lines = append(lines, annotationRichLine{glyphs: glyphs[start:], style: &styles[p].style})
 	}
+	ex := state.readExtra()
 	total := 0.0
 	for i := range lines {
 		if err := ctx.Err(); err != nil {
@@ -1815,15 +1818,15 @@ func annotationRichLayout(ctx context.Context, paragraphs [][]annotationRichGlyp
 			if box := glyph.font.font.BoundingBox; box != nil && box.YMin < box.YMax {
 				ascent, descent = box.YMax*n/1000, box.YMin*n/1000
 			}
-			line.ascent = max(line.ascent, ascent+state.rise+glyph.style.rise)
-			line.descent = min(line.descent, descent+state.rise+glyph.style.rise)
+			line.ascent = max(line.ascent, ascent+ex.rise+glyph.style.rise)
+			line.descent = min(line.descent, descent+ex.rise+glyph.style.rise)
 		}
 		if len(line.glyphs) == 0 {
 			line.ascent, line.descent = .8*largest, -.2*largest
 		}
 		line.advance = max(line.ascent-line.descent, largest*1.2)
-		if state.leading > 0 {
-			line.advance = max(line.ascent-line.descent, state.leading)
+		if ex.leading > 0 {
+			line.advance = max(line.ascent-line.descent, ex.leading)
 		}
 		total += line.advance
 		if i+1 == len(lines) {
@@ -1884,7 +1887,7 @@ func (r *Reader) writeAnnotationRichText(ctx context.Context, annotation Annotat
 	if err != nil {
 		return err
 	}
-	if p.state.font == nil || p.state.fontSize < 0 || p.state.hscale <= 0 {
+	if p.state.font == nil || p.state.fontSize < 0 || p.state.readExtra().hscale <= 0 {
 		return fmt.Errorf("invalid rich text default font")
 	}
 	clipWidth, clipHeight := width, height
@@ -1923,9 +1926,10 @@ func (r *Reader) writeAnnotationRichText(ctx context.Context, annotation Annotat
 	if comb > 0 && len(glyphs[0]) > comb {
 		return fmt.Errorf("field value exceeds comb length")
 	}
-	state := p.state
+	state := p.state.detach()
 	if comb > 0 {
-		state.spacing, state.wordSpacing = 0, 0
+		ex := state.editExtra()
+		ex.spacing, ex.wordSpacing = 0, 0
 	}
 	contentLimit := annotationRichContentLimit(r)
 	if p.state.font.Vertical {
@@ -2068,7 +2072,9 @@ func annotationRichVerticalBounds(glyph annotationRichGlyph, state graphicsState
 	if n == 0 {
 		return Rectangle{}, 0, Point{}, nil
 	}
-	state.font, state.rise = glyph.font.font, state.rise+glyph.style.rise
+	state = state.detach()
+	ex := state.editExtra()
+	state.font, ex.rise = glyph.font.font, ex.rise+glyph.style.rise
 	letter := glyph.letter
 	var offset Point
 	if !state.font.Vertical {
@@ -2078,7 +2084,7 @@ func annotationRichVerticalBounds(glyph annotationRichGlyph, state graphicsState
 		}
 		metrics := VerticalMetrics{Origin: Point{(box.XMin + box.XMax) / 2, box.YMax}, Advance: -max(1000, box.YMax-box.YMin)}
 		letter.vertical = &metrics
-		offset = Point{-metrics.Origin.X * n * state.hscale / 1000, -metrics.Origin.Y * n / 1000}
+		offset = Point{-metrics.Origin.X * n * ex.hscale / 1000, -metrics.Origin.Y * n / 1000}
 	}
 	box, advance, err := annotationVerticalBounds(letter, state, n, pen)
 	return box, advance, offset, err
@@ -2228,7 +2234,7 @@ func (v annotationRichVertical) write(ctx context.Context, content *strings.Buil
 					if n == 0 {
 						continue
 					}
-					top := baseline + v.state.rise + origin.rise
+					top := baseline + v.state.readExtra().rise + origin.rise
 					length := advance
 					if index, ok := lastDecoration[origin]; ok {
 						previous := &decorations[index]
@@ -2285,16 +2291,17 @@ func (v annotationRichVertical) columns(ctx context.Context, size float64) ([]an
 			if len(columns) >= maxAnnotationRichLines {
 				return fmt.Errorf("%w: rich text column limit exceeded", ErrStreamLimitExceeded)
 			}
+			ex := v.state.readExtra()
 			if !have {
 				largest = size
 				if value := v.paragraphs[p].style.size; value != nil {
 					largest = *value
 				}
-				bounds = Rectangle{-largest * v.state.hscale / 2, 0, largest * v.state.hscale / 2, 0}
+				bounds = Rectangle{-largest * ex.hscale / 2, 0, largest * ex.hscale / 2, 0}
 			}
-			advance := max(bounds.XMax-bounds.XMin, largest*v.state.hscale*1.2)
-			if v.state.leading > 0 {
-				advance = max(bounds.XMax-bounds.XMin, v.state.leading)
+			advance := max(bounds.XMax-bounds.XMin, largest*ex.hscale*1.2)
+			if ex.leading > 0 {
+				advance = max(bounds.XMax-bounds.XMin, ex.leading)
 			}
 			columns = append(columns, annotationRichColumn{glyphs[start:end], &v.paragraphs[p].style, bounds, advance})
 			start, pen, largest, have = end, 0, 0, false
@@ -2361,7 +2368,8 @@ func (v annotationRichVertical) decorate(ctx context.Context, content *strings.B
 		if c := span.origin.color; c != nil {
 			writeAnnotationOperation(content, "rg", c[0], c[1], c[2])
 		}
-		thickness := span.size * v.state.hscale * .05
+		hscale := v.state.readExtra().hscale
+		thickness := span.size * hscale * .05
 		for _, line := range [...]struct {
 			kind   uint8
 			offset float64
@@ -2369,7 +2377,7 @@ func (v annotationRichVertical) decorate(ctx context.Context, content *strings.B
 			if span.origin.kind&line.kind == 0 {
 				continue
 			}
-			x := span.x + line.offset*span.size*v.state.hscale - thickness/2
+			x := span.x + line.offset*span.size*hscale - thickness/2
 			for _, n := range [...]float64{x, span.y, thickness, span.height, x + thickness, span.y + span.height} {
 				if math.IsInf(n, 0) || math.IsNaN(n) {
 					return fmt.Errorf("vertical rich text decoration dimensions overflow")

@@ -31,14 +31,32 @@ import (
 // objectStreamCacheSlots 限制单个Reader共享或本地缓存的对象流最大槽位数
 const objectStreamCacheSlots = 64
 
-// objectCacheShards 定义对象缓存分段锁分片数，必须为2的幂
+// objectCacheShards 定义大文档对象缓存分段锁分片数，必须为2的幂
 const objectCacheShards = 64
+
+// objectCacheSmallShards 定义小文档对象缓存分段锁分片数，必须为2的幂
+const objectCacheSmallShards = 4
+
+// objectCacheSmallThreshold 定义启用轻量分片缓存的交叉引用条目数阈值
+const objectCacheSmallThreshold = 2048
+
+// objectCacheBudget 默认限制Reader常驻非流对象总字节上限
+const objectCacheBudget = 16 << 20
+
+// streamCacheBudget 默认限制Reader常驻流对象总字节上限
+const streamCacheBudget = 32 << 20
+
+// streamingObjectCacheBudget 定义流式缓存策略下的非流对象总字节上限
+const streamingObjectCacheBudget = 2 << 20
+
+// streamingStreamCacheBudget 定义流式缓存策略下的流对象总字节上限
+const streamingStreamCacheBudget = 4 << 20
+
+// smallStreamInlineLimit 定义indirect单窗口合并读取的小流字节阈值
+const smallStreamInlineLimit = 32 << 10
 
 // objectStreamCacheLimit 限制多个对象流的解码缓存，单个超限流仅保留最近一次
 const objectStreamCacheLimit = 64 << 20
-
-// streamCacheBudget 限制Reader缓存的流对象总字节上限
-const streamCacheBudget = 32 << 20
 
 // readerRecoveryLimit 限制损坏文档的顺序重建范围和单个解析窗口
 const readerRecoveryLimit = 64 << 20
@@ -52,6 +70,19 @@ const maxXrefEntries = 10_000_000
 // maxXrefSections 限制Prev交叉引用链允许遍历的最大区段数
 const maxXrefSections = 4096
 
+// 缓存策略枚举
+const (
+	CacheDefault CachePolicy = iota
+	CacheStreaming
+)
+
+// parserBufioPool 复用流式解析器的32KiB缓冲读取器，消除大对象与XRef表重复扫描
+var parserBufioPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, 32<<10)
+	},
+}
+
 // Reader 读取PDF对象，方法不可并发调用，返回对象不可并发修改
 type Reader struct {
 	Version            string
@@ -61,7 +92,7 @@ type Reader struct {
 	originalSource     io.ReaderAt
 	originalSize       int64
 	closer             io.Closer
-	xref               map[int64]xrefEntry
+	xref               *xrefTable
 	xrefData           *xrefStore
 	shared             *readerSharedCache
 	cache              *objectCache
@@ -95,10 +126,14 @@ type Reader struct {
 	rewriteMaxID       *rewriteMaxIDCache
 }
 
-// ReaderOptions 配置密码编码、结构诊断、文字整形、默认设备色ICC、解码并发及流解压预算
+// CachePolicy 控制阅读器的对象与流缓存内存策略
+type CachePolicy uint8
+
+// ReaderOptions 配置密码编码、结构诊断、文字整形、默认设备色ICC、解码并发、流解压预算及缓存策略
 // Warning非空时诊断并恢复可确定的结构、字体及解码声明（不改源数据，IO/取消/认证错仍返回；绘制诊断由Visitor.Warning控制）
 // ShapeText用于横排文本字段、选项及注释标题（nil不生成需整形的外观）；DeviceColorProfile仅作用于同通道未标定设备色，不覆盖显式或Default空间
 // Workers限制图像解码并发（0自动，外层并发建议设为1）；MaxStreamBytes默认256MiB、MaxFilterChain默认16（负值不限）
+// CachePolicy控制默认或流式低内存缓存；ObjectCacheBytes与StreamCacheBytes为0时按策略默认，负值禁用对应常规缓存
 type ReaderOptions struct {
 	Password           []byte
 	PasswordUTF8       bool
@@ -108,6 +143,9 @@ type ReaderOptions struct {
 	Workers            int
 	MaxStreamBytes     int64
 	MaxFilterChain     int
+	CachePolicy        CachePolicy
+	ObjectCacheBytes   int64
+	StreamCacheBytes   int64
 }
 
 // objectStream 保存对象流索引、解码数据及实际缓存字节数
@@ -121,11 +159,19 @@ type objectStream struct {
 	bytes       int64
 }
 
-// xrefEntry 保存交叉引用类型、文件偏移或对象流索引
+// xrefEntry 保存交叉引用类型、文件偏移或对象流索引，纯值无指针以规避GC扫描
 type xrefEntry struct {
-	kind       int64
 	position   int64
 	generation int64
+	kind       int64
+	present    bool
+}
+
+// xrefTable 采用连续无指针切片存储稠密对象号，超界稀疏对象号回退辅助map
+type xrefTable struct {
+	dense  []xrefEntry
+	sparse map[int64]xrefEntry
+	count  int
 }
 
 // objectSecurityError 标记对象解密失败，防止上层边界恢复替换安全错误
@@ -137,6 +183,16 @@ type objectSecurityError struct {
 type streamCacheKey struct {
 	ref      Reference
 	embedded bool
+}
+
+// objectValueEntry 保存受字节预算控制的非流对象Clock环节点
+type objectValueEntry struct {
+	key    Reference
+	value  Object
+	size   int64
+	refBit atomic.Uint32
+	prev   *objectValueEntry
+	next   *objectValueEntry
 }
 
 // objectCacheEntry 保存受字节预算控制的流缓存Clock环节点
@@ -165,7 +221,7 @@ type singleFlight[K comparable, V any] struct {
 // xrefStore 通过原子快照与写时复制支持无锁并发读取交叉引用表
 type xrefStore struct {
 	mu   sync.Mutex
-	curr atomic.Pointer[map[int64]xrefEntry]
+	curr atomic.Pointer[xrefTable]
 }
 
 // fontCacheKey 区分字体引用与宽松恢复模式
@@ -250,27 +306,33 @@ type readerSharedCache struct {
 	iccFlight      singleFlight[[32]byte, *iccColorSpace]
 }
 
-// objectCacheShard 管理单个对象缓存分片的读写锁、非流对象及流Clock环
+// objectCacheShard 管理单个对象缓存分片的读写锁、非流对象Clock环及流Clock环
 type objectCacheShard struct {
 	mu      sync.RWMutex
-	objects map[Reference]Object
+	objects map[Reference]*objectValueEntry
+	objHand *objectValueEntry
+	objUsed int64
 	pinned  map[Reference]Object
 	streams map[streamCacheKey]*objectCacheEntry
 	hand    *objectCacheEntry
 	used    int64
 }
 
-// objectCache 使用分段锁与抽样Clock算法管理PDF对象缓存，实现无写锁读命中
+// objectCache 使用动态分段锁与抽样Clock算法管理非流对象与流对象有界缓存，实现无写锁读命中
 type objectCache struct {
-	lifeMu      sync.Mutex
-	shared      atomic.Bool
-	closed      atomic.Bool
-	origin      *objectCache
-	budget      int64
-	used        atomic.Int64
-	objCount    atomic.Int64
-	evictCursor atomic.Uint32
-	shards      [objectCacheShards]objectCacheShard
+	lifeMu         sync.Mutex
+	shared         atomic.Bool
+	closed         atomic.Bool
+	origin         *objectCache
+	budget         int64
+	objBudget      int64
+	used           atomic.Int64
+	objUsed        atomic.Int64
+	objCount       atomic.Int64
+	evictCursor    atomic.Uint32
+	objEvictCursor atomic.Uint32
+	shardMask      uint32
+	shards         []objectCacheShard
 }
 
 // objStmSnapshotEntry 保存共享对象流缓存快照中的单个条目
@@ -286,11 +348,124 @@ type objectStreamSnapshot struct {
 	shared []objStmSnapshotEntry
 }
 
-// parserBufioPool 复用流式解析器的32KiB缓冲读取器，消除大对象与XRef表重复扫描
-var parserBufioPool = sync.Pool{
-	New: func() any {
-		return bufio.NewReaderSize(nil, 32<<10)
-	},
+// buildXrefTable 从临时交叉引用映射构建稠密无指针表，降低大文档内存与GC扫描开销
+// 入参: entries 临时交叉引用映射
+// 返回: *xrefTable 紧凑交叉引用表
+func buildXrefTable(entries map[int64]xrefEntry) *xrefTable {
+	t := &xrefTable{}
+	if len(entries) == 0 {
+		return t
+	}
+	denseCap := max(int64(len(entries))*2, 1024)
+	if denseCap > maxXrefEntries {
+		denseCap = maxXrefEntries
+	}
+	maxDense := int64(-1)
+	for id := range entries {
+		if id >= 0 && id < denseCap && id > maxDense {
+			maxDense = id
+		}
+	}
+	if maxDense >= 0 {
+		t.dense = make([]xrefEntry, maxDense+1)
+	}
+	for id, entry := range entries {
+		entry.present = true
+		if id >= 0 && id < int64(len(t.dense)) {
+			t.dense[id] = entry
+		} else {
+			if t.sparse == nil {
+				t.sparse = make(map[int64]xrefEntry)
+			}
+			t.sparse[id] = entry
+		}
+	}
+	t.count = len(entries)
+	return t
+}
+
+// get 查询指定对象编号的交叉引用条目
+// 入参: id 对象编号
+// 返回: xrefEntry 交叉引用条目, bool 是否存在
+func (t *xrefTable) get(id int64) (xrefEntry, bool) {
+	if t == nil {
+		return xrefEntry{}, false
+	}
+	if id >= 0 && id < int64(len(t.dense)) {
+		e := t.dense[id]
+		return e, e.present
+	}
+	if t.sparse != nil {
+		e, ok := t.sparse[id]
+		return e, ok
+	}
+	return xrefEntry{}, false
+}
+
+// set 写入或更新单个交叉引用条目（仅在独占构建或写时复制后调用）
+// 入参: id 对象编号, entry 交叉引用条目
+func (t *xrefTable) set(id int64, entry xrefEntry) {
+	entry.present = true
+	if id >= 0 && id < int64(len(t.dense)) {
+		if !t.dense[id].present {
+			t.count++
+		}
+		t.dense[id] = entry
+		return
+	}
+	if t.sparse == nil {
+		t.sparse = make(map[int64]xrefEntry)
+	}
+	if _, existed := t.sparse[id]; !existed {
+		t.count++
+	}
+	t.sparse[id] = entry
+}
+
+// len 返回交叉引用表中有效条目总数
+// 返回: int 条目数
+func (t *xrefTable) len() int {
+	if t == nil {
+		return 0
+	}
+	return t.count
+}
+
+// forEach 遍历全部交叉引用条目，回调返回false提前终止
+// 入参: fn 遍历回调函数
+func (t *xrefTable) forEach(fn func(id int64, entry xrefEntry) bool) {
+	if t == nil {
+		return
+	}
+	for id, e := range t.dense {
+		if e.present {
+			if !fn(int64(id), e) {
+				return
+			}
+		}
+	}
+	for id, e := range t.sparse {
+		if !fn(id, e) {
+			return
+		}
+	}
+}
+
+// clone 复制交叉引用表供写时复制或独立重写视图使用
+// 返回: *xrefTable 独立副本
+func (t *xrefTable) clone() *xrefTable {
+	if t == nil {
+		return &xrefTable{}
+	}
+	out := &xrefTable{count: t.count}
+	if len(t.dense) > 0 {
+		out.dense = make([]xrefEntry, len(t.dense))
+		copy(out.dense, t.dense)
+	}
+	if len(t.sparse) > 0 {
+		out.sparse = maps.Clone(t.sparse)
+	}
+	return out
 }
 
 // lookupIndex 在异常恢复路径按需懒构建对象号到槽位映射，避免常规读取分配大map
@@ -363,11 +538,14 @@ func (g *singleFlight[K, V]) runCall(key K, call *flightCall[V], fn func() (V, e
 }
 
 // newXrefStore 使用初始交叉引用表创建无锁只读快照存储
-// 入参: entries 交叉引用映射
+// 入参: table 紧凑交叉引用表
 // 返回: *xrefStore 快照存储
-func newXrefStore(entries map[int64]xrefEntry) *xrefStore {
+func newXrefStore(table *xrefTable) *xrefStore {
 	s := &xrefStore{}
-	s.curr.Store(&entries)
+	if table == nil {
+		table = &xrefTable{}
+	}
+	s.curr.Store(table)
 	return s
 }
 
@@ -403,24 +581,85 @@ func (s *readerSharedCache) clear() {
 	s.iccMu.Unlock()
 }
 
-// objectCacheShardIndex 计算对象引用对应的分片下标
+// shardIndex 计算对象引用在当前缓存分片数组中的下标
 // 入参: ref 对象引用
 // 返回: uint32 分片下标
-func objectCacheShardIndex(ref Reference) uint32 {
+func (c *objectCache) shardIndex(ref Reference) uint32 {
 	h := uint64(ref.Number)*0x9e3779b97f4a7c15 ^ uint64(ref.Generation)*0xbf58476d1ce4e5b9
-	return uint32((h ^ (h >> 32)) & (objectCacheShards - 1))
+	return uint32(h^(h>>32)) & c.shardMask
 }
 
-// newObjectCache 创建带流字节预算的分段锁对象缓存
-// 入参: budget 流缓存字节上限
-// 返回: *objectCache 对象缓存
-func newObjectCache(budget int64) *objectCache {
-	if budget <= 0 {
-		budget = streamCacheBudget
+// resolveCacheBudgets 按缓存策略与显式覆写值计算非流对象与流对象的字节预算
+// 入参: options 阅读器选项
+// 返回: int64 非流对象预算（负值禁用）, int64 流对象预算（负值禁用）
+func resolveCacheBudgets(options ReaderOptions) (int64, int64) {
+	objBudget := int64(objectCacheBudget)
+	streamBudget := int64(streamCacheBudget)
+	if options.CachePolicy == CacheStreaming {
+		objBudget = streamingObjectCacheBudget
+		streamBudget = streamingStreamCacheBudget
 	}
-	cache := &objectCache{budget: budget}
+	if options.ObjectCacheBytes != 0 {
+		objBudget = options.ObjectCacheBytes
+	}
+	if options.StreamCacheBytes != 0 {
+		streamBudget = options.StreamCacheBytes
+	}
+	return objBudget, streamBudget
+}
+
+// newObjectCacheWithOptions 创建带非流对象与流双预算及可配置分片数的分段锁缓存
+// 入参: streamBudget 流缓存字节上限（负值禁用）, objBudget 非流对象字节上限（负值禁用）, shardCount 分片数（须为2的幂）
+// 返回: *objectCache 对象缓存
+func newObjectCacheWithOptions(streamBudget, objBudget int64, shardCount int) *objectCache {
+	if shardCount <= 0 || shardCount&(shardCount-1) != 0 {
+		shardCount = objectCacheShards
+	}
+	cache := &objectCache{
+		budget:    streamBudget,
+		objBudget: objBudget,
+		shardMask: uint32(shardCount - 1),
+		shards:    make([]objectCacheShard, shardCount),
+	}
 	cache.origin = cache
 	return cache
+}
+
+// estimateObjectBytes 深度受限地估算非流PDF对象的堆占用字节数
+// 入参: v PDF对象, depth 当前递归深度
+// 返回: int64 估算字节数
+func estimateObjectBytes(v Object, depth int) int64 {
+	if depth >= 3 {
+		return 64
+	}
+	switch x := v.(type) {
+	case nil, Boolean, Integer, Real, Reference:
+		return 48
+	case Name:
+		return 48 + int64(len(x))
+	case String:
+		return 48 + int64(len(x))
+	case Array:
+		size := int64(64) + int64(len(x))*24
+		limit := min(len(x), 64)
+		for i := range limit {
+			size += estimateObjectBytes(x[i], depth+1)
+		}
+		return size
+	case Dictionary:
+		size := int64(96) + int64(len(x))*48
+		count := 0
+		for k, val := range x {
+			size += int64(len(k)) + estimateObjectBytes(val, depth+1)
+			count++
+			if count >= 64 {
+				break
+			}
+		}
+		return size
+	default:
+		return 128
+	}
 }
 
 // sameObjectCache 判断两个对象缓存是否同源，兼容共享视图与写回视图副本
@@ -570,7 +809,8 @@ func NewReaderWithOptions(source io.ReaderAt, size int64, options ReaderOptions)
 		options.Warning(Diagnostic{Message: "invalid PDF version " + version + "; using 1.7"})
 		version = "1.7"
 	}
-	r := &Reader{Version: version, source: io.NewSectionReader(source, int64(header), size-int64(header)), size: size - int64(header), xref: map[int64]xrefEntry{}, shared: newReaderSharedCache(), cache: newObjectCache(streamCacheBudget), loading: map[Reference]bool{}, deviceProfile: deviceProfile, jbig2Globals: newJBIG2GlobalsCache()}
+	objBudget, streamBudget := resolveCacheBudgets(options)
+	r := &Reader{Version: version, source: io.NewSectionReader(source, int64(header), size-int64(header)), size: size - int64(header), shared: newReaderSharedCache(), cache: newObjectCacheWithOptions(streamBudget, objBudget, objectCacheSmallShards), loading: map[Reference]bool{}, deviceProfile: deviceProfile, jbig2Globals: newJBIG2GlobalsCache()}
 	r.originalSource, r.originalSize = source, size
 	r.warning = options.Warning
 	r.textShaper = options.ShapeText
@@ -588,10 +828,13 @@ func NewReaderWithOptions(source io.ReaderAt, size int64, options ReaderOptions)
 		if scanErr != nil {
 			return nil, scanErr
 		}
-		r.xref, r.Trailer = index, trailer
+		r.xref, r.Trailer = buildXrefTable(index), trailer
 		r.warning(Diagnostic{Message: "rebuilt cross-reference from validated object boundaries: " + err.Error()})
 	}
 	r.xrefData = newXrefStore(r.xref)
+	if r.xref.len() >= objectCacheSmallThreshold {
+		r.cache = newObjectCacheWithOptions(streamBudget, objBudget, objectCacheShards)
+	}
 	if err := r.openSecurity(options.Password, options.PasswordUTF8); err != nil {
 		return nil, err
 	}
@@ -735,14 +978,79 @@ func (s *objectCacheShard) evictOneClockLocked(skip *objectCacheEntry) int64 {
 	return 0
 }
 
+// linkObjectLocked 将非流对象节点插入分片Clock循环链表，调用方须持有分片写锁
+// 入参: entry 待插入节点
+func (s *objectCacheShard) linkObjectLocked(entry *objectValueEntry) {
+	if s.objHand == nil {
+		entry.prev = entry
+		entry.next = entry
+		s.objHand = entry
+		return
+	}
+	prev := s.objHand.prev
+	entry.prev = prev
+	entry.next = s.objHand
+	prev.next = entry
+	s.objHand.prev = entry
+}
+
+// unlinkObjectLocked 将非流对象节点从分片Clock循环链表摘除，调用方须持有分片写锁
+// 入参: entry 待摘除节点
+func (s *objectCacheShard) unlinkObjectLocked(entry *objectValueEntry) {
+	if entry.next == entry {
+		s.objHand = nil
+	} else {
+		entry.prev.next = entry.next
+		entry.next.prev = entry.prev
+		if s.objHand == entry {
+			s.objHand = entry.next
+		}
+	}
+	entry.prev = nil
+	entry.next = nil
+}
+
+// evictOneObjectClockLocked 在分片内按Clock算法淘汰一个非流对象节点并返回释放字节数，调用方须持有分片写锁
+// 入参: skip 不允许淘汰的当前节点，可为nil
+// 返回: int64 释放的字节数
+func (s *objectCacheShard) evictOneObjectClockLocked(skip *objectValueEntry) int64 {
+	if s.objHand == nil {
+		return 0
+	}
+	maxSteps := len(s.objects)*2 + 2
+	for range maxSteps {
+		cur := s.objHand
+		if cur == nil {
+			return 0
+		}
+		if cur == skip {
+			if cur.next == cur {
+				return 0
+			}
+			s.objHand = cur.next
+			continue
+		}
+		if cur.refBit.Load() != 0 {
+			cur.refBit.Store(0)
+			s.objHand = cur.next
+			continue
+		}
+		s.unlinkObjectLocked(cur)
+		delete(s.objects, cur.key)
+		s.objUsed -= cur.size
+		return cur.size
+	}
+	return 0
+}
+
 // get 按流解密模式查询缓存对象，非流对象与流命中均仅持单分片读锁
 // 入参: ref 对象引用, embedded 是否按内嵌文件流模式查询
 // 返回: Object 缓存对象, bool 是否命中
 func (c *objectCache) get(ref Reference, embedded bool) (Object, bool) {
-	if c == nil || c.isClosed() {
+	if c == nil || c.isClosed() || len(c.shards) == 0 {
 		return nil, false
 	}
-	s := &c.shards[objectCacheShardIndex(ref)]
+	s := &c.shards[c.shardIndex(ref)]
 	s.mu.RLock()
 	if c.isClosed() {
 		s.mu.RUnlock()
@@ -755,7 +1063,11 @@ func (c *objectCache) get(ref Reference, embedded bool) (Object, bool) {
 		}
 	}
 	if s.objects != nil {
-		if value, ok := s.objects[ref]; ok {
+		if entry, ok := s.objects[ref]; ok {
+			if entry.refBit.Load() == 0 {
+				entry.refBit.Store(1)
+			}
+			value := entry.value
 			s.mu.RUnlock()
 			return value, true
 		}
@@ -774,13 +1086,13 @@ func (c *objectCache) get(ref Reference, embedded bool) (Object, bool) {
 	return nil, false
 }
 
-// set 按流解密模式写入对象缓存，隔离普通流与内嵌文件流缓存
+// set 按流解密模式写入对象缓存，非流对象与流对象均受独立字节预算与Clock淘汰约束
 // 入参: ref 对象引用, value 对象值, embedded 是否为内嵌文件流解密结果
 func (c *objectCache) set(ref Reference, value Object, embedded bool) {
-	if c == nil || c.isClosed() {
+	if c == nil || c.isClosed() || len(c.shards) == 0 {
 		return
 	}
-	idx := objectCacheShardIndex(ref)
+	idx := c.shardIndex(ref)
 	s := &c.shards[idx]
 	s.mu.Lock()
 	if c.isClosed() {
@@ -807,19 +1119,54 @@ func (c *objectCache) set(ref Reference, value Object, embedded bool) {
 				}
 			}
 		}
+		if s.objects != nil {
+			if prev, ok := s.objects[ref]; ok {
+				s.unlinkObjectLocked(prev)
+				delete(s.objects, ref)
+				s.objUsed -= prev.size
+				c.objUsed.Add(-prev.size)
+				c.objCount.Add(-1)
+			}
+		}
+		if c.objBudget <= 0 {
+			s.mu.Unlock()
+			return
+		}
+		size := estimateObjectBytes(value, 0) + 64
+		if size > c.objBudget {
+			s.mu.Unlock()
+			return
+		}
 		if s.objects == nil {
-			s.objects = make(map[Reference]Object)
+			s.objects = make(map[Reference]*objectValueEntry)
 		}
-		if _, existed := s.objects[ref]; !existed {
-			c.objCount.Add(1)
+		entry := &objectValueEntry{key: ref, value: value, size: size}
+		entry.refBit.Store(1)
+		s.objects[ref] = entry
+		s.linkObjectLocked(entry)
+		s.objUsed += size
+		c.objCount.Add(1)
+		totalObjUsed := c.objUsed.Add(size)
+		for totalObjUsed > c.objBudget {
+			freed := s.evictOneObjectClockLocked(entry)
+			if freed == 0 {
+				break
+			}
+			c.objCount.Add(-1)
+			totalObjUsed = c.objUsed.Add(-freed)
 		}
-		s.objects[ref] = value
 		s.mu.Unlock()
+		if totalObjUsed > c.objBudget {
+			c.evictObjectsAcrossShards(idx, entry)
+		}
 		return
 	}
 	if s.objects != nil {
-		if _, existed := s.objects[ref]; existed {
+		if prev, existed := s.objects[ref]; existed {
+			s.unlinkObjectLocked(prev)
 			delete(s.objects, ref)
+			s.objUsed -= prev.size
+			c.objUsed.Add(-prev.size)
 			c.objCount.Add(-1)
 		}
 	}
@@ -833,7 +1180,7 @@ func (c *objectCache) set(ref Reference, value Object, embedded bool) {
 			c.used.Add(-entry.size)
 		}
 	}
-	if size > c.budget {
+	if c.budget <= 0 || size > c.budget {
 		s.mu.Unlock()
 		return
 	}
@@ -859,24 +1206,66 @@ func (c *objectCache) set(ref Reference, value Object, embedded bool) {
 	}
 }
 
-// evictAcrossShards 按抽样Clock轮询其余分片释放流缓存直至总字节不超过预算
+// evictObjectsAcrossShards 按跨分片Clock轮询公平释放非流对象缓存直至总字节不超过预算
+// 入参: skipShard 跳过起始分片, skipEntry 不允许淘汰的新写入节点
+func (c *objectCache) evictObjectsAcrossShards(skipShard uint32, skipEntry *objectValueEntry) {
+	nShards := len(c.shards)
+	for round := 0; !c.isClosed() && c.objUsed.Load() > c.objBudget; round++ {
+		progressed := false
+		for step := 0; step < nShards && !c.isClosed() && c.objUsed.Load() > c.objBudget; step++ {
+			idx := c.objEvictCursor.Add(1) & c.shardMask
+			if round == 0 && idx == skipShard {
+				continue
+			}
+			s := &c.shards[idx]
+			s.mu.Lock()
+			if c.isClosed() {
+				s.mu.Unlock()
+				return
+			}
+			if c.objUsed.Load() > c.objBudget {
+				if freed := s.evictOneObjectClockLocked(skipEntry); freed > 0 {
+					c.objCount.Add(-1)
+					c.objUsed.Add(-freed)
+					progressed = true
+				}
+			}
+			s.mu.Unlock()
+		}
+		if !progressed && (round > 0 || nShards <= 1) {
+			return
+		}
+	}
+}
+
+// evictAcrossShards 按跨分片Clock轮询公平释放流缓存直至总字节不超过预算
 // 入参: skipShard 跳过起始分片, skipEntry 不允许淘汰的新写入节点
 func (c *objectCache) evictAcrossShards(skipShard uint32, skipEntry *objectCacheEntry) {
-	for pass := 0; pass < objectCacheShards*2 && c.used.Load() > c.budget; pass++ {
-		idx := c.evictCursor.Add(1) & (objectCacheShards - 1)
-		if idx == skipShard && pass < objectCacheShards {
-			continue
-		}
-		s := &c.shards[idx]
-		s.mu.Lock()
-		for c.used.Load() > c.budget {
-			freed := s.evictOneClockLocked(skipEntry)
-			if freed == 0 {
-				break
+	nShards := len(c.shards)
+	for round := 0; !c.isClosed() && c.used.Load() > c.budget; round++ {
+		progressed := false
+		for step := 0; step < nShards && !c.isClosed() && c.used.Load() > c.budget; step++ {
+			idx := c.evictCursor.Add(1) & c.shardMask
+			if round == 0 && idx == skipShard {
+				continue
 			}
-			c.used.Add(-freed)
+			s := &c.shards[idx]
+			s.mu.Lock()
+			if c.isClosed() {
+				s.mu.Unlock()
+				return
+			}
+			if c.used.Load() > c.budget {
+				if freed := s.evictOneClockLocked(skipEntry); freed > 0 {
+					c.used.Add(-freed)
+					progressed = true
+				}
+			}
+			s.mu.Unlock()
 		}
-		s.mu.Unlock()
+		if !progressed && (round > 0 || nShards <= 1) {
+			return
+		}
 	}
 }
 
@@ -884,10 +1273,10 @@ func (c *objectCache) evictAcrossShards(skipShard uint32, skipEntry *objectCache
 // 入参: ref 对象引用
 // 返回: bool 是否已缓存
 func (c *objectCache) has(ref Reference) bool {
-	if c == nil || c.isClosed() {
+	if c == nil || c.isClosed() || len(c.shards) == 0 {
 		return false
 	}
-	s := &c.shards[objectCacheShardIndex(ref)]
+	s := &c.shards[c.shardIndex(ref)]
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if c.isClosed() {
@@ -917,14 +1306,17 @@ func (c *objectCache) has(ref Reference) bool {
 // delete 移除非固定缓存条目
 // 入参: ref 对象引用
 func (c *objectCache) delete(ref Reference) {
-	if c == nil {
+	if c == nil || len(c.shards) == 0 {
 		return
 	}
-	s := &c.shards[objectCacheShardIndex(ref)]
+	s := &c.shards[c.shardIndex(ref)]
 	s.mu.Lock()
 	if s.objects != nil {
-		if _, existed := s.objects[ref]; existed {
+		if prev, existed := s.objects[ref]; existed {
+			s.unlinkObjectLocked(prev)
 			delete(s.objects, ref)
+			s.objUsed -= prev.size
+			c.objUsed.Add(-prev.size)
 			c.objCount.Add(-1)
 		}
 	}
@@ -977,14 +1369,19 @@ func (c *objectCache) pruneObjectsIfOver(keep map[Reference]bool, limit int) {
 		s.mu.Lock()
 		if len(s.objects) > 0 {
 			removed := int64(0)
-			for ref := range s.objects {
+			freed := int64(0)
+			for ref, entry := range s.objects {
 				if !keep[ref] {
+					s.unlinkObjectLocked(entry)
 					delete(s.objects, ref)
+					s.objUsed -= entry.size
+					freed += entry.size
 					removed++
 				}
 			}
 			if removed > 0 {
 				c.objCount.Add(-removed)
+				c.objUsed.Add(-freed)
 			}
 		}
 		s.mu.Unlock()
@@ -1001,14 +1398,19 @@ func (c *objectCache) prune(keep map[Reference]bool) {
 		s := &c.shards[i]
 		s.mu.Lock()
 		removedObjs := int64(0)
-		for ref := range s.objects {
+		freedObjs := int64(0)
+		for ref, entry := range s.objects {
 			if !keep[ref] {
+				s.unlinkObjectLocked(entry)
 				delete(s.objects, ref)
+				s.objUsed -= entry.size
+				freedObjs += entry.size
 				removedObjs++
 			}
 		}
 		if removedObjs > 0 {
 			c.objCount.Add(-removedObjs)
+			c.objUsed.Add(-freedObjs)
 		}
 		freedBytes := int64(0)
 		for key, entry := range s.streams {
@@ -1031,12 +1433,18 @@ func (c *objectCache) prune(keep map[Reference]bool) {
 // 返回: *objectCache 独立缓存副本
 func (c *objectCache) cloneWithPinned(pinned map[Reference]Object) *objectCache {
 	budget := int64(streamCacheBudget)
-	if c != nil && c.budget > 0 {
+	objBudget := int64(objectCacheBudget)
+	shardCount := objectCacheShards
+	if c != nil {
 		budget = c.budget
+		objBudget = c.objBudget
+		if len(c.shards) > 0 {
+			shardCount = len(c.shards)
+		}
 	}
-	clone := newObjectCache(budget)
+	clone := newObjectCacheWithOptions(budget, objBudget, shardCount)
 	for ref, value := range pinned {
-		s := &clone.shards[objectCacheShardIndex(ref)]
+		s := &clone.shards[clone.shardIndex(ref)]
 		if s.pinned == nil {
 			s.pinned = make(map[Reference]Object)
 		}
@@ -1060,12 +1468,21 @@ func (c *objectCache) cloneWithPinned(pinned map[Reference]Object) *objectCache 
 				}
 			}
 		}
-		if len(src.objects) > 0 {
-			dst.objects = make(map[Reference]Object, len(src.objects))
-			for ref, value := range src.objects {
-				if _, overridden := dst.pinned[ref]; !overridden {
-					dst.objects[ref] = value
+		if src.objHand != nil {
+			dst.objects = make(map[Reference]*objectValueEntry, len(src.objects))
+			for cur := src.objHand; ; {
+				if _, overridden := dst.pinned[cur.key]; !overridden {
+					item := &objectValueEntry{key: cur.key, value: cur.value, size: cur.size}
+					item.refBit.Store(cur.refBit.Load())
+					dst.objects[item.key] = item
+					dst.linkObjectLocked(item)
+					dst.objUsed += item.size
+					clone.objUsed.Add(item.size)
 					clone.objCount.Add(1)
+				}
+				cur = cur.next
+				if cur == src.objHand {
+					break
 				}
 			}
 		}
@@ -1104,6 +1521,8 @@ func (c *objectCache) closeAll() {
 		clear(s.pinned)
 		clear(s.streams)
 		s.objects = nil
+		s.objHand = nil
+		s.objUsed = 0
 		s.pinned = nil
 		s.streams = nil
 		s.hand = nil
@@ -1111,6 +1530,7 @@ func (c *objectCache) closeAll() {
 		s.mu.Unlock()
 	}
 	c.used.Store(0)
+	c.objUsed.Store(0)
 	c.objCount.Store(0)
 }
 
@@ -1126,15 +1546,15 @@ func (r *Reader) isShared() bool {
 	return r != nil && (r.owner != nil || r.cache != nil && r.cache.shared.Load())
 }
 
-// xrefMap 无锁获取当前只读交叉引用表快照
-// 返回: map[int64]xrefEntry 只读交叉引用映射
-func (r *Reader) xrefMap() map[int64]xrefEntry {
+// xrefTableView 无锁获取当前只读交叉引用表快照
+// 返回: *xrefTable 只读交叉引用表
+func (r *Reader) xrefTableView() *xrefTable {
 	if r == nil {
 		return nil
 	}
 	if r.xrefData != nil {
-		if m := r.xrefData.curr.Load(); m != nil {
-			return *m
+		if t := r.xrefData.curr.Load(); t != nil {
+			return t
 		}
 	}
 	return r.xref
@@ -1144,8 +1564,7 @@ func (r *Reader) xrefMap() map[int64]xrefEntry {
 // 入参: number 对象编号
 // 返回: xrefEntry 交叉引用条目, bool 是否存在
 func (r *Reader) xrefEntry(number int64) (xrefEntry, bool) {
-	entry, ok := r.xrefMap()[number]
-	return entry, ok
+	return r.xrefTableView().get(number)
 }
 
 // setXrefEntry 通过写时复制并发安全更新单个交叉引用条目，不阻塞正常只读路径
@@ -1153,21 +1572,15 @@ func (r *Reader) xrefEntry(number int64) (xrefEntry, bool) {
 func (r *Reader) setXrefEntry(number int64, entry xrefEntry) {
 	if r.xrefData == nil {
 		if r.xref == nil {
-			r.xref = make(map[int64]xrefEntry)
+			r.xref = &xrefTable{}
 		}
-		r.xref[number] = entry
+		r.xref.set(number, entry)
 		return
 	}
 	r.xrefData.mu.Lock()
-	var next map[int64]xrefEntry
-	if old := r.xrefData.curr.Load(); old != nil {
-		next = make(map[int64]xrefEntry, len(*old)+1)
-		maps.Copy(next, *old)
-	} else {
-		next = make(map[int64]xrefEntry, 1)
-	}
-	next[number] = entry
-	r.xrefData.curr.Store(&next)
+	next := r.xrefData.curr.Load().clone()
+	next.set(number, entry)
+	r.xrefData.curr.Store(next)
 	if r.isUnsharedRoot() {
 		r.xref = next
 	}
@@ -1489,11 +1902,12 @@ func (r *Reader) recoverObjectOffset(ref Reference, expected int64) (int64, bool
 // 返回: bool 是否落在已索引流内, error 源读取错误
 func (r *Reader) insideIndexedStream(offset int64, target Reference) (bool, error) {
 	previous := int64(-1)
-	for number, entry := range r.xrefMap() {
+	r.xrefTableView().forEach(func(number int64, entry xrefEntry) bool {
 		if number != target.Number && entry.kind == 1 && entry.position >= 0 && entry.position < offset {
 			previous = max(previous, entry.position)
 		}
-	}
+		return true
+	})
 	if previous < 0 {
 		return false, nil
 	}
@@ -1588,6 +2002,7 @@ func (r *Reader) loadCrossReferences() error {
 		r.warning(Diagnostic{Offset: p.base + int64(p.pos), Message: "missing final EOF marker or trailing data after EOF"})
 	}
 	visited := map[int64]bool{}
+	merged := map[int64]xrefEntry{}
 	sections := 0
 	var totalEntries int64
 	var rebaseBase int64
@@ -1652,8 +2067,8 @@ func (r *Reader) loadCrossReferences() error {
 			}
 		}
 		for id, entry := range entries {
-			if _, exists := r.xref[id]; !exists {
-				r.xref[id] = entry
+			if _, exists := merged[id]; !exists {
+				merged[id] = entry
 			}
 		}
 		if r.Trailer == nil {
@@ -1678,10 +2093,10 @@ func (r *Reader) loadCrossReferences() error {
 		return fmt.Errorf("invalid trailer size")
 	}
 	recovered := false
-	for id := range r.xref {
+	for id := range merged {
 		if id >= int64(size) {
 			if r.warning == nil {
-				delete(r.xref, id)
+				delete(merged, id)
 			} else {
 				recovered = true
 			}
@@ -1690,6 +2105,7 @@ func (r *Reader) loadCrossReferences() error {
 	if recovered {
 		r.warning(Diagnostic{Message: "cross-reference entries exceed trailer Size; existing entries retained"})
 	}
+	r.xref = buildXrefTable(merged)
 	return nil
 }
 
@@ -1930,11 +2346,12 @@ func (r *Reader) scanCrossReferences() (map[int64]xrefEntry, Dictionary, error) 
 		}
 		trailer["Size"] = Integer(size + 1)
 	}
-	for id, entry := range r.xrefMap() {
+	r.xrefTableView().forEach(func(id int64, entry xrefEntry) bool {
 		if entry.kind == 0 {
 			index[id] = entry
 		}
-	}
+		return true
+	})
 	if damagedStreamIndex && hasObjectStreams {
 		if err := r.rebuildCompressedEntries(index, trailer, objectStreams); err != nil {
 			return nil, nil, err
@@ -1959,10 +2376,10 @@ func (r *Reader) rebuildCompressedEntries(index map[int64]xrefEntry, trailer Dic
 		return fmt.Errorf("encrypted cross-reference recovery requires compressed object index")
 	}
 	local := *r
-	local.xref, local.Trailer = index, trailer
-	local.xrefData = newXrefStore(index)
+	local.xref, local.Trailer = buildXrefTable(index), trailer
+	local.xrefData = newXrefStore(local.xref)
 	local.shared = nil
-	local.cache, local.loading, local.loadingFonts = newObjectCache(streamCacheBudget), map[Reference]bool{}, nil
+	local.cache, local.loading, local.loadingFonts = newObjectCacheWithOptions(streamCacheBudget, objectCacheBudget, objectCacheSmallShards), map[Reference]bool{}, nil
 	local.recoveryIndex, local.recoveryTried = index, true
 	clear(local.objectStreams[:])
 	candidates := map[int64]xrefEntry{}
@@ -2132,6 +2549,8 @@ func (r *Reader) indirect(offset int64) (Reference, Object, error) {
 	var objectEndOffset int64
 	var boundary bool
 	var streamStart bool
+	var inlineStreamData []byte
+	var inlineStreamOK bool
 	err := r.parseAt(offset, func(p *objectParser) error {
 		number, ok1 := p.parseNonNegIntToken()
 		generation, ok2 := p.parseNonNegIntToken()
@@ -2162,6 +2581,43 @@ func (r *Reader) indirect(offset int64) (Reference, Object, error) {
 			streamStart = p.streamDataStart()
 		}
 		endOffset = p.offset()
+		if keyword == "stream" && streamStart {
+			if dict, ok := value.(Dictionary); ok {
+				if rawLen, isInt := dict["Length"].(Integer); isInt && rawLen >= 0 && rawLen <= smallStreamInlineLimit {
+					absStart := offset + endOffset
+					if int64(rawLen) < r.size-absStart {
+						relStart := p.pos
+						relEnd := relStart + int(rawLen)
+						tailWant := relEnd + 24
+						buf := p.data
+						if len(buf) < tailWant && p.src != nil && p.srcRem > 0 {
+							need := min(int64(relEnd+32)-int64(len(buf)), p.srcRem)
+							if need > 0 {
+								grown := make([]byte, len(buf)+int(need))
+								copy(grown, buf)
+								n, rerr := io.ReadFull(p.src, grown[len(buf):])
+								if rerr != nil {
+									p.readOff = p.base + int64(len(buf)+n)
+									p.readErr = rerr
+									return rerr
+								}
+								buf = grown
+								p.data = buf
+								p.srcRem -= need
+							}
+						}
+						if len(buf) >= relEnd {
+							tail := buf[relEnd:]
+							tp := objectParser{data: tail, final: absStart+int64(len(buf)-relStart) == r.size}
+							if tp.token() == "endstream" && tp.token() == "endobj" {
+								inlineStreamData = bytes.Clone(buf[relStart:relEnd])
+								inlineStreamOK = true
+							}
+						}
+					}
+				}
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -2174,6 +2630,10 @@ func (r *Reader) indirect(offset int64) (Reference, Object, error) {
 		}
 		if !streamStart {
 			return ref, nil, &SyntaxError{Offset: offset + endOffset, Message: "missing stream line ending"}
+		}
+		if inlineStreamOK {
+			value = &Stream{Dictionary: dict, Data: inlineStreamData, Reference: ref, reader: r, cache: r.cache, maxStreamBytes: r.maxStreamBytes, maxFilterChain: r.maxFilterChain, hasWarning: r.warning != nil}
+			return ref, value, nil
 		}
 		lengthObject, err := r.Resolve(dict["Length"])
 		if err != nil {
@@ -2255,16 +2715,17 @@ func (r *Reader) streamExtent(start, length int64, ref Reference) (int64, int64,
 	base := start
 	var expected Reference
 	nextPosition := int64(1<<63 - 1)
-	xref := r.xrefMap()
-	if entry, ok := xref[ref.Number]; ok && entry.kind == 1 && entry.generation == ref.Generation {
+	xref := r.xrefTableView()
+	if entry, ok := xref.get(ref.Number); ok && entry.kind == 1 && entry.generation == ref.Generation {
 		base = entry.position
 	}
-	for number, entry := range xref {
+	xref.forEach(func(number int64, entry xrefEntry) bool {
 		if entry.kind == 1 && entry.position > base && entry.position < nextPosition {
 			nextPosition = entry.position
 			expected = Reference{number, entry.generation}
 		}
-	}
+		return true
+	})
 	if nextPosition > start && nextPosition < limit {
 		limit = min(limit, nextPosition+4096)
 	}
@@ -2710,7 +3171,7 @@ func (r *Reader) classicXref(p *objectParser, limit int64) (Dictionary, map[int6
 			if _, exists := entries[first+i]; exists {
 				return nil, nil, p.fail("overlapping cross-reference subsections")
 			}
-			entries[first+i] = xrefEntry{kind, position, generation}
+			entries[first+i] = xrefEntry{kind: kind, position: position, generation: generation}
 		}
 	}
 }
@@ -2812,7 +3273,7 @@ func (r *Reader) readXrefStream(offset int64, limit int64) (Dictionary, map[int6
 			if _, exists := entries[id]; exists {
 				return nil, nil, fmt.Errorf("overlapping cross-reference index")
 			}
-			entry := xrefEntry{fields[0], fields[1], fields[2]}
+			entry := xrefEntry{kind: fields[0], position: fields[1], generation: fields[2]}
 			if entry.kind > 2 {
 				entry.kind = 0
 			}

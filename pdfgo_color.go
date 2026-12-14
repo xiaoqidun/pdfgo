@@ -32,6 +32,76 @@ import (
 // maxColorSpaceRemapNodes 限制单次颜色空间重映射允许访问的最大节点数，防止共享DAG指数展开
 const maxColorSpaceRemapNodes = 4096
 
+// deviceGraySpace、deviceRGBSpace、deviceCMYKSpace为只读全局标准设备色空间单例
+var (
+	deviceGraySpace = &ColorSpace{Model: "DeviceGray"}
+	deviceRGBSpace  = &ColorSpace{Model: "DeviceRGB"}
+	deviceCMYKSpace = &ColorSpace{Model: "DeviceCMYK"}
+)
+
+// srgbHighPrecTable 懒构建高精度两段式16位与双段4096项无分支8位sRGB编码查找表
+var srgbHighPrecTable = sync.OnceValue(func() *srgbEncodeLUT {
+	t := new(srgbEncodeLUT)
+	const lowCut = 0.0031308
+	const midCut = 0.0625
+	lowStep := (midCut - lowCut) / 2048.0
+	for i := range t.low {
+		v := lowCut + float64(i)*lowStep
+		t.low[i] = 1.055*math.Pow(v, 1.0/2.4) - 0.055
+	}
+	highStep := (1.0 - midCut) / 4096.0
+	for i := range t.high {
+		v := midCut + float64(i)*highStep
+		t.high[i] = 1.055*math.Pow(v, 1.0/2.4) - 0.055
+	}
+	t.high[4096] = 1
+	const linearCutSRGB = 12.92 * lowCut
+	for k := range 255 {
+		target := (float64(k) + 0.5) / 255.0
+		var v float64
+		if target <= linearCutSRGB {
+			v = target / 12.92
+		} else {
+			v = math.Pow((target+0.055)/1.055, 2.4)
+		}
+		for srgbExactTransfer(v)*255.0 < float64(k)+0.5 {
+			v = math.Nextafter(v, 1)
+		}
+		for {
+			prev := math.Nextafter(v, 0)
+			if srgbExactTransfer(prev)*255.0 < float64(k)+0.5 {
+				break
+			}
+			v = prev
+		}
+		t.thresh8[k] = v
+	}
+	t.thresh8[255] = math.Inf(1)
+	for i := range t.low8 {
+		t.low8[i] = srgbExactEncode8(float64(i) / 65536.0)
+	}
+	high8Step := (1.0 - midCut) / 4096.0
+	for i := range t.high8 {
+		t.high8[i] = srgbExactEncode8(midCut + float64(i)*high8Step)
+	}
+	return t
+})
+
+// defaultCMYKProfile 保存CC0公有领域CGATS TR 001印刷配置文件，用于未标定DeviceCMYK屏显
+// https://github.com/saucecontrol/Compact-ICC-Profiles
+//
+//go:embed assets/color/CGATS001Compat-v2-micro.icc
+var defaultCMYKProfile []byte
+
+// defaultCMYKSpace 延迟解析内置印刷CMYK色彩空间，未处理CMYK文档时不占用内存
+var defaultCMYKSpace = sync.OnceValue(func() *iccColorSpace {
+	space, err := NewICCColorSpace(defaultCMYKProfile)
+	if err != nil {
+		return nil
+	}
+	return space.profile
+})
+
 // calRGBSpace 保存校准RGB到D65白点的颜色变换参数、预乘线性sRGB矩阵与8位Gamma查找表
 type calRGBSpace struct {
 	gamma              [3]float64
@@ -53,10 +123,13 @@ type labSpace struct {
 	xyzToLinearSRGB [9]float64
 }
 
-// srgbEncodeLUT 保存两段式高精度线性sRGB到sRGB编码查找表（16位0 LSB级别误差）
+// srgbEncodeLUT 保存两段式高精度16位与双段4096项无分支8位线性sRGB编码查找表
 type srgbEncodeLUT struct {
-	low  [2049]float64
-	high [4097]float64
+	low     [2049]float64
+	high    [4097]float64
+	low8    [4096]uint8
+	high8   [4096]uint8
+	thresh8 [256]float64
 }
 
 // graphicsColorSpace 保存页面着色使用的校准色或索引色参数
@@ -138,39 +211,44 @@ type colorRemapState struct {
 	iccAlternates map[iccAlternateKey]Object
 }
 
-// srgbHighPrecTable 懒构建高精度两段式sRGB编码查找表，替代逐像素math.Pow
-var srgbHighPrecTable = sync.OnceValue(func() *srgbEncodeLUT {
-	t := new(srgbEncodeLUT)
-	const lowCut = 0.0031308
-	const midCut = 0.0625
-	lowStep := (midCut - lowCut) / 2048.0
-	for i := range t.low {
-		v := lowCut + float64(i)*lowStep
-		t.low[i] = 1.055*math.Pow(v, 1.0/2.4) - 0.055
+// deviceColorSpace 返回标准设备颜色空间只读单例
+// 入参: model 设备空间名称
+// 返回: *ColorSpace 只读单例
+func deviceColorSpace(model Name) *ColorSpace {
+	switch model {
+	case "DeviceGray":
+		return deviceGraySpace
+	case "DeviceRGB":
+		return deviceRGBSpace
+	case "DeviceCMYK":
+		return deviceCMYKSpace
+	default:
+		return &ColorSpace{Model: model}
 	}
-	highStep := (1.0 - midCut) / 4096.0
-	for i := range t.high {
-		v := midCut + float64(i)*highStep
-		t.high[i] = 1.055*math.Pow(v, 1.0/2.4) - 0.055
-	}
-	t.high[4096] = 1
-	return t
-})
+}
 
-// defaultCMYKProfile 保存CC0公有领域CGATS TR 001印刷配置文件，用于未标定DeviceCMYK屏显
-// https://github.com/saucecontrol/Compact-ICC-Profiles
-//
-//go:embed assets/color/CGATS001Compat-v2-micro.icc
-var defaultCMYKProfile []byte
-
-// defaultCMYKSpace 延迟解析内置印刷CMYK色彩空间，未处理CMYK文档时不占用内存
-var defaultCMYKSpace = sync.OnceValue(func() *iccColorSpace {
-	space, err := NewICCColorSpace(defaultCMYKProfile)
-	if err != nil {
-		return nil
+// srgbExactTransfer 按IEC 61966-2-1精确计算单位线性分量的sRGB值
+// 入参: v 线性颜色分量
+// 返回: float64 单位sRGB分量
+func srgbExactTransfer(v float64) float64 {
+	if v <= 0.0031308 {
+		return 12.92 * v
 	}
-	return space.profile
-})
+	return 1.055*math.Pow(v, 1.0/2.4) - 0.055
+}
+
+// srgbExactEncode8 按IEC 61966-2-1精确计算8位舍入sRGB值
+// 入参: v 线性颜色分量
+// 返回: uint8 8位sRGB分量
+func srgbExactEncode8(v float64) uint8 {
+	if !(v > 0) {
+		return 0
+	}
+	if v >= 1 {
+		return 255
+	}
+	return uint8(srgbExactTransfer(v)*255.0 + 0.5)
+}
 
 // srgbEncodeLinear 使用高精度两段式查表将线性分量映射到单位sRGB范围，误差低于0.01/65535
 // 入参: t 高精度查找表, v 线性颜色分量
@@ -197,7 +275,7 @@ func srgbEncodeLinear(t *srgbEncodeLUT, v float64) float64 {
 	return a + (x-float64(i))*(t.high[i+1]-a)
 }
 
-// srgbEncodeLinear8 使用高精度两段式查表将线性分量直接映射到8位sRGB值，消除逐像素math.Round开销
+// srgbEncodeLinear8 使用双段4096项静态LUT与精确阈值校准将线性分量映射为8位sRGB值，全定义域零偏差
 // 入参: t 高精度查找表, v 线性颜色分量
 // 返回: uint8 8位sRGB分量
 func srgbEncodeLinear8(t *srgbEncodeLUT, v float64) uint8 {
@@ -207,21 +285,16 @@ func srgbEncodeLinear8(t *srgbEncodeLUT, v float64) uint8 {
 	if v >= 1 {
 		return 255
 	}
-	var s float64
-	if v <= 0.0031308 {
-		s = 12.92 * v
-	} else if v < 0.0625 {
-		x := (v - 0.0031308) * (2048.0 / (0.0625 - 0.0031308))
-		i := int(x)
-		a := t.low[i]
-		s = a + (x-float64(i))*(t.low[i+1]-a)
+	var q uint8
+	if v < 0.0625 {
+		q = t.low8[int(v*65536.0)&4095]
 	} else {
-		x := (v - 0.0625) * (4096.0 / (1.0 - 0.0625))
-		i := int(x)
-		a := t.high[i]
-		s = a + (x-float64(i))*(t.high[i+1]-a)
+		q = t.high8[int((v-0.0625)*(4096.0/0.9375))&4095]
 	}
-	return uint8(s*255.0 + 0.5)
+	if v >= t.thresh8[q] {
+		q++
+	}
+	return q
 }
 
 // mulMat3 计算两个行主序3x3矩阵的乘积
@@ -346,8 +419,8 @@ func (s *graphicsColorSpace) paint(values []float64) (Paint, error) {
 			paint.Colorant = newColorantPaint(s.palette.colorants, s.palette.tints[index])
 		}
 		if s.palette.space != nil && s.palette.space.Model == "DeviceCMYK" && s.palette.space.profile == nil {
-			cmyk := paint.Values
-			paint.CMYK = &cmyk
+			paint.CMYK = paint.Values
+			paint.HasCMYK = true
 		}
 		paint.None = c.A == 0
 	} else if s.lab != nil {
@@ -1542,13 +1615,6 @@ func (c *ColorConverter) bindClosures() {
 	}
 }
 
-// selectColorSpace 设置已解析的颜色空间及初始颜色，保留透明度
-// 入参: object 有效颜色空间, fill 是否填充色
-// 返回: error 定义或初始颜色错误
-func (p *pageInterpreter) selectColorSpace(object Object, fill bool) error {
-	return p.selectColorSpaceWithInit(object, fill, true)
-}
-
 // selectColorSpaceWithInit 设置已解析的颜色空间，按需跳过初始默认颜色求值
 // 入参: object 有效颜色空间, fill 是否填充色, initDefault 是否按规范计算初始默认颜色
 // 返回: error 定义或初始颜色错误
@@ -1583,7 +1649,7 @@ func (p *pageInterpreter) selectColorSpaceWithInit(object Object, fill, initDefa
 			calibrated.gray = true
 			calibrated.calRGB, err = p.reader.readCalGray(array)
 		case "Indexed":
-			image := &Image{reader: p.reader, ColorSpace: array, Stream: &Stream{Dictionary: Dictionary{"Intent": p.state.style.RenderingIntent}}, Warning: p.visitor.Warning, effectiveColorSpace: true}
+			image := &Image{reader: p.reader, ColorSpace: array, Stream: &Stream{Dictionary: Dictionary{"Intent": p.state.readExtra().renderingIntent}}, Warning: p.visitor.Warning, effectiveColorSpace: true}
 			calibrated.palette, err = image.paletteContext(p.ctx)
 		}
 	case "DeviceN":
@@ -1599,25 +1665,28 @@ func (p *pageInterpreter) selectColorSpaceWithInit(object Object, fill, initDefa
 		return err
 	}
 	if !initDefault {
+		ps := p.state.editPaint()
 		if fill {
-			p.state.fillSpace, p.state.fillPatternBase, p.state.fillICC = name, patternBase, profile
-			p.state.fillICCValues = [4]float64{}
-			p.state.fillSeparation, p.state.fillDeviceN, p.state.fillColor = separation, deviceN, calibrated
+			ps.fillSpace, ps.fillPatternBase, ps.fillICC = name, patternBase, profile
+			ps.fillICCValues = [4]float64{}
+			ps.fillSeparation, ps.fillDeviceN, ps.fillColor = separation, deviceN, calibrated
 		} else {
-			p.state.strokeSpace, p.state.strokePatternBase, p.state.strokeICC = name, patternBase, profile
-			p.state.strokeICCValues = [4]float64{}
-			p.state.strokeSeparation, p.state.strokeDeviceN, p.state.strokeColor = separation, deviceN, calibrated
+			ps.strokeSpace, ps.strokePatternBase, ps.strokeICC = name, patternBase, profile
+			ps.strokeICCValues = [4]float64{}
+			ps.strokeSeparation, ps.strokeDeviceN, ps.strokeColor = separation, deviceN, calibrated
 		}
 		return nil
 	}
+	intent := p.state.readExtra().renderingIntent
 	paint := Paint{SourceSpace: name}
 	switch {
 	case name == "DeviceGray", name == "DeviceRGB":
-		paint.Space = &ColorSpace{Model: name}
+		paint.Space = deviceColorSpace(name)
 	case name == "DeviceCMYK":
-		paint.CMYK = &[4]float64{0, 0, 0, 1}
-		paint.Space = &ColorSpace{Model: name}
-		paint.Values = *paint.CMYK
+		paint.CMYK = [4]float64{0, 0, 0, 1}
+		paint.HasCMYK = true
+		paint.Space = deviceCMYKSpace
+		paint.Values = paint.CMYK
 	case calibrated != nil:
 		values := []float64{0, 0, 0}
 		if calibrated.palette != nil || calibrated.gray {
@@ -1625,35 +1694,36 @@ func (p *pageInterpreter) selectColorSpaceWithInit(object Object, fill, initDefa
 		}
 		paint, err = calibrated.paint(values)
 	case profile != nil:
-		paint, err = profile.paint(make([]float64, profile.components()), p.state.style.RenderingIntent)
+		paint, err = profile.paint(make([]float64, profile.components()), intent)
 	case deviceN != nil:
 		values := make([]float64, deviceN.components)
 		for i := range values {
 			values[i] = 1
 		}
-		paint, err = deviceN.paint(values, p.state.style.RenderingIntent)
+		paint, err = deviceN.paint(values, intent)
 	case separation != nil:
-		paint, err = separation.paint(1, p.state.style.RenderingIntent)
+		paint, err = separation.paint(1, intent)
 	}
 	if err != nil {
 		return err
 	}
+	ps := p.state.editPaint()
 	if fill {
-		paint.Alpha = p.state.style.Fill.Alpha
-		p.state.fillSpace, p.state.fillPatternBase, p.state.fillICC = name, patternBase, profile
-		p.state.fillICCValues = [4]float64{}
-		p.state.fillSeparation, p.state.fillDeviceN, p.state.fillColor = separation, deviceN, calibrated
-		p.state.style.Fill = paint
-		p.state.fillICCValid = true
-		p.state.fillValidatedIntent = p.state.style.RenderingIntent
+		paint.Alpha = ps.fill.Alpha
+		ps.fillSpace, ps.fillPatternBase, ps.fillICC = name, patternBase, profile
+		ps.fillICCValues = [4]float64{}
+		ps.fillSeparation, ps.fillDeviceN, ps.fillColor = separation, deviceN, calibrated
+		ps.fill = paint
+		ps.fillICCValid = true
+		ps.fillValidatedIntent = intent
 	} else {
-		paint.Alpha = p.state.style.Stroke.Alpha
-		p.state.strokeSpace, p.state.strokePatternBase, p.state.strokeICC = name, patternBase, profile
-		p.state.strokeICCValues = [4]float64{}
-		p.state.strokeSeparation, p.state.strokeDeviceN, p.state.strokeColor = separation, deviceN, calibrated
-		p.state.style.Stroke = paint
-		p.state.strokeICCValid = true
-		p.state.strokeValidatedIntent = p.state.style.RenderingIntent
+		paint.Alpha = ps.stroke.Alpha
+		ps.strokeSpace, ps.strokePatternBase, ps.strokeICC = name, patternBase, profile
+		ps.strokeICCValues = [4]float64{}
+		ps.strokeSeparation, ps.strokeDeviceN, ps.strokeColor = separation, deviceN, calibrated
+		ps.stroke = paint
+		ps.strokeICCValid = true
+		ps.strokeValidatedIntent = intent
 	}
 	return nil
 }
@@ -1662,39 +1732,48 @@ func (p *pageInterpreter) selectColorSpaceWithInit(object Object, fill, initDefa
 // 入参: values 设备分量, name 设备空间, fill 是否填充色
 // 返回: error 设备空间错误
 func (p *pageInterpreter) setDeviceColor(values []float64, name Name, fill bool) error {
-	alpha := p.state.style.Fill.Alpha
-	space := p.state.style.Fill.Space
+	ps := p.editPaint()
+	alpha := ps.fill.Alpha
 	if !fill {
-		alpha = p.state.style.Stroke.Alpha
-		space = p.state.style.Stroke.Space
+		alpha = ps.stroke.Alpha
 	}
-	for i := range values {
-		values[i] = math.Max(0, math.Min(1, values[i]))
+	var clamped [4]float64
+	for i, v := range values {
+		clamped[i] = math.Max(0, math.Min(1, v))
 	}
-	if !space.Device() || space.Model != name {
-		space = &ColorSpace{Model: name}
+	space := deviceColorSpace(name)
+	intent := p.state.readExtra().renderingIntent
+	var rgb [3]float64
+	switch name {
+	case "DeviceGray":
+		g := clamped[0]
+		rgb = [3]float64{g, g, g}
+	case "DeviceRGB":
+		rgb = [3]float64{clamped[0], clamped[1], clamped[2]}
+	default:
+		var err error
+		rgb, err = space.SRGB(clamped[:len(values)], intent)
+		if err != nil {
+			return err
+		}
 	}
-	rgb, err := space.SRGB(values, p.state.style.RenderingIntent)
-	if err != nil {
-		return err
-	}
-	paint := Paint{SourceSpace: name, Alpha: alpha, Space: space, RGB: rgb}
-	copy(paint.Values[:], values)
+	paint := Paint{SourceSpace: name, Alpha: alpha, Space: space, RGB: rgb, Values: clamped}
 	if len(values) == 4 {
-		paint.CMYK = &[4]float64{values[0], values[1], values[2], values[3]}
+		paint.CMYK = clamped
+		paint.HasCMYK = true
 	}
 	if fill {
-		p.state.fillSpace, p.state.fillPatternBase, p.state.fillICC = name, nil, nil
-		p.state.fillSeparation, p.state.fillDeviceN, p.state.fillColor = nil, nil, nil
-		p.state.style.Fill = paint
-		p.state.fillICCValid = true
-		p.state.fillValidatedIntent = p.state.style.RenderingIntent
+		ps.fillSpace, ps.fillPatternBase, ps.fillICC = name, nil, nil
+		ps.fillSeparation, ps.fillDeviceN, ps.fillColor = nil, nil, nil
+		ps.fill = paint
+		ps.fillICCValid = true
+		ps.fillValidatedIntent = intent
 	} else {
-		p.state.strokeSpace, p.state.strokePatternBase, p.state.strokeICC = name, nil, nil
-		p.state.strokeSeparation, p.state.strokeDeviceN, p.state.strokeColor = nil, nil, nil
-		p.state.style.Stroke = paint
-		p.state.strokeICCValid = true
-		p.state.strokeValidatedIntent = p.state.style.RenderingIntent
+		ps.strokeSpace, ps.strokePatternBase, ps.strokeICC = name, nil, nil
+		ps.strokeSeparation, ps.strokeDeviceN, ps.strokeColor = nil, nil, nil
+		ps.stroke = paint
+		ps.strokeICCValid = true
+		ps.strokeValidatedIntent = intent
 	}
 	return nil
 }

@@ -328,14 +328,20 @@ func (r *Reader) baseRewriteObjectID(ctx context.Context) (int64, error) {
 	}
 	maximum := int64(0)
 	xrefSteps := 0
-	for id := range r.xrefMap() {
+	var ctxErr error
+	r.xrefTableView().forEach(func(id int64, _ xrefEntry) bool {
 		if xrefSteps&255 == 0 {
 			if err := ctx.Err(); err != nil {
-				return 0, err
+				ctxErr = err
+				return false
 			}
 		}
 		xrefSteps++
 		maximum = max(maximum, id)
+		return true
+	})
+	if ctxErr != nil {
+		return 0, ctxErr
 	}
 	if r.Trailer == nil {
 		return maximum, ctx.Err()
@@ -431,7 +437,7 @@ func (r *Reader) maxRewriteObjectID(ctx context.Context, replacements map[Refere
 	}
 	var maximum int64
 	if cache := r.rewriteMaxID; cache != nil {
-		xrefLen := len(r.xrefMap())
+		xrefLen := r.xrefTableView().len()
 		if !cache.ready || cache.xrefLen != xrefLen {
 			baseID, err := r.baseRewriteObjectID(ctx)
 			if err != nil {
@@ -505,7 +511,7 @@ func (r *Reader) rewriteReader(replacements map[Reference]Object) *Reader {
 	if owner == nil {
 		owner = r
 	}
-	clonedXref := maps.Clone(r.xrefMap())
+	clonedXref := r.xrefTableView().clone()
 	return &Reader{
 		Version:         r.Version,
 		Trailer:         r.Trailer,

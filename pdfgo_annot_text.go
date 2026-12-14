@@ -99,7 +99,7 @@ func annotationChoiceVisibleText(ctx context.Context, text string, state graphic
 	if size == 0 {
 		size = min(12, height)
 	}
-	leading := state.leading
+	leading := state.readExtra().leading
 	if leading <= 0 {
 		leading = size * 1.2
 	}
@@ -208,17 +208,18 @@ func annotationLetterLookup(ctx context.Context, font *Font, wanted map[rune]boo
 // 入参: letters 字符, state 文字状态, size 字号
 // 返回: float64 行宽
 func annotationLineWidth(letters []annotationLetter, state graphicsState, size float64) float64 {
+	ex := state.readExtra()
 	width := 0.0
 	for i, letter := range letters {
 		width += letter.width / 1000 * size
 		if i+1 < len(letters) {
-			width += state.spacing
+			width += ex.spacing
 			if letter.word {
-				width += state.wordSpacing
+				width += ex.wordSpacing
 			}
 		}
 	}
-	return width * state.hscale
+	return width * ex.hscale
 }
 
 // annotationLines 按显式换行和词边界折行，长词按字符拆分
@@ -231,6 +232,7 @@ func annotationLines(ctx context.Context, letters []annotationLetter, state grap
 	if !multiline {
 		return [][]annotationLetter{letters}, nil
 	}
+	ex := state.readExtra()
 	var lines [][]annotationLetter
 	start, lastBreak := 0, -1
 	advance := 0.0
@@ -249,12 +251,12 @@ func annotationLines(ctx context.Context, letters []annotationLetter, state grap
 			start, lastBreak, advance = i+1, -1, 0
 			continue
 		}
-		next := (letter.width / 1000 * size) * state.hscale
+		next := (letter.width / 1000 * size) * ex.hscale
 		if i > start {
 			prev := letters[i-1]
-			next += state.spacing * state.hscale
+			next += ex.spacing * ex.hscale
 			if prev.word {
-				next += state.wordSpacing * state.hscale
+				next += ex.wordSpacing * ex.hscale
 			}
 		}
 		if advance+next > width && i > start {
@@ -847,7 +849,8 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 	if err != nil {
 		return err
 	}
-	if p.state.font == nil || p.state.fontSize < 0 || p.state.hscale <= 0 {
+	ex := p.state.readExtra()
+	if p.state.font == nil || p.state.fontSize < 0 || ex.hscale <= 0 {
 		return fmt.Errorf("invalid variable text font")
 	}
 	w, h := frame.XMax-frame.XMin, frame.YMax-frame.YMin
@@ -884,11 +887,11 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 		if p.state.font.Vertical {
 			size := p.state.fontSize
 			if size == 0 {
-				size = min(12, width/p.state.hscale)
+				size = min(12, width/ex.hscale)
 			}
-			leading := p.state.leading
+			leading := ex.leading
 			if leading <= 0 {
-				leading = size * p.state.hscale * 1.2
+				leading = size * ex.hscale * 1.2
 			}
 			text, err = annotationChoiceVisibleLines(ctx, text, width, leading)
 		} else {
@@ -952,7 +955,7 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 			if err != nil {
 				return err
 			}
-			leading := p.state.leading
+			leading := ex.leading
 			if leading <= 0 {
 				leading = candidate * 1.2
 			}
@@ -968,7 +971,7 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 					if !fits {
 						break
 					}
-					fits = letter.width/1000*candidate*p.state.hscale <= width/float64(comb)
+					fits = letter.width/1000*candidate*ex.hscale <= width/float64(comb)
 				}
 			} else {
 				for i, line := range lines {
@@ -999,7 +1002,7 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 	}
 	content.WriteString("q\n")
 	writeAnnotationOperation(content, "re W n", x, y, clipWidth, clipHeight)
-	leading := p.state.leading
+	leading := ex.leading
 	if leading <= 0 {
 		leading = size * 1.2
 	}
@@ -1044,9 +1047,9 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 	if err != nil {
 		return err
 	}
-	baseline := y + (height-size)/2 + size*.2 - p.state.rise
+	baseline := y + (height-size)/2 + size*.2 - ex.rise
 	if multiline {
-		baseline = y + height - size - p.state.rise
+		baseline = y + height - size - ex.rise
 	}
 	if comb > 0 {
 		start := 0
@@ -1061,7 +1064,7 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 					return err
 				}
 			}
-			left := x + (float64(start+i)+.5)*width/float64(comb) - letter.width*size*p.state.hscale/2000
+			left := x + (float64(start+i)+.5)*width/float64(comb) - letter.width*size*ex.hscale/2000
 			if err := writeAnnotationTextMatrix(content, matrix, left, baseline); err != nil {
 				return err
 			}
@@ -1152,10 +1155,7 @@ func (r *Reader) annotationTextState(ctx context.Context, object Object, resourc
 	if !ok {
 		return nil, "", "", fmt.Errorf("missing variable text default appearance")
 	}
-	p := &pageInterpreter{reader: r, resources: resources, ctx: ctx, inText: true, textMatrix: Identity(), lineMatrix: Identity()}
-	p.state = graphicsState{matrix: Identity(), hscale: 1, fillSpace: "DeviceGray", strokeSpace: "DeviceGray", style: Style{
-		Fill: Paint{SourceSpace: "DeviceGray", Alpha: 1}, Stroke: Paint{SourceSpace: "DeviceGray", Alpha: 1}, LineWidth: 1, MiterLimit: 10,
-	}}
+	p := &pageInterpreter{reader: r, resources: resources, ctx: ctx, inText: true, textMatrix: Identity(), lineMatrix: Identity(), state: newDefaultGraphicsState(Identity())}
 	var fontName Name
 	var stateContent strings.Builder
 	contentLimit := annotationRichContentLimit(r)
@@ -1444,16 +1444,17 @@ func annotationVerticalBounds(letter annotationLetter, state graphicsState, size
 	if bounds := state.font.BoundingBox; bounds != nil && bounds.XMin < bounds.XMax && bounds.YMin < bounds.YMax {
 		box = *bounds
 	}
+	ex := state.readExtra()
 	metric := letter.vertical
 	box = Rectangle{
-		(box.XMin - metric.Origin.X) * size * state.hscale / 1000,
-		(box.YMin-metric.Origin.Y)*size/1000 + state.rise + pen,
-		(box.XMax - metric.Origin.X) * size * state.hscale / 1000,
-		(box.YMax-metric.Origin.Y)*size/1000 + state.rise + pen,
+		(box.XMin - metric.Origin.X) * size * ex.hscale / 1000,
+		(box.YMin-metric.Origin.Y)*size/1000 + ex.rise + pen,
+		(box.XMax - metric.Origin.X) * size * ex.hscale / 1000,
+		(box.YMax-metric.Origin.Y)*size/1000 + ex.rise + pen,
 	}
-	advance := metric.Advance*size/1000 + state.spacing
+	advance := metric.Advance*size/1000 + ex.spacing
 	if letter.word {
-		advance += state.wordSpacing
+		advance += ex.wordSpacing
 	}
 	for _, n := range []float64{box.XMin, box.YMin, box.XMax, box.YMax, advance} {
 		if math.IsNaN(n) || math.IsInf(n, 0) {
@@ -1468,14 +1469,15 @@ func annotationVerticalBounds(letter annotationLetter, state graphicsState, size
 // 返回: error 排版、度量、超限或取消错误
 func (v annotationVerticalText) write(p *pageInterpreter, content *strings.Builder) error {
 	ctx, state := p.ctx, p.state
+	ex := state.readExtra()
 	width, height := v.frame.XMax-v.frame.XMin, v.frame.YMax-v.frame.YMin
 	list := v.choice != nil && !v.choice.Combo
 	size := state.fontSize
 	if list && size == 0 {
-		size = min(12, width/state.hscale)
+		size = min(12, width/ex.hscale)
 	}
 	if size == 0 {
-		scaledWidth := width / state.hscale
+		scaledWidth := width / ex.hscale
 		if math.IsNaN(scaledWidth) || math.IsInf(scaledWidth, 0) {
 			return fmt.Errorf("invalid vertical font size")
 		}
@@ -1658,6 +1660,7 @@ func (v annotationVerticalText) position(content *strings.Builder, x, y float64)
 // 入参: ctx 取消上下文, state 文字状态, size 字号
 // 返回: []annotationVerticalColumn 文字列, float64 文字块宽度, error 度量、超限或取消错误
 func (v annotationVerticalText) columns(ctx context.Context, state graphicsState, size float64) ([]annotationVerticalColumn, float64, error) {
+	ex := state.readExtra()
 	var columns []annotationVerticalColumn
 	start, pen := 0, 0.0
 	var bounds Rectangle
@@ -1666,7 +1669,7 @@ func (v annotationVerticalText) columns(ctx context.Context, state graphicsState
 			return fmt.Errorf("%w: vertical text column limit exceeded", ErrStreamLimitExceeded)
 		}
 		if end == start {
-			bounds = Rectangle{-size * state.hscale / 2, 0, size * state.hscale / 2, 0}
+			bounds = Rectangle{-size * ex.hscale / 2, 0, size * ex.hscale / 2, 0}
 		}
 		columns = append(columns, annotationVerticalColumn{letters: v.letters[start:end], bounds: bounds})
 		start, pen = end, 0
@@ -1713,9 +1716,9 @@ func (v annotationVerticalText) columns(ctx context.Context, state graphicsState
 			return nil, 0, err
 		}
 		column := &columns[i]
-		leading := state.leading
+		leading := ex.leading
 		if leading <= 0 {
-			leading = size * state.hscale * 1.2
+			leading = size * ex.hscale * 1.2
 		}
 		colWidth := column.bounds.XMax - column.bounds.XMin
 		if math.IsNaN(leading) || math.IsInf(leading, 0) || math.IsNaN(colWidth) || math.IsInf(colWidth, 0) {

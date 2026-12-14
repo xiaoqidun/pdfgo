@@ -16,7 +16,6 @@ package pdfgo
 
 import (
 	"bytes"
-	"compress/zlib"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -24,7 +23,6 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
-	"image/png"
 	"io"
 	"math"
 	"os"
@@ -105,24 +103,6 @@ type jpxSampleImage struct {
 type pngContextWriter struct {
 	ctx    context.Context
 	writer io.Writer
-}
-
-// pngChunkWriter 将压缩流分为定长IDAT块，不累积整幅编码数据
-type pngChunkWriter struct {
-	writer pngContextWriter
-	data   []byte
-}
-
-// pngImageEncoder 复用单行过滤及压缩缓冲，取消或写入失败后可独立释放
-type pngImageEncoder struct {
-	output     pngContextWriter
-	chunks     pngChunkWriter
-	compressed *zlib.Writer
-	optimized  bool
-	row        []byte
-	previous   []byte
-	filters    [2][]byte
-	pixelBytes int
 }
 
 // pngRowSampler 独立复用颜色及遮罩的重采样行，不展开整幅图像
@@ -1907,6 +1887,317 @@ func (s *jpxSampleImage) precision(index int) int {
 	return int(s.planes[index].Info().Precision)
 }
 
+// readRowPacked8 使用j2kgo.Component.ReadRowUint8整行批量提取8位及以下交错分量，支持4:2:0/4:2:2水平展开与调色板
+// 入参: ctx 取消上下文, dst 目标交错字节切片, y 图像行坐标, includeAlpha 是否附加Alpha通道, scratch 可选复用临时缓冲
+// 返回: bool 是否完成批量提取, error 读取或取消错误
+func (s *jpxSampleImage) readRowPacked8(ctx context.Context, dst []byte, y int, includeAlpha bool, scratch *[]byte) (bool, error) {
+	if s == nil || s.bounds.Min != (image.Point{}) || s.ycc {
+		return false, nil
+	}
+	nCh := len(s.channels)
+	if nCh != 1 && nCh != 3 && nCh != 4 {
+		return false, nil
+	}
+	outCh := nCh
+	if includeAlpha {
+		outCh++
+	}
+	width := s.bounds.Dx()
+	if y < 0 || y >= s.bounds.Dy() || len(dst) < width*outCh {
+		return false, nil
+	}
+	var indices [5]int
+	copy(indices[:nCh], s.channels)
+	if includeAlpha {
+		indices[nCh] = s.alpha
+	}
+	maxPlaneW := 0
+	allDirect8 := len(s.mapping) == 0 && (!includeAlpha || s.alpha >= 0)
+	for c := 0; c < outCh; c++ {
+		idx := indices[c]
+		if idx < 0 {
+			allDirect8 = false
+			continue
+		}
+		if len(s.mapping) != 0 {
+			idx = s.mapping[idx].component
+		}
+		plane := s.planes[idx]
+		spec := plane.Info()
+		pb := s.planeBounds(idx)
+		if spec.Precision == 0 || spec.Precision > 8 || pb.Dx() <= 0 || pb.Dy() <= 0 {
+			return false, nil
+		}
+		if spec.Precision != 8 || spec.XStep != 1 || pb.Dx() < width {
+			allDirect8 = false
+		}
+		if pb.Dx() > maxPlaneW {
+			maxPlaneW = pb.Dx()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if allDirect8 && nCh == 1 && !includeAlpha {
+		idx := indices[0]
+		plane := s.planes[idx]
+		spec, pb := plane.Info(), s.planeBounds(idx)
+		sy := y
+		if spec.YStep != 1 {
+			ratio := int64(spec.YStep)
+			sy = min(pb.Dy()-1, max(0, int((int64(y)+s.y0)/ratio-(s.y0+ratio-1)/ratio)))
+		}
+		if _, err := plane.ReadRowUint8(dst[:width], pb.Min.Y+sy); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	need := maxPlaneW
+	if allDirect8 {
+		need = width * outCh
+	}
+	var buf []byte
+	var stackBuf [4096]byte
+	if scratch != nil {
+		if cap(*scratch) < need {
+			*scratch = make([]byte, need)
+		}
+		buf = (*scratch)[:need]
+	} else if need <= len(stackBuf) {
+		buf = stackBuf[:need]
+	} else {
+		buf = make([]byte, need)
+	}
+	if allDirect8 {
+		for c := 0; c < outCh; c++ {
+			idx := indices[c]
+			plane := s.planes[idx]
+			spec, pb := plane.Info(), s.planeBounds(idx)
+			sy := y
+			if spec.YStep != 1 {
+				ratio := int64(spec.YStep)
+				sy = min(pb.Dy()-1, max(0, int((int64(y)+s.y0)/ratio-(s.y0+ratio-1)/ratio)))
+			}
+			if _, err := plane.ReadRowUint8(buf[c*width:c*width+width], pb.Min.Y+sy); err != nil {
+				return false, err
+			}
+		}
+		out := dst[:width*outCh]
+		switch outCh {
+		case 2:
+			c0, c1 := buf[:width], buf[width:width*2]
+			for x := range width {
+				off := x * 2
+				out[off], out[off+1] = c0[x], c1[x]
+			}
+		case 3:
+			c0, c1, c2 := buf[:width], buf[width:width*2], buf[width*2:width*3]
+			for x := range width {
+				off := x * 3
+				out[off], out[off+1], out[off+2] = c0[x], c1[x], c2[x]
+			}
+		case 4:
+			c0, c1, c2, c3 := buf[:width], buf[width:width*2], buf[width*2:width*3], buf[width*3:width*4]
+			for x := range width {
+				off := x * 4
+				out[off], out[off+1], out[off+2], out[off+3] = c0[x], c1[x], c2[x], c3[x]
+			}
+		default:
+			c0, c1, c2, c3, c4 := buf[:width], buf[width:width*2], buf[width*2:width*3], buf[width*3:width*4], buf[width*4:width*5]
+			for x := range width {
+				off := x * 5
+				out[off], out[off+1], out[off+2], out[off+3], out[off+4] = c0[x], c1[x], c2[x], c3[x], c4[x]
+			}
+		}
+		return true, nil
+	}
+	for c := 0; c < outCh; c++ {
+		idx := indices[c]
+		if idx < 0 {
+			for x := range width {
+				dst[x*outCh+c] = 255
+			}
+			continue
+		}
+		var palette []uint16
+		if len(s.mapping) != 0 {
+			palette = s.mapping[idx].palette
+			idx = s.mapping[idx].component
+		}
+		plane := s.planes[idx]
+		spec, pb := plane.Info(), s.planeBounds(idx)
+		sy := y
+		if spec.YStep != 1 {
+			ratio := int64(spec.YStep)
+			sy = int((int64(y)+s.y0)/ratio - (s.y0+ratio-1)/ratio)
+		}
+		sy = min(pb.Dy()-1, max(0, sy))
+		compRow := buf[:pb.Dx()]
+		if _, err := plane.ReadRowUint8(compRow, pb.Min.Y+sy); err != nil {
+			return false, err
+		}
+		var lut [256]byte
+		useLUT := palette != nil || spec.Precision != 8
+		if palette != nil {
+			last := len(palette) - 1
+			for v := range 256 {
+				p := palette[min(v, last)]
+				lut[v] = byte((uint32(p) + 128) / 257)
+			}
+		} else if spec.Precision != 8 {
+			maximum := uint32(1)<<spec.Precision - 1
+			for v := range 256 {
+				u := min(uint32(v), maximum)
+				s16 := (u*65535 + maximum/2) / maximum
+				lut[v] = byte((s16 + 128) / 257)
+			}
+		}
+		if spec.XStep == 1 && pb.Dx() >= width {
+			if !useLUT {
+				for x := range width {
+					dst[x*outCh+c] = compRow[x]
+				}
+			} else {
+				for x := range width {
+					dst[x*outCh+c] = lut[compRow[x]]
+				}
+			}
+			continue
+		}
+		xStep := int64(spec.XStep)
+		xBase := (s.x0 + xStep - 1) / xStep
+		xLast := int64(pb.Dx() - 1)
+		if !useLUT {
+			for x := range width {
+				sx := int(min(xLast, max(0, (int64(x)+s.x0)/xStep-xBase)))
+				dst[x*outCh+c] = compRow[sx]
+			}
+		} else {
+			for x := range width {
+				sx := int(min(xLast, max(0, (int64(x)+s.x0)/xStep-xBase)))
+				dst[x*outCh+c] = lut[compRow[sx]]
+			}
+		}
+	}
+	return true, nil
+}
+
+// readRowPacked16 使用j2kgo.Component.ReadRowUint16整行批量提取16位交错分量，与sample逐bit一致
+// 入参: ctx 取消上下文, dst 目标交错uint16切片, y 图像行坐标, includeAlpha 是否附加Alpha通道, scratch 可选复用临时缓冲
+// 返回: bool 是否完成批量提取, error 读取或取消错误
+func (s *jpxSampleImage) readRowPacked16(ctx context.Context, dst []uint16, y int, includeAlpha bool, scratch *[]uint16) (bool, error) {
+	if s == nil || s.bounds.Min != (image.Point{}) || s.ycc {
+		return false, nil
+	}
+	nCh := len(s.channels)
+	if nCh != 1 && nCh != 3 && nCh != 4 {
+		return false, nil
+	}
+	outCh := nCh
+	if includeAlpha {
+		outCh++
+	}
+	width := s.bounds.Dx()
+	if y < 0 || y >= s.bounds.Dy() || len(dst) < width*outCh {
+		return false, nil
+	}
+	var indices [5]int
+	copy(indices[:nCh], s.channels)
+	if includeAlpha {
+		indices[nCh] = s.alpha
+	}
+	maxPlaneW := 0
+	for c := 0; c < outCh; c++ {
+		idx := indices[c]
+		if idx < 0 {
+			continue
+		}
+		if len(s.mapping) != 0 {
+			idx = s.mapping[idx].component
+		}
+		plane := s.planes[idx]
+		spec := plane.Info()
+		pb := s.planeBounds(idx)
+		if spec.Precision == 0 || spec.Precision > 16 || pb.Dx() <= 0 || pb.Dy() <= 0 {
+			return false, nil
+		}
+		if pb.Dx() > maxPlaneW {
+			maxPlaneW = pb.Dx()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	var buf []uint16
+	var stackBuf [2048]uint16
+	if scratch != nil {
+		if cap(*scratch) < maxPlaneW {
+			*scratch = make([]uint16, maxPlaneW)
+		}
+		buf = (*scratch)[:maxPlaneW]
+	} else if maxPlaneW <= len(stackBuf) {
+		buf = stackBuf[:maxPlaneW]
+	} else {
+		buf = make([]uint16, maxPlaneW)
+	}
+	for c := 0; c < outCh; c++ {
+		idx := indices[c]
+		if idx < 0 {
+			for x := range width {
+				dst[x*outCh+c] = 65535
+			}
+			continue
+		}
+		var palette []uint16
+		if len(s.mapping) != 0 {
+			palette = s.mapping[idx].palette
+			idx = s.mapping[idx].component
+		}
+		plane := s.planes[idx]
+		spec, pb := plane.Info(), s.planeBounds(idx)
+		sy := y
+		if spec.YStep != 1 {
+			ratio := int64(spec.YStep)
+			sy = int((int64(y)+s.y0)/ratio - (s.y0+ratio-1)/ratio)
+		}
+		sy = min(pb.Dy()-1, max(0, sy))
+		compRow := buf[:pb.Dx()]
+		if _, err := plane.ReadRowUint16(compRow, pb.Min.Y+sy); err != nil {
+			return false, err
+		}
+		maximum := uint32(1)<<spec.Precision - 1
+		var step uint32
+		if 65535%maximum == 0 {
+			step = 65535 / maximum
+		}
+		xStep := int64(spec.XStep)
+		xBase := (s.x0 + xStep - 1) / xStep
+		xLast := int64(pb.Dx() - 1)
+		directX := spec.XStep == 1 && pb.Dx() >= width
+		for x := range width {
+			var raw uint16
+			if directX {
+				raw = compRow[x]
+			} else {
+				sx := int(min(xLast, max(0, (int64(x)+s.x0)/xStep-xBase)))
+				raw = compRow[sx]
+			}
+			var val uint16
+			if palette != nil {
+				val = palette[min(int(raw), len(palette)-1)]
+			} else if spec.Precision == 16 {
+				val = raw
+			} else if step != 0 {
+				val = uint16(min(uint32(raw), maximum) * step)
+			} else {
+				val = uint16((min(uint32(raw), maximum)*65535 + maximum/2) / maximum)
+			}
+			dst[x*outCh+c] = val
+		}
+	}
+	return true, nil
+}
+
 // RGBA 返回预乘设备色预览，原始分量由图像解码流程解释
 // 返回: uint32 红、绿、蓝及透明度
 func (s jpxSample) RGBA() (uint32, uint32, uint32, uint32) {
@@ -2644,22 +2935,24 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 		}
 	case *deviceSampleImage:
 		if src.byteExact {
-			width, height := bounds.Dx(), bounds.Dy()
-			stride, _, err := imageSampleSize(width, 1, 4, 8)
-			if err != nil || stride >= imageBufferLimit()/4 || stride > optimizationBufferLimit/4 {
-				return fmt.Errorf("PNG row exceeds platform buffer range")
-			}
+			width := bounds.Dx()
 			opaque := src.mask == nil && !src.embedded && src.palette == nil
-			streamEnc, err := gfxgo.NewPNGStreamEncoder(output, gfxgo.PNGStreamOptions{
-				Width:            width,
-				Height:           height,
-				Opaque:           opaque,
-				CompressionLevel: 5,
-			})
+			kind := 6
+			if opaque {
+				kind = 2
+			}
+			streamEnc, err := newGFXPNGStreamEncoder(ctx, writer, bounds, 8, kind, nil, nil, false)
 			if err != nil {
 				return err
 			}
-			rowBuf := make([]byte, width*4)
+			jpxOpaque, _ := src.source.(*jpxSampleImage)
+			useJPXRGB := opaque && jpxOpaque != nil && !jpxOpaque.cmyk && !jpxOpaque.ycc && len(jpxOpaque.channels) == 3
+			var rowBuf []byte
+			var rgbBuf []byte
+			if useJPXRGB {
+				rgbBuf = make([]byte, width*3)
+			}
+			var jpxScratch []byte
 			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 				if err := ctx.Err(); err != nil {
 					_ = streamEnc.Close()
@@ -2668,6 +2961,21 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 				if err := prepareImageRows(ctx, src, y, y+1); err != nil {
 					_ = streamEnc.Close()
 					return err
+				}
+				if useJPXRGB {
+					if written, jerr := jpxOpaque.readRowPacked8(ctx, rgbBuf, y, false, &jpxScratch); jerr != nil {
+						_ = streamEnc.Close()
+						return jerr
+					} else if written {
+						if err := streamEnc.WriteRGBRows(ctx, rgbBuf, width*3, 1); err != nil {
+							_ = streamEnc.Close()
+							return err
+						}
+						continue
+					}
+				}
+				if rowBuf == nil {
+					rowBuf = make([]byte, width*4)
 				}
 				if !src.writeRowRGBA8(rowBuf, y, false) {
 					written, jerr := pngJPXRow(ctx, rowBuf, src, y, 8, 4)
@@ -2701,21 +3009,21 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 		}
 	case *jpxSampleImage:
 		if !src.cmyk && !src.ycc && imageByteExact(src) {
-			width, height := bounds.Dx(), bounds.Dy()
-			stride, _, err := imageSampleSize(width, 1, 4, 8)
-			if err != nil || stride >= imageBufferLimit()/4 || stride > optimizationBufferLimit/4 {
-				return fmt.Errorf("PNG row exceeds platform buffer range")
+			width := bounds.Dx()
+			kind, channels := 6, 4
+			if src.alpha < 0 {
+				if len(src.channels) == 1 {
+					kind, channels = 0, 1
+				} else {
+					kind, channels = 2, 3
+				}
 			}
-			streamEnc, err := gfxgo.NewPNGStreamEncoder(output, gfxgo.PNGStreamOptions{
-				Width:            width,
-				Height:           height,
-				Opaque:           src.alpha < 0,
-				CompressionLevel: 5,
-			})
+			streamEnc, err := newGFXPNGStreamEncoder(ctx, writer, bounds, 8, kind, nil, nil, false)
 			if err != nil {
 				return err
 			}
-			rowBuf := make([]byte, width*4)
+			rowBuf := make([]byte, streamEnc.RowBytes())
+			var jpxScratch []byte
 			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 				if err := ctx.Err(); err != nil {
 					_ = streamEnc.Close()
@@ -2725,7 +3033,13 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 					_ = streamEnc.Close()
 					return err
 				}
-				written, jerr := pngJPXRow(ctx, rowBuf, src, y, 8, 4)
+				var written bool
+				var jerr error
+				if (channels == 1 && len(src.channels) == 1) || (channels == 3 && len(src.channels) == 3) || (channels == 4 && len(src.channels) == 3) {
+					written, jerr = src.readRowPacked8(ctx, rowBuf, y, channels == 4, &jpxScratch)
+				} else {
+					written, jerr = pngJPXRow(ctx, rowBuf, src, y, 8, channels)
+				}
 				if jerr != nil {
 					_ = streamEnc.Close()
 					return jerr
@@ -2739,14 +3053,18 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 							}
 						}
 						p := src.NRGBA64At(bounds.Min.X+x, y)
-						off := x * 4
+						off := x * channels
 						rowBuf[off] = uint8(p.R >> 8)
-						rowBuf[off+1] = uint8(p.G >> 8)
-						rowBuf[off+2] = uint8(p.B >> 8)
-						rowBuf[off+3] = uint8(p.A >> 8)
+						if channels >= 3 {
+							rowBuf[off+1] = uint8(p.G >> 8)
+							rowBuf[off+2] = uint8(p.B >> 8)
+						}
+						if channels == 4 {
+							rowBuf[off+3] = uint8(p.A >> 8)
+						}
 					}
 				}
-				if err := streamEnc.WriteRGBARows(ctx, rowBuf, width*4, 1, false); err != nil {
+				if err := streamEnc.WritePackedRow(rowBuf); err != nil {
 					_ = streamEnc.Close()
 					return err
 				}
@@ -2754,13 +3072,65 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 			return streamEnc.Close()
 		}
 	}
-	_, direct := source.(interface{ NRGBA64At(int, int) color.NRGBA64 })
-	_, cmyk := source.(*image.CMYK)
-	if _, packed := source.(*packedGrayImage); !direct && !packed && !cmyk {
-		if _, rowBytes, err := imageBufferSize(bounds.Dx(), 6, 8); err != nil || bounds.Dx() > imageBufferLimit()/64 || rowBytes > optimizationBufferLimit {
-			return fmt.Errorf("PNG row exceeds platform buffer range")
+	if pal, ok := source.ColorModel().(color.Palette); ok && len(pal) > 0 && len(pal) <= 256 {
+		if palImg, ok := source.(image.PalettedImage); ok {
+			palNRGBA := make([]color.NRGBA, len(pal))
+			for idx, entry := range pal {
+				p := imageNRGBASample(entry)
+				palNRGBA[idx] = color.NRGBA{R: uint8(p.R >> 8), G: uint8(p.G >> 8), B: uint8(p.B >> 8), A: uint8(p.A >> 8)}
+			}
+			depth := 8
+			switch {
+			case len(palNRGBA) <= 2:
+				depth = 1
+			case len(palNRGBA) <= 4:
+				depth = 2
+			case len(palNRGBA) <= 16:
+				depth = 4
+			}
+			streamEnc, err := newGFXPNGStreamEncoder(ctx, writer, bounds, depth, 3, palNRGBA, nil, false)
+			if err != nil {
+				return err
+			}
+			row := make([]byte, streamEnc.RowBytes())
+			width := bounds.Dx()
+			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+				if err := ctx.Err(); err != nil {
+					_ = streamEnc.Close()
+					return err
+				}
+				if depth == 8 {
+					for x := 0; x < width; x++ {
+						if x&4095 == 4095 {
+							if err := ctx.Err(); err != nil {
+								_ = streamEnc.Close()
+								return err
+							}
+						}
+						row[x] = palImg.ColorIndexAt(bounds.Min.X+x, y)
+					}
+				} else {
+					clear(row)
+					for x := 0; x < width; x++ {
+						if x&4095 == 4095 {
+							if err := ctx.Err(); err != nil {
+								_ = streamEnc.Close()
+								return err
+							}
+						}
+						setPackedSample(row, int64(x), depth, uint16(palImg.ColorIndexAt(bounds.Min.X+x, y)))
+					}
+				}
+				if err := streamEnc.WritePackedRow(row); err != nil {
+					_ = streamEnc.Close()
+					return err
+				}
+			}
+			return streamEnc.Close()
 		}
-		return png.Encode(output, source)
+	}
+	if _, rowBytes, err := imageBufferSize(bounds.Dx(), 6, 8); err != nil || bounds.Dx() > imageBufferLimit()/64 || rowBytes > optimizationBufferLimit {
+		return fmt.Errorf("PNG row exceeds platform buffer range")
 	}
 	depth, channels, kind, err := pngSampleFormat(ctx, source)
 	if err != nil {
@@ -2775,11 +3145,18 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 	if gray != nil && depth == gray.source.depth && depth < 8 {
 		grayBytes = pngGrayByteMap(gray, depth)
 	}
-	encoder, err := newPNGImageEncoder(ctx, writer, bounds, depth, channels, kind)
+	streamEnc, err := newGFXPNGStreamEncoder(ctx, writer, bounds, depth, kind, nil, nil, false)
 	if err != nil {
 		return err
 	}
-	defer encoder.release()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = streamEnc.Close()
+		}
+	}()
+	pixelBytes := max(1, channels*depth/8)
+	row := make([]byte, streamEnc.RowBytes())
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -2787,7 +3164,6 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 		if err := sampler.prepare(ctx, y); err != nil {
 			return err
 		}
-		row := encoder.row
 		if gray != nil {
 			if err := pngGrayRow(ctx, row, gray, y, depth, &grayBytes); err != nil {
 				return err
@@ -2807,7 +3183,7 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 						pixel := sampler.sample(x, y)
 						values := [4]uint16{pixel.R, pixel.G, pixel.B, pixel.A}
 						for c := 0; c < channels; c++ {
-							offset := (x-bounds.Min.X)*encoder.pixelBytes + c*depth/8
+							offset := (x-bounds.Min.X)*pixelBytes + c*depth/8
 							if depth == 8 {
 								row[offset] = byte(values[c] >> 8)
 							} else {
@@ -2819,59 +3195,68 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 				}
 			}
 		}
-		if err := encoder.writeRow(); err != nil {
+		if err := streamEnc.WritePackedRow(row); err != nil {
 			return err
 		}
 	}
-	return encoder.finish()
+	closed = true
+	return streamEnc.Close()
 }
 
-// newPNGImageEncoder 建立标准PNG行编码器，不分配整幅彩色缓冲
-// 入参: ctx 取消上下文, writer 输出流, bounds 图像边界, depth 位深, channels 通道数, kind 颜色类型
-// 返回: *pngImageEncoder 行编码器, error 参数或写入错误
-func newPNGImageEncoder(ctx context.Context, writer io.Writer, bounds image.Rectangle, depth, channels, kind int) (*pngImageEncoder, error) {
-	return newPNGImageEncoderWithCompression(ctx, writer, bounds, depth, channels, kind, false)
+// pngColorTypeFromKind 将RFC 2083颜色类型编号映射为gfxgo.PNGColorType枚举
+// 入参: kind PNG颜色类型编号（0/2/3/4/6）
+// 返回: gfxgo.PNGColorType 色彩类型枚举, int 通道数, bool 是否合法
+func pngColorTypeFromKind(kind int) (gfxgo.PNGColorType, int, bool) {
+	switch kind {
+	case 0:
+		return gfxgo.PNGColorGray, 1, true
+	case 2:
+		return gfxgo.PNGColorRGB, 3, true
+	case 3:
+		return gfxgo.PNGColorIndexed, 1, true
+	case 4:
+		return gfxgo.PNGColorGrayAlpha, 2, true
+	case 6:
+		return gfxgo.PNGColorRGBA, 4, true
+	default:
+		return gfxgo.PNGColorAuto, 0, false
+	}
 }
 
-// newPNGImageEncoderWithCompression 建立独立行编码器，按用途选择压缩缓冲池
-// 入参: ctx 取消上下文, writer 输出流, bounds 图像边界, depth 位深, channels 通道数, kind 颜色类型, optimized 是否使用最高无损压缩
-// 返回: *pngImageEncoder 行编码器, error 参数或写入错误
-func newPNGImageEncoderWithCompression(ctx context.Context, writer io.Writer, bounds image.Rectangle, depth, channels, kind int, optimized bool) (*pngImageEncoder, error) {
+// newGFXPNGStreamEncoder 校验PNG尺寸与行缓冲上限并创建gfxgo流式PNG编码器
+// 入参: ctx 取消上下文, writer 输出流, bounds 图像边界, depth 位深, kind 颜色类型编号, palette 可选调色板, iccp 可选ICC配置, optimized 是否启用最高压缩级别
+// 返回: *gfxgo.PNGStreamEncoder 流式PNG编码器, error 参数或写入错误
+func newGFXPNGStreamEncoder(ctx context.Context, writer io.Writer, bounds image.Rectangle, depth, kind int, palette []color.NRGBA, iccp []byte, optimized bool) (*gfxgo.PNGStreamEncoder, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if bounds.Empty() || bounds.Dx() <= 0 || bounds.Dy() <= 0 || int64(bounds.Dx()) > 1<<31-1 || int64(bounds.Dy()) > 1<<31-1 {
 		return nil, fmt.Errorf("invalid PNG dimensions")
 	}
+	ct, channels, ok := pngColorTypeFromKind(kind)
+	if !ok {
+		return nil, fmt.Errorf("invalid PNG color type")
+	}
 	stride, _, err := imageSampleSize(bounds.Dx(), 1, channels, depth)
 	if err != nil || stride >= imageBufferLimit()/4 || stride > optimizationBufferLimit/4 {
 		return nil, fmt.Errorf("PNG row exceeds platform buffer range")
 	}
-	s := &pngImageEncoder{output: pngContextWriter{ctx: ctx, writer: writer}, pixelBytes: max(1, channels*depth/8), optimized: optimized}
-	s.row, s.previous = make([]byte, stride), make([]byte, stride)
-	for n := range s.filters {
-		s.filters[n] = make([]byte, stride+1)
-	}
-	if _, err := s.output.Write([]byte("\x89PNG\r\n\x1a\n")); err != nil {
-		return nil, err
-	}
-	var header [13]byte
-	binary.BigEndian.PutUint32(header[:4], uint32(bounds.Dx()))
-	binary.BigEndian.PutUint32(header[4:8], uint32(bounds.Dy()))
-	header[8], header[9] = byte(depth), byte(kind)
-	if err := writePNGChunk(s.output, "IHDR", header[:]); err != nil {
-		return nil, err
-	}
-	s.chunks = pngChunkWriter{writer: s.output, data: make([]byte, 0, 32768)}
+	level := 5
 	if optimized {
-		s.compressed = optimizationCompressor(&s.chunks)
-	} else {
-		s.compressed = imageCompressor(&s.chunks)
+		level = 9
 	}
-	return s, nil
+	return gfxgo.NewPNGStreamEncoder(pngContextWriter{ctx: ctx, writer: writer}, gfxgo.PNGStreamOptions{
+		Width:            bounds.Dx(),
+		Height:           bounds.Dy(),
+		ColorType:        ct,
+		BitDepth:         depth,
+		Palette:          palette,
+		ICCP:             iccp,
+		CompressionLevel: level,
+	})
 }
 
-// pngJPXRow 批量读取分量行并按采样间隔展开，保留通道顺序、调色板及透明度精度
+// pngJPXRow 使用j2kgo.ReadRowUint8/16批量读取分量行并按采样间隔展开，保留通道顺序、调色板及透明度精度
 // 入参: ctx 取消上下文, row 输出行, source 图像, y 行坐标, depth 输出位深, channels 输出通道数
 // 返回: bool 是否完成直接采样, error 读取或取消错误
 func pngJPXRow(ctx context.Context, row []byte, source image.Image, y, depth, channels int) (bool, error) {
@@ -2890,111 +3275,114 @@ func pngJPXRow(ctx context.Context, row []byte, source image.Image, y, depth, ch
 	if samples == nil || samples.bounds.Min != (image.Point{}) || samples.cmyk || samples.ycc || len(samples.channels) != 1 && len(samples.channels) != 3 {
 		return false, nil
 	}
-	indices := [4]int{samples.channels[0], samples.channels[0], samples.channels[0], -1}
-	if len(samples.channels) == 3 {
-		copy(indices[:3], samples.channels)
-	}
-	if embedded {
-		indices[3] = samples.alpha
-	}
 	width := samples.bounds.Dx()
-	for _, index := range indices[:channels] {
-		if index < 0 {
-			continue
+	wantAlpha := channels == 4
+	useAlpha := wantAlpha && embedded
+	if depth == 8 {
+		nCh := len(samples.channels)
+		if (nCh == 1 && channels == 1) || (nCh == 3 && (channels == 3 || (channels == 4 && embedded))) {
+			return samples.readRowPacked8(ctx, row, y, useAlpha, nil)
 		}
-		if len(samples.mapping) != 0 {
-			index = samples.mapping[index].component
+		packedCh := nCh
+		if useAlpha {
+			packedCh++
 		}
-		plane := samples.planes[index]
-		if plane.Info().XStep == 1 && width > plane.Bounds().Dx() {
-			return false, nil
+		tmp := make([]byte, width*packedCh)
+		ok, err := samples.readRowPacked8(ctx, tmp, y, useAlpha, nil)
+		if err != nil || !ok {
+			return ok, err
 		}
-	}
-	stride := channels * depth / 8
-	var data [4096]int64
-	for channel, index := range indices[:channels] {
-		var palette []uint16
-		var bias int64
-		var maximum, step uint64
-		var origin image.Point
-		xStep, xBase, xLast := int64(1), int64(0), int64(width-1)
-		if index >= 0 {
-			if len(samples.mapping) != 0 {
-				palette = samples.mapping[index].palette
-				index = samples.mapping[index].component
+		switch {
+		case nCh == 1 && channels == 3:
+			for x := range width {
+				v := tmp[x]
+				off := x * 3
+				row[off], row[off+1], row[off+2] = v, v, v
 			}
-			plane := samples.planes[index]
-			spec, bounds := plane.Info(), samples.planeBounds(index)
-			xStep = int64(spec.XStep)
-			xBase = (samples.x0 + xStep - 1) / xStep
-			xLast = int64(bounds.Dx() - 1)
-			ratio := int64(spec.YStep)
-			sy := min(bounds.Dy()-1, max(0, int((int64(y)+samples.y0)/ratio-(samples.y0+ratio-1)/ratio)))
-			origin = bounds.Min.Add(image.Pt(0, sy))
-			if spec.Signed {
-				bias = int64(1) << (spec.Precision - 1)
-			}
-			maximum = uint64(1)<<spec.Precision - 1
-			if 65535%maximum == 0 {
-				step = 65535 / maximum
-			}
-		}
-		for start := 0; start < width; start += 4096 {
-			if err := ctx.Err(); err != nil {
-				return false, err
-			}
-			end := min(start+4096, width)
-			if index >= 0 {
-				first, last := start, end-1
-				if xStep != 1 {
-					first = int(min(xLast, max(0, (int64(start)+samples.x0)/xStep-xBase)))
-					last = int(min(xLast, max(0, (int64(end-1)+samples.x0)/xStep-xBase)))
-				}
-				if err := samples.planes[index].ReadSamples(data[:last-first+1], origin.X+first, origin.Y); err != nil {
-					return false, err
-				}
-				if xStep != 1 {
-					for x := end - 1; x >= start; {
-						sample := min(xLast, max(0, (int64(x)+samples.x0)/xStep-xBase))
-						begin := start
-						if sample != 0 {
-							begin = max(start, int((sample+xBase)*xStep-samples.x0))
-						}
-						value := data[int(sample)-first]
-						for x >= begin {
-							data[x-start] = value
-							x--
-						}
-					}
-				}
-			}
-			for x := start; x < end; x++ {
-				value := uint16(65535)
-				if index >= 0 {
-					sample := data[x-start] + bias
-					if sample < 0 {
-						sample = 0
-					}
-					raw := uint64(sample)
-					if palette != nil {
-						value = palette[min(raw, uint64(len(palette)-1))]
-					} else {
-						raw = min(raw, maximum)
-						if step != 0 {
-							value = uint16(raw * step)
-						} else {
-							value = uint16((raw*65535 + maximum/2) / maximum)
-						}
-					}
-				}
-				offset := x*stride + channel*depth/8
-				if depth == 8 {
-					row[offset] = byte(value >> 8)
+		case nCh == 1 && channels == 4:
+			for x := range width {
+				var v, a byte
+				if useAlpha {
+					v, a = tmp[x*2], tmp[x*2+1]
 				} else {
-					binary.BigEndian.PutUint16(row[offset:], value)
+					v, a = tmp[x], 255
 				}
+				off := x * 4
+				row[off], row[off+1], row[off+2], row[off+3] = v, v, v, a
+			}
+		case nCh == 3 && channels == 4:
+			for x := range width {
+				si, di := x*3, x*4
+				row[di], row[di+1], row[di+2], row[di+3] = tmp[si], tmp[si+1], tmp[si+2], 255
 			}
 		}
+		return true, nil
+	}
+	if depth != 16 {
+		return false, nil
+	}
+	nCh := len(samples.channels)
+	packedCh := nCh
+	if useAlpha {
+		packedCh++
+	}
+	tmp16 := make([]uint16, width*packedCh)
+	ok, err := samples.readRowPacked16(ctx, tmp16, y, useAlpha, nil)
+	if err != nil || !ok {
+		return ok, err
+	}
+	switch {
+	case nCh == 1 && channels == 1:
+		for x := range width {
+			binary.BigEndian.PutUint16(row[x*2:], tmp16[x])
+		}
+	case nCh == 1 && channels == 3:
+		for x := range width {
+			v := tmp16[x]
+			off := x * 6
+			binary.BigEndian.PutUint16(row[off:], v)
+			binary.BigEndian.PutUint16(row[off+2:], v)
+			binary.BigEndian.PutUint16(row[off+4:], v)
+		}
+	case nCh == 1 && channels == 4:
+		for x := range width {
+			var v, a uint16
+			if useAlpha {
+				v, a = tmp16[x*2], tmp16[x*2+1]
+			} else {
+				v, a = tmp16[x], 65535
+			}
+			off := x * 8
+			binary.BigEndian.PutUint16(row[off:], v)
+			binary.BigEndian.PutUint16(row[off+2:], v)
+			binary.BigEndian.PutUint16(row[off+4:], v)
+			binary.BigEndian.PutUint16(row[off+6:], a)
+		}
+	case nCh == 3 && channels == 3:
+		for x := range width {
+			si, di := x*3, x*6
+			binary.BigEndian.PutUint16(row[di:], tmp16[si])
+			binary.BigEndian.PutUint16(row[di+2:], tmp16[si+1])
+			binary.BigEndian.PutUint16(row[di+4:], tmp16[si+2])
+		}
+	case nCh == 3 && channels == 4:
+		for x := range width {
+			var r, g, b, a uint16
+			if useAlpha {
+				si := x * 4
+				r, g, b, a = tmp16[si], tmp16[si+1], tmp16[si+2], tmp16[si+3]
+			} else {
+				si := x * 3
+				r, g, b, a = tmp16[si], tmp16[si+1], tmp16[si+2], 65535
+			}
+			di := x * 8
+			binary.BigEndian.PutUint16(row[di:], r)
+			binary.BigEndian.PutUint16(row[di+2:], g)
+			binary.BigEndian.PutUint16(row[di+4:], b)
+			binary.BigEndian.PutUint16(row[di+6:], a)
+		}
+	default:
+		return false, nil
 	}
 	return true, nil
 }
@@ -3114,150 +3502,6 @@ func pngGrayRow(ctx context.Context, row []byte, source *mappedGrayImage, y, dep
 	return ctx.Err()
 }
 
-// pngFilterRow 比较五种标准行过滤器，重复行直接生成零残差，保留原选择顺序
-// 入参: ctx 取消上下文, row 当前行, previous 上一行, pixelBytes 像素字节数, filters 复用缓冲
-// 返回: []byte 带过滤器编号的样本行, error 取消错误
-func pngFilterRow(ctx context.Context, row, previous []byte, pixelBytes int, filters *[2][]byte) ([]byte, error) {
-	return pngFilterRowOrder(ctx, row, previous, pixelBytes, filters, [4]byte{2, 1, 4, 3})
-}
-
-// pngFilterRowOrder 按指定顺序比较PNG预测器，得分相同时保留先选结果
-// 入参: ctx 取消上下文, row 当前行, previous 上一行, pixelBytes 像素字节数, filters 复用缓冲, order 非零预测器顺序
-// 返回: []byte 带预测器编号的样本行, error 取消错误
-func pngFilterRowOrder(ctx context.Context, row, previous []byte, pixelBytes int, filters *[2][]byte, order [4]byte) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if bytes.Equal(row, previous) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		clear(filters[0])
-		if !bytes.Equal(row, filters[0][1:]) {
-			filters[0][0] = 2
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return filters[0], nil
-	}
-	filters[0][0] = 0
-	copy(filters[0][1:], row)
-	var score uint64
-	for start := 0; start < len(row); start += 4096 {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		part := row[start:min(start+4096, len(row))]
-		for len(part) >= 8 {
-			score += pngByteScore8(binary.LittleEndian.Uint64(part))
-			part = part[8:]
-		}
-		for _, value := range part {
-			score += uint64(min(int(value), 256-int(value)))
-		}
-	}
-	for _, kind := range order {
-		if score == 0 {
-			break
-		}
-		var candidate uint64
-		filters[1][0] = byte(kind)
-		output := filters[1][1:]
-		prefix := min(pixelBytes, len(row))
-		for index := 0; index < prefix; index++ {
-			prediction := previous[index]
-			if kind == 1 {
-				prediction = 0
-			} else if kind == 3 {
-				prediction /= 2
-			}
-			residual := row[index] - prediction
-			output[index] = residual
-			candidate += uint64(min(int(residual), 256-int(residual)))
-		}
-		for start := prefix; start < len(row) && candidate < score; start += 128 {
-			if (start-prefix)&4095 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			end := min(start+128, len(row))
-			current, filtered := row[start:end], output[start:end]
-			switch kind {
-			case 1:
-				left := row[start-pixelBytes:][:len(current)]
-				if bytes.Equal(current, left) {
-					clear(filtered)
-					continue
-				}
-				candidate += pngFilterDifference(filtered, current, left)
-			case 2:
-				above := previous[start:end]
-				if bytes.Equal(current, above) {
-					clear(filtered)
-					continue
-				}
-				candidate += pngFilterDifference(filtered, current, above)
-			case 3:
-				left, above := row[start-pixelBytes:][:len(current)], previous[start:end]
-				for index, value := range current {
-					residual := value - byte((uint16(left[index])+uint16(above[index]))/2)
-					filtered[index] = residual
-					candidate += uint64(min(int(residual), 256-int(residual)))
-				}
-			case 4:
-				left, above, corner := row[start-pixelBytes:][:len(current)], previous[start:end], previous[start-pixelBytes:][:len(current)]
-				for index, value := range current {
-					residual := value - paeth(left[index], above[index], corner[index])
-					filtered[index] = residual
-					candidate += uint64(min(int(residual), 256-int(residual)))
-				}
-			}
-		}
-		if candidate < score {
-			filters[0], filters[1] = filters[1], filters[0]
-			score = candidate
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return filters[0], nil
-}
-
-// pngByteScore8 按独立字节计算八个有符号残差的绝对值之和
-// 入参: value 八字节残差
-// 返回: uint64 过滤得分
-func pngByteScore8(value uint64) uint64 {
-	sign := (value & 0x8080808080808080) >> 7
-	magnitude := (value ^ (sign * 255)) + sign
-	sum := (magnitude & 0x00ff00ff00ff00ff) + (magnitude >> 8 & 0x00ff00ff00ff00ff)
-	sum = (sum & 0x0000ffff0000ffff) + (sum >> 16 & 0x0000ffff0000ffff)
-	return (sum & 0xffffffff) + (sum >> 32)
-}
-
-// pngFilterDifference 按独立字节批量生成模256残差，不跨字节借位
-// 入参: output 残差缓冲, current 当前样本, predictor 预测样本
-// 返回: uint64 残差得分
-func pngFilterDifference(output, current, predictor []byte) uint64 {
-	var score uint64
-	for len(current) >= 8 {
-		a, b := binary.LittleEndian.Uint64(current), binary.LittleEndian.Uint64(predictor)
-		const high = uint64(0x8080808080808080)
-		residual := ((a | high) - (b &^ high)) ^ ((a ^ b ^ high) & high)
-		binary.LittleEndian.PutUint64(output, residual)
-		score += pngByteScore8(residual)
-		current, predictor, output = current[8:], predictor[8:], output[8:]
-	}
-	for i, value := range current {
-		residual := value - predictor[i]
-		output[i] = residual
-		score += uint64(min(int(residual), 256-int(residual)))
-	}
-	return score
-}
-
 // newPNGRowSampler 为颜色及遮罩建立独立缓存，其他图像保留直接采样
 // 入参: source 图像
 // 返回: pngRowSampler 行采样器, error 行缓冲尺寸错误
@@ -3363,54 +3607,6 @@ func (p *pngNormalizedPaletteImage) At(x, y int) color.Color {
 		return color.NRGBA{}
 	}
 	return p.palette[idx]
-}
-
-// writeRow 写入当前样本行并交换前后行缓冲，不保留已写像素
-// 返回: error 取消、过滤或写入错误
-func (s *pngImageEncoder) writeRow() error {
-	filtered, err := pngFilterRow(s.output.ctx, s.row, s.previous, s.pixelBytes, &s.filters)
-	if err != nil {
-		return err
-	}
-	for len(filtered) != 0 {
-		if err := s.output.ctx.Err(); err != nil {
-			return err
-		}
-		n := min(32768, len(filtered))
-		if _, err := s.compressed.Write(filtered[:n]); err != nil {
-			return err
-		}
-		filtered = filtered[n:]
-	}
-	s.row, s.previous = s.previous, s.row
-	return s.output.ctx.Err()
-}
-
-// finish 完成压缩数据及标准结束块，错误时不补写结束标记
-// 返回: error 取消或写入错误
-func (s *pngImageEncoder) finish() error {
-	if err := s.output.ctx.Err(); err != nil {
-		return err
-	}
-	if err := s.compressed.Close(); err != nil {
-		return err
-	}
-	if err := s.chunks.flush(); err != nil {
-		return err
-	}
-	return writePNGChunk(s.output, "IEND", nil)
-}
-
-// release 解除输出引用并归还压缩器，取消或写入失败后同样释放
-func (s *pngImageEncoder) release() {
-	if s.compressed != nil {
-		if s.optimized {
-			releaseOptimizationCompressor(s.compressed)
-		} else {
-			releaseImageCompressor(s.compressed)
-		}
-		s.compressed = nil
-	}
 }
 
 // prepare 更新颜色及遮罩行缓存，在读取样本期间检查取消
@@ -3530,41 +3726,4 @@ func (w pngContextWriter) Write(data []byte) (int, error) {
 		err = w.ctx.Err()
 	}
 	return n, err
-}
-
-// Write 将压缩字节写入定长块缓冲，填充前检查取消，满块时直接输出
-// 入参: data 压缩数据
-// 返回: int 已接收字节数, error 写入错误
-func (w *pngChunkWriter) Write(data []byte) (int, error) {
-	if err := w.writer.ctx.Err(); err != nil {
-		return 0, err
-	}
-	written := 0
-	for len(data) != 0 {
-		if err := w.writer.ctx.Err(); err != nil {
-			return written, err
-		}
-		n := min(len(data), cap(w.data)-len(w.data))
-		w.data = append(w.data, data[:n]...)
-		data, written = data[n:], written+n
-		if len(w.data) == cap(w.data) {
-			if err := w.flush(); err != nil {
-				return written, err
-			}
-		}
-	}
-	return written, nil
-}
-
-// flush 写出剩余IDAT数据，保留缓冲供后续块复用
-// 返回: error 写入错误
-func (w *pngChunkWriter) flush() error {
-	if len(w.data) == 0 {
-		return nil
-	}
-	if err := writePNGChunk(w.writer, "IDAT", w.data); err != nil {
-		return err
-	}
-	w.data = w.data[:0]
-	return nil
 }

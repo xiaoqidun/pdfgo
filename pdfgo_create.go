@@ -42,14 +42,36 @@ const (
 	PageLetterHeight = 792.0
 )
 
-// DocumentOptions 配置新建PDF文档的压缩、交叉引用、字体查找与图像编码策略
+// DocumentOptions 配置新建PDF文档的压缩、交叉引用、并发写出、字体查找与图像编码策略
 type DocumentOptions struct {
 	Compress         *bool
 	CompressionLevel int
 	LegacyXRef       bool
+	Workers          int
 	Fonts            FontOptions
 	TextShaper       TextShaper
 	ImageOptions     ImageWriteOptions
+}
+
+// StreamDocument 提供支持逐页即时落盘、批量并发压缩与未知总页数平衡页面树的流式PDF 1.7文档构建器
+type StreamDocument struct {
+	ctx      context.Context
+	doc      *Document
+	sw       *StreamWriter
+	flushed  []streamFlushedPage
+	finished bool
+}
+
+// streamFlushedPage 保存已落盘页面的轻量元数据，释放原始页面内容流字节
+type streamFlushedPage struct {
+	width      float64
+	height     float64
+	cropBox    *Rectangle
+	rotation   int
+	contentRef Reference
+	fonts      []Name
+	images     []Name
+	gs         []Name
 }
 
 // DocumentFont 表示已注册到Document的可复用字体句柄
@@ -131,6 +153,7 @@ type PageBuilder struct {
 	strokeA    float64
 	blend      Name
 	stateStack []pageBuilderState
+	flushed    bool
 }
 
 // NewDocument 创建新的空白PDF文档构建器
@@ -204,15 +227,15 @@ func (d *Document) AddPage(width, height float64) *PageBuilder {
 // 入参: name 标准字体名（如Helvetica、Times-Roman、Courier、Symbol、ZapfDingbats）
 // 返回: *DocumentFont 字体句柄, error 不支持的名称错误
 func (d *Document) AddStandardFont(name string) (*DocumentFont, error) {
-	table, err := coreFonts()
+	canonical := name
+	if coreFontSlotIndex(canonical) < 0 {
+		canonical = coreFontAlias(name)
+	}
+	metrics, err := loadCoreFontMetrics(canonical)
 	if err != nil {
 		return nil, err
 	}
-	canonical := name
-	if _, ok := table[canonical]; !ok {
-		canonical = coreFontAlias(name)
-	}
-	if _, ok := table[canonical]; !ok {
+	if metrics == nil {
 		return nil, fmt.Errorf("unknown standard PDF font %q", name)
 	}
 	if existing, ok := d.stdFonts[canonical]; ok {
@@ -306,89 +329,40 @@ func (d *Document) WriteTo(ctx context.Context, w io.Writer) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	gsRefs := make(map[Name]Reference, len(d.extStates))
-	for _, gs := range d.extStates {
-		ref := sw.AllocRef()
-		dict := Dictionary{
-			"Type": Name("ExtGState"),
-			"ca":   Real(float64(gs.key.fillAlpha) / 1000.0),
-			"CA":   Real(float64(gs.key.strokeAlpha) / 1000.0),
-			"BM":   gs.key.blendMode,
-		}
-		if err := sw.WriteObject(ref, dict); err != nil {
-			return sw.BytesWritten(), err
-		}
-		gsRefs[gs.name] = ref
+	gsRefs, imgRefs, fontRefs, err := d.writeResources(ctx, sw, collectDocumentUsedFonts(d.pages))
+	if err != nil {
+		return sw.BytesWritten(), err
 	}
-	imgRefs := make(map[Name]Reference, len(d.images))
-	for _, entry := range d.images {
-		if err := ctx.Err(); err != nil {
-			return sw.BytesWritten(), err
-		}
-		if entry.jpeg != nil {
-			imRef := sw.AllocRef()
-			dict := Dictionary{
-				"Type":             Name("XObject"),
-				"Subtype":          Name("Image"),
-				"Width":            Integer(entry.jpeg.width),
-				"Height":           Integer(entry.jpeg.height),
-				"ColorSpace":       entry.jpeg.colorSpace,
-				"BitsPerComponent": Integer(8),
-				"Filter":           Name("DCTDecode"),
+	var contentRefs []Reference
+	if d.opts.Workers > 1 && d.compress && len(d.pages) > 1 {
+		contentRefs = make([]Reference, len(d.pages))
+		items := make([]StreamBatchItem, len(d.pages))
+		for i, page := range d.pages {
+			ref := sw.AllocRef()
+			contentRefs[i] = ref
+			items[i] = StreamBatchItem{
+				Ref:           ref,
+				Dict:          Dictionary{},
+				Data:          page.buf.Bytes(),
+				AllowCompress: true,
 			}
-			if entry.jpeg.invertCMYK {
-				dict["Decode"] = Array{Integer(1), Integer(0), Integer(1), Integer(0), Integer(1), Integer(0), Integer(1), Integer(0)}
-			}
-			if err := sw.WritePreencodedStream(imRef, dict, entry.jpeg.data); err != nil {
-				return sw.BytesWritten(), err
-			}
-			imgRefs[entry.resName] = imRef
-			continue
 		}
-		stream, smask, err := encodePDFImage(ctx, entry.img, d.opts.ImageOptions)
-		if err != nil {
+		if err := sw.WriteStreamBatch(items, d.opts.Workers); err != nil {
 			return sw.BytesWritten(), err
 		}
-		if smask != nil {
-			smRef := sw.AllocRef()
-			if err := sw.WritePreencodedStream(smRef, smask.Dictionary, smask.Data); err != nil {
-				return sw.BytesWritten(), err
-			}
-			stream.Dictionary["SMask"] = smRef
-		}
-		imRef := sw.AllocRef()
-		if err := sw.WritePreencodedStream(imRef, stream.Dictionary, stream.Data); err != nil {
-			return sw.BytesWritten(), err
-		}
-		imgRefs[entry.resName] = imRef
-	}
-	usedFonts := make(map[Name]bool, len(d.fonts))
-	for _, page := range d.pages {
-		for name := range page.fonts {
-			usedFonts[name] = true
-		}
-	}
-	fontRefs := make(map[Name]Reference, len(usedFonts))
-	for _, f := range d.fonts {
-		if !usedFonts[f.resName] {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return sw.BytesWritten(), err
-		}
-		ref, err := d.writeFont(sw, f)
-		if err != nil {
-			return sw.BytesWritten(), err
-		}
-		fontRefs[f.resName] = ref
 	}
 	for i, page := range d.pages {
 		if err := ctx.Err(); err != nil {
 			return sw.BytesWritten(), err
 		}
-		contentRef := sw.AllocRef()
-		if err := sw.WriteStream(contentRef, Dictionary{}, page.buf.Bytes(), d.compress); err != nil {
-			return sw.BytesWritten(), err
+		var contentRef Reference
+		if contentRefs != nil {
+			contentRef = contentRefs[i]
+		} else {
+			contentRef = sw.AllocRef()
+			if err := sw.WriteStream(contentRef, Dictionary{}, page.buf.Bytes(), d.compress); err != nil {
+				return sw.BytesWritten(), err
+			}
 		}
 		resources := Dictionary{}
 		if len(page.fonts) > 0 {
@@ -439,6 +413,468 @@ func (d *Document) WriteTo(ctx context.Context, w io.Writer) (int64, error) {
 	return sw.BytesWritten(), nil
 }
 
+// NewStreamDocument 创建逐页即时落盘的流式PDF 1.7文档构建器
+// 入参: ctx 取消上下文, w 目标输出流, opts 构建选项
+// 返回: *StreamDocument 流式文档构建器, error 初始化错误
+func NewStreamDocument(ctx context.Context, w io.Writer, opts DocumentOptions) (*StreamDocument, error) {
+	if w == nil {
+		return nil, fmt.Errorf("missing output writer")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	doc := NewDocument(opts)
+	compress := doc.compress
+	sw, err := NewStreamWriter(ctx, w, StreamWriterOptions{
+		PageCount:        0,
+		Compress:         &compress,
+		CompressionLevel: opts.CompressionLevel,
+		LegacyXRef:       opts.LegacyXRef,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &StreamDocument{ctx: ctx, doc: doc, sw: sw}, nil
+}
+
+// SetInfo 设置流式文档元信息
+// 入参: info 元信息
+func (sd *StreamDocument) SetInfo(info DocumentInfo) {
+	sd.doc.SetInfo(info)
+}
+
+// PageCount 返回已落盘提交的页面总数
+// 返回: int 页数
+func (sd *StreamDocument) PageCount() int {
+	return len(sd.flushed)
+}
+
+// BytesWritten 返回截至目前已提交给底层缓冲写入器的累计PDF字节数
+// 返回: int64 字节数
+func (sd *StreamDocument) BytesWritten() int64 {
+	return sd.sw.BytesWritten()
+}
+
+// AddStandardFont 注册PDF 14种标准核心字体之一
+// 入参: name 标准字体名
+// 返回: *DocumentFont 字体句柄, error 错误
+func (sd *StreamDocument) AddStandardFont(name string) (*DocumentFont, error) {
+	return sd.doc.AddStandardFont(name)
+}
+
+// AddFont 从内存字节注册嵌入字体
+// 入参: data 字体字节
+// 返回: *DocumentFont 字体句柄, error 错误
+func (sd *StreamDocument) AddFont(data []byte) (*DocumentFont, error) {
+	return sd.doc.AddFont(data)
+}
+
+// AddFontFace 从字体或TTC集合指定索引注册嵌入字体
+// 入参: data 字体或集合字节, faceIndex 零起始集合索引
+// 返回: *DocumentFont 字体句柄, error 错误
+func (sd *StreamDocument) AddFontFace(data []byte, faceIndex int) (*DocumentFont, error) {
+	return sd.doc.AddFontFace(data, faceIndex)
+}
+
+// AddFontFile 从本地文件路径加载并注册嵌入字体
+// 入参: path 字体文件路径
+// 返回: *DocumentFont 字体句柄, error 错误
+func (sd *StreamDocument) AddFontFile(path string) (*DocumentFont, error) {
+	return sd.doc.AddFontFile(path)
+}
+
+// AddFontFS 从fs.FS文件系统加载并注册嵌入字体
+// 入参: fsys 文件系统, name 文件路径
+// 返回: *DocumentFont 字体句柄, error 错误
+func (sd *StreamDocument) AddFontFS(fsys fs.FS, name string) (*DocumentFont, error) {
+	return sd.doc.AddFontFS(fsys, name)
+}
+
+// FindFont 按名称与样式查找并注册嵌入字体
+// 入参: query 字体查询条件
+// 返回: *DocumentFont 字体句柄, error 错误
+func (sd *StreamDocument) FindFont(query FontQuery) (*DocumentFont, error) {
+	return sd.doc.FindFont(query)
+}
+
+// NewPage 创建绑定到当前流式文档的单页绘制构造器，绘制完成后须调用FlushPage或FlushPages落盘
+// 入参: width 页面宽度(pt), height 页面高度(pt)
+// 返回: *PageBuilder 页面绘制构造器
+func (sd *StreamDocument) NewPage(width, height float64) *PageBuilder {
+	if width <= 0 {
+		width = PageA4Width
+	}
+	if height <= 0 {
+		height = PageA4Height
+	}
+	return &PageBuilder{
+		doc:     sd.doc,
+		width:   width,
+		height:  height,
+		fonts:   make(map[Name]*DocumentFont),
+		images:  make(map[Name]*docImageEntry),
+		gs:      make(map[Name]bool),
+		fillA:   1,
+		strokeA: 1,
+		blend:   "Normal",
+	}
+}
+
+// FlushPage 将单页内容流立即压缩落盘并释放其内存缓冲区
+// 入参: page 已完成绘制的页面构建器
+// 返回: error 校验或写入错误
+func (sd *StreamDocument) FlushPage(page *PageBuilder) error {
+	if sd.finished {
+		return fmt.Errorf("stream document already finished")
+	}
+	if page == nil || page.doc != sd.doc {
+		return fmt.Errorf("page does not belong to stream document")
+	}
+	if page.flushed {
+		return fmt.Errorf("page already flushed")
+	}
+	if err := sd.ctx.Err(); err != nil {
+		return err
+	}
+	contentRef := sd.sw.AllocRef()
+	if err := sd.sw.WriteStream(contentRef, Dictionary{}, page.buf.Bytes(), sd.doc.compress); err != nil {
+		return err
+	}
+	sd.recordFlushedPage(page, contentRef)
+	return nil
+}
+
+// FlushPages 批量并发压缩多页内容流并严格按顺序落盘，落盘后立即释放每页内容缓冲区
+// 入参: pages 已完成绘制的页面构建器列表
+// 返回: error 校验、压缩或写入错误
+func (sd *StreamDocument) FlushPages(pages []*PageBuilder) error {
+	if sd.finished {
+		return fmt.Errorf("stream document already finished")
+	}
+	if len(pages) == 0 {
+		return nil
+	}
+	if err := sd.ctx.Err(); err != nil {
+		return err
+	}
+	var seen map[*PageBuilder]struct{}
+	if len(pages) > 1 {
+		seen = make(map[*PageBuilder]struct{}, len(pages))
+	}
+	for _, page := range pages {
+		if page == nil || page.doc != sd.doc {
+			return fmt.Errorf("page does not belong to stream document")
+		}
+		if page.flushed {
+			return fmt.Errorf("page already flushed")
+		}
+		if seen != nil {
+			if _, dup := seen[page]; dup {
+				return fmt.Errorf("duplicate page in FlushPages")
+			}
+			seen[page] = struct{}{}
+		}
+	}
+	items := make([]StreamBatchItem, len(pages))
+	for i, page := range pages {
+		items[i] = StreamBatchItem{
+			Ref:           sd.sw.AllocRef(),
+			Dict:          Dictionary{},
+			Data:          page.buf.Bytes(),
+			AllowCompress: sd.doc.compress,
+		}
+	}
+	if err := sd.sw.WriteStreamBatch(items, sd.doc.opts.Workers); err != nil {
+		return err
+	}
+	for i, page := range pages {
+		sd.recordFlushedPage(page, items[i].Ref)
+	}
+	return nil
+}
+
+// Finish 写出全部共享资源、子集化字体、平衡页面树、目录与交叉引用结构并刷新底层输出流
+// 返回: int64 写入字节总数, error 写出或取消错误
+func (sd *StreamDocument) Finish() (int64, error) {
+	if sd.finished {
+		return sd.sw.BytesWritten(), fmt.Errorf("stream document already finished")
+	}
+	if len(sd.flushed) == 0 {
+		return sd.sw.BytesWritten(), fmt.Errorf("document has no pages")
+	}
+	if err := sd.ctx.Err(); err != nil {
+		return sd.sw.BytesWritten(), err
+	}
+	sd.finished = true
+	usedFonts := make(map[Name]bool, len(sd.doc.fonts))
+	for i := range sd.flushed {
+		for _, name := range sd.flushed[i].fonts {
+			usedFonts[name] = true
+		}
+	}
+	gsRefs, imgRefs, fontRefs, err := sd.doc.writeResources(sd.ctx, sd.sw, usedFonts)
+	if err != nil {
+		return sd.sw.BytesWritten(), err
+	}
+	pageRefs := make([]Reference, len(sd.flushed))
+	for i := range sd.flushed {
+		pageRefs[i] = sd.sw.AllocRef()
+	}
+	nodes, parents, rootRef := buildDynamicPageTree(sd.sw, pageRefs)
+	for i := range sd.flushed {
+		if err := sd.ctx.Err(); err != nil {
+			return sd.sw.BytesWritten(), err
+		}
+		fp := &sd.flushed[i]
+		resources := Dictionary{}
+		if len(fp.fonts) > 0 {
+			fd := Dictionary{}
+			for _, name := range fp.fonts {
+				fd[name] = fontRefs[name]
+			}
+			resources["Font"] = fd
+		}
+		if len(fp.images) > 0 {
+			xd := Dictionary{}
+			for _, name := range fp.images {
+				xd[name] = imgRefs[name]
+			}
+			resources["XObject"] = xd
+		}
+		if len(fp.gs) > 0 {
+			gd := Dictionary{}
+			for _, name := range fp.gs {
+				gd[name] = gsRefs[name]
+			}
+			resources["ExtGState"] = gd
+		}
+		pageDict := Dictionary{
+			"Type":      Name("Page"),
+			"Parent":    parents[i],
+			"MediaBox":  Array{Real(0), Real(0), Real(fp.width), Real(fp.height)},
+			"Resources": resources,
+			"Contents":  fp.contentRef,
+		}
+		if fp.cropBox != nil {
+			pageDict["CropBox"] = Array{Real(fp.cropBox.XMin), Real(fp.cropBox.YMin), Real(fp.cropBox.XMax), Real(fp.cropBox.YMax)}
+		}
+		if fp.rotation != 0 {
+			pageDict["Rotate"] = Integer(fp.rotation)
+		}
+		if err := sd.sw.WriteObject(pageRefs[i], pageDict); err != nil {
+			return sd.sw.BytesWritten(), err
+		}
+	}
+	for i := range nodes {
+		node := &nodes[i]
+		kids := make(Array, len(node.kids))
+		for j, kid := range node.kids {
+			kids[j] = kid
+		}
+		dict := Dictionary{
+			"Type":  Name("Pages"),
+			"Kids":  kids,
+			"Count": Integer(node.count),
+		}
+		if node.parent.Number != 0 {
+			dict["Parent"] = node.parent
+		}
+		if err := sd.sw.WriteObject(node.ref, dict); err != nil {
+			return sd.sw.BytesWritten(), err
+		}
+	}
+	infoDict, err := buildDocumentInfoDict(sd.doc.info)
+	if err != nil {
+		return sd.sw.BytesWritten(), err
+	}
+	if err := sd.sw.Finish(Dictionary{"Pages": rootRef}, infoDict); err != nil {
+		return sd.sw.BytesWritten(), err
+	}
+	return sd.sw.BytesWritten(), nil
+}
+
+// recordFlushedPage 提取已落盘页面的轻量元数据并释放内容流缓冲
+// 入参: page 页面构建器, contentRef 已写入内容流的对象引用
+func (sd *StreamDocument) recordFlushedPage(page *PageBuilder, contentRef Reference) {
+	fp := streamFlushedPage{
+		width:      page.width,
+		height:     page.height,
+		cropBox:    page.cropBox,
+		rotation:   page.rotation,
+		contentRef: contentRef,
+	}
+	if len(page.fonts) > 0 {
+		fp.fonts = make([]Name, 0, len(page.fonts))
+		for name := range page.fonts {
+			fp.fonts = append(fp.fonts, name)
+		}
+	}
+	if len(page.images) > 0 {
+		fp.images = make([]Name, 0, len(page.images))
+		for name := range page.images {
+			fp.images = append(fp.images, name)
+		}
+	}
+	if len(page.gs) > 0 {
+		fp.gs = make([]Name, 0, len(page.gs))
+		for name := range page.gs {
+			fp.gs = append(fp.gs, name)
+		}
+	}
+	page.buf = bytes.Buffer{}
+	page.fonts = nil
+	page.images = nil
+	page.gs = nil
+	page.stateStack = nil
+	page.flushed = true
+	sd.flushed = append(sd.flushed, fp)
+}
+
+// collectDocumentUsedFonts 收集文档内全部页面使用到的字体资源名称集合
+// 入参: pages 页面列表
+// 返回: map[Name]bool 已用字体名集合
+func collectDocumentUsedFonts(pages []*PageBuilder) map[Name]bool {
+	used := make(map[Name]bool)
+	for _, page := range pages {
+		for name := range page.fonts {
+			used[name] = true
+		}
+	}
+	return used
+}
+
+// writeResources 写出文档累计的扩展图形状态、图像与已用子集化字体资源
+// 入参: ctx 取消上下文, sw 流式写出器, usedFonts 已用字体名集合
+// 返回: gsRefs/imgRefs/fontRefs 各类资源引用映射, error 写出错误
+func (d *Document) writeResources(ctx context.Context, sw *StreamWriter, usedFonts map[Name]bool) (map[Name]Reference, map[Name]Reference, map[Name]Reference, error) {
+	gsRefs := make(map[Name]Reference, len(d.extStates))
+	for _, gs := range d.extStates {
+		ref := sw.AllocRef()
+		dict := Dictionary{
+			"Type": Name("ExtGState"),
+			"ca":   Real(float64(gs.key.fillAlpha) / 1000.0),
+			"CA":   Real(float64(gs.key.strokeAlpha) / 1000.0),
+			"BM":   gs.key.blendMode,
+		}
+		if err := sw.WriteObject(ref, dict); err != nil {
+			return nil, nil, nil, err
+		}
+		gsRefs[gs.name] = ref
+	}
+	imgRefs := make(map[Name]Reference, len(d.images))
+	for _, entry := range d.images {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
+		if entry.jpeg != nil {
+			imRef := sw.AllocRef()
+			dict := Dictionary{
+				"Type":             Name("XObject"),
+				"Subtype":          Name("Image"),
+				"Width":            Integer(entry.jpeg.width),
+				"Height":           Integer(entry.jpeg.height),
+				"ColorSpace":       entry.jpeg.colorSpace,
+				"BitsPerComponent": Integer(8),
+				"Filter":           Name("DCTDecode"),
+			}
+			if entry.jpeg.invertCMYK {
+				dict["Decode"] = Array{Integer(1), Integer(0), Integer(1), Integer(0), Integer(1), Integer(0), Integer(1), Integer(0)}
+			}
+			if err := sw.WritePreencodedStream(imRef, dict, entry.jpeg.data); err != nil {
+				return nil, nil, nil, err
+			}
+			imgRefs[entry.resName] = imRef
+			continue
+		}
+		stream, smask, err := encodePDFImage(ctx, entry.img, d.opts.ImageOptions)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if smask != nil {
+			smRef := sw.AllocRef()
+			if err := sw.WritePreencodedStream(smRef, smask.Dictionary, smask.Data); err != nil {
+				return nil, nil, nil, err
+			}
+			stream.Dictionary["SMask"] = smRef
+		}
+		imRef := sw.AllocRef()
+		if err := sw.WritePreencodedStream(imRef, stream.Dictionary, stream.Data); err != nil {
+			return nil, nil, nil, err
+		}
+		imgRefs[entry.resName] = imRef
+	}
+	fontRefs := make(map[Name]Reference, len(usedFonts))
+	for _, f := range d.fonts {
+		if !usedFonts[f.resName] {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
+		ref, err := d.writeFont(sw, f)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		fontRefs[f.resName] = ref
+	}
+	return gsRefs, imgRefs, fontRefs, nil
+}
+
+// buildDynamicPageTree 为动态页数流式文档构造64叉平衡页面树结构
+// 入参: sw 流式写出器, pageRefs 全部页面引用
+// 返回: []streamPageTreeNode 内部节点列表, []Reference 各页直接父节点引用, Reference 根节点引用
+func buildDynamicPageTree(sw *StreamWriter, pageRefs []Reference) ([]streamPageTreeNode, []Reference, Reference) {
+	parents := make([]Reference, len(pageRefs))
+	if len(pageRefs) <= streamPagesTreeDegree {
+		rootRef := sw.AllocRef()
+		for i := range pageRefs {
+			parents[i] = rootRef
+		}
+		return []streamPageTreeNode{{ref: rootRef, kids: pageRefs, count: len(pageRefs)}}, parents, rootRef
+	}
+	var allNodes []streamPageTreeNode
+	var curRefs []Reference
+	var curCounts []int
+	var curIdx []int
+	for start := 0; start < len(pageRefs); start += streamPagesTreeDegree {
+		end := min(start+streamPagesTreeDegree, len(pageRefs))
+		ref := sw.AllocRef()
+		for i := start; i < end; i++ {
+			parents[i] = ref
+		}
+		idx := len(allNodes)
+		allNodes = append(allNodes, streamPageTreeNode{ref: ref, kids: pageRefs[start:end], count: end - start})
+		curRefs = append(curRefs, ref)
+		curCounts = append(curCounts, end-start)
+		curIdx = append(curIdx, idx)
+	}
+	for len(curRefs) > 1 {
+		var nextRefs []Reference
+		var nextCounts []int
+		var nextIdx []int
+		for start := 0; start < len(curRefs); start += streamPagesTreeDegree {
+			end := min(start+streamPagesTreeDegree, len(curRefs))
+			ref := sw.AllocRef()
+			total := 0
+			kids := make([]Reference, end-start)
+			for j := start; j < end; j++ {
+				allNodes[curIdx[j]].parent = ref
+				kids[j-start] = curRefs[j]
+				total += curCounts[j]
+			}
+			idx := len(allNodes)
+			allNodes = append(allNodes, streamPageTreeNode{ref: ref, kids: kids, count: total})
+			nextRefs = append(nextRefs, ref)
+			nextCounts = append(nextCounts, total)
+			nextIdx = append(nextIdx, idx)
+		}
+		curRefs = nextRefs
+		curCounts = nextCounts
+		curIdx = nextIdx
+	}
+	return allNodes, parents, curRefs[0]
+}
+
 // Ascent 返回字体在指定字号下的上行高度（单位pt）
 // 入参: size 字号(pt)
 // 返回: float64 上行高度
@@ -473,11 +909,7 @@ func (f *DocumentFont) MeasureText(size float64, text string) float64 {
 		return 0
 	}
 	if f.standard {
-		table, err := coreFonts()
-		var core *coreFontMetrics
-		if err == nil {
-			core = table[f.baseName]
-		}
+		core, _ := loadCoreFontMetrics(f.baseName)
 		var total float64
 		for _, r := range text {
 			w := 500.0
@@ -775,55 +1207,25 @@ func (p *PageBuilder) DrawLine(x1, y1, x2, y2 float64) {
 	p.Stroke()
 }
 
-// DrawPath 绘制pdfgo.Path矢量路径（支持M/L/Q/B/C/Z操作符）
+// DrawPath 绘制pdfgo.Path矢量路径
 // 入参: path 路径对象, fill 是否填充, stroke 是否描边
 func (p *PageBuilder) DrawPath(path Path, fill, stroke bool) {
-	if len(path.Segments) == 0 || (!fill && !stroke) {
+	if len(path.Ops) == 0 || (!fill && !stroke) {
 		return
 	}
-	var curX, curY, startX, startY float64
-	for _, seg := range path.Segments {
-		switch seg.Operator {
-		case "M":
-			if len(seg.Points) >= 1 {
-				curX, curY = seg.Points[0].X, seg.Points[0].Y
-				startX, startY = curX, curY
-				p.MoveTo(curX, curY)
-			}
-		case "L":
-			if len(seg.Points) >= 1 {
-				curX, curY = seg.Points[0].X, seg.Points[0].Y
-				p.LineTo(curX, curY)
-			}
-		case "Q":
-			if len(seg.Points) >= 2 {
-				cx, cy := seg.Points[0].X, seg.Points[0].Y
-				ex, ey := seg.Points[1].X, seg.Points[1].Y
-				c1x := curX + (cx-curX)*2/3
-				c1y := curY + (cy-curY)*2/3
-				c2x := ex + (cx-ex)*2/3
-				c2y := ey + (cy-ey)*2/3
-				p.CurveTo(c1x, c1y, c2x, c2y, ex, ey)
-				curX, curY = ex, ey
-			}
-		case "B":
-			if len(seg.Points) >= 3 {
-				p.CurveTo(seg.Points[0].X, seg.Points[0].Y, seg.Points[1].X, seg.Points[1].Y, seg.Points[2].X, seg.Points[2].Y)
-				curX, curY = seg.Points[2].X, seg.Points[2].Y
-			}
-		case "C":
-			if len(seg.Points) >= 3 {
-				p.CurveTo(seg.Points[0].X, seg.Points[0].Y, seg.Points[1].X, seg.Points[1].Y, seg.Points[2].X, seg.Points[2].Y)
-				curX, curY = seg.Points[2].X, seg.Points[2].Y
-			} else {
-				p.ClosePath()
-				curX, curY = startX, startY
-			}
-		case "Z":
+	path.ForEach(func(op PathOp, pts []Point) bool {
+		switch op {
+		case PathMoveTo:
+			p.MoveTo(pts[0].X, pts[0].Y)
+		case PathLineTo:
+			p.LineTo(pts[0].X, pts[0].Y)
+		case PathCurveTo:
+			p.CurveTo(pts[0].X, pts[0].Y, pts[1].X, pts[1].Y, pts[2].X, pts[2].Y)
+		case PathClose:
 			p.ClosePath()
-			curX, curY = startX, startY
 		}
-	}
+		return true
+	})
 	switch {
 	case fill && stroke && path.EvenOdd:
 		p.buf.WriteString("B*\n")
@@ -1070,12 +1472,23 @@ func (d *Document) writeFont(sw *StreamWriter, f *DocumentFont) (Reference, erro
 	} else {
 		cidSubtype = "CIDFontType0"
 		fontFileKey = "FontFile3"
-		single, err := basefont.ExtractSingleSFNT(f.face.Data, f.face.FaceIndex)
+		sub, err := basefont.SubsetCFF(f.face.Data, f.face.FaceIndex, gids)
 		if err != nil {
-			return Reference{}, err
+			if f.face.Kind == basefont.KindCFF {
+				sub = f.face.Data
+			} else {
+				sub, err = basefont.ExtractSingleSFNT(f.face.Data, f.face.FaceIndex)
+				if err != nil {
+					return Reference{}, err
+				}
+			}
 		}
-		fontData = single
-		fontFileDict = Dictionary{"Subtype": Name("OpenType")}
+		fontData = sub
+		if f.face.Kind == basefont.KindCFF {
+			fontFileDict = Dictionary{"Subtype": Name("CIDFontType0C")}
+		} else {
+			fontFileDict = Dictionary{"Subtype": Name("OpenType")}
+		}
 	}
 	fontStreamRef := sw.AllocRef()
 	if err := sw.WriteStream(fontStreamRef, fontFileDict, fontData, d.compress); err != nil {

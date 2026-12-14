@@ -28,7 +28,7 @@ import (
 	"strings"
 )
 
-// contentArgKind 表示内容流值类型操作数的具体类型，消除数值与名称的Interface装箱
+// contentArgKind 表示内容流值类型操作数的具体类型，消除数值、名称、字节串与TJ数组的Interface装箱
 const (
 	contentArgObj uint8 = iota
 	contentArgInt
@@ -36,7 +36,16 @@ const (
 	contentArgName
 	contentArgBool
 	contentArgNull
+	contentArgBytes
+	contentArgTJ
 )
+
+// tjItem 表示TJ数组或数值数组中的扁平零装箱元素
+type tjItem struct {
+	isNum bool
+	num   float64
+	raw   []byte
+}
 
 // Operation 保存内容流操作符及其操作数，不解释或执行操作
 // BI操作将完整内联图像作为唯一的Stream操作数交付，字典缩写已展开
@@ -64,13 +73,15 @@ type inlineByteReader struct {
 	pos  int
 }
 
-// contentArg 保存内容流操作数的值类型表示，数值与名称直接存栈避免堆分配
+// contentArg 保存内容流操作数的值类型表示，数值、名称、字符串与TJ数组直接存值避免堆分配
 type contentArg struct {
-	kind uint8
-	num  float64
-	iv   int64
-	name Name
-	obj  Object
+	kind  uint8
+	num   float64
+	iv    int64
+	name  Name
+	raw   []byte
+	items []tjItem
+	obj   Object
 }
 
 // WalkOperations 顺序解析内容操作，未知操作符交由调用方处理
@@ -94,9 +105,38 @@ func (a contentArg) toObject() Object {
 		return Boolean(a.iv != 0)
 	case contentArgNull:
 		return nil
+	case contentArgBytes:
+		return String(bytes.Clone(a.raw))
+	case contentArgTJ:
+		arr := make(Array, len(a.items))
+		for i, item := range a.items {
+			if item.isNum {
+				if iv := int64(item.num); float64(iv) == item.num {
+					arr[i] = Integer(iv)
+				} else {
+					arr[i] = Real(item.num)
+				}
+			} else {
+				arr[i] = String(bytes.Clone(item.raw))
+			}
+		}
+		return arr
 	default:
 		return a.obj
 	}
+}
+
+// asBytes 从值类型操作数提取原始字符串字节切片，零Interface拆箱
+// 返回: []byte 字节切片, bool 是否为字符串类型
+func (a contentArg) asBytes() ([]byte, bool) {
+	if a.kind == contentArgBytes {
+		return a.raw, true
+	}
+	if a.kind == contentArgObj {
+		s, ok := a.obj.(String)
+		return []byte(s), ok
+	}
+	return nil, false
 }
 
 // number 从值类型操作数读取有限浮点数，零Interface拆箱
@@ -275,6 +315,10 @@ func walkContentArgsReader(ctx context.Context, data []byte, visit func(op strin
 	p := objectParser{data: data, warning: warning, content: true}
 	var argStack [16]contentArg
 	args := argStack[:0]
+	var tjStack [32]tjItem
+	tjBuf := tjStack[:0]
+	var strStack [256]byte
+	strBuf := strStack[:0]
 	compatibility := 0
 	dataLen := len(data)
 	for steps := 0; ; steps++ {
@@ -345,6 +389,26 @@ func walkContentArgsReader(ctx context.Context, data []byte, visit func(op strin
 			}
 			args = append(args, contentArg{kind: contentArgName, name: obj.(Name)})
 			continue
+		}
+		if b == '(' || (b == '<' && (start+1 >= dataLen || data[start+1] != '<')) {
+			if raw, nextPos, ok := scanContentString(ctx, data, start, &strBuf); ok {
+				p.pos = nextPos
+				args = append(args, contentArg{kind: contentArgBytes, raw: raw})
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if b == '[' {
+			if sIdx, eIdx, nextPos, ok := scanContentTJArray(ctx, data, start, &tjBuf, &strBuf); ok {
+				p.pos = nextPos
+				args = append(args, contentArg{kind: contentArgTJ, items: tjBuf[sIdx:eIdx]})
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
 		if b == '(' || b == '<' || b == '[' {
 			var obj Object
@@ -420,6 +484,243 @@ func walkContentArgsReader(ctx context.Context, data []byte, visit func(op strin
 		}
 		clear(args)
 		args = args[:0]
+		if len(tjBuf) != 0 {
+			if cap(tjBuf) > 4096 {
+				tjBuf = tjStack[:0]
+			} else {
+				clear(tjBuf)
+				tjBuf = tjBuf[:0]
+			}
+		}
+		if len(strBuf) != 0 {
+			if cap(strBuf) > 65536 {
+				strBuf = strStack[:0]
+			} else {
+				strBuf = strBuf[:0]
+			}
+		}
+	}
+}
+
+// scanContentString 零装箱解析内容流字面串或十六进制串，无转义普通串直接零拷贝引原流切片
+// 入参: ctx 取消上下文, data 内容流字节, pos 起始偏移, scratch 可复用转义解码缓冲
+// 返回: []byte 字符串原始字节, int 结束偏移, bool 是否成功
+func scanContentString(ctx context.Context, data []byte, pos int, scratch *[]byte) ([]byte, int, bool) {
+	n := len(data)
+	if pos >= n {
+		return nil, pos, false
+	}
+	if data[pos] == '<' {
+		if pos+1 < n && data[pos+1] == '<' {
+			return nil, pos, false
+		}
+		i := pos + 1
+		base := len(*scratch)
+		buf := *scratch
+		high := -1
+		for i < n {
+			if (i-pos)&255 == 255 && ctx != nil && ctx.Err() != nil {
+				*scratch = buf[:base]
+				return nil, pos, false
+			}
+			c := data[i]
+			i++
+			if c == '>' {
+				if high >= 0 {
+					buf = append(buf, byte(high<<4))
+				}
+				*scratch = buf
+				return buf[base:len(buf)], i, true
+			}
+			if isSpace(c) {
+				continue
+			}
+			var nib int
+			switch {
+			case c >= '0' && c <= '9':
+				nib = int(c - '0')
+			case c >= 'a' && c <= 'f':
+				nib = int(c-'a') + 10
+			case c >= 'A' && c <= 'F':
+				nib = int(c-'A') + 10
+			default:
+				*scratch = buf[:base]
+				return nil, pos, false
+			}
+			if high < 0 {
+				high = nib
+			} else {
+				buf = append(buf, byte(high<<4|nib))
+				high = -1
+			}
+		}
+		*scratch = buf[:base]
+		return nil, pos, false
+	}
+	if data[pos] != '(' {
+		return nil, pos, false
+	}
+	i := pos + 1
+	for i < n {
+		if (i-pos)&255 == 255 && ctx != nil && ctx.Err() != nil {
+			return nil, pos, false
+		}
+		c := data[i]
+		if c == ')' {
+			return data[pos+1 : i], i + 1, true
+		}
+		if c == '\\' || c == '(' || c == '\r' {
+			break
+		}
+		i++
+	}
+	if i >= n {
+		return nil, pos, false
+	}
+	base := len(*scratch)
+	buf := append(*scratch, data[pos+1:i]...)
+	depth := 1
+	for i < n {
+		if (i-pos)&255 == 255 && ctx != nil && ctx.Err() != nil {
+			*scratch = buf[:base]
+			return nil, pos, false
+		}
+		c := data[i]
+		i++
+		switch c {
+		case '(':
+			depth++
+			buf = append(buf, '(')
+		case ')':
+			depth--
+			if depth == 0 {
+				*scratch = buf
+				return buf[base:len(buf)], i, true
+			}
+			buf = append(buf, ')')
+		case '\r':
+			if i < n && data[i] == '\n' {
+				i++
+			}
+			buf = append(buf, '\n')
+		case '\\':
+			if i >= n {
+				*scratch = buf[:base]
+				return nil, pos, false
+			}
+			esc := data[i]
+			i++
+			switch esc {
+			case 'n':
+				buf = append(buf, '\n')
+			case 'r':
+				buf = append(buf, '\r')
+			case 't':
+				buf = append(buf, '\t')
+			case 'b':
+				buf = append(buf, '\b')
+			case 'f':
+				buf = append(buf, '\f')
+			case '(', ')', '\\':
+				buf = append(buf, esc)
+			case '\r':
+				if i < n && data[i] == '\n' {
+					i++
+				}
+			case '\n':
+			default:
+				if esc >= '0' && esc <= '7' {
+					val := int(esc - '0')
+					for k := 0; k < 2 && i < n && data[i] >= '0' && data[i] <= '7'; k++ {
+						val = val*8 + int(data[i]-'0')
+						i++
+					}
+					buf = append(buf, byte(val))
+				} else {
+					buf = append(buf, esc)
+				}
+			}
+		default:
+			buf = append(buf, c)
+		}
+	}
+	*scratch = buf[:base]
+	return nil, pos, false
+}
+
+// scanContentTJArray 零装箱解析仅含字符串与有限数字的PDF内容流数组，遇复杂元素回退通用解析
+// 入参: ctx 取消上下文, data 内容流字节, pos 起始偏移, items 复用元素切片, strBuf 复用字符串解码缓冲
+// 返回: int 起始下标, int 结束下标, int 结束偏移, bool 是否成功
+func scanContentTJArray(ctx context.Context, data []byte, pos int, items *[]tjItem, strBuf *[]byte) (int, int, int, bool) {
+	n := len(data)
+	if pos >= n || data[pos] != '[' {
+		return 0, 0, pos, false
+	}
+	baseItems := len(*items)
+	baseStr := len(*strBuf)
+	out := *items
+	i := pos + 1
+	for steps := 0; ; steps++ {
+		if steps&255 == 255 && ctx.Err() != nil {
+			*items = out[:baseItems]
+			*strBuf = (*strBuf)[:baseStr]
+			return 0, 0, pos, false
+		}
+		for i < n {
+			b := data[i]
+			if isSpace(b) {
+				i++
+			} else if b == '%' {
+				for i < n && data[i] != '\r' && data[i] != '\n' {
+					i++
+				}
+			} else {
+				break
+			}
+		}
+		if i >= n {
+			*items = out[:baseItems]
+			*strBuf = (*strBuf)[:baseStr]
+			return 0, 0, pos, false
+		}
+		b := data[i]
+		if b == ']' {
+			*items = out
+			return baseItems, len(out), i + 1, true
+		}
+		if b == '(' || (b == '<' && (i+1 >= n || data[i+1] != '<')) {
+			raw, nextPos, ok := scanContentString(ctx, data, i, strBuf)
+			if !ok {
+				*items = out[:baseItems]
+				*strBuf = (*strBuf)[:baseStr]
+				return 0, 0, pos, false
+			}
+			out = append(out, tjItem{raw: raw})
+			i = nextPos
+			continue
+		}
+		if b >= '0' && b <= '9' || b == '-' || b == '+' || b == '.' {
+			numStart := i
+			i++
+			for i < n && !isDelimiter(data[i]) {
+				i++
+			}
+			tok := data[numStart:i]
+			if iv, ok := parseFastInt(tok); ok {
+				out = append(out, tjItem{isNum: true, num: float64(iv)})
+				continue
+			}
+			if rv, ok := parseFastReal(tok); ok {
+				out = append(out, tjItem{isNum: true, num: rv})
+				continue
+			}
+			*items = out[:baseItems]
+			*strBuf = (*strBuf)[:baseStr]
+			return 0, 0, pos, false
+		}
+		*items = out[:baseItems]
+		*strBuf = (*strBuf)[:baseStr]
+		return 0, 0, pos, false
 	}
 }
 

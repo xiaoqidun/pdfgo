@@ -42,6 +42,24 @@ import (
 // jpxRowMemoryLimit 设置条带样本与小波重建缓冲的估算内存目标
 const jpxRowMemoryLimit = 8 << 20
 
+// inv255FloatLUT 预计算8位整数样本归一化到[0,1]区间的浮点查找表
+var inv255FloatLUT = func() [256]float64 {
+	var t [256]float64
+	for i := range t {
+		t[i] = float64(i) / 255.0
+	}
+	return t
+}()
+
+// mul257FloatLUT 预计算8位整数扩展到16位后的浮点查找表，与float64(uint16(v)*257)逐bit一致
+var mul257FloatLUT = func() [256]float64 {
+	var t [256]float64
+	for i := range t {
+		t[i] = float64(uint16(i) * 257)
+	}
+	return t
+}()
+
 // imageColorEntry 保存完全相同输入分量和背景还原透明度的颜色，包含色键透明度但不叠加遮罩
 type imageColorEntry struct {
 	key   [5]uint16
@@ -206,23 +224,21 @@ type imageUnwrapper interface {
 	Unwrap() image.Image
 }
 
-// inv255FloatLUT 预计算8位整数样本归一化到[0,1]区间的浮点查找表
-var inv255FloatLUT = func() [256]float64 {
-	var t [256]float64
-	for i := range t {
-		t[i] = float64(i) / 255.0
-	}
-	return t
-}()
+// pngDirectReader 包装bytes.Reader并实现io.ByteReader，确保zlib精确计数消耗字节不超读
+type pngDirectReader struct {
+	r *bytes.Reader
+}
 
-// mul257FloatLUT 预计算8位整数扩展到16位后的浮点查找表，与float64(uint16(v)*257)逐bit一致
-var mul257FloatLUT = func() [256]float64 {
-	var t [256]float64
-	for i := range t {
-		t[i] = float64(uint16(i) * 257)
-	}
-	return t
-}()
+// pngDirectSpec 描述满足零重压IDAT直通或无预测器流式直喂的PDF图像格式参数
+type pngDirectSpec struct {
+	kind       int
+	components int
+	bits       int
+	rowBytes   int
+	plte       []byte
+	palette    []color.NRGBA
+	iccp       []byte
+}
 
 // entry 定位颜色缓存，完整分量用于核对散列碰撞
 // 入参: values 原始16位分量, alpha 背景还原透明度，无背景还原时为零
@@ -1336,6 +1352,7 @@ func (s resampledDeviceNSample) RGBA() (uint32, uint32, uint32, uint32) {
 }
 
 // EncodePNG 按原始尺寸无损导出图像，颜色、遮罩及精度与DecodeImageContext一致
+// 符合标准FlateDecode+PNG预测器时零重压直通封装IDAT，无预测器时逐行直喂gfxgo流式编码器
 // JPEG2000按行带解码，校准色逐行转换，不分配整幅显示缓冲；取消或失败时输出可能不完整
 // 入参: ctx 取消上下文, writer PNG输出流
 // 返回: error 参数、解码、颜色或写入错误
@@ -1346,8 +1363,555 @@ func (i *Image) EncodePNG(ctx context.Context, writer io.Writer) error {
 	if i.reader.isClosed() {
 		return os.ErrClosed
 	}
+	if handled, err := i.tryEncodePNGDirect(ctx, writer); err != nil || handled {
+		return err
+	}
 	_, err := i.decodeImageOutput(ctx, nil, false, image.Point{}, writer)
 	return err
+}
+
+// Read 从底层字节读取器读取数据
+// 入参: p 目标切片
+// 返回: int 已读字节数, error 错误信息
+func (d pngDirectReader) Read(p []byte) (int, error) {
+	return d.r.Read(p)
+}
+
+// ReadByte 从底层字节读取器读取单个字节
+// 返回: byte 读取字节, error 错误信息
+func (d pngDirectReader) ReadByte() (byte, error) {
+	return d.r.ReadByte()
+}
+
+// isDefaultPNGDecode 判断图像Decode数组是否为指定通道数的默认范围
+// 入参: decode 图像Decode数组, components 分量数, upper 默认上限
+// 返回: bool 是否为默认范围
+func (i *Image) isDefaultPNGDecode(decode Array, components int, upper float64) bool {
+	if len(decode) == 0 {
+		return true
+	}
+	if len(decode) != components*2 {
+		return false
+	}
+	for c := range components {
+		loObj, err := i.reader.resolveOptional(decode[c*2])
+		if err != nil {
+			return false
+		}
+		hiObj, err := i.reader.resolveOptional(decode[c*2+1])
+		if err != nil {
+			return false
+		}
+		lo, ok1 := numberValue(loObj)
+		hi, ok2 := numberValue(hiObj)
+		if !ok1 || !ok2 || lo != 0 || hi != upper {
+			return false
+		}
+	}
+	return true
+}
+
+// numberValue 将PDF数值对象转换为float64
+// 入参: obj PDF对象
+// 返回: float64 数值, bool 是否为有限数值
+func numberValue(obj Object) (float64, bool) {
+	switch v := obj.(type) {
+	case Integer:
+		return float64(v), true
+	case Real:
+		f := float64(v)
+		return f, !math.IsNaN(f) && !math.IsInf(f, 0)
+	default:
+		return 0, false
+	}
+}
+
+// resolvePNGDirectSpec 校验图像是否满足标准PNG直通/流式直喂色彩与位深组合并解析辅助块数据
+// 入参: ctx 取消上下文, bits 有效位深
+// 返回: pngDirectSpec 格式规格, bool 是否满足直通条件
+func (i *Image) resolvePNGDirectSpec(ctx context.Context, bits int) (pngDirectSpec, bool) {
+	if i.ImageMask || i.Width <= 0 || i.Height <= 0 || int64(i.Width) > 1<<31-1 || int64(i.Height) > 1<<31-1 {
+		return pngDirectSpec{}, false
+	}
+	if i.Mask != nil || i.SoftMask != nil || i.Stream.Dictionary["SMaskInData"] != nil || i.Stream.Dictionary["Matte"] != nil {
+		return pngDirectSpec{}, false
+	}
+	devProfileN := int64(0)
+	if i.reader.deviceProfile != nil {
+		if n, ok := i.reader.deviceProfile.Dictionary["N"].(Integer); ok {
+			devProfileN = int64(n)
+		}
+	}
+	cs := normalizeDeviceColorSpace(i.ColorSpace)
+	switch space := cs.(type) {
+	case Name:
+		switch space {
+		case "DeviceGray":
+			if devProfileN == 1 || (bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16) {
+				return pngDirectSpec{}, false
+			}
+			if !i.isDefaultPNGDecode(i.Decode, 1, 1) {
+				return pngDirectSpec{}, false
+			}
+			rowBytes, _, err := imageSampleSize(i.Width, 1, 1, bits)
+			if err != nil {
+				return pngDirectSpec{}, false
+			}
+			return pngDirectSpec{kind: 0, components: 1, bits: bits, rowBytes: rowBytes}, true
+		case "DeviceRGB":
+			if devProfileN == 3 || (bits != 8 && bits != 16) {
+				return pngDirectSpec{}, false
+			}
+			if !i.isDefaultPNGDecode(i.Decode, 3, 1) {
+				return pngDirectSpec{}, false
+			}
+			rowBytes, _, err := imageSampleSize(i.Width, 1, 3, bits)
+			if err != nil {
+				return pngDirectSpec{}, false
+			}
+			return pngDirectSpec{kind: 2, components: 3, bits: bits, rowBytes: rowBytes}, true
+		}
+	case Array:
+		if len(space) == 4 && space[0] == Name("Indexed") {
+			if bits != 1 && bits != 2 && bits != 4 && bits != 8 {
+				return pngDirectSpec{}, false
+			}
+			if !i.isDefaultPNGDecode(i.Decode, 1, imageSampleMaximum(bits)) {
+				return pngDirectSpec{}, false
+			}
+			baseObj, err := i.reader.resolveOptional(space[1])
+			if err != nil || normalizeDeviceColorSpace(baseObj) != Name("DeviceRGB") || devProfileN == 3 {
+				return pngDirectSpec{}, false
+			}
+			hiObj, err := i.reader.resolveOptional(space[2])
+			if err != nil {
+				return pngDirectSpec{}, false
+			}
+			hival, ok := hiObj.(Integer)
+			if !ok || hival < 0 || hival > 255 {
+				return pngDirectSpec{}, false
+			}
+			lookupObj, err := i.reader.resolveOptional(space[3])
+			if err != nil {
+				return pngDirectSpec{}, false
+			}
+			var table []byte
+			switch v := lookupObj.(type) {
+			case String:
+				table = []byte(v)
+			case *Stream:
+				table, err = i.reader.DecodeStreamContext(ctx, v)
+				if err != nil {
+					return pngDirectSpec{}, false
+				}
+			default:
+				return pngDirectSpec{}, false
+			}
+			entries := int(hival) + 1
+			if len(table) < entries*3 {
+				return pngDirectSpec{}, false
+			}
+			maxEntries := 1 << bits
+			if entries > maxEntries {
+				entries = maxEntries
+			}
+			plte := table[:entries*3]
+			pal := make([]color.NRGBA, entries)
+			for idx := range entries {
+				pal[idx] = color.NRGBA{R: plte[idx*3], G: plte[idx*3+1], B: plte[idx*3+2], A: 255}
+			}
+			rowBytes, _, err := imageSampleSize(i.Width, 1, 1, bits)
+			if err != nil {
+				return pngDirectSpec{}, false
+			}
+			return pngDirectSpec{kind: 3, components: 1, bits: bits, rowBytes: rowBytes, plte: plte, palette: pal}, true
+		}
+		if len(space) == 2 && space[0] == Name("ICCBased") {
+			profStream, n, err := i.reader.iccProfileStream(space)
+			if err != nil || profStream == nil || n != 3 || bits != 8 {
+				return pngDirectSpec{}, false
+			}
+			if !i.isDefaultPNGDecode(i.Decode, 3, 1) {
+				return pngDirectSpec{}, false
+			}
+			intent, err := i.renderingIntent()
+			if err != nil || intent == "AbsoluteColorimetric" {
+				return pngDirectSpec{}, false
+			}
+			profile, err := i.reader.readICCSourceSpaceContext(ctx, space, i.effectiveColorSpace)
+			if err != nil || profile == nil || profile.lab || profile.ranges != nil || profile.alternate != nil || !profile.exactSRGB8() {
+				return pngDirectSpec{}, false
+			}
+			rawICC, err := i.reader.DecodeStreamContext(ctx, profStream)
+			if err != nil || len(rawICC) == 0 {
+				return pngDirectSpec{}, false
+			}
+			rowBytes, _, err := imageSampleSize(i.Width, 1, 3, bits)
+			if err != nil {
+				return pngDirectSpec{}, false
+			}
+			return pngDirectSpec{kind: 2, components: 3, bits: bits, rowBytes: rowBytes, iccp: rawICC}, true
+		}
+	}
+	return pngDirectSpec{}, false
+}
+
+// clampIndexedPNGRow 按PDF标准将打包索引行中超出调色板上限的样本钳位至最大有效索引
+// 入参: row 单行打包字节缓冲, width 图像宽度, bits 位深, maxIdx 最大合法索引
+func clampIndexedPNGRow(row []byte, width, bits int, maxIdx byte) {
+	switch bits {
+	case 8:
+		for x := range width {
+			if row[x] > maxIdx {
+				row[x] = maxIdx
+			}
+		}
+	case 4:
+		full := width >> 1
+		for idx := range full {
+			b := row[idx]
+			hi := b >> 4
+			lo := b & 0x0F
+			if hi > maxIdx {
+				hi = maxIdx
+			}
+			if lo > maxIdx {
+				lo = maxIdx
+			}
+			row[idx] = (hi << 4) | lo
+		}
+		if width&1 != 0 {
+			hi := row[full] >> 4
+			if hi > maxIdx {
+				hi = maxIdx
+			}
+			row[full] = hi << 4
+		}
+	case 2:
+		for idx := range row {
+			b := row[idx]
+			var out byte
+			for k := range 4 {
+				if idx*4+k >= width {
+					break
+				}
+				shift := uint(6 - k*2)
+				v := (b >> shift) & 0x03
+				if v > maxIdx {
+					v = maxIdx
+				}
+				out |= v << shift
+			}
+			row[idx] = out
+		}
+	case 1:
+		if maxIdx == 0 {
+			clear(row)
+		}
+	}
+}
+
+// validateFlateRawImageStream 预校验无预测器Flate图像流的完整性、全零尾部与解压预算，避免写出半截PNG
+// 入参: ctx 取消上下文, raw 压缩流字节, expectedBytes 期望样本字节数, maxBytes 流解压字节上限
+// 返回: bool 是否验证通过可安全流式写出, error 取消或超限错误
+func validateFlateRawImageStream(ctx context.Context, raw []byte, expectedBytes, maxBytes int64) (bool, error) {
+	zr, err := acquireZlibReader(bytes.NewReader(raw))
+	if err != nil {
+		return false, nil
+	}
+	var buf [4096]byte
+	var total int64
+	valid := true
+	var fatalErr error
+	for {
+		if cerr := ctx.Err(); cerr != nil {
+			fatalErr = cerr
+			valid = false
+			break
+		}
+		chunk := buf[:]
+		if maxBytes > 0 {
+			remain := maxBytes - total
+			if remain < 0 {
+				fatalErr = fmt.Errorf("Flate %w", ErrStreamLimitExceeded)
+				valid = false
+				break
+			}
+			if remain < int64(len(chunk)) {
+				chunk = chunk[:remain+1]
+			}
+		}
+		n, rerr := zr.Read(chunk)
+		if n > 0 {
+			prev := total
+			total += int64(n)
+			if maxBytes > 0 && total > maxBytes {
+				fatalErr = fmt.Errorf("Flate %w", ErrStreamLimitExceeded)
+				valid = false
+				break
+			}
+			if total > expectedBytes {
+				start := 0
+				if prev < expectedBytes {
+					start = int(expectedBytes - prev)
+				}
+				for k := start; k < n; k++ {
+					if chunk[k] != 0 {
+						valid = false
+						break
+					}
+				}
+				if !valid {
+					break
+				}
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			valid = false
+			break
+		}
+	}
+	cerr := zr.Close()
+	releaseZlibReader(zr)
+	if fatalErr != nil {
+		return false, fatalErr
+	}
+	if !valid || cerr != nil || total < expectedBytes {
+		return false, nil
+	}
+	return true, nil
+}
+
+// writePNGICCPChunkWithZlib 将原始ICC配置压缩并写出标准RFC 2083 iCCP辅助块
+// 入参: w 输出流, profile 原始ICC字节
+// 返回: error 压缩或写入错误
+func writePNGICCPChunkWithZlib(w io.Writer, profile []byte) error {
+	var zbuf bytes.Buffer
+	zw := imageCompressor(&zbuf)
+	_, werr := zw.Write(profile)
+	cerr := zw.Close()
+	releaseImageCompressor(zw)
+	if werr != nil {
+		return werr
+	}
+	if cerr != nil {
+		return cerr
+	}
+	header := []byte{'I', 'C', 'C', 0, 0}
+	return writePNGChunk(w, "iCCP", header, zbuf.Bytes())
+}
+
+// tryEncodePNGDirect 尝试对合规FlateDecode+PNG Predictor图像执行零重压IDAT直通，或对无预测器图像执行逐行流式直喂
+// 入参: ctx 取消上下文, writer PNG输出流
+// 返回: bool 是否已完成PNG写出, error 校验预算或写入错误
+func (i *Image) tryEncodePNGDirect(ctx context.Context, writer io.Writer) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	filters, params, err := i.Stream.filterChain(i.reader)
+	if err != nil || len(filters) > 1 {
+		return false, nil
+	}
+	isFlate := len(filters) == 1
+	if isFlate && filters[0] != Name("FlateDecode") {
+		return false, nil
+	}
+	bits, err := i.effectiveBitsPerComponent(false)
+	if err != nil {
+		return false, nil
+	}
+	spec, ok := i.resolvePNGDirectSpec(ctx, bits)
+	if !ok {
+		return false, nil
+	}
+	predictor := int64(1)
+	if isFlate && len(params) == 1 && params[0] != nil {
+		dict, ok := params[0].(Dictionary)
+		if !ok {
+			return false, nil
+		}
+		predictor, err = integerDefault(dict, "Predictor", 1)
+		if err != nil {
+			return false, nil
+		}
+		if predictor >= 10 && predictor <= 15 {
+			cols, err1 := integerDefault(dict, "Columns", 1)
+			colors, err2 := integerDefault(dict, "Colors", 1)
+			pBits, err3 := integerDefault(dict, "BitsPerComponent", 8)
+			if err1 != nil || err2 != nil || err3 != nil || cols != int64(i.Width) || colors != int64(spec.components) || pBits != int64(spec.bits) {
+				return false, nil
+			}
+		} else if predictor != 1 {
+			return false, nil
+		}
+	}
+	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
+	pixelBytes := 4
+	if spec.bits == 16 {
+		pixelBytes = 8
+	} else if spec.kind == 0 {
+		pixelBytes = 1
+	}
+	if _, _, err := imageCompositeBufferSize(i.Width, i.Height, pixelBytes, maxBytes); err != nil {
+		return true, err
+	}
+	decodedRowBytes := int64(spec.rowBytes)
+	if isFlate && predictor >= 10 && predictor <= 15 {
+		decodedRowBytes++
+		if decodedRowBytes > int64(imageBufferLimit())/int64(i.Height) {
+			return true, fmt.Errorf("image buffer size exceeds platform buffer range")
+		}
+		if budget := imageCompositeBudget(maxBytes); budget > 0 && decodedRowBytes > budget/int64(i.Height) {
+			return true, fmt.Errorf("%w: composite image buffer exceeds limit", ErrStreamLimitExceeded)
+		}
+	}
+	if decodedRowBytes >= int64(imageBufferLimit()/4) || decodedRowBytes > int64(optimizationBufferLimit/4) {
+		return true, fmt.Errorf("PNG row exceeds platform buffer range")
+	}
+	if isFlate && maxBytes > 0 && decodedRowBytes > maxBytes/int64(i.Height) {
+		return true, fmt.Errorf("Flate %w", ErrStreamLimitExceeded)
+	}
+	raw := i.Stream.Data
+	if isFlate && predictor >= 10 && predictor <= 15 {
+		if spec.kind == 3 && len(spec.palette) < 1<<spec.bits {
+			return false, nil
+		}
+		if len(raw) < 6 {
+			return false, nil
+		}
+		br := bytes.NewReader(raw)
+		zr, err := acquireZlibReader(pngDirectReader{r: br})
+		if err != nil {
+			return false, nil
+		}
+		lineBuf := make([]byte, 1+spec.rowBytes)
+		valid := true
+		for y := range i.Height {
+			if y&63 == 0 {
+				if cerr := ctx.Err(); cerr != nil {
+					_ = zr.Close()
+					releaseZlibReader(zr)
+					return true, cerr
+				}
+			}
+			if _, rerr := io.ReadFull(zr, lineBuf); rerr != nil || lineBuf[0] > 4 {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			var extra [1]byte
+			n, eerr := zr.Read(extra[:])
+			if n != 0 || eerr != io.EOF {
+				valid = false
+			}
+		}
+		cerr := zr.Close()
+		releaseZlibReader(zr)
+		if !valid || cerr != nil {
+			return false, nil
+		}
+		consumed := len(raw) - br.Len()
+		if consumed < 6 {
+			return false, nil
+		}
+		output := pngContextWriter{ctx: ctx, writer: writer}
+		if _, err := output.Write([]byte("\x89PNG\r\n\x1a\n")); err != nil {
+			return true, err
+		}
+		var ihdr [13]byte
+		binary.BigEndian.PutUint32(ihdr[:4], uint32(i.Width))
+		binary.BigEndian.PutUint32(ihdr[4:8], uint32(i.Height))
+		ihdr[8], ihdr[9] = byte(spec.bits), byte(spec.kind)
+		if err := writePNGChunk(output, "IHDR", ihdr[:]); err != nil {
+			return true, err
+		}
+		if len(spec.iccp) > 0 {
+			if err := writePNGICCPChunkWithZlib(output, spec.iccp); err != nil {
+				return true, err
+			}
+		}
+		if len(spec.plte) > 0 {
+			if err := writePNGChunk(output, "PLTE", spec.plte); err != nil {
+				return true, err
+			}
+		}
+		payload := raw[:consumed]
+		for len(payload) > 0 {
+			n := min(len(payload), 65536)
+			if err := writePNGChunk(output, "IDAT", payload[:n]); err != nil {
+				return true, err
+			}
+			payload = payload[n:]
+		}
+		if err := writePNGChunk(output, "IEND", nil); err != nil {
+			return true, err
+		}
+		return true, nil
+	}
+	if i.Warning != nil || predictor != 1 {
+		return false, nil
+	}
+	expectedBytes := int64(spec.rowBytes) * int64(i.Height)
+	var srcReader io.Reader
+	var zr io.ReadCloser
+	if isFlate {
+		valid, verr := validateFlateRawImageStream(ctx, raw, expectedBytes, maxBytes)
+		if verr != nil {
+			return true, verr
+		}
+		if !valid {
+			return false, nil
+		}
+		var zerr error
+		zr, zerr = acquireZlibReader(bytes.NewReader(raw))
+		if zerr != nil {
+			return false, nil
+		}
+		defer func() {
+			_ = zr.Close()
+			releaseZlibReader(zr)
+		}()
+		srcReader = zr
+	} else {
+		if int64(len(raw)) != expectedBytes {
+			return false, nil
+		}
+		srcReader = bytes.NewReader(raw)
+	}
+	streamEnc, err := newGFXPNGStreamEncoder(ctx, writer, image.Rect(0, 0, i.Width, i.Height), spec.bits, spec.kind, spec.palette, spec.iccp, false)
+	if err != nil {
+		return true, err
+	}
+	needClamp := spec.kind == 3 && len(spec.palette) < 1<<spec.bits
+	maxIdx := byte(0)
+	if needClamp {
+		maxIdx = byte(len(spec.palette) - 1)
+	}
+	rowBuf := make([]byte, spec.rowBytes)
+	for y := range i.Height {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				_ = streamEnc.Close()
+				return true, err
+			}
+		}
+		if _, err := io.ReadFull(srcReader, rowBuf); err != nil {
+			_ = streamEnc.Close()
+			return true, fmt.Errorf("image sample size mismatch")
+		}
+		if needClamp {
+			clampIndexedPNGRow(rowBuf, i.Width, spec.bits, maxIdx)
+		}
+		if err := streamEnc.WritePackedRow(rowBuf); err != nil {
+			_ = streamEnc.Close()
+			return true, err
+		}
+	}
+	return true, streamEnc.Close()
 }
 
 // decodeGrayImageOpaqueContext 应用灰度映射并在遍历写缓冲时单遍合并遮罩不透明探测
@@ -1623,7 +2187,7 @@ func compactPNGGray(ctx context.Context, img image.Image, depth int, alpha bool,
 	if alpha {
 		channels, kind = 2, 4
 	}
-	encoder, err := newPNGImageEncoderWithCompression(ctx, limit, bounds, depth, channels, kind, true)
+	encoder, err := newGFXPNGStreamEncoder(ctx, limit, bounds, depth, kind, nil, nil, true)
 	if err != nil {
 		if limit.exceeded {
 			if len(best) == 0 {
@@ -1633,9 +2197,14 @@ func compactPNGGray(ctx context.Context, img image.Image, depth int, alpha bool,
 		}
 		return nil, err
 	}
-	defer encoder.release()
+	defer func() { _ = encoder.Close() }()
+	pixelBytes := max(1, channels*depth/8)
+	row := make([]byte, encoder.RowBytes())
 	step := uint16(65535 / (1<<depth - 1))
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		if depth < 8 {
+			clear(row)
+		}
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {
 			if (x-bounds.Min.X)&4095 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -1644,24 +2213,24 @@ func compactPNGGray(ctx context.Context, img image.Image, depth int, alpha bool,
 			}
 			if depth < 8 {
 				c := imageNRGBAAt(img, x, y)
-				setPackedSample(encoder.row, int64(x-bounds.Min.X), depth, uint16(c.R)*257/step)
+				setPackedSample(row, int64(x-bounds.Min.X), depth, uint16(c.R)*257/step)
 				continue
 			}
 			c := imageNRGBA64At(img, x, y)
-			offset := (x - bounds.Min.X) * encoder.pixelBytes
+			offset := (x - bounds.Min.X) * pixelBytes
 			if depth == 8 {
-				encoder.row[offset] = byte(c.R >> 8)
+				row[offset] = byte(c.R >> 8)
 				if alpha {
-					encoder.row[offset+1] = byte(c.A >> 8)
+					row[offset+1] = byte(c.A >> 8)
 				}
 			} else {
-				binary.BigEndian.PutUint16(encoder.row[offset:], c.R)
+				binary.BigEndian.PutUint16(row[offset:], c.R)
 				if alpha {
-					binary.BigEndian.PutUint16(encoder.row[offset+2:], c.A)
+					binary.BigEndian.PutUint16(row[offset+2:], c.A)
 				}
 			}
 		}
-		if err := encoder.writeRow(); err != nil {
+		if err := encoder.WritePackedRow(row); err != nil {
 			if limit.exceeded {
 				if len(best) == 0 {
 					return nil, io.ErrShortBuffer
@@ -1671,7 +2240,7 @@ func compactPNGGray(ctx context.Context, img image.Image, depth int, alpha bool,
 			return nil, err
 		}
 	}
-	if err := encoder.finish(); err != nil {
+	if err := encoder.Close(); err != nil {
 		if limit.exceeded {
 			if len(best) == 0 {
 				return nil, io.ErrShortBuffer
@@ -3431,6 +4000,192 @@ func (s *imageResample) RGBA64At(x, y int) color.RGBA64 {
 		}
 	}
 	return color.RGBA64{R: uint16(math.Round(values[0])), G: uint16(math.Round(values[1])), B: uint16(math.Round(values[2])), A: uint16(math.Round(values[3]))}
+}
+
+// readGraySourceRow8 将任意灰度源图像的指定行批量读取为8位通道值
+// 入参: src 源灰度图像, dst 目标切片（长度不少于源宽）, sy 源行绝对坐标
+func readGraySourceRow8(src image.Image, dst []byte, sy int) {
+	b := src.Bounds()
+	w := b.Dx()
+	out := dst[:w]
+	switch s := src.(type) {
+	case *image.Gray:
+		off := s.PixOffset(b.Min.X, sy)
+		copy(out, s.Pix[off:off+w])
+	case *packedGrayImage:
+		row := s.data[(sy-b.Min.Y)*s.stride:]
+		switch s.depth {
+		case 1:
+			full := w >> 3
+			for bx := range full {
+				v := row[bx]
+				base := bx << 3
+				out[base] = uint8(-int8((v >> 7) & 1))
+				out[base+1] = uint8(-int8((v >> 6) & 1))
+				out[base+2] = uint8(-int8((v >> 5) & 1))
+				out[base+3] = uint8(-int8((v >> 4) & 1))
+				out[base+4] = uint8(-int8((v >> 3) & 1))
+				out[base+5] = uint8(-int8((v >> 2) & 1))
+				out[base+6] = uint8(-int8((v >> 1) & 1))
+				out[base+7] = uint8(-int8(v & 1))
+			}
+			for x := full << 3; x < w; x++ {
+				if (row[x>>3]>>uint(7-(x&7)))&1 != 0 {
+					out[x] = 255
+				} else {
+					out[x] = 0
+				}
+			}
+		case 2:
+			scale := [4]byte{0, 85, 170, 255}
+			for x := range w {
+				out[x] = scale[(row[x>>2]>>uint(6-2*(x&3)))&3]
+			}
+		case 4:
+			for x := range w {
+				var v byte
+				if x&1 == 0 {
+					v = row[x>>1] >> 4
+				} else {
+					v = row[x>>1] & 15
+				}
+				out[x] = v | (v << 4)
+			}
+		case 8:
+			copy(out, row[:w])
+		default:
+			maxVal := uint32(1)<<s.depth - 1
+			for x := range w {
+				v := uint32(packedSample(row, int64(x), s.depth))
+				out[x] = uint8((v*255 + maxVal/2) / maxVal)
+			}
+		}
+	case *mappedGrayImage:
+		row := s.source.data[(sy-b.Min.Y)*s.source.stride:]
+		if s.source.depth == 1 {
+			a0 := uint8((uint32(s.lookup[0]) + 128) / 257)
+			a1 := uint8((uint32(s.lookup[1]) + 128) / 257)
+			for x := range w {
+				if (row[x>>3]>>uint(7-(x&7)))&1 == 0 {
+					out[x] = a0
+				} else {
+					out[x] = a1
+				}
+			}
+		} else {
+			for x := range w {
+				v := s.lookup[packedSample(row, int64(x), s.source.depth)]
+				out[x] = uint8((uint32(v) + 128) / 257)
+			}
+		}
+	case *image.Gray16:
+		off := s.PixOffset(b.Min.X, sy)
+		row := s.Pix[off : off+w*2]
+		for x := range w {
+			v := uint32(row[x*2])<<8 | uint32(row[x*2+1])
+			out[x] = uint8((v + 128) / 257)
+		}
+	case *jpxSampleImage:
+		if ok, err := s.readRowPacked8(context.Background(), out, sy-b.Min.Y, false, nil); err == nil && ok {
+			return
+		}
+		for x := range w {
+			v := imageRGBA64At(s, b.Min.X+x, sy).R
+			out[x] = uint8((uint32(v) + 128) / 257)
+		}
+	default:
+		for x := range w {
+			v := imageRGBA64At(src, b.Min.X+x, sy).R
+			out[x] = uint8((uint32(v) + 128) / 257)
+		}
+	}
+}
+
+// WriteAlphaRow8 批量输出重采样遮罩指定行的8位Alpha覆盖率，同尺寸直拷、异尺寸按行最近邻或双线性重采样
+// 入参: dst 目标字节切片（长度不少于目标宽）, y 输出行坐标, inverted 是否反相遮罩
+func (s *imageResample) WriteAlphaRow8(dst []byte, y int, inverted bool) {
+	dstW := s.bounds.Dx()
+	if dstW <= 0 || len(dst) < dstW {
+		return
+	}
+	out := dst[:dstW]
+	if y < s.bounds.Min.Y || y >= s.bounds.Max.Y {
+		if inverted {
+			for i := range out {
+				out[i] = 255
+			}
+		} else {
+			clear(out)
+		}
+		return
+	}
+	b := s.source.Bounds()
+	srcW, srcH := b.Dx(), b.Dy()
+	if b == s.bounds {
+		readGraySourceRow8(s.source, out, y)
+		if inverted {
+			for i, v := range out {
+				out[i] = ^v
+			}
+		}
+		return
+	}
+	syF := (float64(y-s.bounds.Min.Y)+.5)*float64(srcH)/float64(s.bounds.Dy()) - .5
+	var stackA, stackB [2048]byte
+	var row0 []byte
+	if srcW <= len(stackA) {
+		row0 = stackA[:srcW]
+	} else {
+		row0 = make([]byte, srcW)
+	}
+	scaleX := float64(srcW) / float64(dstW)
+	if !s.interpolate {
+		sy := b.Min.Y + min(srcH-1, max(0, int(math.Floor(syF+.5))))
+		readGraySourceRow8(s.source, row0, sy)
+		if inverted {
+			for x := range dstW {
+				sx := min(srcW-1, max(0, int(math.Floor((float64(x)+.5)*scaleX))))
+				out[x] = ^row0[sx]
+			}
+		} else {
+			for x := range dstW {
+				sx := min(srcW-1, max(0, int(math.Floor((float64(x)+.5)*scaleX))))
+				out[x] = row0[sx]
+			}
+		}
+		return
+	}
+	y0 := int(math.Floor(syF))
+	fy := syF - float64(y0)
+	sy0 := b.Min.Y + min(srcH-1, max(0, y0))
+	sy1 := b.Min.Y + min(srcH-1, max(0, y0+1))
+	readGraySourceRow8(s.source, row0, sy0)
+	var row1 []byte
+	if sy1 == sy0 {
+		row1 = row0
+	} else {
+		if srcW <= len(stackB) {
+			row1 = stackB[:srcW]
+		} else {
+			row1 = make([]byte, srcW)
+		}
+		readGraySourceRow8(s.source, row1, sy1)
+	}
+	wy0, wy1 := 1-fy, fy
+	for x := range dstW {
+		sxF := (float64(x)+.5)*scaleX - .5
+		x0 := int(math.Floor(sxF))
+		fx := sxF - float64(x0)
+		lx := min(srcW-1, max(0, x0))
+		rx := min(srcW-1, max(0, x0+1))
+		wx0, wx1 := 1-fx, fx
+		v := float64(row0[lx])*wx0*wy0 + float64(row0[rx])*wx1*wy0 + float64(row1[lx])*wx0*wy1 + float64(row1[rx])*wx1*wy1
+		a := uint8(v + 0.5)
+		if inverted {
+			a = ^a
+		}
+		out[x] = a
+	}
 }
 
 // imageBufferLimit 取得缓冲长度上限，WASM的线性内存范围独立于整数位宽

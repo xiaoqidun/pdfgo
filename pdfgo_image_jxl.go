@@ -896,49 +896,132 @@ func jxlFloatToUint16(v float32) uint16 {
 	return uint16(float64(v)*65535 + 0.5)
 }
 
-// jxlRasterPlanes 提取JXL光栅浮点平面，仅存在整数平面时自动归一化展开
-// 入参: r JXL光栅, nPix 像素总数
-// 返回: [][]float32 浮点通道平面切片
-func jxlRasterPlanes(r *jxlgo.Raster, nPix int) [][]float32 {
-	total := r.ColorChannels + len(r.ExtraChannels)
-	if len(r.Planes) >= total {
-		complete := true
-		for c := 0; c < total; c++ {
-			if len(r.Planes[c]) < nPix {
-				complete = false
-				break
+// jxlIntToUint8 将原始整数样本按位深归一化并钳位为8位无符号整数
+// 入参: v 整数样本, maxVal 位深最大值
+// 返回: uint8 8位样本
+func jxlIntToUint8(v, maxVal int32) uint8 {
+	if v <= 0 {
+		return 0
+	}
+	if v >= maxVal {
+		return 255
+	}
+	if maxVal == 255 {
+		return uint8(v)
+	}
+	return uint8((int64(v)*255 + int64(maxVal)/2) / int64(maxVal))
+}
+
+// jxlRasterIntFast 对无损整型JXL光栅直出标准8位Gray/NRGBA图像，避免物化float32平面
+// 入参: ctx 取消上下文, r JXL光栅, count PDF期望颜色通道数, useAlpha 是否保留内嵌Alpha通道, maxBytes 流解压字节上限
+// 返回: image.Image 紧凑8位图像（不适用返回nil）, error 预算或取消错误
+func jxlRasterIntFast(ctx context.Context, r *jxlgo.Raster, count int, useAlpha bool, maxBytes int64) (image.Image, error) {
+	if r == nil || r.ColorChannels <= 0 || r.Width <= 0 || r.Height <= 0 || len(r.Planes) > 0 || len(r.IntPlanes) < r.ColorChannels || r.BitDepth.FloatSample || r.BitDepth.BitsPerSample == 0 || r.BitDepth.BitsPerSample > 8 {
+		return nil, nil
+	}
+	if count != 1 && count != 3 {
+		return nil, nil
+	}
+	w, h := r.Width, r.Height
+	nPix := w * h
+	for c := 0; c < r.ColorChannels; c++ {
+		if len(r.IntPlanes[c]) < nPix {
+			return nil, nil
+		}
+	}
+	var aPlane []int32
+	aMax := int32(255)
+	if useAlpha {
+		alphaIdx := r.AlphaIndex()
+		if alphaIdx >= 0 && r.ColorChannels+alphaIdx < len(r.IntPlanes) && len(r.IntPlanes[r.ColorChannels+alphaIdx]) >= nPix {
+			ec := r.ExtraChannels[alphaIdx].BitDepth
+			if ec.FloatSample || ec.BitsPerSample == 0 || ec.BitsPerSample > 8 {
+				return nil, nil
+			}
+			aPlane = r.IntPlanes[r.ColorChannels+alphaIdx]
+			aMax = int32((uint32(1) << ec.BitsPerSample) - 1)
+		}
+	}
+	cMax := int32((uint32(1) << r.BitDepth.BitsPerSample) - 1)
+	rect := image.Rect(0, 0, w, h)
+	if count == 1 && aPlane == nil {
+		if _, _, err := imageCompositeBufferSize(w, h, 1, maxBytes); err != nil {
+			return nil, err
+		}
+		img := image.NewGray(rect)
+		yPlane := r.IntPlanes[0]
+		for y := range h {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			srcRow := yPlane[y*w : y*w+w]
+			dstRow := img.Pix[y*img.Stride : y*img.Stride+w]
+			if cMax == 255 {
+				for x, v := range srcRow {
+					if uint32(v) <= 255 {
+						dstRow[x] = uint8(v)
+					} else if v < 0 {
+						dstRow[x] = 0
+					} else {
+						dstRow[x] = 255
+					}
+				}
+			} else {
+				for x, v := range srcRow {
+					dstRow[x] = jxlIntToUint8(v, cMax)
+				}
 			}
 		}
-		if complete {
-			return r.Planes
+		return img, nil
+	}
+	if _, _, err := imageCompositeBufferSize(w, h, 4, maxBytes); err != nil {
+		return nil, err
+	}
+	img := image.NewNRGBA(rect)
+	rPlane := r.IntPlanes[0]
+	gPlane, bPlane := rPlane, rPlane
+	if count == 3 && r.ColorChannels >= 3 {
+		gPlane, bPlane = r.IntPlanes[1], r.IntPlanes[2]
+	}
+	for y := range h {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
-	}
-	if len(r.IntPlanes) == 0 {
-		return r.Planes
-	}
-	planes := make([][]float32, len(r.IntPlanes))
-	for c, ip := range r.IntPlanes {
-		if len(r.Planes) > c && len(r.Planes[c]) >= nPix {
-			planes[c] = r.Planes[c]
+		rowOff := y * w
+		rRow := rPlane[rowOff : rowOff+w]
+		gRow := gPlane[rowOff : rowOff+w]
+		bRow := bPlane[rowOff : rowOff+w]
+		dstRow := img.Pix[y*img.Stride : y*img.Stride+w*4]
+		if aPlane == nil && cMax == 255 {
+			for x := range w {
+				off := x * 4
+				rv, gv, bv := rRow[x], gRow[x], bRow[x]
+				if (uint32(rv)|uint32(gv)|uint32(bv))&^255 == 0 {
+					dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = uint8(rv), uint8(gv), uint8(bv), 255
+				} else {
+					dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = jxlIntToUint8(rv, 255), jxlIntToUint8(gv, 255), jxlIntToUint8(bv, 255), 255
+				}
+			}
 			continue
 		}
-		bd := r.BitDepth
-		if c >= r.ColorChannels && c-r.ColorChannels < len(r.ExtraChannels) {
-			bd = r.ExtraChannels[c-r.ColorChannels].BitDepth
+		if aPlane == nil {
+			for x := range w {
+				off := x * 4
+				dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = jxlIntToUint8(rRow[x], cMax), jxlIntToUint8(gRow[x], cMax), jxlIntToUint8(bRow[x], cMax), 255
+			}
+			continue
 		}
-		bps := bd.BitsPerSample
-		if bps == 0 {
-			bps = 8
+		aRow := aPlane[rowOff : rowOff+w]
+		for x := range w {
+			off := x * 4
+			dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = jxlIntToUint8(rRow[x], cMax), jxlIntToUint8(gRow[x], cMax), jxlIntToUint8(bRow[x], cMax), jxlIntToUint8(aRow[x], aMax)
 		}
-		inv := float32(1.0 / float64((uint64(1)<<bps)-1))
-		n := min(len(ip), nPix)
-		fp := make([]float32, n)
-		for idx := 0; idx < n; idx++ {
-			fp[idx] = float32(ip[idx]) * inv
-		}
-		planes[c] = fp
 	}
-	return planes
+	return img, nil
 }
 
 // jxlRasterToImage 将JXL高精度光栅转换为PDF标准紧凑样本图像，支持8/16位、灰度、RGB、CMYK、DeviceN及内嵌Alpha
@@ -952,8 +1035,11 @@ func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha,
 	if uint64(w) > uint64(^uint(0)>>1)/uint64(h) {
 		return nil, fmt.Errorf("JXL image dimensions overflow")
 	}
+	if fastImg, err := jxlRasterIntFast(ctx, r, count, useAlpha, maxBytes); err != nil || fastImg != nil {
+		return fastImg, err
+	}
 	nPix := w * h
-	planes := jxlRasterPlanes(r, nPix)
+	planes := r.FloatPlanes()
 	if len(planes) < r.ColorChannels {
 		return nil, fmt.Errorf("truncated JXL raster planes")
 	}

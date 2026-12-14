@@ -24,6 +24,12 @@ import (
 	"strings"
 )
 
+// textAnnotationIconSize定义无AP便签注解的标准图标边长，textAnnotationMinRectSize区分点状微框与显式小图标框
+const (
+	textAnnotationIconSize    = 20.0
+	textAnnotationMinRectSize = 12.0
+)
+
 // ErrDestinationNotFound 表示命名目标在文档目标表中不存在
 var ErrDestinationNotFound = errors.New("destination not found")
 
@@ -32,34 +38,6 @@ var ErrInvalidDestination = errors.New("invalid destination")
 
 // ErrInvalidAnnotationAppearance 表示所选注解外观结构无效，不包含读取和取消错误
 var ErrInvalidAnnotationAppearance = errors.New("invalid annotation appearance stream")
-
-// Annotation 保存注解类型、区域及原始字典，不执行动作
-type Annotation struct {
-	Reference  Reference
-	Subtype    Name
-	Rect       Rectangle
-	Dictionary Dictionary
-}
-
-// PopupAnnotation 保存弹出批注及其父批注引用，Dictionary中的文字信息已按父批注覆盖
-type PopupAnnotation struct {
-	Annotation
-	Parent Reference
-	Open   bool
-}
-
-// Destination 保存文档内目标，空参数表示保持阅读器当前值
-type Destination struct {
-	Page       Reference
-	Mode       Name
-	Parameters Array
-}
-
-// textAnnotationIconSize定义无AP便签注解的标准图标边长，textAnnotationMinRectSize区分点状微框与显式小图标框
-const (
-	textAnnotationIconSize    = 20.0
-	textAnnotationMinRectSize = 12.0
-)
 
 // annotationIcons 保存标准和附加注解名称对应的矢量图标，不依赖外部字体
 var annotationIcons = map[Name]string{
@@ -87,6 +65,46 @@ var annotationIcons = map[Name]string{
 	"Mic":          "5 8 m 5 15 11 15 11 8 c 11 3 5 3 5 8 c h B 3 8 m 3 1 13 1 13 8 c 8 3 m 8 1 l 5 1 m 11 1 l S",
 }
 
+// annotationStampLabels 保存标准图章名称对应的缺省标题，图形样式由阅读器定义
+var annotationStampLabels = map[Name]string{
+	"Approved":            "APPROVED",
+	"Experimental":        "EXPERIMENTAL",
+	"NotApproved":         "NOT APPROVED",
+	"AsIs":                "AS IS",
+	"Expired":             "EXPIRED",
+	"NotForPublicRelease": "NOT FOR PUBLIC RELEASE",
+	"Confidential":        "CONFIDENTIAL",
+	"Final":               "FINAL",
+	"Sold":                "SOLD",
+	"Departmental":        "DEPARTMENTAL",
+	"ForComment":          "FOR COMMENT",
+	"TopSecret":           "TOP SECRET",
+	"Draft":               "DRAFT",
+	"ForPublicRelease":    "FOR PUBLIC RELEASE",
+}
+
+// Annotation 保存注解类型、区域及原始字典，不执行动作
+type Annotation struct {
+	Reference  Reference
+	Subtype    Name
+	Rect       Rectangle
+	Dictionary Dictionary
+}
+
+// PopupAnnotation 保存弹出批注及其父批注引用，Dictionary中的文字信息已按父批注覆盖
+type PopupAnnotation struct {
+	Annotation
+	Parent Reference
+	Open   bool
+}
+
+// Destination 保存文档内目标，空参数表示保持阅读器当前值
+type Destination struct {
+	Page       Reference
+	Mode       Name
+	Parameters Array
+}
+
 // ProjectionAnnotation 保存依赖运行环境的批注及其可选三维测量关联
 // Measurement为空不代表无效，其他运行环境可不提供ExData或使用其他子类型
 type ProjectionAnnotation struct {
@@ -105,24 +123,6 @@ type Redaction struct {
 	Repeat            bool
 	DefaultAppearance String
 	Alignment         int
-}
-
-// annotationStampLabels 保存标准图章名称对应的缺省标题，图形样式由阅读器定义
-var annotationStampLabels = map[Name]string{
-	"Approved":            "APPROVED",
-	"Experimental":        "EXPERIMENTAL",
-	"NotApproved":         "NOT APPROVED",
-	"AsIs":                "AS IS",
-	"Expired":             "EXPIRED",
-	"NotForPublicRelease": "NOT FOR PUBLIC RELEASE",
-	"Confidential":        "CONFIDENTIAL",
-	"Final":               "FINAL",
-	"Sold":                "SOLD",
-	"Departmental":        "DEPARTMENTAL",
-	"ForComment":          "FOR COMMENT",
-	"TopSecret":           "TOP SECRET",
-	"Draft":               "DRAFT",
-	"ForPublicRelease":    "FOR PUBLIC RELEASE",
 }
 
 // annotationRewrittenGS 保存图形状态剥离字体覆盖后的资源名映射
@@ -667,7 +667,7 @@ func (r *Reader) walkAnnotationAppearance(ctx context.Context, page *Page, annot
 	}
 	interpreter := pageInterpreter{reader: r, page: page, resources: page.Resources, pageResources: page.Resources, visitor: visitor, ctx: ctx, textMatrix: Identity(), lineMatrix: Identity(), bounds: bounds}
 	interpreter.patternMatrix = Identity()
-	interpreter.state = graphicsState{matrix: transform, hscale: 1, fillSpace: "DeviceGray", strokeSpace: "DeviceGray", style: Style{Fill: Paint{SourceSpace: "DeviceGray", Alpha: 1}, Stroke: Paint{SourceSpace: "DeviceGray", Alpha: 1}, LineWidth: 1, MiterLimit: 10, BlendMode: "Normal"}}
+	interpreter.state = newDefaultGraphicsState(transform)
 	if parent != nil {
 		interpreter.sequence = parent.sequence
 		interpreter.bounds = parent.bounds
@@ -684,10 +684,12 @@ func (r *Reader) walkAnnotationAppearance(ctx context.Context, page *Page, annot
 		interpreter.uncoloredType3 = parent.uncoloredType3
 		interpreter.replacement = parent.replacement
 		interpreter.state.matrix = parent.state.matrix.Mul(transform)
-		interpreter.state.style.Clips = append([]Path(nil), parent.state.style.Clips...)
-		interpreter.state.style.BlendMode = parent.state.style.BlendMode
-		interpreter.state.style.AlphaIsShape = parent.state.style.AlphaIsShape
-		interpreter.state.style.SoftMask = parent.state.style.SoftMask
+		interpreter.state.clips = parent.state.clips
+		pe := parent.state.readExtra()
+		ie := interpreter.state.editExtra()
+		ie.blendMode = pe.blendMode
+		ie.alphaIsShape = pe.alphaIsShape
+		ie.softMask = pe.softMask
 	}
 	if parent != nil && (parent.uncoloredPattern || parent.uncoloredType3) {
 		copyUncoloredGraphicsState(&interpreter.state, parent.state)
@@ -696,8 +698,10 @@ func (r *Reader) walkAnnotationAppearance(ctx context.Context, page *Page, annot
 			return err
 		}
 		if parent != nil {
-			interpreter.state.style.Fill.Alpha = parent.state.style.Fill.Alpha
-			interpreter.state.style.Stroke.Alpha = parent.state.style.Stroke.Alpha
+			pp := parent.state.readPaint()
+			ip := interpreter.state.editPaint()
+			ip.fill.Alpha = pp.fill.Alpha
+			ip.stroke.Alpha = pp.stroke.Alpha
 		}
 	}
 	if annotation.Reference != (Reference{}) && annotation.Dictionary["StructParent"] != nil {

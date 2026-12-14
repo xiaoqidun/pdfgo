@@ -23,6 +23,9 @@ import (
 	"math"
 )
 
+// maxMeshLinearPolygons 限制单个网格三角形按仿射截断边界拆分后的最大多边形及三角形数
+const maxMeshLinearPolygons = 4096
+
 // MeshPatch 保存双三次曲面控制点及四角分量，Points按u、v索引
 // Colors依次对应(0,0)、(0,1)、(1,1)、(1,0)，有着色函数时仅首分量为函数输入
 type MeshPatch struct {
@@ -78,9 +81,6 @@ type meshSampleEntry struct {
 	values [4]float64
 	valid  bool
 }
-
-// maxMeshLinearPolygons 限制单个网格三角形按仿射截断边界拆分后的最大多边形及三角形数
-const maxMeshLinearPolygons = 4096
 
 // meshBernstein 计算三次伯恩斯坦基函数
 // 入参: t 参数
@@ -350,7 +350,7 @@ func (p *pageInterpreter) meshPaint(stream *Stream, matrix Matrix) (Paint, error
 		}
 		depths[i] = int(n)
 	}
-	g := &MeshGradient{Intent: p.state.style.RenderingIntent, Matrix: matrix}
+	g := &MeshGradient{Intent: p.state.readExtra().renderingIntent, Matrix: matrix}
 	var components int
 	g.Space, g.tint, g.lab, components, err = p.reader.readShadingColorSpaceContext(p.ctx, object, true)
 	if err != nil {

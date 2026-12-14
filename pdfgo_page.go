@@ -224,14 +224,58 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
-// readContentBytes 按生效流字节上限读取并拼接页面内容流
+// readContentBytes 按生效流字节上限读取并拼接页面内容流，单流页面零拷贝直返解压切片
 // 入参: ctx 取消上下文
 // 返回: []byte 页面内容字节, error 读取、超限、关闭或取消错误
 func (p *Page) readContentBytes(ctx context.Context) ([]byte, error) {
-	if p == nil || p.reader == nil {
+	if p == nil || p.reader == nil || ctx == nil {
 		return nil, fmt.Errorf("invalid page reader")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if p.reader.isClosed() {
+		return nil, os.ErrClosed
+	}
 	maxBytes, _ := effectiveStreamLimits(p.reader, nil)
+	value, err := p.reader.Resolve(p.Dictionary["Contents"])
+	if err != nil {
+		return nil, err
+	}
+	if value == nil {
+		return nil, nil
+	}
+	var single *Stream
+	if stream, ok := value.(*Stream); ok {
+		single = stream
+	} else if array, ok := value.(Array); ok && len(array) == 1 {
+		resolved, err := p.reader.Resolve(array[0])
+		if err != nil {
+			return nil, err
+		}
+		if resolved == nil && p.reader.warning != nil {
+			p.reader.warning(Diagnostic{Message: "null entry in page Contents array has no content"})
+			return nil, nil
+		}
+		stream, ok := resolved.(*Stream)
+		if !ok {
+			return nil, fmt.Errorf("page content is not a stream")
+		}
+		single = stream
+	}
+	if single != nil {
+		data, err := p.reader.DecodeStreamContext(ctx, single)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if maxBytes > 0 && int64(len(data)) > maxBytes {
+			return nil, fmt.Errorf("page content %w", ErrStreamLimitExceeded)
+		}
+		return data, nil
+	}
 	out := limitedBuffer{limit: maxBytes}
 	if _, err := p.WriteContent(ctx, &out); err != nil {
 		return nil, err

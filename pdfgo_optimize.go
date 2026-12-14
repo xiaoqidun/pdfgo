@@ -855,7 +855,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		}
 		ref := dataRefs[i]
 		if replacements[ref] != nil || lazyImages[ref] != nil {
-			if _, original := r.xref[ref.Number]; original {
+			if _, original := r.xrefEntry(ref.Number); original {
 				return report, fmt.Errorf("cannot replace a stream shared with original file data")
 			}
 		}
@@ -1059,11 +1059,12 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 	if maxID > limit {
 		return report, fmt.Errorf("PDF object number exceeds output limit")
 	}
-	for id := range r.xref {
+	r.xrefTableView().forEach(func(id int64, _ xrefEntry) bool {
 		if id > maxID && id <= limit {
 			maxID = id
 		}
-	}
+		return true
+	})
 	slices.Sort(danglingIDs)
 	for _, id := range danglingIDs {
 		if id > maxID && id <= maxID+1<<20 && id <= limit {
@@ -2058,7 +2059,7 @@ func (r *Reader) workerReader(warning func(Diagnostic)) *Reader {
 		size:            r.size,
 		originalSource:  r.originalSource,
 		originalSize:    r.originalSize,
-		xref:            r.xrefMap(),
+		xref:            r.xrefTableView(),
 		xrefData:        r.xrefData,
 		shared:          r.shared,
 		cache:           r.cache,
@@ -3217,7 +3218,7 @@ func (r *Reader) optimizeImagePixels(ctx context.Context, stream *Stream) (*Stre
 				return err
 			}
 			line := data[start : start+row]
-			selected, err := pngFilterRowOrder(ctx, line, prior, bpp, &filters, [4]byte{1, 2, 3, 4})
+			selected, err := pdfPredictorFilterRow(ctx, line, prior, bpp, &filters)
 			if err != nil {
 				return err
 			}
@@ -3740,4 +3741,77 @@ func (r *Reader) optimizationAliases(ctx context.Context, refs []Reference, isSt
 		aliases[ref] = canonicalOf(target)
 	}
 	return aliases, nil
+}
+
+// pdfPredictorFilterRow 为PDF FlateDecode PNG预测器逐行选择最小绝对残差和的滤波类型
+// 入参: ctx 取消上下文, row 当前行, previous 上一行, pixelBytes 单像素字节数, filters 复用滤波缓冲
+// 返回: []byte 带滤波前缀的行切片, error 取消错误
+func pdfPredictorFilterRow(ctx context.Context, row, previous []byte, pixelBytes int, filters *[2][]byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if bytes.Equal(row, previous) {
+		clear(filters[0])
+		if !bytes.Equal(row, filters[0][1:]) {
+			filters[0][0] = 2
+		}
+		return filters[0], ctx.Err()
+	}
+	filters[0][0] = 0
+	copy(filters[0][1:], row)
+	var score uint64
+	for i, v := range row {
+		if i&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		score += uint64(min(int(v), 256-int(v)))
+	}
+	prefix := min(pixelBytes, len(row))
+	for _, kind := range [4]byte{1, 2, 3, 4} {
+		if score == 0 {
+			break
+		}
+		var candidate uint64
+		filters[1][0] = kind
+		out := filters[1][1:]
+		for i := 0; i < prefix; i++ {
+			var pred byte
+			if kind == 2 || kind == 4 {
+				pred = previous[i]
+			} else if kind == 3 {
+				pred = previous[i] >> 1
+			}
+			r := row[i] - pred
+			out[i] = r
+			candidate += uint64(min(int(r), 256-int(r)))
+		}
+		for i := prefix; i < len(row) && candidate < score; i++ {
+			if (i-prefix)&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			var pred byte
+			switch kind {
+			case 1:
+				pred = row[i-pixelBytes]
+			case 2:
+				pred = previous[i]
+			case 3:
+				pred = byte((uint16(row[i-pixelBytes]) + uint16(previous[i])) >> 1)
+			case 4:
+				pred = paeth(row[i-pixelBytes], previous[i], previous[i-pixelBytes])
+			}
+			r := row[i] - pred
+			out[i] = r
+			candidate += uint64(min(int(r), 256-int(r)))
+		}
+		if candidate < score {
+			filters[0], filters[1] = filters[1], filters[0]
+			score = candidate
+		}
+	}
+	return filters[0], ctx.Err()
 }

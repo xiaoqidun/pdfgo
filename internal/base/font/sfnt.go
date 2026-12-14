@@ -186,12 +186,12 @@ func SubsetTTF(data []byte, faceIndex int, gids []uint16) ([]byte, error) {
 	numGlyphs := int(binary.BigEndian.Uint16(maxp[4:]))
 	locaFmt := int16(binary.BigEndian.Uint16(head[50:]))
 	loca := parseLoca(locaRaw, numGlyphs, locaFmt, len(glyf))
-	keep := make(map[uint16]bool, len(gids)+1)
-	keep[0] = true
+	var keep [1024]uint64
+	keep[0] = 1
 	var queue []uint16
 	addGID := func(g uint16) {
-		if int(g) < numGlyphs && !keep[g] {
-			keep[g] = true
+		if int(g) < numGlyphs && keep[g>>6]&(uint64(1)<<(g&63)) == 0 {
+			keep[g>>6] |= uint64(1) << (g & 63)
 			queue = append(queue, g)
 		}
 	}
@@ -240,7 +240,7 @@ func SubsetTTF(data []byte, faceIndex int, gids []uint16) ([]byte, error) {
 	newOffsets := make([]uint32, numGlyphs+1)
 	for g := 0; g < numGlyphs; g++ {
 		newOffsets[g] = uint32(newGlyf.Len())
-		if keep[uint16(g)] && g+1 < len(loca) {
+		if keep[g>>6]&(uint64(1)<<(uint(g)&63)) != 0 && g+1 < len(loca) {
 			st, ed := loca[g], loca[g+1]
 			if ed > st && uint64(ed) <= uint64(len(glyf)) {
 				newGlyf.Write(glyf[st:ed])
@@ -255,11 +255,20 @@ func SubsetTTF(data []byte, faceIndex int, gids []uint16) ([]byte, error) {
 		newGlyf.Write([]byte{0, 0, 0, 0})
 	}
 	newHead := bytes.Clone(head)
-	newLoca := make([]byte, (numGlyphs+1)*4)
-	for i, off := range newOffsets {
-		binary.BigEndian.PutUint32(newLoca[i*4:], off)
+	var newLoca []byte
+	if newOffsets[numGlyphs] <= 0x1FFFE {
+		newLoca = make([]byte, (numGlyphs+1)*2)
+		for i, off := range newOffsets {
+			binary.BigEndian.PutUint16(newLoca[i*2:], uint16(off>>1))
+		}
+		binary.BigEndian.PutUint16(newHead[50:], 0)
+	} else {
+		newLoca = make([]byte, (numGlyphs+1)*4)
+		for i, off := range newOffsets {
+			binary.BigEndian.PutUint32(newLoca[i*4:], off)
+		}
+		binary.BigEndian.PutUint16(newHead[50:], 1)
 	}
-	binary.BigEndian.PutUint16(newHead[50:], 1)
 	outTables := make(map[string][]byte)
 	for _, tag := range []string{"cvt ", "fpgm", "prep", "hhea", "hmtx", "maxp", "OS/2", "name", "post", "cmap"} {
 		if t, ok := tables[tag]; ok && len(t) > 0 {

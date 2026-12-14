@@ -859,7 +859,8 @@ func colorantProcessPaint(values [4]float64, space *ColorSpace, intent Name) (Pa
 	}
 	paint := Paint{SourceSpace: space.Model, Space: space, Values: values, RGB: rgb, Alpha: 1}
 	if space.Device() && space.Model == "DeviceCMYK" {
-		paint.CMYK = &values
+		paint.CMYK = values
+		paint.HasCMYK = true
 	}
 	return paint, nil
 }
@@ -1311,8 +1312,8 @@ func (s *deviceNSpace) alternatePaint(tints []float64, intent Name) (Paint, erro
 	}
 	paint := Paint{SourceSpace: "DeviceN", RGB: rgb, Space: s.alternate, Values: values, Process: s.process}
 	if s.alternate.Model == "DeviceCMYK" && !s.alternate.Calibrated() {
-		cmyk := values
-		paint.CMYK = &cmyk
+		paint.CMYK = values
+		paint.HasCMYK = true
 	}
 	return paint, nil
 }
@@ -2509,8 +2510,8 @@ func (s *separationSpace) alternatePaint(tint float64, intent Name) (Paint, erro
 	paint := Paint{SourceSpace: "Separation", Space: s.space, Values: values}
 	paint.RGB, err = s.space.SRGB(values[:s.space.Components()], intent)
 	if s.space.Device() && s.space.Model == "DeviceCMYK" {
-		cmyk := values
-		paint.CMYK = &cmyk
+		paint.CMYK = values
+		paint.HasCMYK = true
 	}
 	return paint, err
 }

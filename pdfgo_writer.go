@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 )
 
 // 流式PDF写出器的结构与缓冲参数
@@ -68,6 +69,14 @@ type StreamWriterOptions struct {
 	Compress         *bool
 	CompressionLevel int
 	LegacyXRef       bool
+}
+
+// StreamBatchItem 描述批量并发压缩并按序写出的单个PDF流对象
+type StreamBatchItem struct {
+	Ref           Reference
+	Dict          Dictionary
+	Data          []byte
+	AllowCompress bool
 }
 
 // StreamWriter 提供支持平衡页面树、对象流分批压缩与预测器交叉引用流的PDF 1.7流式写出器
@@ -415,6 +424,9 @@ func AppendNumber(dst []byte, value float64, prec int) []byte {
 	if math.IsNaN(value) || math.IsInf(value, 0) || value == 0 {
 		return append(dst, '0')
 	}
+	if value >= -9007199254740992 && value <= 9007199254740992 && math.Trunc(value) == value {
+		return strconv.AppendInt(dst, int64(value), 10)
+	}
 	start := len(dst)
 	dst = strconv.AppendFloat(dst, value, 'f', prec, 64)
 	if dot := bytes.IndexByte(dst[start:], '.'); dot >= 0 {
@@ -560,6 +572,87 @@ func (w *StreamWriter) WritePreencodedStream(ref Reference, dict Dictionary, dat
 		return err
 	}
 	return w.writeStreamBytes(ref, dict, data, false)
+}
+
+// WriteStreamBatch 批量并发压缩多个PDF流对象并严格按输入顺序写出到底层输出流
+// 入参: items 待写出流条目列表, workers 并发压缩工作协程数（<=1时按串行执行）
+// 返回: error 压缩、写入或取消错误
+func (w *StreamWriter) WriteStreamBatch(items []StreamBatchItem, workers int) error {
+	if err := w.checkReady(); err != nil {
+		return err
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	if !w.compress || len(items) == 1 || workers <= 1 {
+		for i := range items {
+			it := &items[i]
+			if err := w.WriteStream(it.Ref, it.Dict, it.Data, it.AllowCompress); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if workers > len(items) {
+		workers = len(items)
+	}
+	type batchResult struct {
+		payload  []byte
+		useFlate bool
+		err      error
+	}
+	results := make([]batchResult, len(items))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for g := 0; g < workers; g++ {
+		go func() {
+			defer wg.Done()
+			var zw *zlib.Writer
+			defer func() {
+				if zw != nil {
+					releaseFlateWriter(w.compressLevel, zw)
+				}
+			}()
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(items) {
+					return
+				}
+				if err := w.ctx.Err(); err != nil {
+					results[idx].err = err
+					return
+				}
+				it := &items[idx]
+				if it.AllowCompress && len(it.Data) > 0 && it.Dict["Filter"] == nil {
+					if zw == nil {
+						created, err := acquireFlateWriter(w.compressLevel, io.Discard)
+						if err != nil {
+							results[idx].err = err
+							return
+						}
+						zw = created
+					}
+					out, reused, err := CompressFlate(zw, nil, w.compressLevel, it.Data)
+					zw = reused
+					results[idx] = batchResult{payload: out, useFlate: true, err: err}
+				} else {
+					results[idx] = batchResult{payload: it.Data}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	for i := range items {
+		if results[i].err != nil {
+			w.err = results[i].err
+			return results[i].err
+		}
+		if err := w.writeStreamBytes(items[i].Ref, items[i].Dict, results[i].payload, results[i].useFlate); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Finish 写出平衡页面树、文档目录、信息字典、剩余对象流与交叉引用结构并刷新底层流

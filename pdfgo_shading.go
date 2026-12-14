@@ -22,6 +22,18 @@ import (
 	"slices"
 )
 
+// maxGradientLinearStops 限制一维采样渐变展开为线性分段的最大断点数，超限时退回按需函数求值
+const maxGradientLinearStops = 65536
+
+// maxGradientTotalStops 限制单次渐变函数解析跨全部子节点累计保留的最大线性断点数
+const maxGradientTotalStops = maxGradientLinearStops * 4
+
+// maxGradientFunctionNodes 限制单次渐变函数解析允许访问的最大节点数，防止共享DAG指数展开
+const maxGradientFunctionNodes = 4096
+
+// maxGradientVectorTotalStops 限制多分量渐变函数跨全部通道展开线性分段的总断点数
+const maxGradientVectorTotalStops = maxGradientLinearStops
+
 // GradientStop 保存渐变位置、源空间分量及对应sRGB颜色
 // RGB仅表示断点颜色，区间颜色应通过渐变的ColorAt方法计算
 type GradientStop struct {
@@ -97,15 +109,6 @@ type coordinateFunctionState struct {
 	limit  int64
 	cached map[Reference]*coordinateFunction
 }
-
-// maxGradientLinearStops 限制一维采样渐变展开为线性分段的最大断点数，超限时退回按需函数求值
-const maxGradientLinearStops = 65536
-
-// maxGradientTotalStops 限制单次渐变函数解析跨全部子节点累计保留的最大线性断点数
-const maxGradientTotalStops = maxGradientLinearStops * 4
-
-// maxGradientFunctionNodes 限制单次渐变函数解析允许访问的最大节点数，防止共享DAG指数展开
-const maxGradientFunctionNodes = 4096
 
 // gradientParseStateKey 作为上下文键传递单次颜色或着色解析共享的渐变函数预算与记忆表
 type gradientParseStateKey struct{}
@@ -239,9 +242,6 @@ type GradientPosition struct {
 	radial     bool
 }
 
-// maxGradientVectorTotalStops 限制多分量渐变函数跨全部通道展开线性分段的总断点数
-const maxGradientVectorTotalStops = maxGradientLinearStops
-
 // gradientVector 保留任意数量渐变分量及各分量的精确线性分段
 type gradientVector struct {
 	scalar    *gradientFunction
@@ -302,13 +302,7 @@ func gradientRGB(values [4]float64, err error, space *ColorSpace, intent Name) (
 // 入参: box 矩形边界, matrix 坐标变换
 // 返回: Path 矩形路径
 func shadingRectangle(box Rectangle, matrix Matrix) Path {
-	return Path{Segments: []Segment{
-		{"M", []Point{matrix.Apply(Point{box.XMin, box.YMin})}},
-		{"L", []Point{matrix.Apply(Point{box.XMax, box.YMin})}},
-		{"L", []Point{matrix.Apply(Point{box.XMax, box.YMax})}},
-		{"L", []Point{matrix.Apply(Point{box.XMin, box.YMax})}},
-		{"C", nil},
-	}}
+	return rectPath(box, matrix)
 }
 
 // shadingColorValues 将源分量转换到备用空间，保留专色和Lab转换顺序
@@ -722,7 +716,7 @@ func (p *pageInterpreter) shadingPatternPaint(v Object, m Matrix) (Paint, error)
 		if err != nil {
 			return Paint{}, err
 		}
-		if _, err := destination.SRGB(converted[:destination.Components()], p.state.style.RenderingIntent); err != nil {
+		if _, err := destination.SRGB(converted[:destination.Components()], p.state.readExtra().renderingIntent); err != nil {
 			return Paint{}, err
 		}
 		background = &converted
@@ -779,7 +773,7 @@ func (p *pageInterpreter) shadingFillName(name Name, offset int64) error {
 		paint, err = p.meshPaint(stream, p.state.matrix)
 	} else if ok {
 		ref, _ := raw.(Reference)
-		key := shadingFillKey{ref: ref, name: name, intent: p.state.style.RenderingIntent, blending: p.blendingSpace, inMask: p.maskGroup != nil}
+		key := shadingFillKey{ref: ref, name: name, intent: p.state.readExtra().renderingIntent, blending: p.blendingSpace, inMask: p.maskGroup != nil}
 		paint, err = p.shadingFillPaint(dict, p.state.matrix, key)
 	} else {
 		return &UnsupportedError{Feature: "shading dictionary"}
@@ -790,7 +784,7 @@ func (p *pageInterpreter) shadingFillName(name Name, offset int64) error {
 	if paint.None {
 		return nil
 	}
-	style := p.state.style
+	style := p.state.toStyle()
 	paint.Alpha = style.Fill.Alpha
 	style.Fill = paint
 	boundsValue, err := p.reader.Resolve(dict["BBox"])
@@ -806,7 +800,7 @@ func (p *pageInterpreter) shadingFillName(name Name, offset int64) error {
 		if !pathFinite(clip) {
 			return p.operationWarning(Operation{Operator: "sh", Offset: offset}, "nonfinite shading bounds")
 		}
-		style.Clips = append(append([]Path(nil), style.Clips...), clip)
+		style.Clips = style.Clips.Append(clip)
 	}
 	if p.visitor.Path == nil {
 		return fmt.Errorf("path visitor missing")
@@ -992,7 +986,7 @@ func (p *pageInterpreter) parseShadingDef(shading Dictionary, m Matrix) (*cached
 			return nil, false, Paint{}, err
 		}
 		stop := &stops[i]
-		stop.RGB, err = space.SRGB(stop.Values[:space.Components()], p.state.style.RenderingIntent)
+		stop.RGB, err = space.SRGB(stop.Values[:space.Components()], p.state.readExtra().renderingIntent)
 		if err != nil {
 			return nil, false, Paint{}, err
 		}
@@ -1016,7 +1010,7 @@ func (p *pageInterpreter) shadingPaint(shading Dictionary, m Matrix) (Paint, err
 	if err != nil || !handled {
 		return paint, err
 	}
-	return p.buildShadingPaintFromDef(def, m, p.state.style.RenderingIntent)
+	return p.buildShadingPaintFromDef(def, m, p.state.readExtra().renderingIntent)
 }
 
 // shadingStops 解析渐变源空间，专色按着色函数映射到备用空间
@@ -1736,7 +1730,7 @@ func (r *Reader) checkCoordinateSampledBudget(dict Dictionary, outputs int, stat
 // 入参: shading 着色字典, matrix 着色坐标到页面的变换
 // 返回: Paint 函数画刷, error 格式、能力、超限或取消错误
 func (p *pageInterpreter) functionShading(shading Dictionary, matrix Matrix) (Paint, error) {
-	g := &FunctionGradient{Domain: Rectangle{0, 0, 1, 1}, Matrix: matrix, PatternMatrix: matrix, Intent: p.state.style.RenderingIntent}
+	g := &FunctionGradient{Domain: Rectangle{0, 0, 1, 1}, Matrix: matrix, PatternMatrix: matrix, Intent: p.state.readExtra().renderingIntent}
 	value, err := p.reader.Resolve(shading["Domain"])
 	if err != nil {
 		return Paint{}, err
@@ -2582,7 +2576,7 @@ func (p *ShadingPattern) Walk(ctx context.Context, bounds Rectangle, visitor Vis
 	}
 	style := p.Style
 	if clip != nil {
-		style.Clips = append(append([]Path(nil), style.Clips...), *clip)
+		style.Clips = style.Clips.Append(*clip)
 	}
 	paint.Alpha = style.Fill.Alpha
 	path := shadingRectangle(bounds, Identity())
@@ -3065,7 +3059,7 @@ func (p *pageInterpreter) shadingPattern(name Name) (Paint, error) {
 	streamHit, streamBudgeted := false, false
 	var paintParsed int64
 	if stream, isStream := shading.(*Stream); isStream {
-		sKey := shadingStreamKey{stream: stream, matrix: matrix, intent: child.state.style.RenderingIntent, blending: child.blendingSpace}
+		sKey := shadingStreamKey{stream: stream, matrix: matrix, intent: child.state.readExtra().renderingIntent, blending: child.blendingSpace}
 		if cache := p.shadingPatterns; cache != nil {
 			if cached, hit := cache.byStream[sKey]; hit {
 				paint, streamHit, streamBudgeted = cached, true, true
@@ -3137,14 +3131,14 @@ func (p *pageInterpreter) shadingPattern(name Name) (Paint, error) {
 			if err != nil {
 				return Paint{}, err
 			}
-			color, err := base.convert(values, child.state.style.RenderingIntent)
+			color, err := base.convert(values, child.state.readExtra().renderingIntent)
 			if err != nil {
 				return Paint{}, err
 			}
 			bgParsed = gradientParsedBytes(child.ctx) - beforeBg
 			background = &color
 		}
-		result = Paint{Alpha: 1, Shading: &ShadingPattern{Paint: paint, Style: child.state.style, Background: background}}
+		result = Paint{Alpha: 1, Shading: &ShadingPattern{Paint: paint, Style: child.state.toStyle(), Background: background}}
 	}
 	if p.shadingPatterns == nil {
 		p.shadingPatterns = &shadingPatternCache{}

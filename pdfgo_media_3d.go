@@ -1692,16 +1692,12 @@ func (r *Reader) WalkThreeDOverlay(ctx context.Context, page *Page, source Three
 			return fmt.Errorf("invalid 3D overlay placement")
 		}
 	}
-	path := Path{Segments: []Segment{
-		{"M", []Point{{clip.XMin, clip.YMin}}},
-		{"L", []Point{{clip.XMax, clip.YMin}}},
-		{"L", []Point{{clip.XMax, clip.YMax}}},
-		{"L", []Point{{clip.XMin, clip.YMax}}},
-		{"C", nil},
-	}}
+	path := rectPath(clip, Identity())
 	interpreter := pageInterpreter{reader: r, page: page, resources: page.Resources, pageResources: page.Resources, visitor: visitor, ctx: ctx, textMatrix: Identity(), lineMatrix: Identity(), bounds: clip}
 	interpreter.patternMatrix = Identity()
-	interpreter.state = graphicsState{matrix: matrix, hscale: 1, fillSpace: "DeviceGray", strokeSpace: "DeviceGray", style: Style{Fill: Paint{SourceSpace: "DeviceGray", Alpha: 1}, Stroke: Paint{SourceSpace: "DeviceGray", Alpha: 1}, LineWidth: 1, MiterLimit: 10, BlendMode: "Normal", Clips: []Path{path}}}
+	interpreter.state = newDefaultGraphicsState(matrix)
+	interpreter.state.clips = &ClipNode{Path: path, Depth: 1}
+	interpreter.state.editExtra().blendMode = "Normal"
 	if err := interpreter.initFormDefaultColors(stream); err != nil {
 		return err
 	}

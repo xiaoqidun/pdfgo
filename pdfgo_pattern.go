@@ -128,26 +128,36 @@ func (p *TilingPattern) Walk(ctx context.Context, base Paint, visitor Visitor) e
 		visitor.Halftones = p.halftones
 	}
 	box := p.BBox
-	clip := Path{Segments: []Segment{{"M", []Point{{box.XMin, box.YMin}}}, {"L", []Point{{box.XMax, box.YMin}}}, {"L", []Point{{box.XMax, box.YMax}}}, {"L", []Point{{box.XMin, box.YMax}}}, {"C", nil}}}
-	child := pageInterpreter{reader: p.reader, page: p.page, stream: p.stream, resources: p.resources, pageResources: p.pageResources, visitor: visitor, ctx: ctx, textMatrix: Identity(), lineMatrix: Identity(), depth: p.depth, uncoloredPattern: p.PaintType == 2, patternMatrix: Identity(), bounds: box}
+	clip := rectPath(box, Identity())
+	child := acquirePageInterpreter()
+	defer releasePageInterpreter(child)
+	child.reader, child.page, child.stream = p.reader, p.page, p.stream
+	child.resources, child.pageResources = p.resources, p.pageResources
+	child.visitor, child.ctx = visitor, ctx
+	child.textMatrix, child.lineMatrix = Identity(), Identity()
+	child.depth = p.depth
+	child.uncoloredPattern = p.PaintType == 2
+	child.patternMatrix = Identity()
+	child.bounds = box
 	child.glyphStreams = p.glyphStreams
 	child.formStreams = p.formStreams
 	child.patternStreams = append(append([]*Stream(nil), p.patternStreams...), p.stream)
 	child.blendingSpace, child.maskGroup = p.blendingSpace, p.maskGroup
-	child.state = p.initial
+	child.state = p.initial.detach()
 	child.state.matrix = Identity()
-	child.state.style.Clips = []Path{clip}
+	child.state.clips = &ClipNode{Path: clip, Depth: 1}
 	if p.PaintType == 2 {
 		base.Tiling, base.Axial, base.Radial, base.Mesh, base.Function, base.Shading = nil, nil, nil, nil, nil, nil
 		base.Alpha = 1
-		child.state.style.Fill, child.state.style.Stroke = base, base
-		child.state.fillSpace, child.state.strokeSpace = "DeviceRGB", "DeviceRGB"
-		child.state.fillICC, child.state.strokeICC = nil, nil
-		child.state.fillICCValues, child.state.strokeICCValues = [4]float64{}, [4]float64{}
-		child.state.fillSeparation, child.state.strokeSeparation = nil, nil
-		child.state.fillDeviceN, child.state.strokeDeviceN = nil, nil
-		child.state.fillColor, child.state.strokeColor = nil, nil
-		child.state.fillPatternBase, child.state.strokePatternBase = nil, nil
+		ps := child.state.editPaint()
+		ps.fill, ps.stroke = base, base
+		ps.fillSpace, ps.strokeSpace = "DeviceRGB", "DeviceRGB"
+		ps.fillICC, ps.strokeICC = nil, nil
+		ps.fillICCValues, ps.strokeICCValues = [4]float64{}, [4]float64{}
+		ps.fillSeparation, ps.strokeSeparation = nil, nil
+		ps.fillDeviceN, ps.strokeDeviceN = nil, nil
+		ps.fillColor, ps.strokeColor = nil, nil
+		ps.fillPatternBase, ps.strokePatternBase = nil, nil
 	}
 	return child.run(p.data)
 }
@@ -155,14 +165,18 @@ func (p *TilingPattern) Walk(ctx context.Context, base Paint, visitor Visitor) e
 // patternInitialState 继承父内容流初始状态，透明参数使用组默认值
 // 返回: graphicsState 图案初始状态
 func (p *pageInterpreter) patternInitialState() graphicsState {
-	state := graphicsState{matrix: Identity(), hscale: 1, fillSpace: "DeviceGray", strokeSpace: "DeviceGray", style: Style{Fill: Paint{SourceSpace: "DeviceGray", Alpha: 1}, Stroke: Paint{SourceSpace: "DeviceGray", Alpha: 1}, LineWidth: 1, MiterLimit: 10}}
+	state := newDefaultGraphicsState(Identity())
 	if p.patternState != nil {
-		state = *p.patternState
+		state = p.patternState.detach()
 	}
-	state.style.Fill.Alpha, state.style.Stroke.Alpha = 1, 1
-	state.style.BlendMode = "Normal"
-	state.style.SoftMask = nil
-	state.style.AlphaIsShape = false
+	ps := state.editPaint()
+	ps.fill.Alpha, ps.stroke.Alpha = 1, 1
+	ex := state.editExtra()
+	ex.blendMode = "Normal"
+	ex.softMask = nil
+	ex.alphaIsShape = false
+	state.paintOwned = false
+	state.extraOwned = false
 	return state
 }
 
@@ -419,8 +433,8 @@ func (r *Reader) readPatternColorSpaceContext(ctx context.Context, object Object
 					}
 					if palette.space != nil {
 						if palette.space.Model == "DeviceCMYK" && palette.space.profile == nil {
-							cmyk := paint.Values
-							paint.CMYK = &cmyk
+							paint.CMYK = paint.Values
+							paint.HasCMYK = true
 						}
 						var err error
 						paint.RGB, err = palette.space.SRGB(paint.Values[:palette.space.Components()], intent)
@@ -460,8 +474,8 @@ func (r *Reader) readPatternColorSpaceContext(ctx context.Context, object Object
 			var err error
 			paint.RGB, err = space.SRGB(paint.Values[:space.Components()], intent)
 			if space.Model == "DeviceCMYK" && !space.Calibrated() {
-				values := paint.Values
-				paint.CMYK = &values
+				paint.CMYK = paint.Values
+				paint.HasCMYK = true
 			}
 			return paint, err
 		},
@@ -618,19 +632,8 @@ func (p *pageInterpreter) readSoftMask(value Object) (*SoftMask, error) {
 	}
 	m := &SoftMask{Subtype: subtype, interpreter: *p, stream: stream}
 	m.interpreter.resetTransient()
-	m.interpreter.state = graphicsState{
-		matrix:      p.state.matrix,
-		hscale:      1,
-		fillSpace:   "DeviceGray",
-		strokeSpace: "DeviceGray",
-		style: Style{
-			Fill:       Paint{SourceSpace: "DeviceGray", Space: &ColorSpace{Model: "DeviceGray"}, Alpha: 1},
-			Stroke:     Paint{SourceSpace: "DeviceGray", Space: &ColorSpace{Model: "DeviceGray"}, Alpha: 1},
-			LineWidth:  1,
-			MiterLimit: 10,
-			BlendMode:  "Normal",
-		},
-	}
+	m.interpreter.state = newDefaultGraphicsState(p.state.matrix)
+	m.interpreter.state.editExtra().blendMode = "Normal"
 	v, err = p.reader.Resolve(group["CS"])
 	if err != nil {
 		return nil, err

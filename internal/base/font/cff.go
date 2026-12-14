@@ -153,6 +153,11 @@ type type2VM struct {
 	widthOnly   bool
 	steps       int
 	seacDepth   int
+	traceOnly   bool
+	usedRandom  bool
+	usedGlobal  []bool
+	usedLocal   []bool
+	onSeacGID   func(uint16)
 }
 
 // parseBareCFFFace 解析裸CFF字体程序并构造Face
@@ -671,11 +676,15 @@ func subrBias(count int) int {
 // moveTo 闭合先前子路径并移动到相对偏移坐标
 // 入参: dx X偏移, dy Y偏移
 func (vm *type2VM) moveTo(dx, dy float64) {
+	vm.x += dx
+	vm.y += dy
+	if vm.traceOnly {
+		vm.open = true
+		return
+	}
 	if vm.open {
 		vm.pb.Close()
 	}
-	vm.x += dx
-	vm.y += dy
 	vm.pb.MoveTo(applyFontMatrix(vm.mat, vm.x, vm.y))
 	vm.open = true
 }
@@ -683,18 +692,28 @@ func (vm *type2VM) moveTo(dx, dy float64) {
 // lineTo 从当前点绘制相对直线段
 // 入参: dx X偏移, dy Y偏移
 func (vm *type2VM) lineTo(dx, dy float64) {
-	if !vm.open {
-		vm.pb.MoveTo(applyFontMatrix(vm.mat, vm.x, vm.y))
-		vm.open = true
-	}
 	vm.x += dx
 	vm.y += dy
+	if vm.traceOnly {
+		vm.open = true
+		return
+	}
+	if !vm.open {
+		vm.pb.MoveTo(applyFontMatrix(vm.mat, vm.x-dx, vm.y-dy))
+		vm.open = true
+	}
 	vm.pb.LineTo(applyFontMatrix(vm.mat, vm.x, vm.y))
 }
 
 // curveTo 从当前点绘制相对三次贝塞尔曲线
 // 入参: dx1 控制点1X增量, dy1 控制点1Y增量, dx2 控制点2X增量, dy2 控制点2Y增量, dx3 终点X增量, dy3 终点Y增量
 func (vm *type2VM) curveTo(dx1, dy1, dx2, dy2, dx3, dy3 float64) {
+	if vm.traceOnly {
+		vm.x += dx1 + dx2 + dx3
+		vm.y += dy1 + dy2 + dy3
+		vm.open = true
+		return
+	}
 	if !vm.open {
 		vm.pb.MoveTo(applyFontMatrix(vm.mat, vm.x, vm.y))
 		vm.open = true
@@ -951,6 +970,9 @@ func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
 			if idx < 0 || idx >= len(vm.localSubrs) {
 				return false, fmt.Errorf("Type2 local subr index out of range")
 			}
+			if idx < len(vm.usedLocal) {
+				vm.usedLocal[idx] = true
+			}
 			done, err := vm.exec(vm.localSubrs[idx], depth+1)
 			if err != nil || done {
 				return done, err
@@ -964,6 +986,9 @@ func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
 			if idx < 0 || idx >= len(vm.globalSubrs) {
 				return false, fmt.Errorf("Type2 global subr index out of range")
 			}
+			if idx < len(vm.usedGlobal) {
+				vm.usedGlobal[idx] = true
+			}
 			done, err := vm.exec(vm.globalSubrs[idx], depth+1)
 			if err != nil || done {
 				return done, err
@@ -971,15 +996,15 @@ func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
 		case 11:
 			return false, nil
 		case 14:
-			if !vm.hasWidth && (vm.n == 1 || vm.n == 5) {
+			if !vm.hasWidth && (vm.n == 1 || vm.n == 5 || vm.n == 6) {
 				vm.takeWidth(false, vm.n-1)
 			}
 			if vm.widthOnly {
 				return true, nil
 			}
 			if vm.n >= 4 && vm.seacDepth == 0 {
-				adx, ady := vm.stack[0], vm.stack[1]
-				bchar, achar := int(vm.stack[2]), int(vm.stack[3])
+				adx, ady := vm.stack[vm.n-4], vm.stack[vm.n-3]
+				bchar, achar := int(vm.stack[vm.n-2]), int(vm.stack[vm.n-1])
 				vm.n = 0
 				vm.runSeac(adx, ady, bchar, achar)
 			}
@@ -991,9 +1016,11 @@ func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
 			}
 			esc := code[pc]
 			pc++
-			vm.execEscape(esc)
+			if err := vm.execEscape(esc); err != nil {
+				return false, err
+			}
 		default:
-			vm.n = 0
+			return false, fmt.Errorf("unsupported Type2 operator %d", b)
 		}
 	}
 	return false, nil
@@ -1010,41 +1037,52 @@ func (vm *type2VM) runSeac(adx, ady float64, bchar, achar int) {
 	vm.seacDepth++
 	defer func() { vm.seacDepth-- }()
 	if gid, ok := vm.prog.nameToGID[bName]; ok && int(gid) < len(vm.prog.charStrings) {
-		sub := type2VM{
-			prog:        vm.prog,
-			localSubrs:  vm.localSubrs,
-			globalSubrs: vm.globalSubrs,
-			mat:         vm.mat,
-			seacDepth:   vm.seacDepth,
+		if vm.onSeacGID != nil {
+			vm.onSeacGID(gid)
 		}
-		if _, err := sub.exec(vm.prog.charStrings[gid], 0); err == nil {
-			if sub.open {
-				sub.pb.Close()
+		if !vm.traceOnly {
+			sub := type2VM{
+				prog:        vm.prog,
+				localSubrs:  vm.localSubrs,
+				globalSubrs: vm.globalSubrs,
+				mat:         vm.mat,
+				seacDepth:   vm.seacDepth,
 			}
-			vm.pb.AddPath(sub.pb.Build(), gfxgo.Identity())
+			if _, err := sub.exec(vm.prog.charStrings[gid], 0); err == nil {
+				if sub.open {
+					sub.pb.Close()
+				}
+				vm.pb.AddPath(sub.pb.Build(), gfxgo.Identity())
+			}
 		}
 	}
 	if gid, ok := vm.prog.nameToGID[aName]; ok && int(gid) < len(vm.prog.charStrings) {
-		shiftMat := mulAffine(vm.mat, [6]float64{1, 0, 0, 1, adx, ady})
-		sub := type2VM{
-			prog:        vm.prog,
-			localSubrs:  vm.localSubrs,
-			globalSubrs: vm.globalSubrs,
-			mat:         shiftMat,
-			seacDepth:   vm.seacDepth,
+		if vm.onSeacGID != nil {
+			vm.onSeacGID(gid)
 		}
-		if _, err := sub.exec(vm.prog.charStrings[gid], 0); err == nil {
-			if sub.open {
-				sub.pb.Close()
+		if !vm.traceOnly {
+			shiftMat := mulAffine(vm.mat, [6]float64{1, 0, 0, 1, adx, ady})
+			sub := type2VM{
+				prog:        vm.prog,
+				localSubrs:  vm.localSubrs,
+				globalSubrs: vm.globalSubrs,
+				mat:         shiftMat,
+				seacDepth:   vm.seacDepth,
 			}
-			vm.pb.AddPath(sub.pb.Build(), gfxgo.Identity())
+			if _, err := sub.exec(vm.prog.charStrings[gid], 0); err == nil {
+				if sub.open {
+					sub.pb.Close()
+				}
+				vm.pb.AddPath(sub.pb.Build(), gfxgo.Identity())
+			}
 		}
 	}
 }
 
 // execEscape 执行Type2 12前缀转义操作符（含flex与算术指令）
 // 入参: esc 转义操作码
-func (vm *type2VM) execEscape(esc byte) {
+// 返回: error 未知转义操作码错误
+func (vm *type2VM) execEscape(esc byte) error {
 	switch esc {
 	case 0:
 		vm.takeWidth(false, 0)
@@ -1178,6 +1216,12 @@ func (vm *type2VM) execEscape(esc byte) {
 				vm.stack[vm.n-1] = s2
 			}
 		}
+	case 23:
+		vm.usedRandom = true
+		if vm.n < len(vm.stack) {
+			vm.stack[vm.n] = 0.5
+			vm.n++
+		}
 	case 24:
 		if vm.n >= 2 {
 			vm.n--
@@ -1222,5 +1266,8 @@ func (vm *type2VM) execEscape(esc byte) {
 				}
 			}
 		}
+	default:
+		return fmt.Errorf("unsupported Type2 escape operator %d", esc)
 	}
+	return nil
 }

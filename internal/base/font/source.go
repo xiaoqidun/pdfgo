@@ -29,6 +29,9 @@ import (
 // nameReplacer 移除字体名称匹配时忽略的分隔符与括号
 var nameReplacer = strings.NewReplacer(" ", "", "-", "", "_", "", ",", "", "(", "", ")", "", "（", "", "）", "", ".", "")
 
+// indexedPathCache 缓存已按需解析的单个本地字体文件元数据，避免重复打开文件
+var indexedPathCache sync.Map
+
 // getSystemEntries 按需惰性构建全局只读系统字体元数据索引
 var getSystemEntries = sync.OnceValue(func() []candidateEntry {
 	if !CanLoadSystemFonts() {
@@ -42,7 +45,7 @@ var getSystemEntries = sync.OnceValue(func() []candidateEntry {
 				return nil
 			}
 			seen[p] = true
-			entries = append(entries, indexFilePath(p)...)
+			entries = append(entries, indexFilePathCached(p)...)
 			return nil
 		})
 	}
@@ -128,6 +131,14 @@ var builtinRules = []matchRule{
 	},
 }
 
+// systemFontRef 保存由系统注册表构建的轻量字体路径索引，不提前打开字体文件
+type systemFontRef struct {
+	path      string
+	baseLower string
+	normNames []string
+	baseNames []string
+}
+
 // Query 描述字体查找条件
 type Query struct {
 	Name   string
@@ -175,6 +186,64 @@ type Resolver struct {
 	queryCache map[Query]*Face
 	fallback   *Face
 	fbChecked  bool
+}
+
+// indexFilePathCached 返回缓存的单个字体文件元数据列表，首次访问时按需解析
+// 入参: p 本地字体文件路径
+// 返回: []candidateEntry 候选面列表
+func indexFilePathCached(p string) []candidateEntry {
+	if cached, ok := indexedPathCache.Load(p); ok {
+		return cached.([]candidateEntry)
+	}
+	entries := indexFilePath(p)
+	actual, _ := indexedPathCache.LoadOrStore(p, entries)
+	return actual.([]candidateEntry)
+}
+
+// resolveSystemOnDemand 在支持注册表索引的平台上按需定位并仅打开命中的少量字体文件
+// 入参: q 字体查询条件
+// 返回: candidateEntry 最佳候选, bool 是否命中
+func resolveSystemOnDemand(q Query) (candidateEntry, bool) {
+	refs := getSystemFontRefs()
+	if len(refs) == 0 || q.Name == "" {
+		return candidateEntry{}, false
+	}
+	norm := normalizeFontName(q.Name)
+	baseNorm := stripStyleSuffixes(norm)
+	aliases, aliasFiles := expandAliases(norm, baseNorm)
+	var matched []candidateEntry
+	for _, ref := range refs {
+		hit := false
+		for _, n := range ref.normNames {
+			if n == norm || n == baseNorm || aliases[n] {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			for _, bn := range ref.baseNames {
+				if (bn == baseNorm && baseNorm != "") || aliases[bn] {
+					hit = true
+					break
+				}
+			}
+		}
+		if !hit && len(aliasFiles) > 0 {
+			for _, f := range aliasFiles {
+				if ref.baseLower == f || (strings.HasSuffix(f, "*") && strings.HasPrefix(ref.baseLower, strings.TrimSuffix(f, "*"))) {
+					hit = true
+					break
+				}
+			}
+		}
+		if hit {
+			matched = append(matched, indexFilePathCached(ref.path)...)
+		}
+	}
+	if len(matched) == 0 {
+		return candidateEntry{}, false
+	}
+	return matchBestCandidate(matched, q)
 }
 
 // NewResolver 构造字体解析器
@@ -250,7 +319,9 @@ func (r *Resolver) Resolve(q Query) *Face {
 		}
 	}
 	if face == nil && !r.opts.DisableSystem && CanLoadSystemFonts() {
-		if entry, ok := matchBestCandidate(getSystemEntries(), q); ok {
+		if entry, ok := resolveSystemOnDemand(q); ok {
+			face = r.loadCandidate(entry)
+		} else if entry, ok := matchBestCandidate(getSystemEntries(), q); ok {
 			face = r.loadCandidate(entry)
 		}
 	}

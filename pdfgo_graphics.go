@@ -23,6 +23,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"sync"
 )
 
 // maxClipPaths 限制单个图形状态允许累计的最大裁剪路径数量
@@ -37,23 +38,88 @@ const maxFormExpansions = 65536
 // maxDashElements 限制单个虚线样式允许包含的最大线段数
 const maxDashElements = 4096
 
+// formCacheLimit 限制单次内容访问保留的表单数据及操作估算字节数
+const formCacheLimit = 8 << 20
+
+// maxActualTextCacheEntries 限制单次遍历驻留的ActualText解码去重缓存条目数
+const maxActualTextCacheEntries = 4096
+
+// 路径段操作类型枚举
+const (
+	PathMoveTo PathOp = iota
+	PathLineTo
+	PathCurveTo
+	PathClose
+)
+
+// 外部图形状态快照字段位掩码
+const (
+	extMaskFillAlpha uint32 = 1 << iota
+	extMaskStrokeAlpha
+	extMaskLineWidth
+	extMaskCap
+	extMaskJoin
+	extMaskMiterLimit
+	extMaskBlendMode
+	extMaskAlphaIsShape
+	extMaskStrokeAdjust
+	extMaskStrokeOverprint
+	extMaskFillOverprint
+	extMaskOverprintMode
+	extMaskIntent
+	extMaskTK
+	extMaskBlackPtComp
+	extMaskSmoothness
+	extMaskAntialias
+	extMaskFont
+	extMaskSMaskNone
+	extMaskTRDefault
+	extMaskTransfer
+)
+
+// defaultGraphicsPaintState 保存不可变的默认颜色状态原型
+var defaultGraphicsPaintState = graphicsPaintState{
+	fill:        Paint{SourceSpace: "DeviceGray", Alpha: 1, Space: deviceGraySpace},
+	stroke:      Paint{SourceSpace: "DeviceGray", Alpha: 1, Space: deviceGraySpace},
+	fillSpace:   "DeviceGray",
+	strokeSpace: "DeviceGray",
+}
+
+// defaultGraphicsExtraState 保存不可变的默认低频图形与文字参数原型
+var defaultGraphicsExtraState = graphicsExtraState{
+	miterLimit: 10,
+	hscale:     1,
+}
+
+// pageInterpreterPool 复用页面与子内容流解释器及其纯值切片缓冲
+var pageInterpreterPool = sync.Pool{
+	New: func() any {
+		return &pageInterpreter{}
+	},
+}
+
 // Matrix 表示PDF二维仿射矩阵，使用列向量坐标约定
 type Matrix [6]float64
 
 // Point 表示用户空间坐标
 type Point struct{ X, Y float64 }
 
-// Segment 保存直线、三次曲线或闭合路径，坐标已变换到页面用户空间
-type Segment struct {
-	Operator string
-	Points   []Point
+// PathOp 表示路径段操作类型
+type PathOp uint8
+
+// Path 保存扁平零指针路径及填充规则，Ops与Points一一对应（MoveTo/LineTo占1点、CurveTo占3点、Close占0点）
+type Path struct {
+	Ops     []PathOp
+	Points  []Point
+	EvenOdd bool
+	Text    []*TextClip
 }
 
-// Path 保存路径及填充规则
-type Path struct {
-	Segments []Segment
-	EvenOdd  bool
-	Text     []*TextClip
+// ClipNode 保存不可变持久化裁剪链表节点，Parent指向外层裁剪，Depth为链表总长度
+type ClipNode struct {
+	Path   Path
+	Parent *ClipNode
+	Depth  int
 }
 
 // TextClip 保存参与裁剪的字形及页面定位
@@ -65,13 +131,14 @@ type TextClip struct {
 	Size, HorizontalScale float64
 }
 
-// Paint 保存颜色及不透明度，CMYK保留设备四色，Space与Values保留ICC源分量，SourceSpace保留原始空间族（图案用底层空间族）
+// Paint 保存颜色及不透明度，HasCMYK为真时CMYK保留设备四色，Space与Values保留ICC源分量，SourceSpace保留原始空间族（图案用底层空间族）
 // None表示丢弃着色且不参与挖空合成（有别于零Alpha），在ColorantDevice下仅描述备用显示而非原生色料可用性
 // Process保留原生过程通道并区分未指定与零分量；Colorant保留专色定义与浓度快照，不随后续状态变化
 // Shading保留着色图案内部状态，Alpha仍归属使用该图案的绘制对象
 type Paint struct {
 	RGB         [3]float64
-	CMYK        *[4]float64
+	CMYK        [4]float64
+	HasCMYK     bool
 	Space       *ColorSpace
 	SourceSpace Name
 	Process     *ProcessColorants
@@ -97,7 +164,7 @@ type Style struct {
 	MiterLimit             float64
 	Dash                   []float64
 	DashPhase              float64
-	Clips                  []Path
+	Clips                  *ClipNode
 	StrokeAdjust           bool
 	FillOverprint          bool
 	StrokeOverprint        bool
@@ -243,6 +310,7 @@ type ReplacementText struct {
 // Form保留普通表单边界（缺省直接展开），透明表单交由Group；子访问器接收已变换裁剪的图元，未设标记、可选内容、PostScript或Warning时沿用上层回调
 // OptionalContent覆盖可见性，Reference解析引用表单（缺省绘代理），ColorantDevice声明可用色料，Halftones提供优先匹配的只读设备命名网屏
 // PostScript接收原始程序（缺省有Warning则诊断跳过，否则报错）；Warning非空时诊断无效指令、缺失资源、空Type3字形及可恢复外观，其他解析错误仍返回
+// BorrowPaths为真时Path回调中的Path.Ops与Path.Points仅在本次回调内有效，裁剪链表仍保持持久化不可变
 type Visitor struct {
 	Path            func(PathMark) error
 	Text            func(TextMark) error
@@ -256,25 +324,65 @@ type Visitor struct {
 	ColorantDevice  *ColorantDevice
 	Halftones       map[string]*Halftone
 	Warning         func(Diagnostic)
+	BorrowPaths     bool
 }
 
-// graphicsState 保存图形和文字操作的当前状态
+// graphicsPaintState 保存写时复制的填充与描边颜色空间及画刷状态
+type graphicsPaintState struct {
+	fill, stroke                               Paint
+	fillSpace, strokeSpace                     Name
+	fillPatternBase, strokePatternBase         *patternColorSpace
+	fillICC, strokeICC                         *iccColorSpace
+	fillICCValues, strokeICCValues             [4]float64
+	fillSeparation, strokeSeparation           *separationSpace
+	fillDeviceN, strokeDeviceN                 *deviceNSpace
+	fillColor, strokeColor                     *graphicsColorSpace
+	fillICCValid, strokeICCValid               bool
+	fillValidatedIntent, strokeValidatedIntent Name
+}
+
+// graphicsExtraState 保存写时复制的低频描边、透明合成及文字排版参数
+type graphicsExtraState struct {
+	miterLimit             float64
+	dash                   []float64
+	dashPhase              float64
+	strokeAdjust           bool
+	fillOverprint          bool
+	strokeOverprint        bool
+	overprintMode          int
+	renderingIntent        Name
+	blackPointCompensation Name
+	blendMode              Name
+	alphaIsShape           bool
+	softMask               *SoftMask
+	smoothness             *float64
+	antialias              *bool
+	halftone               *Halftone
+	halftoneOrigin         *Point
+	transfer               *TransferFunction
+	colorConversion        ColorConversion
+	spacing                float64
+	wordSpacing            float64
+	hscale                 float64
+	leading                float64
+	rise                   float64
+}
+
+// graphicsState 采用冷热分层布局保存高频图形状态，写时复制共享低频颜色与排版状态
 type graphicsState struct {
-	matrix                                                Matrix
-	style                                                 Style
-	font                                                  *Font
-	fontSize, spacing, wordSpacing, hscale, leading, rise float64
-	mode                                                  int
-	nonKnockout                                           bool
-	fillSpace, strokeSpace                                Name
-	fillPatternBase, strokePatternBase                    *patternColorSpace
-	fillICC, strokeICC                                    *iccColorSpace
-	fillICCValues, strokeICCValues                        [4]float64
-	fillSeparation, strokeSeparation                      *separationSpace
-	fillDeviceN, strokeDeviceN                            *deviceNSpace
-	fillColor, strokeColor                                *graphicsColorSpace
-	fillICCValid, strokeICCValid                          bool
-	fillValidatedIntent, strokeValidatedIntent            Name
+	matrix      Matrix
+	clips       *ClipNode
+	lineWidth   float64
+	font        *Font
+	fontSize    float64
+	paint       *graphicsPaintState
+	extra       *graphicsExtraState
+	lineCap     uint8
+	lineJoin    uint8
+	mode        uint8
+	nonKnockout bool
+	paintOwned  bool
+	extraOwned  bool
 }
 
 // markedContentState 保存标记名称、外层区段、可见性及替换文本作用域
@@ -359,31 +467,6 @@ type pageWalkState struct {
 	pinnedDicts      []Dictionary
 }
 
-// 外部图形状态快照字段位掩码
-const (
-	extMaskFillAlpha uint32 = 1 << iota
-	extMaskStrokeAlpha
-	extMaskLineWidth
-	extMaskCap
-	extMaskJoin
-	extMaskMiterLimit
-	extMaskBlendMode
-	extMaskAlphaIsShape
-	extMaskStrokeAdjust
-	extMaskStrokeOverprint
-	extMaskFillOverprint
-	extMaskOverprintMode
-	extMaskIntent
-	extMaskTK
-	extMaskBlackPtComp
-	extMaskSmoothness
-	extMaskAntialias
-	extMaskFont
-	extMaskSMaskNone
-	extMaskTRDefault
-	extMaskTransfer
-)
-
 // extStateSnapshot 保存单资源作用域内可安全重放的外部图形状态快照
 type extStateSnapshot struct {
 	mask            uint32
@@ -429,10 +512,18 @@ type pageInterpreter struct {
 	inText                 bool
 	implicitText           bool
 	textObject             *TextObject
-	pathBuildOps           []byte
+	pathBuildOps           []PathOp
 	pathBuildPts           []Point
-	pathSegArena           []Segment
+	pathOpArena            []PathOp
 	pathPointArena         []Point
+	glyphArena             []Glyph
+	posArena               []Point
+	textObjArena           []TextObject
+	glyphScratch           []Glyph
+	posScratch             []Point
+	tjScratch              []tjItem
+	freePaint              []*graphicsPaintState
+	freeExtra              []*graphicsExtraState
 	current, start         Point
 	hasPoint               bool
 	pendingClip            bool
@@ -468,9 +559,6 @@ type ForkOptions struct {
 	ShapeText TextShaper
 }
 
-// formCacheLimit 限制单次内容访问保留的表单数据及操作估算字节数
-const formCacheLimit = 8 << 20
-
 // formCache 共享同次访问的解码数据，不保存调用图形状态
 type formCache struct {
 	entries map[*Stream]*formContent
@@ -478,17 +566,22 @@ type formCache struct {
 	bytes   int
 }
 
-// cachedContentOp 保存表单缓存中的值类型操作指令，重放时零Interface装箱
+// cachedContentOp 保存表单缓存中的值类型操作指令索引，指向连续argArena
 type cachedContentOp struct {
 	operator string
-	args     []contentArg
+	argStart int
+	argLen   int
 	offset   int64
 }
 
-// formContent 保存表单内容及可独立于资源作用域重放的操作
+// formContent 保存表单内容及二次命中后构建的扁平重放Arena
 type formContent struct {
 	data       []byte
+	hits       int
 	operations []cachedContentOp
+	argArena   []contentArg
+	tjArena    []tjItem
+	strArena   []byte
 	parsed     bool
 }
 
@@ -503,8 +596,312 @@ type PostScriptMark struct {
 	Resources Dictionary
 }
 
-// maxActualTextCacheEntries 限制单次遍历驻留的ActualText解码去重缓存条目数
-const maxActualTextCacheEntries = 4096
+// formArenaRef 记录录制阶段指向strArena或tjArena的索引范围，供结束后重绑
+type formArenaRef struct {
+	idx   int
+	start int
+	n     int
+}
+
+// Empty 判断路径是否不包含任何矢量段和文本裁剪
+// 返回: bool 是否为空路径
+func (p Path) Empty() bool {
+	return len(p.Ops) == 0 && len(p.Text) == 0
+}
+
+// Len 返回路径包含的操作段数量
+// 返回: int 操作段数量
+func (p Path) Len() int {
+	return len(p.Ops)
+}
+
+// ForEach 顺序遍历扁平路径的每个操作段及其对应坐标点切片，返回false提前终止
+// 入参: fn 遍历回调函数
+func (p Path) ForEach(fn func(op PathOp, pts []Point) bool) {
+	ptOff := 0
+	for _, op := range p.Ops {
+		switch op {
+		case PathMoveTo, PathLineTo:
+			if ptOff >= len(p.Points) {
+				return
+			}
+			if !fn(op, p.Points[ptOff:ptOff+1]) {
+				return
+			}
+			ptOff++
+		case PathCurveTo:
+			if ptOff+2 >= len(p.Points) {
+				return
+			}
+			if !fn(op, p.Points[ptOff:ptOff+3]) {
+				return
+			}
+			ptOff += 3
+		case PathClose:
+			if !fn(op, nil) {
+				return
+			}
+		}
+	}
+}
+
+// Clone 深拷贝路径切片并返回独立副本
+// 返回: Path 独立副本
+func (p Path) Clone() Path {
+	return Path{
+		Ops:     slices.Clone(p.Ops),
+		Points:  slices.Clone(p.Points),
+		EvenOdd: p.EvenOdd,
+		Text:    slices.Clone(p.Text),
+	}
+}
+
+// Len 返回从根到当前节点的裁剪路径总数
+// 返回: int 裁剪深度
+func (c *ClipNode) Len() int {
+	if c == nil {
+		return 0
+	}
+	return c.Depth
+}
+
+// Append 基于当前节点创建追加一条裁剪路径的新不可变节点
+// 入参: path 新增裁剪路径
+// 返回: *ClipNode 新链表尾节点
+func (c *ClipNode) Append(path Path) *ClipNode {
+	return &ClipNode{Path: path, Parent: c, Depth: c.Len() + 1}
+}
+
+// Slice 按从外到内顺序导出全部裁剪路径切片
+// 返回: []Path 裁剪路径列表
+func (c *ClipNode) Slice() []Path {
+	return c.SliceFrom(0)
+}
+
+// SliceFrom 跳过前skip层外层裁剪并按从外到内顺序导出剩余裁剪路径
+// 入参: skip 跳过的外层裁剪层数
+// 返回: []Path 裁剪路径列表
+func (c *ClipNode) SliceFrom(skip int) []Path {
+	n := c.Len()
+	if skip < 0 {
+		skip = 0
+	}
+	if n <= skip {
+		return nil
+	}
+	out := make([]Path, n-skip)
+	cur := c
+	for idx := n - 1; cur != nil && idx >= skip; cur, idx = cur.Parent, idx-1 {
+		out[idx-skip] = cur.Path
+	}
+	return out
+}
+
+// ForEach 按从外到内顺序遍历裁剪链表，返回false提前终止
+// 入参: fn 遍历回调函数
+func (c *ClipNode) ForEach(fn func(Path) bool) {
+	n := c.Len()
+	if n == 0 {
+		return
+	}
+	var stackBuf [32]*ClipNode
+	var nodes []*ClipNode
+	if n <= len(stackBuf) {
+		nodes = stackBuf[:n]
+	} else {
+		nodes = make([]*ClipNode, n)
+	}
+	for cur, idx := c, n-1; cur != nil && idx >= 0; cur, idx = cur.Parent, idx-1 {
+		nodes[idx] = cur
+	}
+	for _, node := range nodes {
+		if !fn(node.Path) {
+			return
+		}
+	}
+}
+
+// newDefaultGraphicsState 创建指定变换矩阵的默认图形状态，共享只读冷态原型
+// 入参: m 初始变换矩阵
+// 返回: graphicsState 默认图形状态
+func newDefaultGraphicsState(m Matrix) graphicsState {
+	return graphicsState{
+		matrix:    m,
+		lineWidth: 1,
+		paint:     &defaultGraphicsPaintState,
+		extra:     &defaultGraphicsExtraState,
+	}
+}
+
+// readPaint 返回只读颜色状态指针，未初始化时回退到只读默认原型
+// 返回: *graphicsPaintState 只读颜色状态
+func (s *graphicsState) readPaint() *graphicsPaintState {
+	if s.paint == nil {
+		return &defaultGraphicsPaintState
+	}
+	return s.paint
+}
+
+// editPaint 按写时复制语义返回可安全修改的独占颜色状态指针
+// 返回: *graphicsPaintState 独占颜色状态
+func (s *graphicsState) editPaint() *graphicsPaintState {
+	if s.paintOwned && s.paint != nil {
+		return s.paint
+	}
+	copied := *s.readPaint()
+	s.paint = &copied
+	s.paintOwned = true
+	return s.paint
+}
+
+// readExtra 返回只读低频参数指针，未初始化时回退到只读默认原型
+// 返回: *graphicsExtraState 只读低频参数
+func (s *graphicsState) readExtra() *graphicsExtraState {
+	if s.extra == nil {
+		return &defaultGraphicsExtraState
+	}
+	return s.extra
+}
+
+// clonePtr 返回低频参数的独立堆拷贝
+// 返回: *graphicsExtraState 独立低频参数
+func (s *graphicsExtraState) clonePtr() *graphicsExtraState {
+	copied := *s
+	return &copied
+}
+
+// editExtra 按写时复制语义返回可安全修改的独占低频参数指针
+// 返回: *graphicsExtraState 独占低频参数
+func (s *graphicsState) editExtra() *graphicsExtraState {
+	if s.extraOwned && s.extra != nil {
+		return s.extra
+	}
+	s.extra = s.readExtra().clonePtr()
+	s.extraOwned = true
+	return s.extra
+}
+
+// detach 返回清除独占标记的图形状态浅拷贝，防止原状态与副本共享写入
+// 返回: graphicsState 非独占副本
+func (s *graphicsState) detach() graphicsState {
+	s.paintOwned = false
+	s.extraOwned = false
+	return *s
+}
+
+// toStyle 从分层图形状态组装对外交付的Style值快照
+// 返回: Style 绘制样式快照
+func (s *graphicsState) toStyle() Style {
+	ps := s.readPaint()
+	ex := s.readExtra()
+	return Style{
+		Fill:                   ps.fill,
+		Stroke:                 ps.stroke,
+		LineWidth:              s.lineWidth,
+		Cap:                    int(s.lineCap),
+		Join:                   int(s.lineJoin),
+		MiterLimit:             ex.miterLimit,
+		Dash:                   ex.dash,
+		DashPhase:              ex.dashPhase,
+		Clips:                  s.clips,
+		StrokeAdjust:           ex.strokeAdjust,
+		FillOverprint:          ex.fillOverprint,
+		StrokeOverprint:        ex.strokeOverprint,
+		OverprintMode:          ex.overprintMode,
+		RenderingIntent:        ex.renderingIntent,
+		BlackPointCompensation: ex.blackPointCompensation,
+		BlendMode:              ex.blendMode,
+		AlphaIsShape:           ex.alphaIsShape,
+		SoftMask:               ex.softMask,
+		Smoothness:             ex.smoothness,
+		Antialias:              ex.antialias,
+		Halftone:               ex.halftone,
+		HalftoneOrigin:         ex.halftoneOrigin,
+		Transfer:               ex.transfer,
+		ColorConversion:        ex.colorConversion,
+	}
+}
+
+// rectPath 构造经指定矩阵变换后的矩形闭合扁平路径
+// 入参: box 矩形边界, m 仿射变换矩阵
+// 返回: Path 矩形路径
+func rectPath(box Rectangle, m Matrix) Path {
+	return Path{
+		Ops: []PathOp{PathMoveTo, PathLineTo, PathLineTo, PathLineTo, PathClose},
+		Points: []Point{
+			m.Apply(Point{box.XMin, box.YMin}),
+			m.Apply(Point{box.XMax, box.YMin}),
+			m.Apply(Point{box.XMax, box.YMax}),
+			m.Apply(Point{box.XMin, box.YMax}),
+		},
+	}
+}
+
+// acquirePageInterpreter 从对象池获取已重置的解释器实例
+// 返回: *pageInterpreter 干净的解释器实例
+func acquirePageInterpreter() *pageInterpreter {
+	p := pageInterpreterPool.Get().(*pageInterpreter)
+	p.textMatrix, p.lineMatrix = Identity(), Identity()
+	return p
+}
+
+// releasePageInterpreter 清理全部对象引用并将可复用纯值缓冲归还对象池
+// 入参: p 待归还的解释器实例
+func releasePageInterpreter(p *pageInterpreter) {
+	if p == nil {
+		return
+	}
+	clear(p.stack)
+	stack := p.stack[:0]
+	if cap(stack)*112 > 64<<10 {
+		stack = nil
+	}
+	clear(p.marked)
+	marked := p.marked[:0]
+	if cap(marked)*48 > 64<<10 {
+		marked = nil
+	}
+	clear(p.textClips)
+	textClips := p.textClips[:0]
+	if cap(textClips)*8 > 64<<10 {
+		textClips = nil
+	}
+	ops := p.pathBuildOps[:0]
+	if cap(ops) > 64<<10 {
+		ops = nil
+	}
+	pts := p.pathBuildPts[:0]
+	if cap(pts)*16 > 64<<10 {
+		pts = nil
+	}
+	clear(p.glyphScratch)
+	glyphScratch := p.glyphScratch[:0]
+	if cap(glyphScratch)*96 > 64<<10 {
+		glyphScratch = nil
+	}
+	posScratch := p.posScratch[:0]
+	if cap(posScratch)*16 > 64<<10 {
+		posScratch = nil
+	}
+	clear(p.tjScratch)
+	tjScratch := p.tjScratch[:0]
+	if cap(tjScratch)*32 > 64<<10 {
+		tjScratch = nil
+	}
+	clear(p.freePaint)
+	clear(p.freeExtra)
+	*p = pageInterpreter{
+		stack:        stack,
+		marked:       marked,
+		textClips:    textClips,
+		pathBuildOps: ops,
+		pathBuildPts: pts,
+		glyphScratch: glyphScratch,
+		posScratch:   posScratch,
+		tjScratch:    tjScratch,
+	}
+	pageInterpreterPool.Put(p)
+}
 
 // ensureWalkState 返回当前遍历共享状态，未初始化时按需创建
 // 返回: *pageWalkState 遍历共享状态
@@ -588,31 +985,87 @@ func pointFinite(point Point) bool {
 // 入参: path 路径对象
 // 返回: bool 是否全部有限
 func pathFinite(path Path) bool {
-	for _, segment := range path.Segments {
-		for _, point := range segment.Points {
-			if !pointFinite(point) {
-				return false
-			}
+	for _, point := range path.Points {
+		if !pointFinite(point) {
+			return false
 		}
 	}
 	return true
 }
 
-// sealClips 锁定当前裁剪路径切片容量，防止后续追加覆写已保存或已交付的历史前缀
-func (p *pageInterpreter) sealClips() {
-	if n := len(p.state.style.Clips); n != 0 {
-		p.state.style.Clips = p.state.style.Clips[:n:n]
+// editPaint 按写时复制语义获取可修改的颜色状态，优先复用本解释器空闲槽
+// 返回: *graphicsPaintState 独占颜色状态
+func (p *pageInterpreter) editPaint() *graphicsPaintState {
+	if p.state.paintOwned && p.state.paint != nil {
+		return p.state.paint
 	}
+	var dst *graphicsPaintState
+	if n := len(p.freePaint); n > 0 {
+		dst = p.freePaint[n-1]
+		p.freePaint[n-1] = nil
+		p.freePaint = p.freePaint[:n-1]
+	} else {
+		dst = new(graphicsPaintState)
+	}
+	*dst = *p.state.readPaint()
+	p.state.paint = dst
+	p.state.paintOwned = true
+	return dst
+}
+
+// editExtra 按写时复制语义获取可修改的低频参数状态，优先复用本解释器空闲槽
+// 返回: *graphicsExtraState 独占低频参数
+func (p *pageInterpreter) editExtra() *graphicsExtraState {
+	if p.state.extraOwned && p.state.extra != nil {
+		return p.state.extra
+	}
+	var dst *graphicsExtraState
+	if n := len(p.freeExtra); n > 0 {
+		dst = p.freeExtra[n-1]
+		p.freeExtra[n-1] = nil
+		p.freeExtra = p.freeExtra[:n-1]
+	} else {
+		dst = new(graphicsExtraState)
+	}
+	*dst = *p.state.readExtra()
+	p.state.extra = dst
+	p.state.extraOwned = true
+	return dst
+}
+
+// releaseOwnedState 在Q恢复栈帧前回收当前帧独占的冷态对象以供复用
+func (p *pageInterpreter) releaseOwnedState() {
+	if p.state.paintOwned && p.state.paint != nil && len(p.freePaint) < 32 {
+		*p.state.paint = graphicsPaintState{}
+		p.freePaint = append(p.freePaint, p.state.paint)
+	}
+	if p.state.extraOwned && p.state.extra != nil && len(p.freeExtra) < 32 {
+		*p.state.extra = graphicsExtraState{}
+		p.freeExtra = append(p.freeExtra, p.state.extra)
+	}
+}
+
+// allocTextObject 从页级noscan块切片分配独立的TextObject指针
+// 入参: knockout 是否开启整段挖空
+// 返回: *TextObject 独立文字对象指针
+func (p *pageInterpreter) allocTextObject(knockout bool) *TextObject {
+	if len(p.textObjArena) == 0 {
+		p.textObjArena = make([]TextObject, 64)
+	}
+	obj := &p.textObjArena[0]
+	p.textObjArena = p.textObjArena[1:]
+	obj.Knockout = knockout
+	return obj
 }
 
 // appendClip 追加单条裁剪路径并限制单个图形状态的裁剪路径总数
 // 入参: clip 待追加的裁剪路径
 // 返回: error 超出裁剪路径上限时返回包装ErrStreamLimitExceeded的错误
 func (p *pageInterpreter) appendClip(clip Path) error {
-	if len(p.state.style.Clips) >= maxClipPaths {
+	if p.state.clips.Len() >= maxClipPaths {
 		return fmt.Errorf("%w: clip path limit exceeded", ErrStreamLimitExceeded)
 	}
-	p.state.style.Clips = append(p.state.style.Clips, clip)
+	p.state.clips = p.state.clips.Append(clip)
 	return nil
 }
 
@@ -629,8 +1082,16 @@ func (p *pageInterpreter) resetTransient() {
 	p.textObject = nil
 	p.pathBuildOps = nil
 	p.pathBuildPts = nil
-	p.pathSegArena = nil
+	p.pathOpArena = nil
 	p.pathPointArena = nil
+	p.glyphArena = nil
+	p.posArena = nil
+	p.textObjArena = nil
+	p.glyphScratch = nil
+	p.posScratch = nil
+	p.tjScratch = nil
+	p.freePaint = nil
+	p.freeExtra = nil
 	p.current, p.start = Point{}, Point{}
 	p.hasPoint = false
 	p.pendingClip, p.clipEvenOdd = false, false
@@ -882,7 +1343,7 @@ func (r *Reader) Fork(options ForkOptions) *Reader {
 		size:            r.size,
 		originalSource:  originalSource,
 		originalSize:    r.originalSize,
-		xref:            r.xrefMap(),
+		xref:            r.xrefTableView(),
 		xrefData:        r.xrefData,
 		shared:          r.shared,
 		cache:           cache,
@@ -1037,22 +1498,44 @@ func (r *Reader) WalkPage(ctx context.Context, page *Page, visitor Visitor) erro
 	if err != nil {
 		return err
 	}
-	interpreter := pageInterpreter{reader: r, page: page, resources: page.Resources, pageResources: page.Resources, visitor: visitor, ctx: ctx, textMatrix: Identity(), lineMatrix: Identity(), bounds: page.CropBox}
+	interpreter := acquirePageInterpreter()
+	defer releasePageInterpreter(interpreter)
+	interpreter.reader = r
+	interpreter.page = page
+	interpreter.resources = page.Resources
+	interpreter.pageResources = page.Resources
+	interpreter.visitor = visitor
+	interpreter.ctx = ctx
+	interpreter.bounds = page.CropBox
 	interpreter.ensureWalkState()
 	interpreter.blendingSpace = groupSpace
 	interpreter.patternMatrix = Identity()
-	interpreter.state = graphicsState{matrix: Identity(), hscale: 1, fillSpace: "DeviceGray", strokeSpace: "DeviceGray", style: Style{Fill: Paint{SourceSpace: "DeviceGray", Alpha: 1}, Stroke: Paint{SourceSpace: "DeviceGray", Alpha: 1}, LineWidth: 1, MiterLimit: 10}}
-	for _, operator := range []string{"g", "G"} {
-		if err := interpreter.operation(Operation{Operator: operator, Operands: []Object{Integer(0)}}); err != nil {
-			return err
-		}
+	interpreter.state = newDefaultGraphicsState(Identity())
+	var zeroArg [1]contentArg
+	zeroArg[0] = contentArg{kind: contentArgInt, iv: 0}
+	if err := interpreter.operationArgs("g", zeroArg[:], 0); err != nil {
+		return err
+	}
+	if err := interpreter.operationArgs("G", zeroArg[:], 0); err != nil {
+		return err
 	}
 	if knockout && visitor.Group == nil {
 		return &UnsupportedError{Feature: "page knockout visitor missing"}
 	}
 	if (groupSpace != nil || knockout) && visitor.Group != nil {
 		return visitor.Group(GroupMark{Page: true, Alpha: 1, Isolated: true, Knockout: knockout, ColorSpace: groupSpace}, func(v Visitor) error {
-			child := interpreter
+			child := acquirePageInterpreter()
+			defer releasePageInterpreter(child)
+			child.reader = interpreter.reader
+			child.page = interpreter.page
+			child.resources = interpreter.resources
+			child.pageResources = interpreter.pageResources
+			child.ctx = interpreter.ctx
+			child.bounds = interpreter.bounds
+			child.walk = interpreter.walk
+			child.blendingSpace = interpreter.blendingSpace
+			child.patternMatrix = interpreter.patternMatrix
+			child.state = interpreter.state.detach()
 			if v.MarkedContent == nil {
 				v.MarkedContent = visitor.MarkedContent
 			}
@@ -1167,7 +1650,19 @@ func (r *Reader) WalkType3Glyph(ctx context.Context, mark TextMark, index int, v
 	if resources == nil {
 		resources = mark.Resources
 	}
-	interpreter := pageInterpreter{reader: r, page: mark.page, stream: stream, resources: resources, pageResources: mark.Resources, visitor: visitor, ctx: ctx, textMatrix: Identity(), lineMatrix: Identity(), depth: mark.depth + 1, type3: true, replacement: mark.Replacement, sequence: mark.Sequence}
+	interpreter := acquirePageInterpreter()
+	defer releasePageInterpreter(interpreter)
+	interpreter.reader = r
+	interpreter.page = mark.page
+	interpreter.stream = stream
+	interpreter.resources = resources
+	interpreter.pageResources = mark.Resources
+	interpreter.visitor = visitor
+	interpreter.ctx = ctx
+	interpreter.depth = mark.depth + 1
+	interpreter.type3 = true
+	interpreter.replacement = mark.Replacement
+	interpreter.sequence = mark.Sequence
 	interpreter.glyphStreams = append(append([]*Stream(nil), mark.glyphStreams...), stream)
 	interpreter.formStreams = mark.formStreams
 	interpreter.patternStreams = mark.patternStreams
@@ -1184,14 +1679,40 @@ func (r *Reader) WalkType3Glyph(ctx context.Context, mark TextMark, index int, v
 	}
 	interpreter.bounds = mark.bounds
 	if mark.state != nil {
-		interpreter.state = *mark.state
+		interpreter.state = mark.state.detach()
 		interpreter.state.matrix = matrix
-		interpreter.state.hscale = 1
-		if interpreter.state.style.RenderingIntent != mark.Style.RenderingIntent {
-			interpreter.state.fillICCValid = false
-			interpreter.state.strokeICCValid = false
+		interpreter.state.clips = mark.Style.Clips
+		interpreter.state.lineWidth = mark.Style.LineWidth
+		interpreter.state.lineCap = uint8(mark.Style.Cap)
+		interpreter.state.lineJoin = uint8(mark.Style.Join)
+		ex := interpreter.state.editExtra()
+		intentChanged := ex.renderingIntent != mark.Style.RenderingIntent
+		ex.miterLimit = mark.Style.MiterLimit
+		ex.dash = mark.Style.Dash
+		ex.dashPhase = mark.Style.DashPhase
+		ex.strokeAdjust = mark.Style.StrokeAdjust
+		ex.fillOverprint = mark.Style.FillOverprint
+		ex.strokeOverprint = mark.Style.StrokeOverprint
+		ex.overprintMode = mark.Style.OverprintMode
+		ex.renderingIntent = mark.Style.RenderingIntent
+		ex.blackPointCompensation = mark.Style.BlackPointCompensation
+		ex.blendMode = mark.Style.BlendMode
+		ex.alphaIsShape = mark.Style.AlphaIsShape
+		ex.softMask = mark.Style.SoftMask
+		ex.smoothness = mark.Style.Smoothness
+		ex.antialias = mark.Style.Antialias
+		ex.halftone = mark.Style.Halftone
+		ex.halftoneOrigin = mark.Style.HalftoneOrigin
+		ex.transfer = mark.Style.Transfer
+		ex.colorConversion = mark.Style.ColorConversion
+		ex.hscale = 1
+		ps := interpreter.state.editPaint()
+		ps.fill = mark.Style.Fill
+		ps.stroke = mark.Style.Stroke
+		if intentChanged {
+			ps.fillICCValid = false
+			ps.strokeICCValid = false
 		}
-		interpreter.state.style = mark.Style
 	} else {
 		fillSpace, strokeSpace := Name("DeviceGray"), Name("DeviceGray")
 		if mark.Style.Fill.SourceSpace == "Pattern" {
@@ -1200,9 +1721,36 @@ func (r *Reader) WalkType3Glyph(ctx context.Context, mark TextMark, index int, v
 		if mark.Style.Stroke.SourceSpace == "Pattern" {
 			strokeSpace = "Pattern"
 		}
-		interpreter.state = graphicsState{matrix: matrix, hscale: 1, fillSpace: fillSpace, strokeSpace: strokeSpace, style: mark.Style}
+		interpreter.state = newDefaultGraphicsState(matrix)
+		interpreter.state.clips = mark.Style.Clips
+		interpreter.state.lineWidth = mark.Style.LineWidth
+		interpreter.state.lineCap = uint8(mark.Style.Cap)
+		interpreter.state.lineJoin = uint8(mark.Style.Join)
+		ps := interpreter.state.editPaint()
+		ps.fill = mark.Style.Fill
+		ps.stroke = mark.Style.Stroke
+		ps.fillSpace = fillSpace
+		ps.strokeSpace = strokeSpace
+		ex := interpreter.state.editExtra()
+		ex.miterLimit = mark.Style.MiterLimit
+		ex.dash = mark.Style.Dash
+		ex.dashPhase = mark.Style.DashPhase
+		ex.strokeAdjust = mark.Style.StrokeAdjust
+		ex.fillOverprint = mark.Style.FillOverprint
+		ex.strokeOverprint = mark.Style.StrokeOverprint
+		ex.overprintMode = mark.Style.OverprintMode
+		ex.renderingIntent = mark.Style.RenderingIntent
+		ex.blackPointCompensation = mark.Style.BlackPointCompensation
+		ex.blendMode = mark.Style.BlendMode
+		ex.alphaIsShape = mark.Style.AlphaIsShape
+		ex.softMask = mark.Style.SoftMask
+		ex.smoothness = mark.Style.Smoothness
+		ex.antialias = mark.Style.Antialias
+		ex.halftone = mark.Style.Halftone
+		ex.halftoneOrigin = mark.Style.HalftoneOrigin
+		ex.transfer = mark.Style.Transfer
+		ex.colorConversion = mark.Style.ColorConversion
 	}
-	interpreter.sealClips()
 	interpreter.state.nonKnockout = mark.Object != nil && !mark.Object.Knockout
 	if font.type3Bounds != nil {
 		bounds := transformedBounds(*font.type3Bounds, interpreter.state.matrix)
@@ -1228,11 +1776,10 @@ func (p *pageInterpreter) run(data []byte) error {
 		p.shadingPatterns = nil
 	}()
 	if p.patternState == nil && p.resources["Pattern"] != nil {
-		p.sealClips()
-		initial := p.state
+		initial := p.state.detach()
 		p.patternState = &initial
 	}
-	operations, size, err := p.walkContent(data)
+	recorded, size, err := p.walkContent(data)
 	if err != nil {
 		return err
 	}
@@ -1259,7 +1806,8 @@ func (p *pageInterpreter) run(data []byte) error {
 		}
 		if len(p.stack) != 0 {
 			p.state = p.stack[0]
-			p.stack = nil
+			clear(p.stack)
+			p.stack = p.stack[:0]
 		}
 	}
 	if p.compatibility != 0 {
@@ -1272,10 +1820,13 @@ func (p *pageInterpreter) run(data []byte) error {
 	if err := p.ctx.Err(); err != nil {
 		return err
 	}
-	if p.content != nil {
+	if p.content != nil && recorded != nil {
 		p.content.parsed = true
-		if operations != nil && size <= formCacheLimit-p.forms.bytes {
-			p.content.operations = operations
+		if recorded.operations != nil && size <= formCacheLimit-p.forms.bytes {
+			p.content.operations = recorded.operations
+			p.content.argArena = recorded.argArena
+			p.content.tjArena = recorded.tjArena
+			p.content.strArena = recorded.strArena
 			p.forms.bytes += size
 		}
 	}
@@ -1417,22 +1968,22 @@ func (p *pageInterpreter) markedContentArgs(op string, operands []contentArg, of
 	return nil
 }
 
-// allocPathSegments 从页级分块Arena分配只读受限容量的路径段切片，超大路径独立分配避免钉住大块内存
-// 入参: n 所需路径段数
-// 返回: []Segment 容量锁定为n的切片
-func (p *pageInterpreter) allocPathSegments(n int) []Segment {
-	if n > 256 {
-		return make([]Segment, n)
+// allocPathOps 从页级无指针Arena分配受限容量的路径操作符切片，超大路径独立分配避免钉住大块内存
+// 入参: n 所需操作符数
+// 返回: []PathOp 容量锁定为n的切片
+func (p *pageInterpreter) allocPathOps(n int) []PathOp {
+	if n > 1024 {
+		return make([]PathOp, n)
 	}
-	if len(p.pathSegArena) < n {
-		p.pathSegArena = make([]Segment, 256)
+	if len(p.pathOpArena) < n {
+		p.pathOpArena = make([]PathOp, 1024)
 	}
-	segs := p.pathSegArena[:n:n]
-	p.pathSegArena = p.pathSegArena[n:]
-	return segs
+	ops := p.pathOpArena[:n:n]
+	p.pathOpArena = p.pathOpArena[n:]
+	return ops
 }
 
-// allocPathPoints 从页级分块Arena分配只读受限容量的坐标点切片，超大路径独立分配避免钉住大块内存
+// allocPathPoints 从页级无指针Arena分配受限容量的坐标点切片，超大路径独立分配避免钉住大块内存
 // 入参: n 所需坐标点数
 // 返回: []Point 容量锁定为n的切片
 func (p *pageInterpreter) allocPathPoints(n int) []Point {
@@ -1447,48 +1998,66 @@ func (p *pageInterpreter) allocPathPoints(n int) []Point {
 	return pts
 }
 
-// buildDeliveredPath 将当前路径构建缓冲一次性物化为只读不可变Path，各段共享单块平铺点存储且容量锁定
-// 入参: evenOdd 是否使用奇偶填充规则
+// allocGlyphs 从页级分块Arena分配受限容量的字形切片
+// 入参: n 所需字形数
+// 返回: []Glyph 容量锁定为n的切片
+func (p *pageInterpreter) allocGlyphs(n int) []Glyph {
+	if n > 256 {
+		return make([]Glyph, n)
+	}
+	if len(p.glyphArena) < n {
+		p.glyphArena = make([]Glyph, 256)
+	}
+	out := p.glyphArena[:n:n]
+	p.glyphArena = p.glyphArena[n:]
+	return out
+}
+
+// allocPositions 从页级无指针Arena分配受限容量的字形定位切片
+// 入参: n 所需定位点数
+// 返回: []Point 容量锁定为n的切片
+func (p *pageInterpreter) allocPositions(n int) []Point {
+	if n > 256 {
+		return make([]Point, n)
+	}
+	if len(p.posArena) < n {
+		p.posArena = make([]Point, 256)
+	}
+	out := p.posArena[:n:n]
+	p.posArena = p.posArena[n:]
+	return out
+}
+
+// buildDeliveredPath 将当前路径构建缓冲物化为扁平Path，按需支持零拷贝借用或持久化Arena交付
+// 入参: evenOdd 是否使用奇偶填充规则, borrow 是否允许零拷贝借用当前构建缓冲
 // 返回: Path 物化后的路径
-func (p *pageInterpreter) buildDeliveredPath(evenOdd bool) Path {
-	nSeg := len(p.pathBuildOps)
-	if nSeg == 0 {
+func (p *pageInterpreter) buildDeliveredPath(evenOdd, borrow bool) Path {
+	nOps := len(p.pathBuildOps)
+	if nOps == 0 {
 		return Path{EvenOdd: evenOdd}
 	}
-	segs := p.allocPathSegments(nSeg)
+	if borrow {
+		return Path{Ops: p.pathBuildOps[:nOps:nOps], Points: p.pathBuildPts[:len(p.pathBuildPts):len(p.pathBuildPts)], EvenOdd: evenOdd}
+	}
+	ops := p.allocPathOps(nOps)
+	copy(ops, p.pathBuildOps)
 	var pts []Point
 	if nPt := len(p.pathBuildPts); nPt > 0 {
 		pts = p.allocPathPoints(nPt)
 		copy(pts, p.pathBuildPts)
 	}
-	ptOff := 0
-	for i, op := range p.pathBuildOps {
-		switch op {
-		case 'M':
-			segs[i] = Segment{Operator: "M", Points: pts[ptOff : ptOff+1 : ptOff+1]}
-			ptOff++
-		case 'L':
-			segs[i] = Segment{Operator: "L", Points: pts[ptOff : ptOff+1 : ptOff+1]}
-			ptOff++
-		case 'B':
-			segs[i] = Segment{Operator: "B", Points: pts[ptOff : ptOff+3 : ptOff+3]}
-			ptOff += 3
-		default:
-			segs[i] = Segment{Operator: "C"}
-		}
-	}
-	return Path{Segments: segs, EvenOdd: evenOdd}
+	return Path{Ops: ops, Points: pts, EvenOdd: evenOdd}
 }
 
 // addPathOp 将无点路径操作符追加到当前可复用路径构建缓冲
-// 入参: op 操作符字节（'C'）
-func (p *pageInterpreter) addPathOp(op byte) {
+// 入参: op 操作符类型（PathClose）
+func (p *pageInterpreter) addPathOp(op PathOp) {
 	p.pathBuildOps = append(p.pathBuildOps, op)
 }
 
 // addPathPoint1 追加单点路径段到当前路径构建缓冲
-// 入参: op 操作符字节（'M'/'L'）, pt 页面用户空间坐标
-func (p *pageInterpreter) addPathPoint1(op byte, pt Point) {
+// 入参: op 操作符类型（PathMoveTo/PathLineTo）, pt 页面用户空间坐标
+func (p *pageInterpreter) addPathPoint1(op PathOp, pt Point) {
 	p.pathBuildOps = append(p.pathBuildOps, op)
 	p.pathBuildPts = append(p.pathBuildPts, pt)
 }
@@ -1496,14 +2065,14 @@ func (p *pageInterpreter) addPathPoint1(op byte, pt Point) {
 // addPathCubic 追加三次贝塞尔曲线段到当前路径构建缓冲
 // 入参: c1 第一控制点, c2 第二控制点, end 终点
 func (p *pageInterpreter) addPathCubic(c1, c2, end Point) {
-	p.pathBuildOps = append(p.pathBuildOps, 'B')
+	p.pathBuildOps = append(p.pathBuildOps, PathCurveTo)
 	p.pathBuildPts = append(p.pathBuildPts, c1, c2, end)
 }
 
 // addPathRect 一次性将PDF矩形操作追加到当前路径构建缓冲
 // 入参: p0, p1, p2, p3 矩形四个顶点
 func (p *pageInterpreter) addPathRect(p0, p1, p2, p3 Point) {
-	p.pathBuildOps = append(p.pathBuildOps, 'M', 'L', 'L', 'L', 'C')
+	p.pathBuildOps = append(p.pathBuildOps, PathMoveTo, PathLineTo, PathLineTo, PathLineTo, PathClose)
 	p.pathBuildPts = append(p.pathBuildPts, p0, p1, p2, p3)
 }
 
@@ -1527,33 +2096,34 @@ func (p *pageInterpreter) operation(op Operation) error {
 // applyCachedColorSpace 将页面作用域缓存的颜色空间快照写入当前图形状态，按需同步初始画刷
 // 入参: entry 颜色空间缓存条目, fill 是否为填充色, withInitial 是否同时写入初始画刷快照
 func (p *pageInterpreter) applyCachedColorSpace(entry *cachedColorSpace, fill, withInitial bool) {
-	intent := p.state.style.RenderingIntent
+	intent := p.state.readExtra().renderingIntent
+	ps := p.editPaint()
 	if fill {
-		p.state.fillSpace, p.state.fillPatternBase, p.state.fillICC = entry.family, entry.patternBase, entry.profile
-		p.state.fillSeparation, p.state.fillDeviceN, p.state.fillColor = entry.separation, entry.deviceN, entry.calibrated
+		ps.fillSpace, ps.fillPatternBase, ps.fillICC = entry.family, entry.patternBase, entry.profile
+		ps.fillSeparation, ps.fillDeviceN, ps.fillColor = entry.separation, entry.deviceN, entry.calibrated
 		if withInitial {
 			paint := entry.initialPaint
-			paint.Alpha = p.state.style.Fill.Alpha
-			p.state.fillICCValues = entry.iccValues
-			p.state.style.Fill = paint
-			p.state.fillICCValid = true
-			p.state.fillValidatedIntent = intent
+			paint.Alpha = ps.fill.Alpha
+			ps.fillICCValues = entry.iccValues
+			ps.fill = paint
+			ps.fillICCValid = true
+			ps.fillValidatedIntent = intent
 		} else {
-			p.state.fillICCValues = [4]float64{}
+			ps.fillICCValues = [4]float64{}
 		}
 		return
 	}
-	p.state.strokeSpace, p.state.strokePatternBase, p.state.strokeICC = entry.family, entry.patternBase, entry.profile
-	p.state.strokeSeparation, p.state.strokeDeviceN, p.state.strokeColor = entry.separation, entry.deviceN, entry.calibrated
+	ps.strokeSpace, ps.strokePatternBase, ps.strokeICC = entry.family, entry.patternBase, entry.profile
+	ps.strokeSeparation, ps.strokeDeviceN, ps.strokeColor = entry.separation, entry.deviceN, entry.calibrated
 	if withInitial {
 		paint := entry.initialPaint
-		paint.Alpha = p.state.style.Stroke.Alpha
-		p.state.strokeICCValues = entry.iccValues
-		p.state.style.Stroke = paint
-		p.state.strokeICCValid = true
-		p.state.strokeValidatedIntent = intent
+		paint.Alpha = ps.stroke.Alpha
+		ps.strokeICCValues = entry.iccValues
+		ps.stroke = paint
+		ps.strokeICCValid = true
+		ps.strokeValidatedIntent = intent
 	} else {
-		p.state.strokeICCValues = [4]float64{}
+		ps.strokeICCValues = [4]float64{}
 	}
 }
 
@@ -1602,7 +2172,7 @@ func (p *pageInterpreter) selectNamedColorSpace(name Name, fill bool) error {
 func (p *pageInterpreter) applyNamedColorSpaceWithInit(name Name, fill, initDefault bool) error {
 	walk := p.ensureWalkState()
 	resPtr := pinWalkDict(walk, p.resources)
-	intent := normalizeRenderingIntent(p.state.style.RenderingIntent)
+	intent := normalizeRenderingIntent(p.state.readExtra().renderingIntent)
 	key := csScopeKey{reader: p.reader, resPtr: resPtr, name: name, intent: intent}
 	if walk.colorSpaces != nil {
 		if cached := walk.colorSpaces[key]; cached != nil && (!initDefault || cached.hasInitial) {
@@ -1634,7 +2204,7 @@ func (p *pageInterpreter) applyNamedColorSpaceWithInit(name Name, fill, initDefa
 	}
 	if needDeviceDefault {
 		var initArgs [4]contentArg
-		count := (&ColorSpace{Model: model}).Components()
+		count := deviceColorSpace(model).Components()
 		for i := range count {
 			initArgs[i] = contentArg{kind: contentArgInt, iv: 0}
 		}
@@ -1651,11 +2221,12 @@ func (p *pageInterpreter) applyNamedColorSpaceWithInit(name Name, fill, initDefa
 	}
 	canCache := !warned && len(walk.colorSpaces) < 1024
 	if canCache && p.reader.warning != nil {
+		ps := p.state.readPaint()
 		var prof *iccColorSpace
 		if fill {
-			prof = p.state.fillICC
+			prof = ps.fillICC
 		} else {
-			prof = p.state.strokeICC
+			prof = ps.strokeICC
 		}
 		if prof != nil && prof.alternate != nil {
 			canCache = false
@@ -1669,28 +2240,29 @@ func (p *pageInterpreter) applyNamedColorSpaceWithInit(name Name, fill, initDefa
 		}
 	}
 	if canCache {
+		ps := p.state.readPaint()
 		entry := &cachedColorSpace{hasInitial: initDefault}
 		if fill {
-			entry.family = p.state.fillSpace
-			entry.profile = p.state.fillICC
-			entry.separation = p.state.fillSeparation
-			entry.deviceN = p.state.fillDeviceN
-			entry.patternBase = p.state.fillPatternBase
-			entry.calibrated = p.state.fillColor
+			entry.family = ps.fillSpace
+			entry.profile = ps.fillICC
+			entry.separation = ps.fillSeparation
+			entry.deviceN = ps.fillDeviceN
+			entry.patternBase = ps.fillPatternBase
+			entry.calibrated = ps.fillColor
 			if initDefault {
-				entry.initialPaint = p.state.style.Fill
-				entry.iccValues = p.state.fillICCValues
+				entry.initialPaint = ps.fill
+				entry.iccValues = ps.fillICCValues
 			}
 		} else {
-			entry.family = p.state.strokeSpace
-			entry.profile = p.state.strokeICC
-			entry.separation = p.state.strokeSeparation
-			entry.deviceN = p.state.strokeDeviceN
-			entry.patternBase = p.state.strokePatternBase
-			entry.calibrated = p.state.strokeColor
+			entry.family = ps.strokeSpace
+			entry.profile = ps.strokeICC
+			entry.separation = ps.strokeSeparation
+			entry.deviceN = ps.strokeDeviceN
+			entry.patternBase = ps.strokePatternBase
+			entry.calibrated = ps.strokeColor
 			if initDefault {
-				entry.initialPaint = p.state.style.Stroke
-				entry.iccValues = p.state.strokeICCValues
+				entry.initialPaint = ps.stroke
+				entry.iccValues = ps.strokeICCValues
 			}
 		}
 		if initDefault {
@@ -1704,7 +2276,169 @@ func (p *pageInterpreter) applyNamedColorSpaceWithInit(name Name, fill, initDefa
 	return nil
 }
 
-// operationArgs 直接消费值类型操作数栈执行内容操作，高频路径零Interface装箱
+// trimNumericArgs 在诊断模式下裁剪超额数字操作数并保留尾部n个，严格模式原样返回
+// 入参: a 原始操作数, n 期望操作数个数, offset 流字节偏移
+// 返回: []contentArg 裁剪后的操作数, error 取消错误
+func (p *pageInterpreter) trimNumericArgs(a []contentArg, n int, offset int64) ([]contentArg, error) {
+	if len(a) > n && p.visitor.Warning != nil {
+		if err := p.operationWarningOp(offset, "excess numeric operands; trailing operands retained"); err != nil {
+			return nil, err
+		}
+		return a[len(a)-n:], nil
+	}
+	return a, nil
+}
+
+// checkNoArgs 校验零参数操作符是否携带多余操作数
+// 入参: opName 操作符名称, a 操作数切片, offset 流字节偏移
+// 返回: bool 是否继续执行, error 校验或取消错误
+func (p *pageInterpreter) checkNoArgs(opName string, a []contentArg, offset int64) (bool, error) {
+	if len(a) == 0 {
+		return true, nil
+	}
+	if p.visitor.Warning != nil {
+		if err := p.operationWarningOp(offset, "excess numeric operands; trailing operands retained"); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, p.operationWarningOp(offset, fmt.Sprintf("invalid operands for %s: expected 0 operands, got %d", opName, len(a)))
+}
+
+// numArg1 提取单个有限数值操作数，热路径零堆逃逸
+// 入参: opName 操作符名称, a 操作数切片, offset 流字节偏移
+// 返回: float64 数值, bool 是否有效, error 错误或取消
+func (p *pageInterpreter) numArg1(opName string, a []contentArg, offset int64) (float64, bool, error) {
+	if len(a) != 1 {
+		var err error
+		a, err = p.trimNumericArgs(a, 1, offset)
+		if err != nil {
+			return 0, false, err
+		}
+		if len(a) != 1 {
+			return 0, false, p.operationWarningOp(offset, fmt.Sprintf("invalid operands for %s: expected 1 operands, got %d", opName, len(a)))
+		}
+	}
+	v0, err := a[0].number()
+	if err != nil {
+		return 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
+	}
+	return v0, true, nil
+}
+
+// numArg2 提取两个有限数值操作数，热路径零堆逃逸
+// 入参: opName 操作符名称, a 操作数切片, offset 流字节偏移
+// 返回: float64 数值0, float64 数值1, bool 是否有效, error 错误或取消
+func (p *pageInterpreter) numArg2(opName string, a []contentArg, offset int64) (float64, float64, bool, error) {
+	if len(a) != 2 {
+		var err error
+		a, err = p.trimNumericArgs(a, 2, offset)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		if len(a) != 2 {
+			return 0, 0, false, p.operationWarningOp(offset, fmt.Sprintf("invalid operands for %s: expected 2 operands, got %d", opName, len(a)))
+		}
+	}
+	v0, err := a[0].number()
+	if err != nil {
+		return 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
+	}
+	v1, err := a[1].number()
+	if err != nil {
+		return 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
+	}
+	return v0, v1, true, nil
+}
+
+// numArg3 提取三个有限数值操作数，热路径零堆逃逸
+// 入参: opName 操作符名称, a 操作数切片, offset 流字节偏移
+// 返回: float64 数值0..2, bool 是否有效, error 错误或取消
+func (p *pageInterpreter) numArg3(opName string, a []contentArg, offset int64) (float64, float64, float64, bool, error) {
+	if len(a) != 3 {
+		var err error
+		a, err = p.trimNumericArgs(a, 3, offset)
+		if err != nil {
+			return 0, 0, 0, false, err
+		}
+		if len(a) != 3 {
+			return 0, 0, 0, false, p.operationWarningOp(offset, fmt.Sprintf("invalid operands for %s: expected 3 operands, got %d", opName, len(a)))
+		}
+	}
+	v0, err := a[0].number()
+	if err != nil {
+		return 0, 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
+	}
+	v1, err := a[1].number()
+	if err != nil {
+		return 0, 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
+	}
+	v2, err := a[2].number()
+	if err != nil {
+		return 0, 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
+	}
+	return v0, v1, v2, true, nil
+}
+
+// numArg4 提取四个有限数值操作数，热路径零堆逃逸
+// 入参: opName 操作符名称, a 操作数切片, offset 流字节偏移
+// 返回: float64 数值0..3, bool 是否有效, error 错误或取消
+func (p *pageInterpreter) numArg4(opName string, a []contentArg, offset int64) (float64, float64, float64, float64, bool, error) {
+	if len(a) != 4 {
+		var err error
+		a, err = p.trimNumericArgs(a, 4, offset)
+		if err != nil {
+			return 0, 0, 0, 0, false, err
+		}
+		if len(a) != 4 {
+			return 0, 0, 0, 0, false, p.operationWarningOp(offset, fmt.Sprintf("invalid operands for %s: expected 4 operands, got %d", opName, len(a)))
+		}
+	}
+	v0, err := a[0].number()
+	if err != nil {
+		return 0, 0, 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
+	}
+	v1, err := a[1].number()
+	if err != nil {
+		return 0, 0, 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
+	}
+	v2, err := a[2].number()
+	if err != nil {
+		return 0, 0, 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
+	}
+	v3, err := a[3].number()
+	if err != nil {
+		return 0, 0, 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
+	}
+	return v0, v1, v2, v3, true, nil
+}
+
+// numArg6 提取六个有限数值操作数，热路径零堆逃逸
+// 入参: opName 操作符名称, a 操作数切片, offset 流字节偏移
+// 返回: Matrix 六个数值, bool 是否有效, error 错误或取消
+func (p *pageInterpreter) numArg6(opName string, a []contentArg, offset int64) (Matrix, bool, error) {
+	if len(a) != 6 {
+		var err error
+		a, err = p.trimNumericArgs(a, 6, offset)
+		if err != nil {
+			return Matrix{}, false, err
+		}
+		if len(a) != 6 {
+			return Matrix{}, false, p.operationWarningOp(offset, fmt.Sprintf("invalid operands for %s: expected 6 operands, got %d", opName, len(a)))
+		}
+	}
+	var out Matrix
+	for i := range 6 {
+		v, err := a[i].number()
+		if err != nil {
+			return Matrix{}, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
+		}
+		out[i] = v
+	}
+	return out, true, nil
+}
+
+// operationArgs 直接消费值类型操作数栈执行内容操作，热路径零Interface装箱与零栈逃逸
 // 入参: opName 操作符名称, a 值类型操作数切片, offset 流字节偏移
 // 返回: error 错误信息
 func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset int64) error {
@@ -1714,220 +2448,66 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 			return p.operationWarningOp(offset, "color operator in uncolored pattern")
 		}
 	}
-	var numBuf [6]float64
-	var v []float64
-	if n := graphicsOperandCount(opName); n >= 0 {
-		if len(a) > n && p.visitor.Warning != nil {
-			if err := p.operationWarningOp(offset, "excess numeric operands; trailing operands retained"); err != nil {
-				return err
-			}
-			a = a[len(a)-n:]
-		}
-		v = numBuf[:n]
-		if err := contentArgsNumbersInto(a, v); err != nil {
-			return p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
-		}
-	}
-	if p.uncoloredType3 {
-		switch opName {
-		case "g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN", "sh", "ri":
-			return nil
-		}
-	}
-	point := func(x, y float64) Point { return p.state.matrix.Apply(Point{x, y}) }
 	switch opName {
-	case "BX":
-		p.compatibility++
-	case "EX":
-		if p.compatibility == 0 {
-			return p.operationWarningOp(offset, `unmatched operator "EX"`)
-		}
-		p.compatibility--
-	case "d0", "d1":
-		if !p.type3 {
-			return &UnsupportedError{Feature: "Type3 glyph metrics outside character procedure"}
-		}
-		if p.type3Metrics {
-			return nil
-		}
-		p.type3Metrics = true
-		p.uncoloredType3 = p.uncoloredType3 || opName == "d1"
-		if opName == "d1" {
-			syncStroke := func(state *graphicsState) {
-				state.style.Stroke = state.style.Fill
-				state.strokeSpace = state.fillSpace
-				state.strokePatternBase = state.fillPatternBase
-				state.strokeICC = state.fillICC
-				state.strokeICCValues = state.fillICCValues
-				state.strokeSeparation = state.fillSeparation
-				state.strokeDeviceN = state.fillDeviceN
-				state.strokeColor = state.fillColor
-				state.strokeICCValid = state.fillICCValid
-				state.strokeValidatedIntent = state.fillValidatedIntent
-			}
-			syncStroke(&p.state)
-			for i := range p.stack {
-				syncStroke(&p.stack[i])
-			}
-			bounds := transformedBounds(Rectangle{v[2], v[3], v[4], v[5]}, p.state.matrix)
-			if !rectFinite(bounds) {
-				return p.operationWarningOp(offset, "nonfinite Type3 glyph bounds")
-			}
-			p.bounds = bounds
-		}
-	case "q":
-		if len(p.stack) >= 256 {
-			return fmt.Errorf("graphics stack limit exceeded")
-		}
-		p.sealClips()
-		p.stack = append(p.stack, p.state)
-	case "Q":
-		if len(p.stack) == 0 {
-			return p.operationWarningOp(offset, "unmatched operator Q")
-		}
-		p.state = p.stack[len(p.stack)-1]
-		p.stack = p.stack[:len(p.stack)-1]
-	case "cm":
-		next := p.state.matrix.Mul(Matrix(v))
-		if !matrixFinite(next) {
-			return p.operationWarningOp(offset, "nonfinite transform matrix")
-		}
-		p.state.matrix = next
-	case "w":
-		if v[0] < 0 {
-			if err := p.operationWarningOp(offset, "negative line width uses hairline default"); err != nil {
-				return err
-			}
-			v[0] = 0
-		}
-		p.state.style.LineWidth = v[0]
-	case "J", "j":
-		if v[0] < 0 || v[0] > 2 || v[0] != math.Trunc(v[0]) {
-			return p.operationWarningOp(offset, "invalid line style ignored")
-		}
-		if opName == "J" {
-			p.state.style.Cap = int(v[0])
-		} else {
-			p.state.style.Join = int(v[0])
-		}
-	case "M":
-		if v[0] < 1 {
-			if err := p.operationWarningOp(offset, "miter limit below PDF minimum"); err != nil {
-				return err
-			}
-			if v[0] <= 0 {
-				return nil
-			}
-		}
-		p.state.style.MiterLimit = v[0]
-	case "d":
-		if len(a) != 2 {
-			if p.visitor.Warning == nil {
-				return fmt.Errorf("invalid dash operands")
-			}
-			p.state.style.Dash, p.state.style.DashPhase = nil, 0
-			return p.operationWarningOp(offset, "invalid dash operands; solid line default used")
-		}
-		var values Array
-		var ok bool
-		if a[0].kind == contentArgObj {
-			values, ok = a[0].obj.(Array)
-		}
-		if !ok {
-			if p.visitor.Warning == nil {
-				return fmt.Errorf("invalid dash pattern")
-			}
-			p.state.style.Dash, p.state.style.DashPhase = nil, 0
-			return p.operationWarningOp(offset, "invalid dash pattern; solid line default used")
-		}
-		if len(values) > maxDashElements {
-			return fmt.Errorf("%w: dash array length limit exceeded", ErrStreamLimitExceeded)
-		}
-		dash, err := numbers(values, len(values))
-		if err != nil {
-			if p.visitor.Warning == nil {
-				return err
-			}
-			p.state.style.Dash, p.state.style.DashPhase = nil, 0
-			return p.operationWarningOp(offset, "invalid dash pattern; solid line default used")
-		}
-		sum := 0.0
-		for i, n := range dash {
-			if i&255 == 0 && p.ctx != nil {
-				if err := p.ctx.Err(); err != nil {
-					return err
-				}
-			}
-			if n < 0 {
-				if p.visitor.Warning == nil {
-					return fmt.Errorf("negative dash")
-				}
-				p.state.style.Dash, p.state.style.DashPhase = nil, 0
-				return p.operationWarningOp(offset, "negative dash; solid line default used")
-			}
-			sum += n
-		}
-		if len(dash) > 0 && sum == 0 {
-			if p.visitor.Warning == nil {
-				return fmt.Errorf("empty dash cycle")
-			}
-			p.state.style.Dash, p.state.style.DashPhase = nil, 0
-			return p.operationWarningOp(offset, "empty dash cycle; solid line default used")
-		}
-		if len(dash) > 0 && (math.IsInf(sum, 0) || math.IsNaN(sum)) {
-			if p.visitor.Warning == nil {
-				return fmt.Errorf("nonfinite dash cycle")
-			}
-			p.state.style.Dash, p.state.style.DashPhase = nil, 0
-			return p.operationWarningOp(offset, "nonfinite dash cycle; solid line default used")
-		}
-		phase, err := a[1].number()
-		if err != nil {
-			if p.visitor.Warning == nil {
-				return err
-			}
-			p.state.style.Dash, p.state.style.DashPhase = nil, 0
-			return p.operationWarningOp(offset, "invalid dash phase; solid line default used")
-		}
-		p.state.style.Dash = dash
-		p.state.style.DashPhase = phase
 	case "m":
-		pt := point(v[0], v[1])
+		x, y, ok, err := p.numArg2(opName, a, offset)
+		if !ok {
+			return err
+		}
+		pt := p.state.matrix.Apply(Point{x, y})
 		if !pointFinite(pt) {
 			return p.operationWarningOp(offset, "nonfinite path coordinate")
 		}
 		p.current = pt
 		p.start = pt
 		p.hasPoint = true
-		p.addPathPoint1('M', pt)
+		p.addPathPoint1(PathMoveTo, pt)
 	case "l":
+		x, y, ok, err := p.numArg2(opName, a, offset)
+		if !ok {
+			return err
+		}
 		if !p.hasPoint {
 			return p.operationWarningOp(offset, "line without current point")
 		}
-		pt := point(v[0], v[1])
+		pt := p.state.matrix.Apply(Point{x, y})
 		if !pointFinite(pt) {
 			return p.operationWarningOp(offset, "nonfinite path coordinate")
 		}
 		p.current = pt
-		p.addPathPoint1('L', pt)
-	case "c", "v", "y":
+		p.addPathPoint1(PathLineTo, pt)
+	case "c":
+		m, ok, err := p.numArg6(opName, a, offset)
+		if !ok {
+			return err
+		}
+		if !p.hasPoint {
+			return p.operationWarningOp(offset, "curve without current point")
+		}
+		c1 := p.state.matrix.Apply(Point{m[0], m[1]})
+		c2 := p.state.matrix.Apply(Point{m[2], m[3]})
+		end := p.state.matrix.Apply(Point{m[4], m[5]})
+		if !pointFinite(c1) || !pointFinite(c2) || !pointFinite(end) {
+			return p.operationWarningOp(offset, "nonfinite path coordinate")
+		}
+		p.addPathCubic(c1, c2, end)
+		p.current = end
+	case "v", "y":
+		x1, y1, x2, y2, ok, err := p.numArg4(opName, a, offset)
+		if !ok {
+			return err
+		}
 		if !p.hasPoint {
 			return p.operationWarningOp(offset, "curve without current point")
 		}
 		var c1, c2, end Point
-		if opName == "c" {
-			c1 = point(v[0], v[1])
-			c2 = point(v[2], v[3])
-			end = point(v[4], v[5])
-		}
 		if opName == "v" {
 			c1 = p.current
-			c2 = point(v[0], v[1])
-			end = point(v[2], v[3])
-		}
-		if opName == "y" {
-			c1 = point(v[0], v[1])
-			end = point(v[2], v[3])
+			c2 = p.state.matrix.Apply(Point{x1, y1})
+			end = p.state.matrix.Apply(Point{x2, y2})
+		} else {
+			c1 = p.state.matrix.Apply(Point{x1, y1})
+			end = p.state.matrix.Apply(Point{x2, y2})
 			c2 = end
 		}
 		if !pointFinite(c1) || !pointFinite(c2) || !pointFinite(end) {
@@ -1936,14 +2516,24 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		p.addPathCubic(c1, c2, end)
 		p.current = end
 	case "h":
+		if ok, err := p.checkNoArgs(opName, a, offset); !ok {
+			return err
+		}
 		if !p.hasPoint {
 			return p.operationWarningOp(offset, "close without current point")
 		}
-		p.addPathOp('C')
+		p.addPathOp(PathClose)
 		p.current = p.start
 	case "re":
-		x2, y2 := v[0]+v[2], v[1]+v[3]
-		p0, p1, p2, p3 := point(v[0], v[1]), point(x2, v[1]), point(x2, y2), point(v[0], y2)
+		rx, ry, rw, rh, ok, err := p.numArg4(opName, a, offset)
+		if !ok {
+			return err
+		}
+		x2, y2 := rx+rw, ry+rh
+		p0 := p.state.matrix.Apply(Point{rx, ry})
+		p1 := p.state.matrix.Apply(Point{x2, ry})
+		p2 := p.state.matrix.Apply(Point{x2, y2})
+		p3 := p.state.matrix.Apply(Point{rx, y2})
 		if math.IsNaN(x2) || math.IsInf(x2, 0) || math.IsNaN(y2) || math.IsInf(y2, 0) || !pointFinite(p0) || !pointFinite(p1) || !pointFinite(p2) || !pointFinite(p3) {
 			return p.operationWarningOp(offset, "nonfinite path coordinate")
 		}
@@ -1952,178 +2542,118 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		p.hasPoint = true
 		p.addPathRect(p0, p1, p2, p3)
 	case "W", "W*":
+		if ok, err := p.checkNoArgs(opName, a, offset); !ok {
+			return err
+		}
 		p.pendingClip = true
 		p.clipEvenOdd = opName == "W*"
 	case "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n":
-		if (opName == "s" || opName == "b" || opName == "b*") && p.hasPoint {
-			p.addPathOp('C')
-		}
-		fill := opName == "f" || opName == "F" || opName == "f*" || opName == "B" || opName == "B*" || opName == "b" || opName == "b*"
-		stroke := opName == "S" || opName == "s" || opName == "B" || opName == "B*" || opName == "b" || opName == "b*"
-		evenOdd := opName == "f*" || opName == "B*" || opName == "b*"
-		fill, stroke = p.visiblePaint(fill, stroke)
-		if (fill || stroke) && len(p.pathBuildOps) != 0 && !p.hasPoint {
-			if p.visitor.Warning == nil {
-				return fmt.Errorf("empty painted path")
-			}
-			p.visitor.Warning(Diagnostic{Offset: offset, Message: "empty painted path ignored"})
-			if err := p.ctx.Err(); err != nil {
-				return err
-			}
-			fill, stroke = false, false
-		}
-		var delivered Path
-		deliveredReady := false
-		if (fill || stroke) && len(p.pathBuildOps) > 0 {
-			if err := p.validatePaint(fill, stroke); err != nil {
-				return err
-			}
-			p.sealClips()
-			style := p.state.style
-			var strokeMatrix Matrix
-			if stroke {
-				m := p.state.matrix
-				sx, sy := math.Hypot(m[0], m[1]), math.Hypot(m[2], m[3])
-				uniform := sx > 0 && sy > 0 && !math.IsNaN(sx) && !math.IsInf(sx, 0) && !math.IsNaN(sy) && !math.IsInf(sy, 0)
-				if uniform {
-					cos := math.Abs((m[0]/sx)*(m[2]/sy) + (m[1]/sx)*(m[3]/sy))
-					uniform = cos <= 1e-8 && math.Abs(sx-sy) <= 1e-8*math.Max(sx, sy)
-				}
-				if uniform {
-					lineWidth, dashPhase := style.LineWidth*sx, style.DashPhase*sx
-					var scaledDash []float64
-					finite := !math.IsNaN(lineWidth) && !math.IsInf(lineWidth, 0) && !math.IsNaN(dashPhase) && !math.IsInf(dashPhase, 0)
-					if finite && len(style.Dash) != 0 {
-						if sx == 1 {
-							var err error
-							finite, err = dashCycleValid(p.ctx, style.Dash)
-							if err != nil {
-								return err
-							}
-							if finite {
-								scaledDash = style.Dash
-							}
-						} else {
-							scaledDash = make([]float64, len(style.Dash))
-							sum := 0.0
-							for n, value := range style.Dash {
-								if n&255 == 0 && p.ctx != nil {
-									if err := p.ctx.Err(); err != nil {
-										return err
-									}
-								}
-								scaledDash[n] = value * sx
-								if scaledDash[n] < 0 || math.IsNaN(scaledDash[n]) || math.IsInf(scaledDash[n], 0) {
-									finite = false
-									break
-								}
-								sum += scaledDash[n]
-							}
-							if sum == 0 || math.IsInf(sum, 0) || math.IsNaN(sum) {
-								finite = false
-							}
-						}
-					}
-					if finite {
-						style.LineWidth, style.Dash, style.DashPhase = lineWidth, scaledDash, dashPhase
-					} else {
-						uniform = false
-					}
-				}
-				if !uniform {
-					if len(style.Dash) != 0 {
-						validDash, err := dashCycleValid(p.ctx, style.Dash)
-						if err != nil {
-							return err
-						}
-						if !validDash {
-							if p.visitor.Warning == nil {
-								return fmt.Errorf("nonfinite dash cycle")
-							}
-							style.Dash, style.DashPhase = nil, 0
-							if err := p.operationWarningOp(offset, "nonfinite dash cycle; solid line default used"); err != nil {
-								return err
-							}
-						}
-					}
-					strokeMatrix = Matrix{m[0], m[1], m[2], m[3], 0, 0}
-					if _, ok := strokeMatrix.Inverse(); !ok {
-						if p.visitor.Warning == nil {
-							return &UnsupportedError{Feature: "singular path stroke"}
-						}
-						p.visitor.Warning(Diagnostic{Offset: offset, Message: "singular path stroke ignored"})
-						if err := p.ctx.Err(); err != nil {
-							return err
-						}
-						stroke = false
-						strokeMatrix = Matrix{}
-					}
-				}
-			}
-			if fill || stroke {
-				if p.visitor.Path == nil {
-					return fmt.Errorf("path visitor missing")
-				}
-				delivered = p.buildDeliveredPath(evenOdd)
-				deliveredReady = true
-				if err := p.visitor.Path(PathMark{Sequence: p.sequence, Path: delivered, Style: style, Fill: fill, Stroke: stroke, StrokeMatrix: strokeMatrix}); err != nil {
-					return err
-				}
-			}
-		}
-		if p.pendingClip {
-			var clip Path
-			if deliveredReady {
-				clip = delivered
-				clip.EvenOdd = p.clipEvenOdd
-			} else {
-				clip = p.buildDeliveredPath(p.clipEvenOdd)
-			}
-			if err := p.appendClip(clip); err != nil {
-				return err
-			}
-		}
-		p.pathBuildOps = p.pathBuildOps[:0]
-		p.pathBuildPts = p.pathBuildPts[:0]
-		p.hasPoint = false
-		p.pendingClip = false
-	case "g", "G", "rg", "RG", "k", "K":
-		for n := range v {
-			v[n] = math.Max(0, math.Min(1, v[n]))
-		}
-		var name Name
-		switch len(v) {
-		case 1:
-			name = "DeviceGray"
-		case 3:
-			name = "DeviceRGB"
-		case 4:
-			name = "DeviceCMYK"
-		}
-		fill := opName == "g" || opName == "rg" || opName == "k"
-		if p.resources["ColorSpace"] == nil && p.reader.deviceProfile == nil {
-			return p.setDeviceColor(v, name, fill)
-		}
-		object, err := p.resolveDefaultDeviceSpace(name)
-		if err != nil {
+		if ok, err := p.checkNoArgs(opName, a, offset); !ok {
 			return err
 		}
-		if model, ok := object.(Name); ok && (model == "DeviceGray" || model == "DeviceRGB" || model == "DeviceCMYK") {
-			return p.setDeviceColor(v, model, fill)
-		}
-		if err := p.selectNamedColorSpace(name, fill); err != nil {
+		return p.opPaintPath(opName, offset)
+	case "q":
+		if ok, err := p.checkNoArgs(opName, a, offset); !ok {
 			return err
 		}
-		var valArgs [4]contentArg
-		for i, value := range v {
-			valArgs[i] = contentArg{kind: contentArgReal, num: value}
+		if len(p.stack) >= 256 {
+			return fmt.Errorf("graphics stack limit exceeded")
 		}
-		operator := "scn"
-		if !fill {
-			operator = "SCN"
+		p.stack = append(p.stack, p.state.detach())
+	case "Q":
+		if ok, err := p.checkNoArgs(opName, a, offset); !ok {
+			return err
 		}
-		return p.operationArgs(operator, valArgs[:len(v)], offset)
+		if len(p.stack) == 0 {
+			return p.operationWarningOp(offset, "unmatched operator Q")
+		}
+		p.releaseOwnedState()
+		n := len(p.stack) - 1
+		p.state = p.stack[n]
+		p.stack[n] = graphicsState{}
+		p.stack = p.stack[:n]
+	case "cm":
+		m, ok, err := p.numArg6(opName, a, offset)
+		if !ok {
+			return err
+		}
+		next := p.state.matrix.Mul(m)
+		if !matrixFinite(next) {
+			return p.operationWarningOp(offset, "nonfinite transform matrix")
+		}
+		p.state.matrix = next
+	case "w":
+		v0, ok, err := p.numArg1(opName, a, offset)
+		if !ok {
+			return err
+		}
+		if v0 < 0 {
+			if err := p.operationWarningOp(offset, "negative line width uses hairline default"); err != nil {
+				return err
+			}
+			v0 = 0
+		}
+		p.state.lineWidth = v0
+	case "J", "j":
+		v0, ok, err := p.numArg1(opName, a, offset)
+		if !ok {
+			return err
+		}
+		if v0 < 0 || v0 > 2 || v0 != math.Trunc(v0) {
+			return p.operationWarningOp(offset, "invalid line style ignored")
+		}
+		if opName == "J" {
+			p.state.lineCap = uint8(v0)
+		} else {
+			p.state.lineJoin = uint8(v0)
+		}
+	case "M":
+		v0, ok, err := p.numArg1(opName, a, offset)
+		if !ok {
+			return err
+		}
+		if v0 < 1 {
+			if err := p.operationWarningOp(offset, "miter limit below PDF minimum"); err != nil {
+				return err
+			}
+			if v0 <= 0 {
+				return nil
+			}
+		}
+		p.editExtra().miterLimit = v0
+	case "d":
+		return p.opDash(a, offset)
+	case "g", "G":
+		v0, ok, err := p.numArg1(opName, a, offset)
+		if !ok {
+			return err
+		}
+		if p.uncoloredType3 {
+			return nil
+		}
+		return p.opDeviceColor([4]float64{v0}, 1, "DeviceGray", opName == "g", offset)
+	case "rg", "RG":
+		v0, v1, v2, ok, err := p.numArg3(opName, a, offset)
+		if !ok {
+			return err
+		}
+		if p.uncoloredType3 {
+			return nil
+		}
+		return p.opDeviceColor([4]float64{v0, v1, v2}, 3, "DeviceRGB", opName == "rg", offset)
+	case "k", "K":
+		v0, v1, v2, v3, ok, err := p.numArg4(opName, a, offset)
+		if !ok {
+			return err
+		}
+		if p.uncoloredType3 {
+			return nil
+		}
+		return p.opDeviceColor([4]float64{v0, v1, v2, v3}, 4, "DeviceCMYK", opName == "k", offset)
 	case "cs", "CS":
+		if p.uncoloredType3 {
+			return nil
+		}
 		if len(a) != 1 {
 			return fmt.Errorf("invalid color space")
 		}
@@ -2133,227 +2663,14 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		}
 		return p.applyNamedColorSpace(name, opName == "cs")
 	case "sc", "scn", "SC", "SCN":
-		space := p.state.fillSpace
-		patternBase := p.state.fillPatternBase
-		profile := p.state.fillICC
-		separation := p.state.fillSeparation
-		deviceN := p.state.fillDeviceN
-		calibrated := p.state.fillColor
-		isFill := opName == "sc" || opName == "scn"
-		if !isFill {
-			space = p.state.strokeSpace
-			patternBase = p.state.strokePatternBase
-			profile = p.state.strokeICC
-			separation = p.state.strokeSeparation
-			deviceN = p.state.strokeDeviceN
-			calibrated = p.state.strokeColor
-		}
-		if space == "Lab" || space == "CalRGB" || space == "CalGray" || space == "Indexed" {
-			count := 3
-			if space == "Indexed" || space == "CalGray" {
-				count = 1
-			}
-			var valBuf [4]float64
-			values := valBuf[:count]
-			if err := contentArgsNumbersInto(a, values); err != nil {
-				return err
-			}
-			paint, err := calibrated.paint(values)
-			if err != nil {
-				return err
-			}
-			if isFill {
-				paint.Alpha = p.state.style.Fill.Alpha
-				p.state.style.Fill = paint
-				p.state.fillICCValid = true
-				p.state.fillValidatedIntent = p.state.style.RenderingIntent
-			} else {
-				paint.Alpha = p.state.style.Stroke.Alpha
-				p.state.style.Stroke = paint
-				p.state.strokeICCValid = true
-				p.state.strokeValidatedIntent = p.state.style.RenderingIntent
-			}
+		if p.uncoloredType3 {
 			return nil
 		}
-		if space == "DeviceN" {
-			var valBuf [8]float64
-			var values []float64
-			if deviceN.components <= len(valBuf) {
-				values = valBuf[:deviceN.components]
-			} else {
-				values = make([]float64, deviceN.components)
-			}
-			if err := contentArgsNumbersInto(a, values); err != nil {
-				return err
-			}
-			paint, err := deviceN.paint(values, p.state.style.RenderingIntent)
-			if err != nil {
-				return err
-			}
-			if isFill {
-				paint.Alpha = p.state.style.Fill.Alpha
-				p.state.style.Fill = paint
-				p.state.fillICCValid = true
-				p.state.fillValidatedIntent = p.state.style.RenderingIntent
-			} else {
-				paint.Alpha = p.state.style.Stroke.Alpha
-				p.state.style.Stroke = paint
-				p.state.strokeICCValid = true
-				p.state.strokeValidatedIntent = p.state.style.RenderingIntent
-			}
-			return nil
-		}
-		if space == "Separation" {
-			if len(a) != 1 {
-				return fmt.Errorf("expected 1 operands, got %d", len(a))
-			}
-			tint, err := a[0].number()
-			if err != nil {
-				return err
-			}
-			paint, err := separation.paint(tint, p.state.style.RenderingIntent)
-			if err != nil {
-				return err
-			}
-			if isFill {
-				paint.Alpha = p.state.style.Fill.Alpha
-				p.state.style.Fill = paint
-				p.state.fillICCValid = true
-				p.state.fillValidatedIntent = p.state.style.RenderingIntent
-			} else {
-				paint.Alpha = p.state.style.Stroke.Alpha
-				p.state.style.Stroke = paint
-				p.state.strokeICCValid = true
-				p.state.strokeValidatedIntent = p.state.style.RenderingIntent
-			}
-			return nil
-		}
-		if space == "ICCBased" {
-			var valBuf [4]float64
-			count := profile.components()
-			var values []float64
-			if count <= len(valBuf) {
-				values = valBuf[:count]
-			} else {
-				values = make([]float64, count)
-			}
-			if err := contentArgsNumbersInto(a, values); err != nil {
-				return err
-			}
-			paint, err := profile.paint(values, p.state.style.RenderingIntent)
-			if err != nil {
-				return err
-			}
-			if isFill {
-				copy(p.state.fillICCValues[:], values)
-				paint.Alpha = p.state.style.Fill.Alpha
-				p.state.style.Fill = paint
-				p.state.fillICCValid = true
-				p.state.fillValidatedIntent = p.state.style.RenderingIntent
-			} else {
-				copy(p.state.strokeICCValues[:], values)
-				paint.Alpha = p.state.style.Stroke.Alpha
-				p.state.style.Stroke = paint
-				p.state.strokeICCValid = true
-				p.state.strokeValidatedIntent = p.state.style.RenderingIntent
-			}
-			return nil
-		}
-		if space == "Pattern" {
-			if len(a) == 0 {
-				return fmt.Errorf("missing pattern name")
-			}
-			name, ok := a[len(a)-1].asName()
-			if !ok {
-				return fmt.Errorf("invalid pattern name")
-			}
-			paint := p.state.style.Fill
-			if !isFill {
-				paint = p.state.style.Stroke
-			}
-			pattern, err := p.tilingPattern(name)
-			if err != nil {
-				return err
-			}
-			if patternBase != nil && (pattern == nil || pattern.PaintType == 1) {
-				if err := p.operationWarningOp(offset, "colored pattern does not use its declared base color space"); err != nil {
-					return err
-				}
-				patternBase = nil
-				a = a[len(a)-1:]
-			}
-			var patternICC *iccColorSpace
-			var patternICCValues [4]float64
-			if patternBase != nil {
-				var patternValBuf [8]float64
-				values, err := patternBaseColorArgs(&paint, patternBase, a[:len(a)-1], p.state.style.RenderingIntent, &patternValBuf)
-				if err != nil {
-					return err
-				}
-				if patternBase.blending != nil && patternBase.blending.profile != nil && patternBase.blending.profile.alternate != nil {
-					patternICC = patternBase.blending.profile
-					copy(patternICCValues[:], values)
-				}
-			} else if len(a) != 1 {
-				return fmt.Errorf("invalid colored pattern operands")
-			}
-			if pattern != nil {
-				if pattern.PaintType == 2 && patternBase == nil || pattern.PaintType == 1 && patternBase != nil {
-					return fmt.Errorf("pattern paint type does not match color space")
-				}
-				if pattern.PaintType == 1 {
-					paint = Paint{Alpha: paint.Alpha, Tiling: pattern}
-				} else {
-					paint.Tiling, paint.Axial, paint.Radial, paint.Mesh, paint.Function, paint.Shading = pattern, nil, nil, nil, nil, nil
-				}
-				if isFill {
-					p.state.fillICC, p.state.fillICCValues = patternICC, patternICCValues
-					p.state.style.Fill = paint
-					p.state.fillICCValid = true
-					p.state.fillValidatedIntent = p.state.style.RenderingIntent
-				} else {
-					p.state.strokeICC, p.state.strokeICCValues = patternICC, patternICCValues
-					p.state.style.Stroke = paint
-					p.state.strokeICCValid = true
-					p.state.strokeValidatedIntent = p.state.style.RenderingIntent
-				}
-				return nil
-			}
-			if patternBase != nil {
-				return fmt.Errorf("shading pattern cannot use a base color space")
-			}
-			gradient, err := p.shadingPattern(name)
-			if err != nil {
-				return err
-			}
-			if isFill {
-				p.state.fillICC, p.state.fillICCValues = nil, [4]float64{}
-				gradient.Alpha = p.state.style.Fill.Alpha
-				p.state.style.Fill = gradient
-				p.state.fillICCValid = true
-				p.state.fillValidatedIntent = p.state.style.RenderingIntent
-			} else {
-				p.state.strokeICC, p.state.strokeICCValues = nil, [4]float64{}
-				gradient.Alpha = p.state.style.Stroke.Alpha
-				p.state.style.Stroke = gradient
-				p.state.strokeICCValid = true
-				p.state.strokeValidatedIntent = p.state.style.RenderingIntent
-			}
-			return nil
-		}
-		count := 1
-		if space == "DeviceRGB" {
-			count = 3
-		} else if space == "DeviceCMYK" {
-			count = 4
-		}
-		var valBuf [4]float64
-		values := valBuf[:count]
-		if err := contentArgsNumbersInto(a, values); err != nil {
-			return p.operationWarningOp(offset, "invalid color operands: "+err.Error())
-		}
-		return p.setDeviceColor(values, space, isFill)
+		return p.opColorValue(opName, a, offset)
 	case "BT":
+		if ok, err := p.checkNoArgs(opName, a, offset); !ok {
+			return err
+		}
 		if p.inText {
 			if !p.implicitText {
 				return fmt.Errorf("nested text object")
@@ -2363,11 +2680,14 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 			}
 		}
 		p.inText = true
-		p.textObject = &TextObject{Knockout: !p.state.nonKnockout}
-		p.textClips = nil
+		p.textObject = p.allocTextObject(!p.state.nonKnockout)
+		p.textClips = p.textClips[:0]
 		p.textMatrix = Identity()
 		p.lineMatrix = Identity()
 	case "ET":
+		if ok, err := p.checkNoArgs(opName, a, offset); !ok {
+			return err
+		}
 		if !p.inText {
 			return p.operationWarningOp(offset, "unmatched operator ET")
 		}
@@ -2375,10 +2695,12 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		p.implicitText = false
 		p.textObject = nil
 		if len(p.textClips) != 0 {
-			if err := p.appendClip(Path{Text: p.textClips}); err != nil {
+			clips := slices.Clone(p.textClips)
+			clear(p.textClips)
+			p.textClips = p.textClips[:0]
+			if err := p.appendClip(Path{Text: clips}); err != nil {
 				return err
 			}
-			p.textClips = nil
 		}
 	case "Tf":
 		if len(a) != 2 {
@@ -2403,127 +2725,92 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		p.state.font = font
 		p.state.fontSize = size
 	case "Tc":
-		p.state.spacing = v[0]
+		v0, ok, err := p.numArg1(opName, a, offset)
+		if !ok {
+			return err
+		}
+		p.editExtra().spacing = v0
 	case "Tw":
-		p.state.wordSpacing = v[0]
+		v0, ok, err := p.numArg1(opName, a, offset)
+		if !ok {
+			return err
+		}
+		p.editExtra().wordSpacing = v0
 	case "Tz":
-		p.state.hscale = v[0] / 100
+		v0, ok, err := p.numArg1(opName, a, offset)
+		if !ok {
+			return err
+		}
+		p.editExtra().hscale = v0 / 100
 	case "TL":
-		p.state.leading = v[0]
+		v0, ok, err := p.numArg1(opName, a, offset)
+		if !ok {
+			return err
+		}
+		p.editExtra().leading = v0
 	case "Tr":
-		if v[0] < 0 || v[0] > 7 || v[0] != math.Trunc(v[0]) {
+		v0, ok, err := p.numArg1(opName, a, offset)
+		if !ok {
+			return err
+		}
+		if v0 < 0 || v0 > 7 || v0 != math.Trunc(v0) {
 			return p.operationWarningOp(offset, "invalid text rendering mode")
 		}
-		p.state.mode = int(v[0])
+		p.state.mode = uint8(v0)
 	case "Ts":
-		p.state.rise = v[0]
+		v0, ok, err := p.numArg1(opName, a, offset)
+		if !ok {
+			return err
+		}
+		p.editExtra().rise = v0
 	case "Tm":
-		p.textMatrix = Matrix(v)
-		p.lineMatrix = p.textMatrix
+		m, ok, err := p.numArg6(opName, a, offset)
+		if !ok {
+			return err
+		}
+		p.textMatrix = m
+		p.lineMatrix = m
 	case "Td", "TD":
-		next := p.lineMatrix.Mul(Matrix{1, 0, 0, 1, v[0], v[1]})
+		tx, ty, ok, err := p.numArg2(opName, a, offset)
+		if !ok {
+			return err
+		}
+		next := p.lineMatrix.Mul(Matrix{1, 0, 0, 1, tx, ty})
 		if !matrixFinite(next) {
 			return p.operationWarningOp(offset, "nonfinite text matrix")
 		}
 		if opName == "TD" {
-			p.state.leading = -v[1]
+			p.editExtra().leading = -ty
 		}
 		p.lineMatrix = next
 		p.textMatrix = next
 	case "T*":
-		next := p.lineMatrix.Mul(Matrix{1, 0, 0, 1, 0, -p.state.leading})
+		if ok, err := p.checkNoArgs(opName, a, offset); !ok {
+			return err
+		}
+		next := p.lineMatrix.Mul(Matrix{1, 0, 0, 1, 0, -p.state.readExtra().leading})
 		if !matrixFinite(next) {
 			return p.operationWarningOp(offset, "nonfinite text matrix")
 		}
 		p.lineMatrix = next
 		p.textMatrix = next
 	case "'", "\"":
-		if opName == "\"" {
-			if len(a) != 3 {
-				return fmt.Errorf("invalid quoted text")
-			}
-			var n [2]float64
-			if err := contentArgsNumbersInto(a[:2], n[:]); err != nil {
-				return err
-			}
-			p.state.wordSpacing = n[0]
-			p.state.spacing = n[1]
-			a = a[2:]
-		}
-		if err := p.operationArgs("T*", nil, offset); err != nil {
-			return err
-		}
-		return p.operationArgs("Tj", a, offset)
+		return p.opQuotedText(opName, a, offset)
 	case "Tj":
 		if len(a) != 1 {
 			return fmt.Errorf("invalid text operands")
 		}
-		var text String
-		var ok bool
-		if a[0].kind == contentArgObj {
-			text, ok = a[0].obj.(String)
-		}
+		text, ok := a[0].asBytes()
 		if !ok {
 			return fmt.Errorf("text operand is not a string")
 		}
 		return p.showText(text)
 	case "TJ":
-		if len(a) != 1 {
-			return fmt.Errorf("invalid text array")
-		}
-		var array Array
-		var ok bool
-		if a[0].kind == contentArgObj {
-			array, ok = a[0].obj.(Array)
-		}
-		if !ok {
-			return fmt.Errorf("text operand is not an array")
-		}
-		for _, item := range array {
-			switch v := item.(type) {
-			case String:
-				if err := p.showText(v); err != nil {
-					return err
-				}
-			case Integer:
-				if err := p.textState(); err != nil {
-					return err
-				}
-				shift := Matrix{1, 0, 0, 1, 0, 0}
-				if p.state.font.Vertical {
-					shift[5] = -float64(v) / 1000 * p.state.fontSize
-				} else {
-					shift[4] = -float64(v) / 1000 * p.state.fontSize * p.state.hscale
-				}
-				next := p.textMatrix.Mul(shift)
-				if !matrixFinite(next) {
-					return p.operationWarningOp(offset, "nonfinite text matrix")
-				}
-				p.textMatrix = next
-			case Real:
-				adj := float64(v)
-				if math.IsNaN(adj) || math.IsInf(adj, 0) {
-					return fmt.Errorf("nonfinite operand")
-				}
-				if err := p.textState(); err != nil {
-					return err
-				}
-				shift := Matrix{1, 0, 0, 1, 0, 0}
-				if p.state.font.Vertical {
-					shift[5] = -adj / 1000 * p.state.fontSize
-				} else {
-					shift[4] = -adj / 1000 * p.state.fontSize * p.state.hscale
-				}
-				next := p.textMatrix.Mul(shift)
-				if !matrixFinite(next) {
-					return p.operationWarningOp(offset, "nonfinite text matrix")
-				}
-				p.textMatrix = next
-			default:
-				return fmt.Errorf("nonnumeric operand")
-			}
-		}
+		return p.opTJ(a, offset)
 	case "sh":
+		if p.uncoloredType3 {
+			return nil
+		}
 		if len(a) != 1 {
 			return fmt.Errorf("invalid shading operands")
 		}
@@ -2531,7 +2818,6 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		if !ok {
 			return fmt.Errorf("invalid shading name")
 		}
-		p.sealClips()
 		return p.shadingFillName(name, offset)
 	case "Do":
 		if len(a) != 1 {
@@ -2565,35 +2851,29 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		}
 		return p.extStateName(name, offset)
 	case "ri":
-		if len(a) != 1 {
-			return fmt.Errorf("invalid rendering intent operands")
+		if p.uncoloredType3 {
+			return nil
 		}
-		intent, ok := a[0].asName()
-		if !ok {
-			return fmt.Errorf("invalid rendering intent")
-		}
-		normalized := normalizeRenderingIntent(intent)
-		if p.state.style.RenderingIntent != normalized {
-			p.state.style.RenderingIntent = normalized
-			p.state.fillICCValid = false
-			p.state.strokeICCValid = false
-		}
+		return p.opRenderingIntent(a)
 	case "i":
-		var n [1]float64
-		if err := contentArgsNumbersInto(a, n[:]); err != nil {
-			if p.visitor.Warning == nil {
-				return err
-			}
-			return p.operationWarningOp(offset, "invalid flatness ignored")
-		}
-		if n[0] < 0 || n[0] > 100 {
-			if p.visitor.Warning == nil {
-				return fmt.Errorf("invalid flatness")
-			}
-			return p.operationWarningOp(offset, "flatness out of range clamped")
-		}
+		return p.opFlatness(a, offset)
 	case "BMC", "BDC", "EMC", "MP", "DP":
 		return p.markedContentArgs(opName, a, offset)
+	case "BX":
+		if ok, err := p.checkNoArgs(opName, a, offset); !ok {
+			return err
+		}
+		p.compatibility++
+	case "EX":
+		if ok, err := p.checkNoArgs(opName, a, offset); !ok {
+			return err
+		}
+		if p.compatibility == 0 {
+			return p.operationWarningOp(offset, `unmatched operator "EX"`)
+		}
+		p.compatibility--
+	case "d0", "d1":
+		return p.opType3Metrics(opName, a, offset)
 	default:
 		if p.compatibility != 0 {
 			return nil
@@ -2602,6 +2882,678 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 			return p.operationWarningOp(offset, "unsupported content operator "+opName)
 		}
 		return &UnsupportedError{Feature: "content operator " + opName}
+	}
+	return nil
+}
+
+// opType3Metrics 处理Type3字符过程中的d0/d1度量与无色同步
+// 入参: opName 操作符名称, a 操作数切片, offset 流偏移
+// 返回: error 错误信息
+func (p *pageInterpreter) opType3Metrics(opName string, a []contentArg, offset int64) error {
+	var box Rectangle
+	if opName == "d0" {
+		if _, _, ok, err := p.numArg2(opName, a, offset); !ok {
+			return err
+		}
+	} else {
+		m, ok, err := p.numArg6(opName, a, offset)
+		if !ok {
+			return err
+		}
+		box = Rectangle{m[2], m[3], m[4], m[5]}
+	}
+	if !p.type3 {
+		return &UnsupportedError{Feature: "Type3 glyph metrics outside character procedure"}
+	}
+	if p.type3Metrics {
+		return nil
+	}
+	p.type3Metrics = true
+	p.uncoloredType3 = p.uncoloredType3 || opName == "d1"
+	if opName == "d1" {
+		syncStroke := func(state *graphicsState) {
+			ps := state.editPaint()
+			ps.stroke = ps.fill
+			ps.strokeSpace = ps.fillSpace
+			ps.strokePatternBase = ps.fillPatternBase
+			ps.strokeICC = ps.fillICC
+			ps.strokeICCValues = ps.fillICCValues
+			ps.strokeSeparation = ps.fillSeparation
+			ps.strokeDeviceN = ps.fillDeviceN
+			ps.strokeColor = ps.fillColor
+			ps.strokeICCValid = ps.fillICCValid
+			ps.strokeValidatedIntent = ps.fillValidatedIntent
+		}
+		syncStroke(&p.state)
+		for i := range p.stack {
+			syncStroke(&p.stack[i])
+		}
+		bounds := transformedBounds(box, p.state.matrix)
+		if !rectFinite(bounds) {
+			return p.operationWarningOp(offset, "nonfinite Type3 glyph bounds")
+		}
+		p.bounds = bounds
+	}
+	return nil
+}
+
+// opDash 解析虚线模式操作符，支持零装箱数字数组与传统Array对象
+// 入参: a 操作数切片, offset 流偏移
+// 返回: error 错误信息
+func (p *pageInterpreter) opDash(a []contentArg, offset int64) error {
+	resetSolid := func(msg string) error {
+		ex := p.editExtra()
+		ex.dash, ex.dashPhase = nil, 0
+		return p.operationWarningOp(offset, msg)
+	}
+	if len(a) != 2 {
+		if p.visitor.Warning == nil {
+			return fmt.Errorf("invalid dash operands")
+		}
+		return resetSolid("invalid dash operands; solid line default used")
+	}
+	var dash []float64
+	switch a[0].kind {
+	case contentArgTJ:
+		items := a[0].items
+		if len(items) > maxDashElements {
+			return fmt.Errorf("%w: dash array length limit exceeded", ErrStreamLimitExceeded)
+		}
+		if len(items) > 0 {
+			dash = make([]float64, len(items))
+			for i, item := range items {
+				if i&255 == 0 && p.ctx != nil {
+					if err := p.ctx.Err(); err != nil {
+						return err
+					}
+				}
+				if !item.isNum || math.IsNaN(item.num) || math.IsInf(item.num, 0) {
+					if p.visitor.Warning == nil {
+						return fmt.Errorf("nonnumeric operand")
+					}
+					return resetSolid("invalid dash pattern; solid line default used")
+				}
+				dash[i] = item.num
+			}
+		}
+	case contentArgObj:
+		values, ok := a[0].obj.(Array)
+		if !ok {
+			if p.visitor.Warning == nil {
+				return fmt.Errorf("invalid dash pattern")
+			}
+			return resetSolid("invalid dash pattern; solid line default used")
+		}
+		if len(values) > maxDashElements {
+			return fmt.Errorf("%w: dash array length limit exceeded", ErrStreamLimitExceeded)
+		}
+		var err error
+		dash, err = numbers(values, len(values))
+		if err != nil {
+			if p.visitor.Warning == nil {
+				return err
+			}
+			return resetSolid("invalid dash pattern; solid line default used")
+		}
+	default:
+		if p.visitor.Warning == nil {
+			return fmt.Errorf("invalid dash pattern")
+		}
+		return resetSolid("invalid dash pattern; solid line default used")
+	}
+	sum := 0.0
+	for i, n := range dash {
+		if i&255 == 0 && p.ctx != nil {
+			if err := p.ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if n < 0 {
+			if p.visitor.Warning == nil {
+				return fmt.Errorf("negative dash")
+			}
+			return resetSolid("negative dash; solid line default used")
+		}
+		sum += n
+	}
+	if len(dash) > 0 && sum == 0 {
+		if p.visitor.Warning == nil {
+			return fmt.Errorf("empty dash cycle")
+		}
+		return resetSolid("empty dash cycle; solid line default used")
+	}
+	if len(dash) > 0 && (math.IsInf(sum, 0) || math.IsNaN(sum)) {
+		if p.visitor.Warning == nil {
+			return fmt.Errorf("nonfinite dash cycle")
+		}
+		return resetSolid("nonfinite dash cycle; solid line default used")
+	}
+	phase, err := a[1].number()
+	if err != nil {
+		if p.visitor.Warning == nil {
+			return err
+		}
+		return resetSolid("invalid dash phase; solid line default used")
+	}
+	ex := p.editExtra()
+	ex.dash = dash
+	ex.dashPhase = phase
+	return nil
+}
+
+// opPaintPath 结束当前路径构建，按需绘制路径并提交待定裁剪
+// 入参: opName 路径绘制操作符, offset 流偏移
+// 返回: error 错误信息
+func (p *pageInterpreter) opPaintPath(opName string, offset int64) error {
+	if (opName == "s" || opName == "b" || opName == "b*") && p.hasPoint {
+		p.addPathOp(PathClose)
+	}
+	fill := opName == "f" || opName == "F" || opName == "f*" || opName == "B" || opName == "B*" || opName == "b" || opName == "b*"
+	stroke := opName == "S" || opName == "s" || opName == "B" || opName == "B*" || opName == "b" || opName == "b*"
+	evenOdd := opName == "f*" || opName == "B*" || opName == "b*"
+	fill, stroke = p.visiblePaint(fill, stroke)
+	if (fill || stroke) && len(p.pathBuildOps) != 0 && !p.hasPoint {
+		if p.visitor.Warning == nil {
+			return fmt.Errorf("empty painted path")
+		}
+		p.visitor.Warning(Diagnostic{Offset: offset, Message: "empty painted path ignored"})
+		if err := p.ctx.Err(); err != nil {
+			return err
+		}
+		fill, stroke = false, false
+	}
+	var delivered Path
+	deliveredReady := false
+	if (fill || stroke) && len(p.pathBuildOps) > 0 {
+		if err := p.validatePaint(fill, stroke); err != nil {
+			return err
+		}
+		style := p.state.toStyle()
+		var strokeMatrix Matrix
+		if stroke {
+			m := p.state.matrix
+			sx, sy := math.Hypot(m[0], m[1]), math.Hypot(m[2], m[3])
+			uniform := sx > 0 && sy > 0 && !math.IsNaN(sx) && !math.IsInf(sx, 0) && !math.IsNaN(sy) && !math.IsInf(sy, 0)
+			if uniform {
+				cos := math.Abs((m[0]/sx)*(m[2]/sy) + (m[1]/sx)*(m[3]/sy))
+				uniform = cos <= 1e-8 && math.Abs(sx-sy) <= 1e-8*math.Max(sx, sy)
+			}
+			if uniform {
+				lineWidth, dashPhase := style.LineWidth*sx, style.DashPhase*sx
+				var scaledDash []float64
+				finite := !math.IsNaN(lineWidth) && !math.IsInf(lineWidth, 0) && !math.IsNaN(dashPhase) && !math.IsInf(dashPhase, 0)
+				if finite && len(style.Dash) != 0 {
+					if sx == 1 {
+						var err error
+						finite, err = dashCycleValid(p.ctx, style.Dash)
+						if err != nil {
+							return err
+						}
+						if finite {
+							scaledDash = style.Dash
+						}
+					} else {
+						scaledDash = make([]float64, len(style.Dash))
+						sum := 0.0
+						for n, value := range style.Dash {
+							if n&255 == 0 && p.ctx != nil {
+								if err := p.ctx.Err(); err != nil {
+									return err
+								}
+							}
+							scaledDash[n] = value * sx
+							if scaledDash[n] < 0 || math.IsNaN(scaledDash[n]) || math.IsInf(scaledDash[n], 0) {
+								finite = false
+								break
+							}
+							sum += scaledDash[n]
+						}
+						if sum == 0 || math.IsInf(sum, 0) || math.IsNaN(sum) {
+							finite = false
+						}
+					}
+				}
+				if finite {
+					style.LineWidth, style.Dash, style.DashPhase = lineWidth, scaledDash, dashPhase
+				} else {
+					uniform = false
+				}
+			}
+			if !uniform {
+				if len(style.Dash) != 0 {
+					validDash, err := dashCycleValid(p.ctx, style.Dash)
+					if err != nil {
+						return err
+					}
+					if !validDash {
+						if p.visitor.Warning == nil {
+							return fmt.Errorf("nonfinite dash cycle")
+						}
+						style.Dash, style.DashPhase = nil, 0
+						if err := p.operationWarningOp(offset, "nonfinite dash cycle; solid line default used"); err != nil {
+							return err
+						}
+					}
+				}
+				strokeMatrix = Matrix{m[0], m[1], m[2], m[3], 0, 0}
+				if _, ok := strokeMatrix.Inverse(); !ok {
+					if p.visitor.Warning == nil {
+						return &UnsupportedError{Feature: "singular path stroke"}
+					}
+					p.visitor.Warning(Diagnostic{Offset: offset, Message: "singular path stroke ignored"})
+					if err := p.ctx.Err(); err != nil {
+						return err
+					}
+					stroke = false
+					strokeMatrix = Matrix{}
+				}
+			}
+		}
+		if fill || stroke {
+			if p.visitor.Path == nil {
+				return fmt.Errorf("path visitor missing")
+			}
+			delivered = p.buildDeliveredPath(evenOdd, p.visitor.BorrowPaths && !p.pendingClip)
+			deliveredReady = !p.visitor.BorrowPaths || p.pendingClip
+			if err := p.visitor.Path(PathMark{Sequence: p.sequence, Path: delivered, Style: style, Fill: fill, Stroke: stroke, StrokeMatrix: strokeMatrix}); err != nil {
+				return err
+			}
+		}
+	}
+	if p.pendingClip {
+		var clip Path
+		if deliveredReady {
+			clip = delivered
+			clip.EvenOdd = p.clipEvenOdd
+		} else {
+			clip = p.buildDeliveredPath(p.clipEvenOdd, false)
+		}
+		if err := p.appendClip(clip); err != nil {
+			return err
+		}
+	}
+	p.pathBuildOps = p.pathBuildOps[:0]
+	p.pathBuildPts = p.pathBuildPts[:0]
+	p.hasPoint = false
+	p.pendingClip = false
+	return nil
+}
+
+// opDeviceColor 设置设备灰度、RGB或CMYK颜色，按需回退Default*重映射色彩空间
+// 入参: raw 原始颜色分量, count 分量数, name 设备空间名, fill 是否填充色, offset 流偏移
+// 返回: error 错误信息
+func (p *pageInterpreter) opDeviceColor(raw [4]float64, count int, name Name, fill bool, offset int64) error {
+	for i := range count {
+		raw[i] = math.Max(0, math.Min(1, raw[i]))
+	}
+	if p.resources["ColorSpace"] == nil && p.reader.deviceProfile == nil {
+		return p.setDeviceColor(raw[:count], name, fill)
+	}
+	object, err := p.resolveDefaultDeviceSpace(name)
+	if err != nil {
+		return err
+	}
+	if model, ok := object.(Name); ok && (model == "DeviceGray" || model == "DeviceRGB" || model == "DeviceCMYK") {
+		return p.setDeviceColor(raw[:count], model, fill)
+	}
+	if err := p.selectNamedColorSpace(name, fill); err != nil {
+		return err
+	}
+	var valArgs [4]contentArg
+	for i := range count {
+		valArgs[i] = contentArg{kind: contentArgReal, num: raw[i]}
+	}
+	operator := "scn"
+	if !fill {
+		operator = "SCN"
+	}
+	return p.operationArgs(operator, valArgs[:count], offset)
+}
+
+// opColorValue 处理sc/scn/SC/SCN当前色彩空间分量设置
+// 入参: opName 操作符名称, a 操作数切片, offset 流偏移
+// 返回: error 错误信息
+func (p *pageInterpreter) opColorValue(opName string, a []contentArg, offset int64) error {
+	ps := p.state.readPaint()
+	isFill := opName == "sc" || opName == "scn"
+	space := ps.fillSpace
+	patternBase := ps.fillPatternBase
+	profile := ps.fillICC
+	separation := ps.fillSeparation
+	deviceN := ps.fillDeviceN
+	calibrated := ps.fillColor
+	if !isFill {
+		space = ps.strokeSpace
+		patternBase = ps.strokePatternBase
+		profile = ps.strokeICC
+		separation = ps.strokeSeparation
+		deviceN = ps.strokeDeviceN
+		calibrated = ps.strokeColor
+	}
+	intent := p.state.readExtra().renderingIntent
+	if space == "Lab" || space == "CalRGB" || space == "CalGray" || space == "Indexed" {
+		count := 3
+		if space == "Indexed" || space == "CalGray" {
+			count = 1
+		}
+		var valBuf [4]float64
+		values := valBuf[:count]
+		if err := contentArgsNumbersInto(a, values); err != nil {
+			return err
+		}
+		paint, err := calibrated.paint(values)
+		if err != nil {
+			return err
+		}
+		dst := p.editPaint()
+		if isFill {
+			paint.Alpha = dst.fill.Alpha
+			dst.fill = paint
+			dst.fillICCValid = true
+			dst.fillValidatedIntent = intent
+		} else {
+			paint.Alpha = dst.stroke.Alpha
+			dst.stroke = paint
+			dst.strokeICCValid = true
+			dst.strokeValidatedIntent = intent
+		}
+		return nil
+	}
+	if space == "DeviceN" {
+		var valBuf [8]float64
+		var values []float64
+		if deviceN.components <= len(valBuf) {
+			values = valBuf[:deviceN.components]
+		} else {
+			values = make([]float64, deviceN.components)
+		}
+		if err := contentArgsNumbersInto(a, values); err != nil {
+			return err
+		}
+		paint, err := deviceN.paint(values, intent)
+		if err != nil {
+			return err
+		}
+		dst := p.editPaint()
+		if isFill {
+			paint.Alpha = dst.fill.Alpha
+			dst.fill = paint
+			dst.fillICCValid = true
+			dst.fillValidatedIntent = intent
+		} else {
+			paint.Alpha = dst.stroke.Alpha
+			dst.stroke = paint
+			dst.strokeICCValid = true
+			dst.strokeValidatedIntent = intent
+		}
+		return nil
+	}
+	if space == "Separation" {
+		if len(a) != 1 {
+			return fmt.Errorf("expected 1 operands, got %d", len(a))
+		}
+		tint, err := a[0].number()
+		if err != nil {
+			return err
+		}
+		paint, err := separation.paint(tint, intent)
+		if err != nil {
+			return err
+		}
+		dst := p.editPaint()
+		if isFill {
+			paint.Alpha = dst.fill.Alpha
+			dst.fill = paint
+			dst.fillICCValid = true
+			dst.fillValidatedIntent = intent
+		} else {
+			paint.Alpha = dst.stroke.Alpha
+			dst.stroke = paint
+			dst.strokeICCValid = true
+			dst.strokeValidatedIntent = intent
+		}
+		return nil
+	}
+	if space == "ICCBased" {
+		var valBuf [4]float64
+		count := profile.components()
+		var values []float64
+		if count <= len(valBuf) {
+			values = valBuf[:count]
+		} else {
+			values = make([]float64, count)
+		}
+		if err := contentArgsNumbersInto(a, values); err != nil {
+			return err
+		}
+		paint, err := profile.paint(values, intent)
+		if err != nil {
+			return err
+		}
+		dst := p.editPaint()
+		if isFill {
+			copy(dst.fillICCValues[:], values)
+			paint.Alpha = dst.fill.Alpha
+			dst.fill = paint
+			dst.fillICCValid = true
+			dst.fillValidatedIntent = intent
+		} else {
+			copy(dst.strokeICCValues[:], values)
+			paint.Alpha = dst.stroke.Alpha
+			dst.stroke = paint
+			dst.strokeICCValid = true
+			dst.strokeValidatedIntent = intent
+		}
+		return nil
+	}
+	if space == "Pattern" {
+		return p.opPatternColor(a, isFill, patternBase, intent, offset)
+	}
+	count := 1
+	if space == "DeviceRGB" {
+		count = 3
+	} else if space == "DeviceCMYK" {
+		count = 4
+	}
+	var valBuf [4]float64
+	values := valBuf[:count]
+	if err := contentArgsNumbersInto(a, values); err != nil {
+		return p.operationWarningOp(offset, "invalid color operands: "+err.Error())
+	}
+	return p.setDeviceColor(values, space, isFill)
+}
+
+// opPatternColor 解析Pattern空间的平铺或着色图案画刷设置
+// 入参: a 操作数切片, isFill 是否填充色, patternBase 无色图案底层空间, intent 当前渲染意图, offset 流偏移
+// 返回: error 错误信息
+func (p *pageInterpreter) opPatternColor(a []contentArg, isFill bool, patternBase *patternColorSpace, intent Name, offset int64) error {
+	if len(a) == 0 {
+		return fmt.Errorf("missing pattern name")
+	}
+	name, ok := a[len(a)-1].asName()
+	if !ok {
+		return fmt.Errorf("invalid pattern name")
+	}
+	ps := p.state.readPaint()
+	paint := ps.fill
+	if !isFill {
+		paint = ps.stroke
+	}
+	pattern, err := p.tilingPattern(name)
+	if err != nil {
+		return err
+	}
+	if patternBase != nil && (pattern == nil || pattern.PaintType == 1) {
+		if err := p.operationWarningOp(offset, "colored pattern does not use its declared base color space"); err != nil {
+			return err
+		}
+		patternBase = nil
+		a = a[len(a)-1:]
+	}
+	var patternICC *iccColorSpace
+	var patternICCValues [4]float64
+	if patternBase != nil {
+		var patternValBuf [8]float64
+		values, err := patternBaseColorArgs(&paint, patternBase, a[:len(a)-1], intent, &patternValBuf)
+		if err != nil {
+			return err
+		}
+		if patternBase.blending != nil && patternBase.blending.profile != nil && patternBase.blending.profile.alternate != nil {
+			patternICC = patternBase.blending.profile
+			copy(patternICCValues[:], values)
+		}
+	} else if len(a) != 1 {
+		return fmt.Errorf("invalid colored pattern operands")
+	}
+	if pattern != nil {
+		if pattern.PaintType == 2 && patternBase == nil || pattern.PaintType == 1 && patternBase != nil {
+			return fmt.Errorf("pattern paint type does not match color space")
+		}
+		if pattern.PaintType == 1 {
+			paint = Paint{Alpha: paint.Alpha, Tiling: pattern}
+		} else {
+			paint.Tiling, paint.Axial, paint.Radial, paint.Mesh, paint.Function, paint.Shading = pattern, nil, nil, nil, nil, nil
+		}
+		dst := p.editPaint()
+		if isFill {
+			dst.fillICC, dst.fillICCValues = patternICC, patternICCValues
+			dst.fill = paint
+			dst.fillICCValid = true
+			dst.fillValidatedIntent = intent
+		} else {
+			dst.strokeICC, dst.strokeICCValues = patternICC, patternICCValues
+			dst.stroke = paint
+			dst.strokeICCValid = true
+			dst.strokeValidatedIntent = intent
+		}
+		return nil
+	}
+	if patternBase != nil {
+		return fmt.Errorf("shading pattern cannot use a base color space")
+	}
+	gradient, err := p.shadingPattern(name)
+	if err != nil {
+		return err
+	}
+	dst := p.editPaint()
+	if isFill {
+		dst.fillICC, dst.fillICCValues = nil, [4]float64{}
+		gradient.Alpha = dst.fill.Alpha
+		dst.fill = gradient
+		dst.fillICCValid = true
+		dst.fillValidatedIntent = intent
+	} else {
+		dst.strokeICC, dst.strokeICCValues = nil, [4]float64{}
+		gradient.Alpha = dst.stroke.Alpha
+		dst.stroke = gradient
+		dst.strokeICCValid = true
+		dst.strokeValidatedIntent = intent
+	}
+	return nil
+}
+
+// opQuotedText 处理引号文字操作符'与"
+// 入参: opName 操作符名称, a 操作数切片, offset 流偏移
+// 返回: error 错误信息
+func (p *pageInterpreter) opQuotedText(opName string, a []contentArg, offset int64) error {
+	if opName == "\"" {
+		if len(a) != 3 {
+			return fmt.Errorf("invalid quoted text")
+		}
+		ws, err := a[0].number()
+		if err != nil {
+			return err
+		}
+		cs, err := a[1].number()
+		if err != nil {
+			return err
+		}
+		ex := p.editExtra()
+		ex.wordSpacing = ws
+		ex.spacing = cs
+		a = a[2:]
+	}
+	if err := p.operationArgs("T*", nil, offset); err != nil {
+		return err
+	}
+	return p.operationArgs("Tj", a, offset)
+}
+
+// opTJ 处理TJ数组文字操作符，优先消费零装箱扁平数组并单次合并交付TextMark
+// 入参: a 操作数切片, offset 流偏移
+// 返回: error 错误信息
+func (p *pageInterpreter) opTJ(a []contentArg, offset int64) error {
+	if len(a) != 1 {
+		return fmt.Errorf("invalid text array")
+	}
+	if a[0].kind == contentArgTJ {
+		return p.showTextArray(a[0].items, offset)
+	}
+	var array Array
+	var ok bool
+	if a[0].kind == contentArgObj {
+		array, ok = a[0].obj.(Array)
+	}
+	if !ok {
+		return fmt.Errorf("text operand is not an array")
+	}
+	p.tjScratch = p.tjScratch[:0]
+	for _, item := range array {
+		switch v := item.(type) {
+		case String:
+			p.tjScratch = append(p.tjScratch, tjItem{raw: v})
+		case Integer:
+			p.tjScratch = append(p.tjScratch, tjItem{num: float64(v), isNum: true})
+		case Real:
+			adj := float64(v)
+			if math.IsNaN(adj) || math.IsInf(adj, 0) {
+				return fmt.Errorf("nonfinite operand")
+			}
+			p.tjScratch = append(p.tjScratch, tjItem{num: adj, isNum: true})
+		default:
+			return fmt.Errorf("nonnumeric operand")
+		}
+	}
+	return p.showTextArray(p.tjScratch, offset)
+}
+
+// opRenderingIntent 处理ri渲染意图操作符
+// 入参: a 操作数切片
+// 返回: error 错误信息
+func (p *pageInterpreter) opRenderingIntent(a []contentArg) error {
+	if len(a) != 1 {
+		return fmt.Errorf("invalid rendering intent operands")
+	}
+	intent, ok := a[0].asName()
+	if !ok {
+		return fmt.Errorf("invalid rendering intent")
+	}
+	normalized := normalizeRenderingIntent(intent)
+	if p.state.readExtra().renderingIntent != normalized {
+		p.editExtra().renderingIntent = normalized
+		ps := p.editPaint()
+		ps.fillICCValid = false
+		ps.strokeICCValid = false
+	}
+	return nil
+}
+
+// opFlatness 处理i平滑度容差操作符
+// 入参: a 操作数切片, offset 流偏移
+// 返回: error 错误信息
+func (p *pageInterpreter) opFlatness(a []contentArg, offset int64) error {
+	var n [1]float64
+	if err := contentArgsNumbersInto(a, n[:]); err != nil {
+		if p.visitor.Warning == nil {
+			return err
+		}
+		return p.operationWarningOp(offset, "invalid flatness ignored")
+	}
+	if n[0] < 0 || n[0] > 100 {
+		if p.visitor.Warning == nil {
+			return fmt.Errorf("invalid flatness")
+		}
+		return p.operationWarningOp(offset, "flatness out of range clamped")
 	}
 	return nil
 }
@@ -2638,12 +3590,118 @@ func (p *pageInterpreter) textState() error {
 			return err
 		}
 		p.inText, p.implicitText = true, true
-		p.textObject = &TextObject{Knockout: !p.state.nonKnockout}
+		p.textObject = p.allocTextObject(!p.state.nonKnockout)
 	}
 	if p.textObject == nil || p.textObject.Knockout == p.state.nonKnockout {
-		p.textObject = &TextObject{Knockout: !p.state.nonKnockout}
+		p.textObject = p.allocTextObject(!p.state.nonKnockout)
 	}
 	return p.ctx.Err()
+}
+
+// resolveTextMode 计算当前字体的有效文字绘制模式并校验所用画刷
+// 返回: int 有效绘制模式, error 颜色或校验错误
+func (p *pageInterpreter) resolveTextMode() (int, error) {
+	mode := int(p.state.mode)
+	if p.state.font.Subtype == "Type3" {
+		if p.hidden {
+			return 3, nil
+		}
+		if mode != 3 {
+			fill, _ := p.visiblePaint(true, false)
+			if err := p.validatePaint(fill, false); err != nil {
+				return 0, err
+			}
+			mode = 0
+		}
+		return mode, nil
+	}
+	paintMode := mode % 4
+	fill, stroke := p.visiblePaint(paintMode == 0 || paintMode == 2, paintMode == 1 || paintMode == 2)
+	if err := p.validatePaint(fill, stroke); err != nil {
+		return 0, err
+	}
+	switch {
+	case fill && stroke:
+		paintMode = 2
+	case fill:
+		paintMode = 0
+	case stroke:
+		paintMode = 1
+	default:
+		paintMode = 3
+	}
+	return mode/4*4 + paintMode, nil
+}
+
+// deliverTextMark 将已计算定位的字形序列交付访问器并记录文字裁剪
+// 入参: glyphs 字形列表, positions 定位列表, baseTextMatrix 基线文字矩阵, mode 绘制模式, offset 流偏移
+// 返回: error 坐标、访问器或取消错误
+func (p *pageInterpreter) deliverTextMark(glyphs []Glyph, positions []Point, baseTextMatrix Matrix, mode int, offset int64) error {
+	if len(glyphs) == 0 || (p.hidden && mode < 4) {
+		return nil
+	}
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	if p.visitor.Text == nil {
+		return fmt.Errorf("text visitor missing")
+	}
+	combined := p.state.matrix.Mul(baseTextMatrix)
+	if !matrixFinite(combined) {
+		return p.operationWarningOp(offset, "nonfinite text matrix")
+	}
+	ex := p.state.readExtra()
+	scaledSize := p.state.fontSize * ex.hscale
+	if math.IsNaN(scaledSize) || math.IsInf(scaledSize, 0) {
+		return p.operationWarningOp(offset, "nonfinite text position")
+	}
+	for _, pos := range positions {
+		if !pointFinite(combined.Apply(pos)) {
+			return p.operationWarningOp(offset, "nonfinite text position")
+		}
+	}
+	deliveredGlyphs := p.allocGlyphs(len(glyphs))
+	copy(deliveredGlyphs, glyphs)
+	deliveredPos := p.allocPositions(len(positions))
+	copy(deliveredPos, positions)
+	mark := TextMark{
+		Object:          p.textObject,
+		Sequence:        p.sequence,
+		Replacement:     p.replacement,
+		Font:            p.state.font,
+		Glyphs:          deliveredGlyphs,
+		Positions:       deliveredPos,
+		Matrix:          combined,
+		StrokeMatrix:    p.state.matrix,
+		Size:            p.state.fontSize,
+		HorizontalScale: ex.hscale,
+		Style:           p.state.toStyle(),
+		Mode:            mode,
+		depth:           p.depth,
+		glyphStreams:    p.glyphStreams,
+		formStreams:     p.formStreams,
+		patternStreams:  p.patternStreams,
+		halftones:       p.visitor.Halftones,
+	}
+	if mark.Font.Subtype == "Type3" {
+		mark.page = p.page
+		mark.Resources = p.pageResources
+		stateCopy := p.state.detach()
+		mark.state = &stateCopy
+		mark.maskGroup = p.maskGroup
+		mark.blendingSpace = p.blendingSpace
+		mark.opaqueGroup = p.opaqueGroup
+		mark.uncoloredPattern = p.uncoloredPattern
+		mark.uncoloredType3 = p.uncoloredType3
+		mark.patternMatrix = p.patternMatrix
+		mark.bounds = p.bounds
+		mark.walk = p.walk
+	}
+	if mark.Mode >= 4 {
+		mark.Clip = &TextClip{Font: mark.Font, Glyphs: deliveredGlyphs, Positions: deliveredPos, Matrix: mark.Matrix, Size: mark.Size, HorizontalScale: mark.HorizontalScale}
+		p.textClips = append(p.textClips, mark.Clip)
+	}
+	return p.visitor.Text(mark)
 }
 
 // showText 保留逐字定位并更新文字矩阵
@@ -2653,40 +3711,25 @@ func (p *pageInterpreter) showText(data []byte) error {
 	if err := p.textState(); err != nil {
 		return err
 	}
-	mode := p.state.mode
-	if p.state.font.Subtype == "Type3" {
-		if p.hidden {
-			mode = 3
-		} else if mode != 3 {
-			fill, _ := p.visiblePaint(true, false)
-			if err := p.validatePaint(fill, false); err != nil {
-				return err
-			}
-			mode = 0
-		}
-	} else {
-		paintMode := mode % 4
-		fill, stroke := p.visiblePaint(paintMode == 0 || paintMode == 2, paintMode == 1 || paintMode == 2)
-		if err := p.validatePaint(fill, stroke); err != nil {
-			return err
-		}
-		switch {
-		case fill && stroke:
-			paintMode = 2
-		case fill:
-			paintMode = 0
-		case stroke:
-			paintMode = 1
-		default:
-			paintMode = 3
-		}
-		mode = mode/4*4 + paintMode
-	}
-	glyphs, err := p.state.font.DecodeContext(p.ctx, data)
+	mode, err := p.resolveTextMode()
 	if err != nil {
 		return err
 	}
-	positions := make([]Point, len(glyphs))
+	glyphs, err := p.state.font.DecodeInto(p.ctx, data, p.glyphScratch[:0])
+	p.glyphScratch = glyphs
+	if err != nil {
+		return err
+	}
+	ex := p.state.readExtra()
+	fontSize, hscale, spacing, wordSpacing, rise := p.state.fontSize, ex.hscale, ex.spacing, ex.wordSpacing, ex.rise
+	vertical := p.state.font.Vertical
+	positions := p.posScratch[:0]
+	if cap(positions) < len(glyphs) {
+		positions = make([]Point, len(glyphs))
+	} else {
+		positions = positions[:len(glyphs)]
+	}
+	p.posScratch = positions
 	advance := Point{}
 	for n, glyph := range glyphs {
 		if n&255 == 0 {
@@ -2694,76 +3737,136 @@ func (p *pageInterpreter) showText(data []byte) error {
 				return err
 			}
 		}
-		spacing := p.state.spacing
+		sp := spacing
 		if glyph.WordSpace {
-			spacing += p.state.wordSpacing
+			sp += wordSpacing
 		}
-		if p.state.font.Vertical {
-			positions[n] = Point{-glyph.Vertical.Origin.X / 1000 * p.state.fontSize * p.state.hscale, advance.Y - glyph.Vertical.Origin.Y/1000*p.state.fontSize + p.state.rise}
-			advance.Y += glyph.Vertical.Advance/1000*p.state.fontSize + spacing
+		if vertical {
+			positions[n] = Point{-glyph.Vertical.Origin.X / 1000 * fontSize * hscale, advance.Y - glyph.Vertical.Origin.Y/1000*fontSize + rise}
+			advance.Y += glyph.Vertical.Advance/1000*fontSize + sp
 		} else {
-			positions[n] = Point{advance.X, p.state.rise}
-			advance.X += (glyph.Width/1000*p.state.fontSize + spacing) * p.state.hscale
+			positions[n] = Point{advance.X, rise}
+			advance.X += (glyph.Width/1000*fontSize + sp) * hscale
 		}
 		if !pointFinite(positions[n]) || !pointFinite(advance) {
 			return p.operationWarning(Operation{Operator: "Tj"}, "nonfinite text position")
 		}
 	}
-	if len(glyphs) > 0 && (!p.hidden || mode >= 4) {
-		if err := p.ctx.Err(); err != nil {
-			return err
-		}
-		if p.visitor.Text == nil {
-			return fmt.Errorf("text visitor missing")
-		}
-		combined := p.state.matrix.Mul(p.textMatrix)
-		if !matrixFinite(combined) {
-			return p.operationWarning(Operation{Operator: "Tj"}, "nonfinite text matrix")
-		}
-		scaledSize := p.state.fontSize * p.state.hscale
-		if math.IsNaN(scaledSize) || math.IsInf(scaledSize, 0) {
-			return p.operationWarning(Operation{Operator: "Tj"}, "nonfinite text position")
-		}
-		for _, pos := range positions {
-			if !pointFinite(combined.Apply(pos)) {
-				return p.operationWarning(Operation{Operator: "Tj"}, "nonfinite text position")
-			}
-		}
-		p.sealClips()
-		mark := TextMark{Object: p.textObject, Replacement: p.replacement, Font: p.state.font, Glyphs: glyphs, Positions: positions, Matrix: combined, StrokeMatrix: p.state.matrix, Size: p.state.fontSize, HorizontalScale: p.state.hscale, Style: p.state.style, Mode: mode}
-		mark.Sequence = p.sequence
-		if mark.Font.Subtype == "Type3" {
-			mark.page = p.page
-			mark.Resources = p.pageResources
-			stateCopy := p.state
-			mark.state = &stateCopy
-			mark.maskGroup = p.maskGroup
-			mark.blendingSpace = p.blendingSpace
-			mark.opaqueGroup = p.opaqueGroup
-			mark.uncoloredPattern = p.uncoloredPattern
-			mark.uncoloredType3 = p.uncoloredType3
-			mark.patternMatrix = p.patternMatrix
-			mark.bounds = p.bounds
-			mark.walk = p.walk
-		}
-		mark.depth = p.depth
-		mark.glyphStreams = p.glyphStreams
-		mark.formStreams = p.formStreams
-		mark.patternStreams = p.patternStreams
-		mark.halftones = p.visitor.Halftones
-		if mark.Mode >= 4 {
-			mark.Clip = &TextClip{Font: mark.Font, Glyphs: glyphs, Positions: positions, Matrix: mark.Matrix, Size: mark.Size, HorizontalScale: mark.HorizontalScale}
-			p.textClips = append(p.textClips, mark.Clip)
-		}
-		if err := p.visitor.Text(mark); err != nil {
-			return err
-		}
+	if err := p.deliverTextMark(glyphs, positions, p.textMatrix, mode, 0); err != nil {
+		return err
 	}
 	next := p.textMatrix.Mul(Matrix{1, 0, 0, 1, advance.X, advance.Y})
 	if !matrixFinite(next) {
 		return p.operationWarning(Operation{Operator: "Tj"}, "nonfinite text matrix")
 	}
 	p.textMatrix = next
+	return nil
+}
+
+// showTextArray 单次合并解释整条TJ数组，精确累计每个字形位置与字距偏移后交付单次TextMark
+// 入参: items 扁平TJ元素列表, offset 流偏移
+// 返回: error 错误信息
+func (p *pageInterpreter) showTextArray(items []tjItem, offset int64) error {
+	if len(items) == 0 {
+		return nil
+	}
+	baseMatrix := p.textMatrix
+	glyphs := p.glyphScratch[:0]
+	positions := p.posScratch[:0]
+	ex := p.state.readExtra()
+	fontSize, hscale, spacing, wordSpacing, rise := p.state.fontSize, ex.hscale, ex.spacing, ex.wordSpacing, ex.rise
+	advance := Point{}
+	stateChecked := false
+	modeReady := false
+	mode := 0
+	vertical := false
+	for idx, item := range items {
+		if idx&255 == 0 {
+			if err := p.ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if item.isNum {
+			if math.IsNaN(item.num) || math.IsInf(item.num, 0) {
+				return fmt.Errorf("nonfinite operand")
+			}
+			if !stateChecked {
+				if err := p.textState(); err != nil {
+					return err
+				}
+				stateChecked = true
+				vertical = p.state.font.Vertical
+			}
+			if vertical {
+				advance.Y += -item.num / 1000 * fontSize
+			} else {
+				advance.X += -item.num / 1000 * fontSize * hscale
+			}
+			if !pointFinite(advance) || !matrixFinite(baseMatrix.Mul(Matrix{1, 0, 0, 1, advance.X, advance.Y})) {
+				return p.operationWarningOp(offset, "nonfinite text matrix")
+			}
+			continue
+		}
+		if !stateChecked {
+			if err := p.textState(); err != nil {
+				return err
+			}
+			stateChecked = true
+			vertical = p.state.font.Vertical
+		}
+		if !modeReady {
+			var err error
+			mode, err = p.resolveTextMode()
+			if err != nil {
+				return err
+			}
+			modeReady = true
+		}
+		start := len(glyphs)
+		var err error
+		glyphs, err = p.state.font.DecodeInto(p.ctx, item.raw, glyphs)
+		p.glyphScratch = glyphs
+		if err != nil {
+			return err
+		}
+		for n := start; n < len(glyphs); n++ {
+			if n&255 == 0 {
+				if err := p.ctx.Err(); err != nil {
+					return err
+				}
+			}
+			glyph := glyphs[n]
+			sp := spacing
+			if glyph.WordSpace {
+				sp += wordSpacing
+			}
+			var pos Point
+			if vertical {
+				pos = Point{-glyph.Vertical.Origin.X / 1000 * fontSize * hscale, advance.Y - glyph.Vertical.Origin.Y/1000*fontSize + rise}
+				advance.Y += glyph.Vertical.Advance/1000*fontSize + sp
+			} else {
+				pos = Point{advance.X, rise}
+				advance.X += (glyph.Width/1000*fontSize + sp) * hscale
+			}
+			if !pointFinite(pos) || !pointFinite(advance) {
+				return p.operationWarningOp(offset, "nonfinite text position")
+			}
+			positions = append(positions, pos)
+		}
+		p.posScratch = positions
+	}
+	if len(glyphs) > 0 {
+		if err := p.deliverTextMark(glyphs, positions, baseMatrix, mode, offset); err != nil {
+			return err
+		}
+	}
+	if stateChecked {
+		next := baseMatrix.Mul(Matrix{1, 0, 0, 1, advance.X, advance.Y})
+		if !matrixFinite(next) {
+			return p.operationWarningOp(offset, "nonfinite text matrix")
+		}
+		p.textMatrix = next
+	}
 	return nil
 }
 
@@ -2774,21 +3877,22 @@ func (p *pageInterpreter) visiblePaint(fill, stroke bool) (bool, bool) {
 	if p.hidden {
 		return false, false
 	}
-	fill, stroke = fill && p.paintVisible(p.state.style.Fill), stroke && p.paintVisible(p.state.style.Stroke)
-	if s := p.state.fillPatternBase; p.state.fillSpace == "Pattern" && s != nil && s.invisible {
-		if f := p.state.style.Fill; !(f.Tiling != nil && f.Tiling.PaintType == 1 || f.Axial != nil || f.Radial != nil || f.Mesh != nil || f.Function != nil || f.Shading != nil) {
+	ps := p.state.readPaint()
+	fill, stroke = fill && p.paintVisible(ps.fill), stroke && p.paintVisible(ps.stroke)
+	if s := ps.fillPatternBase; ps.fillSpace == "Pattern" && s != nil && s.invisible {
+		if f := ps.fill; !(f.Tiling != nil && f.Tiling.PaintType == 1 || f.Axial != nil || f.Radial != nil || f.Mesh != nil || f.Function != nil || f.Shading != nil) {
 			fill = fill && f.Colorant != nil
 		}
 	}
-	if s := p.state.strokePatternBase; p.state.strokeSpace == "Pattern" && s != nil && s.invisible {
-		if st := p.state.style.Stroke; !(st.Tiling != nil && st.Tiling.PaintType == 1 || st.Axial != nil || st.Radial != nil || st.Mesh != nil || st.Function != nil || st.Shading != nil) {
+	if s := ps.strokePatternBase; ps.strokeSpace == "Pattern" && s != nil && s.invisible {
+		if st := ps.stroke; !(st.Tiling != nil && st.Tiling.PaintType == 1 || st.Axial != nil || st.Radial != nil || st.Mesh != nil || st.Function != nil || st.Shading != nil) {
 			stroke = stroke && st.Colorant != nil
 		}
 	}
-	if s := p.state.fillSeparation; p.state.fillSpace == "Separation" && s != nil && s.name == "None" {
+	if s := ps.fillSeparation; ps.fillSpace == "Separation" && s != nil && s.name == "None" {
 		fill = false
 	}
-	if s := p.state.strokeSeparation; p.state.strokeSpace == "Separation" && s != nil && s.name == "None" {
+	if s := ps.strokeSeparation; ps.strokeSpace == "Separation" && s != nil && s.name == "None" {
 		stroke = false
 	}
 	return fill, stroke
@@ -2883,7 +3987,7 @@ func (p *pageInterpreter) image(stream *Stream) error {
 		return err
 	}
 	if image.Intent == "" {
-		image.Intent = normalizeRenderingIntent(p.state.style.RenderingIntent)
+		image.Intent = normalizeRenderingIntent(p.state.readExtra().renderingIntent)
 	}
 	if !image.ImageMask {
 		visible, err := p.colorSpaceVisible(image.ColorSpace)
@@ -2914,8 +4018,7 @@ func (p *pageInterpreter) image(stream *Stream) error {
 	if p.visitor.Image == nil {
 		return fmt.Errorf("image visitor missing")
 	}
-	p.sealClips()
-	style := p.state.style
+	style := p.state.toStyle()
 	if style.SoftMask != nil {
 		soft, err := image.HasSoftMaskContext(p.ctx)
 		if err != nil {
@@ -2936,26 +4039,33 @@ func (p *pageInterpreter) image(stream *Stream) error {
 // 入参: fill 是否填充, stroke 是否描边
 // 返回: error 颜色状态错误
 func (p *pageInterpreter) validatePaint(fill, stroke bool) error {
-	if fill && p.state.fillSpace == "Pattern" && p.state.style.Fill.Axial == nil && p.state.style.Fill.Radial == nil && p.state.style.Fill.Mesh == nil && p.state.style.Fill.Tiling == nil && p.state.style.Fill.Function == nil && p.state.style.Fill.Shading == nil || stroke && p.state.strokeSpace == "Pattern" && p.state.style.Stroke.Axial == nil && p.state.style.Stroke.Radial == nil && p.state.style.Stroke.Mesh == nil && p.state.style.Stroke.Tiling == nil && p.state.style.Stroke.Function == nil && p.state.style.Stroke.Shading == nil {
+	ps := p.state.readPaint()
+	if fill && ps.fillSpace == "Pattern" && ps.fill.Axial == nil && ps.fill.Radial == nil && ps.fill.Mesh == nil && ps.fill.Tiling == nil && ps.fill.Function == nil && ps.fill.Shading == nil || stroke && ps.strokeSpace == "Pattern" && ps.stroke.Axial == nil && ps.stroke.Radial == nil && ps.stroke.Mesh == nil && ps.stroke.Tiling == nil && ps.stroke.Function == nil && ps.stroke.Shading == nil {
 		return fmt.Errorf("missing pattern color")
 	}
 	if p.uncoloredPattern {
 		return nil
 	}
-	intent := p.state.style.RenderingIntent
-	if fill && !(p.state.fillICCValid && p.state.fillValidatedIntent == intent) {
-		if err := p.validateSinglePaint(&p.state.style.Fill, p.state.fillICC, p.state.fillICCValues, intent); err != nil {
-			return err
-		}
-		p.state.fillICCValid = true
-		p.state.fillValidatedIntent = intent
+	intent := p.state.readExtra().renderingIntent
+	needFill := fill && !(ps.fillICCValid && ps.fillValidatedIntent == intent)
+	needStroke := stroke && !(ps.strokeICCValid && ps.strokeValidatedIntent == intent)
+	if !needFill && !needStroke {
+		return nil
 	}
-	if stroke && !(p.state.strokeICCValid && p.state.strokeValidatedIntent == intent) {
-		if err := p.validateSinglePaint(&p.state.style.Stroke, p.state.strokeICC, p.state.strokeICCValues, intent); err != nil {
+	dst := p.editPaint()
+	if needFill {
+		if err := p.validateSinglePaint(&dst.fill, dst.fillICC, dst.fillICCValues, intent); err != nil {
 			return err
 		}
-		p.state.strokeICCValid = true
-		p.state.strokeValidatedIntent = intent
+		dst.fillICCValid = true
+		dst.fillValidatedIntent = intent
+	}
+	if needStroke {
+		if err := p.validateSinglePaint(&dst.stroke, dst.strokeICC, dst.strokeICCValues, intent); err != nil {
+			return err
+		}
+		dst.strokeICCValid = true
+		dst.strokeValidatedIntent = intent
 	}
 	return nil
 }
@@ -3006,12 +4116,12 @@ func (p *pageInterpreter) initFormDefaultColors(stream *Stream) error {
 		p.resources = dict
 	}
 	p.extStates = nil
-	for _, operator := range []string{"g", "G"} {
-		if err := p.operation(Operation{Operator: operator, Operands: []Object{Integer(0)}}); err != nil {
-			return err
-		}
+	var zeroArg [1]contentArg
+	zeroArg[0] = contentArg{kind: contentArgInt, iv: 0}
+	if err := p.operationArgs("g", zeroArg[:], 0); err != nil {
+		return err
 	}
-	return nil
+	return p.operationArgs("G", zeroArg[:], 0)
 }
 
 // form 在独立图形状态中解释表单内容及透明度组
@@ -3091,9 +4201,22 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 			}
 		}
 	}
-	p.sealClips()
-	child := *p
-	child.resetTransient()
+	child := acquirePageInterpreter()
+	defer releasePageInterpreter(child)
+	child.reader = p.reader
+	child.page = p.page
+	child.resources = p.resources
+	child.pageResources = p.pageResources
+	child.visitor = p.visitor
+	child.ctx = p.ctx
+	child.state = p.state.detach()
+	child.depth = p.depth
+	child.patternMatrix = p.patternMatrix
+	child.bounds = p.bounds
+	child.glyphStreams = p.glyphStreams
+	child.patternStreams = p.patternStreams
+	child.maskGroup = p.maskGroup
+	child.blendingSpace = p.blendingSpace
 	child.walk = walkState
 	child.sequence = p.sequence
 	child.replacement = p.replacement
@@ -3145,7 +4268,9 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 		if kind != Name("Transparency") {
 			return &UnsupportedError{Feature: "form transparency group"}
 		}
-		groupMark = &GroupMark{Alpha: p.state.style.Fill.Alpha, AlphaIsShape: p.state.style.AlphaIsShape, BlendMode: p.state.style.BlendMode, SoftMask: p.state.style.SoftMask, ColorConversion: p.state.style.ColorConversion, RenderingIntent: p.state.style.RenderingIntent}
+		pPaint := p.state.readPaint()
+		pExtra := p.state.readExtra()
+		groupMark = &GroupMark{Alpha: pPaint.fill.Alpha, AlphaIsShape: pExtra.alphaIsShape, BlendMode: pExtra.blendMode, SoftMask: pExtra.softMask, ColorConversion: pExtra.colorConversion, RenderingIntent: pExtra.renderingIntent}
 		for _, flag := range []struct {
 			name   Name
 			target *bool
@@ -3188,10 +4313,12 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 		if p.visitor.Group == nil && (groupMark.Knockout || groupMark.Alpha != 1 || !groupMark.Isolated || groupMark.SoftMask != nil || groupMark.BlendMode != "" && groupMark.BlendMode != "Normal" && groupMark.BlendMode != "Compatible") {
 			return &UnsupportedError{Feature: "transparency group visitor missing"}
 		}
-		child.state.style.Fill.Alpha, child.state.style.Stroke.Alpha = 1, 1
-		child.state.style.SoftMask = nil
-		child.state.style.AlphaIsShape = false
-		child.state.style.BlendMode = "Normal"
+		cp := child.editPaint()
+		cp.fill.Alpha, cp.stroke.Alpha = 1, 1
+		ce := child.editExtra()
+		ce.softMask = nil
+		ce.alphaIsShape = false
+		ce.blendMode = "Normal"
 		child.opaqueGroup = p.visitor.Group == nil
 		if groupMark.ColorSpace != nil {
 			child.blendingSpace = groupMark.ColorSpace
@@ -3232,12 +4359,10 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 			return p.ctx.Err()
 		}
 	}
-	outerClips := len(child.state.style.Clips)
-	clip := Path{Segments: []Segment{{"M", []Point{m.Apply(Point{box.XMin, box.YMin})}}, {"L", []Point{m.Apply(Point{box.XMax, box.YMin})}}, {"L", []Point{m.Apply(Point{box.XMax, box.YMax})}}, {"L", []Point{m.Apply(Point{box.XMin, box.YMax})}}, {"C", nil}}}
-	if err := child.appendClip(clip); err != nil {
+	outerClips := child.state.clips.Len()
+	if err := child.appendClip(rectPath(box, m)); err != nil {
 		return err
 	}
-	child.sealClips()
 	child.patternMatrix = child.state.matrix
 	child.patternState = nil
 	var data []byte
@@ -3257,6 +4382,56 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 		}
 		return interpreter.run(data)
 	}
+	cloneChild := func(visitor Visitor) error {
+		sub := acquirePageInterpreter()
+		defer releasePageInterpreter(sub)
+		sub.reader = child.reader
+		sub.page = child.page
+		sub.stream = child.stream
+		sub.resources = child.resources
+		sub.pageResources = child.pageResources
+		sub.ctx = child.ctx
+		sub.state = child.state.detach()
+		sub.sequence = child.sequence
+		sub.replacement = child.replacement
+		sub.depth = child.depth
+		sub.opaqueGroup = child.opaqueGroup
+		sub.patternMatrix = child.patternMatrix
+		sub.bounds = child.bounds
+		sub.uncoloredPattern = child.uncoloredPattern
+		sub.uncoloredType3 = child.uncoloredType3
+		sub.glyphStreams = child.glyphStreams
+		sub.formStreams = child.formStreams
+		sub.patternStreams = child.patternStreams
+		sub.maskGroup = child.maskGroup
+		sub.blendingSpace = child.blendingSpace
+		sub.forms = child.forms
+		sub.content = child.content
+		sub.walk = child.walk
+		if visitor.MarkedContent == nil {
+			visitor.MarkedContent = child.visitor.MarkedContent
+		}
+		if visitor.OptionalContent == nil {
+			visitor.OptionalContent = child.visitor.OptionalContent
+		}
+		if visitor.Warning == nil {
+			visitor.Warning = child.visitor.Warning
+		}
+		if visitor.Reference == nil {
+			visitor.Reference = child.visitor.Reference
+		}
+		if visitor.ColorantDevice == nil {
+			visitor.ColorantDevice = child.visitor.ColorantDevice
+		}
+		if visitor.Halftones == nil {
+			visitor.Halftones = child.visitor.Halftones
+		}
+		if visitor.PostScript == nil {
+			visitor.PostScript = child.visitor.PostScript
+		}
+		sub.visitor = visitor
+		return walk(sub)
+	}
 	if groupMark != nil && p.visitor.Group != nil {
 		mark := *groupMark
 		if target == nil {
@@ -3266,32 +4441,7 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 		mark.Bounds = box
 		mark.Matrix = m
 		mark.OuterClips = outerClips
-		return p.visitor.Group(mark, func(visitor Visitor) error {
-			group := child
-			if visitor.MarkedContent == nil {
-				visitor.MarkedContent = child.visitor.MarkedContent
-			}
-			if visitor.OptionalContent == nil {
-				visitor.OptionalContent = child.visitor.OptionalContent
-			}
-			if visitor.Warning == nil {
-				visitor.Warning = child.visitor.Warning
-			}
-			if visitor.Reference == nil {
-				visitor.Reference = child.visitor.Reference
-			}
-			if visitor.ColorantDevice == nil {
-				visitor.ColorantDevice = child.visitor.ColorantDevice
-			}
-			if visitor.Halftones == nil {
-				visitor.Halftones = child.visitor.Halftones
-			}
-			if visitor.PostScript == nil {
-				visitor.PostScript = child.visitor.PostScript
-			}
-			group.visitor = visitor
-			return walk(&group)
-		})
+		return p.visitor.Group(mark, cloneChild)
 	}
 	if groupMark == nil && p.visitor.Form != nil {
 		mark := FormMark{Bounds: box, Matrix: m, OuterClips: outerClips}
@@ -3299,107 +4449,89 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 			mark.Reference = formRef
 			mark.Stream = source
 		}
-		return p.visitor.Form(mark, func(visitor Visitor) error {
-			form := child
-			if visitor.MarkedContent == nil {
-				visitor.MarkedContent = child.visitor.MarkedContent
-			}
-			if visitor.OptionalContent == nil {
-				visitor.OptionalContent = child.visitor.OptionalContent
-			}
-			if visitor.Warning == nil {
-				visitor.Warning = child.visitor.Warning
-			}
-			if visitor.Reference == nil {
-				visitor.Reference = child.visitor.Reference
-			}
-			if visitor.ColorantDevice == nil {
-				visitor.ColorantDevice = child.visitor.ColorantDevice
-			}
-			if visitor.Halftones == nil {
-				visitor.Halftones = child.visitor.Halftones
-			}
-			if visitor.PostScript == nil {
-				visitor.PostScript = child.visitor.PostScript
-			}
-			form.visitor = visitor
-			return walk(&form)
-		})
+		return p.visitor.Form(mark, cloneChild)
 	}
-	return walk(&child)
+	return walk(child)
 }
 
 // applyExtStateSnapshot 按已校验快照直接覆写当前图形状态，跳过重复Resolve与键排序
 // 入参: s 已缓存的状态快照
 func (p *pageInterpreter) applyExtStateSnapshot(s *extStateSnapshot) {
 	m := s.mask
-	if m&extMaskFillAlpha != 0 {
-		p.state.style.Fill.Alpha = s.fillAlpha
-	}
-	if m&extMaskStrokeAlpha != 0 {
-		p.state.style.Stroke.Alpha = s.strokeAlpha
+	if m&(extMaskFillAlpha|extMaskStrokeAlpha) != 0 {
+		ps := p.editPaint()
+		if m&extMaskFillAlpha != 0 {
+			ps.fill.Alpha = s.fillAlpha
+		}
+		if m&extMaskStrokeAlpha != 0 {
+			ps.stroke.Alpha = s.strokeAlpha
+		}
 	}
 	if m&extMaskLineWidth != 0 {
-		p.state.style.LineWidth = s.lineWidth
+		p.state.lineWidth = s.lineWidth
 	}
 	if m&extMaskCap != 0 {
-		p.state.style.Cap = s.cap
+		p.state.lineCap = uint8(s.cap)
 	}
 	if m&extMaskJoin != 0 {
-		p.state.style.Join = s.join
-	}
-	if m&extMaskMiterLimit != 0 {
-		p.state.style.MiterLimit = s.miterLimit
-	}
-	if m&extMaskBlendMode != 0 {
-		p.state.style.BlendMode = s.blendMode
-	}
-	if m&extMaskAlphaIsShape != 0 {
-		p.state.style.AlphaIsShape = s.alphaIsShape
-	}
-	if m&extMaskStrokeAdjust != 0 {
-		p.state.style.StrokeAdjust = s.strokeAdjust
-	}
-	if m&extMaskStrokeOverprint != 0 {
-		p.state.style.StrokeOverprint = s.strokeOverprint
-	}
-	if m&extMaskFillOverprint != 0 {
-		p.state.style.FillOverprint = s.fillOverprint
-	}
-	if m&extMaskOverprintMode != 0 {
-		p.state.style.OverprintMode = s.overprintMode
-	}
-	if m&extMaskIntent != 0 {
-		if p.state.style.RenderingIntent != s.intent {
-			p.state.style.RenderingIntent = s.intent
-			p.state.fillICCValid = false
-			p.state.strokeICCValid = false
-		}
+		p.state.lineJoin = uint8(s.join)
 	}
 	if m&extMaskTK != 0 {
 		p.state.nonKnockout = s.nonKnockout
-	}
-	if m&extMaskBlackPtComp != 0 {
-		p.state.style.BlackPointCompensation = s.blackPtComp
-	}
-	if m&extMaskSmoothness != 0 {
-		p.state.style.Smoothness = s.smoothness
-	}
-	if m&extMaskAntialias != 0 {
-		p.state.style.Antialias = s.antialias
 	}
 	if m&extMaskFont != 0 {
 		p.state.font = s.font
 		p.state.fontSize = s.fontSize
 	}
-	if m&extMaskSMaskNone != 0 {
-		p.state.style.SoftMask = nil
-	}
-	if m&extMaskTRDefault != 0 {
-		p.state.style.Transfer = nil
-	}
-	if m&extMaskTransfer != 0 {
-		p.state.style.Transfer = s.transfer
+	if m&(extMaskMiterLimit|extMaskBlendMode|extMaskAlphaIsShape|extMaskStrokeAdjust|extMaskStrokeOverprint|extMaskFillOverprint|extMaskOverprintMode|extMaskIntent|extMaskBlackPtComp|extMaskSmoothness|extMaskAntialias|extMaskSMaskNone|extMaskTRDefault|extMaskTransfer) != 0 {
+		ex := p.editExtra()
+		if m&extMaskMiterLimit != 0 {
+			ex.miterLimit = s.miterLimit
+		}
+		if m&extMaskBlendMode != 0 {
+			ex.blendMode = s.blendMode
+		}
+		if m&extMaskAlphaIsShape != 0 {
+			ex.alphaIsShape = s.alphaIsShape
+		}
+		if m&extMaskStrokeAdjust != 0 {
+			ex.strokeAdjust = s.strokeAdjust
+		}
+		if m&extMaskStrokeOverprint != 0 {
+			ex.strokeOverprint = s.strokeOverprint
+		}
+		if m&extMaskFillOverprint != 0 {
+			ex.fillOverprint = s.fillOverprint
+		}
+		if m&extMaskOverprintMode != 0 {
+			ex.overprintMode = s.overprintMode
+		}
+		if m&extMaskIntent != 0 {
+			if ex.renderingIntent != s.intent {
+				ex.renderingIntent = s.intent
+				ps := p.editPaint()
+				ps.fillICCValid = false
+				ps.strokeICCValid = false
+			}
+		}
+		if m&extMaskBlackPtComp != 0 {
+			ex.blackPointCompensation = s.blackPtComp
+		}
+		if m&extMaskSmoothness != 0 {
+			ex.smoothness = s.smoothness
+		}
+		if m&extMaskAntialias != 0 {
+			ex.antialias = s.antialias
+		}
+		if m&extMaskSMaskNone != 0 {
+			ex.softMask = nil
+		}
+		if m&extMaskTRDefault != 0 {
+			ex.transfer = nil
+		}
+		if m&extMaskTransfer != 0 {
+			ex.transfer = s.transfer
+		}
 	}
 }
 
@@ -3542,10 +4674,11 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 			}
 		case "HT":
 			cacheable = false
-			p.state.style.Halftone, err = p.displayHalftone(dict[key])
+			ht, err := p.displayHalftone(dict[key])
 			if err != nil {
 				return false, err
 			}
+			p.editExtra().halftone = ht
 		case "HTO":
 			cacheable = false
 			values, err := p.reader.numberArray(value, 2)
@@ -3556,13 +4689,13 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 			if math.IsNaN(origin.X) || math.IsInf(origin.X, 0) || math.IsNaN(origin.Y) || math.IsInf(origin.Y, 0) {
 				return false, fmt.Errorf("invalid halftone origin")
 			}
-			p.state.style.HalftoneOrigin = &origin
+			p.editExtra().halftoneOrigin = &origin
 		case "UseBlackPtComp":
 			mode, ok := value.(Name)
 			if !ok || mode != "ON" && mode != "OFF" && mode != "Default" {
 				return false, fmt.Errorf("invalid black point compensation")
 			}
-			p.state.style.BlackPointCompensation = mode
+			p.editExtra().blackPointCompensation = mode
 			if cacheable {
 				snap.mask |= extMaskBlackPtComp
 				snap.blackPtComp = mode
@@ -3574,7 +4707,8 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 				if p.visitor.Warning == nil {
 					return false, fmt.Errorf("invalid graphics state dash pattern")
 				}
-				p.state.style.Dash, p.state.style.DashPhase = nil, 0
+				ex := p.editExtra()
+				ex.dash, ex.dashPhase = nil, 0
 				if err := p.operationWarning(Operation{Operator: "gs"}, "invalid graphics state dash pattern; solid line default used"); err != nil {
 					return false, err
 				}
@@ -3622,7 +4756,7 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 						return false, err
 					}
 				}
-				p.state.style.Transfer = nil
+				p.editExtra().transfer = nil
 				if cacheable {
 					snap.mask |= extMaskTRDefault
 					snap.mask &^= extMaskTransfer
@@ -3630,14 +4764,15 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 				}
 				continue
 			}
-			p.state.style.Transfer, err = p.reader.readTransferFunctionContext(p.ctx, value)
+			tf, err := p.reader.readTransferFunctionContext(p.ctx, value)
 			if err != nil {
 				return false, err
 			}
+			p.editExtra().transfer = tf
 			if cacheable {
 				snap.mask |= extMaskTransfer
 				snap.mask &^= extMaskTRDefault
-				snap.transfer = p.state.style.Transfer
+				snap.transfer = tf
 			}
 		case "Font":
 			array, ok := value.(Array)
@@ -3667,10 +4802,11 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 				return false, fmt.Errorf("invalid rendering intent")
 			}
 			normalized := normalizeRenderingIntent(intent)
-			if p.state.style.RenderingIntent != normalized {
-				p.state.style.RenderingIntent = normalized
-				p.state.fillICCValid = false
-				p.state.strokeICCValid = false
+			if p.state.readExtra().renderingIntent != normalized {
+				p.editExtra().renderingIntent = normalized
+				ps := p.editPaint()
+				ps.fillICCValid = false
+				ps.strokeICCValid = false
 			}
 			if cacheable {
 				snap.mask |= extMaskIntent
@@ -3692,13 +4828,13 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 				return false, &UnsupportedError{Feature: "transparent group content"}
 			}
 			if key == "ca" {
-				p.state.style.Fill.Alpha = alpha
+				p.editPaint().fill.Alpha = alpha
 				if cacheable {
 					snap.mask |= extMaskFillAlpha
 					snap.fillAlpha = alpha
 				}
 			} else {
-				p.state.style.Stroke.Alpha = alpha
+				p.editPaint().stroke.Alpha = alpha
 				if cacheable {
 					snap.mask |= extMaskStrokeAlpha
 					snap.strokeAlpha = alpha
@@ -3710,7 +4846,7 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 				switch key {
 				case "LW":
 					if num >= 0 {
-						p.state.style.LineWidth = num
+						p.state.lineWidth = num
 						if cacheable {
 							snap.mask |= extMaskLineWidth
 							snap.lineWidth = num
@@ -3719,7 +4855,7 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 					}
 				case "LC":
 					if num >= 0 && num <= 2 && num == math.Trunc(num) {
-						p.state.style.Cap = int(num)
+						p.state.lineCap = uint8(num)
 						if cacheable {
 							snap.mask |= extMaskCap
 							snap.cap = int(num)
@@ -3728,7 +4864,7 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 					}
 				case "LJ":
 					if num >= 0 && num <= 2 && num == math.Trunc(num) {
-						p.state.style.Join = int(num)
+						p.state.lineJoin = uint8(num)
 						if cacheable {
 							snap.mask |= extMaskJoin
 							snap.join = int(num)
@@ -3737,7 +4873,7 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 					}
 				case "ML":
 					if num >= 1 {
-						p.state.style.MiterLimit = num
+						p.editExtra().miterLimit = num
 						if cacheable {
 							snap.mask |= extMaskMiterLimit
 							snap.miterLimit = num
@@ -3769,14 +4905,14 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 			if p.opaqueGroup && mode != "Normal" && mode != "Compatible" {
 				return false, &UnsupportedError{Feature: "isolated transparency group"}
 			}
-			p.state.style.BlendMode = mode
+			p.editExtra().blendMode = mode
 			if cacheable {
 				snap.mask |= extMaskBlendMode
 				snap.blendMode = mode
 			}
 		case "SMask":
 			if value == Name("None") {
-				p.state.style.SoftMask = nil
+				p.editExtra().softMask = nil
 				if cacheable {
 					snap.mask |= extMaskSMaskNone
 				}
@@ -3789,14 +4925,14 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 				if p.opaqueGroup {
 					return false, &UnsupportedError{Feature: "isolated transparency group"}
 				}
-				p.state.style.SoftMask = mask
+				p.editExtra().softMask = mask
 			}
 		case "AIS":
 			flag, ok := value.(Boolean)
 			if !ok {
 				return false, fmt.Errorf("invalid graphics state flag %q", key)
 			}
-			p.state.style.AlphaIsShape = bool(flag)
+			p.editExtra().alphaIsShape = bool(flag)
 			if cacheable {
 				snap.mask |= extMaskAlphaIsShape
 				snap.alphaIsShape = bool(flag)
@@ -3806,28 +4942,29 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 			if !ok {
 				return false, fmt.Errorf("invalid graphics state flag %q", key)
 			}
+			ex := p.editExtra()
 			switch key {
 			case "SA":
-				p.state.style.StrokeAdjust = bool(flag)
+				ex.strokeAdjust = bool(flag)
 				if cacheable {
 					snap.mask |= extMaskStrokeAdjust
 					snap.strokeAdjust = bool(flag)
 				}
 			case "OP":
-				p.state.style.StrokeOverprint = bool(flag)
+				ex.strokeOverprint = bool(flag)
 				if cacheable {
 					snap.mask |= extMaskStrokeOverprint
 					snap.strokeOverprint = bool(flag)
 				}
 				if nonstrokingOverprint == nil {
-					p.state.style.FillOverprint = bool(flag)
+					ex.fillOverprint = bool(flag)
 					if cacheable {
 						snap.mask |= extMaskFillOverprint
 						snap.fillOverprint = bool(flag)
 					}
 				}
 			case "op":
-				p.state.style.FillOverprint = bool(flag)
+				ex.fillOverprint = bool(flag)
 				if cacheable {
 					snap.mask |= extMaskFillOverprint
 					snap.fillOverprint = bool(flag)
@@ -3838,7 +4975,7 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 				return false, fmt.Errorf("invalid overprint mode")
 			}
 			mode := int(value.(Integer))
-			p.state.style.OverprintMode = mode
+			p.editExtra().overprintMode = mode
 			if cacheable {
 				snap.mask |= extMaskOverprintMode
 				snap.overprintMode = mode
@@ -3864,11 +5001,11 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 					return false, err
 				}
 				clamped := math.Max(0, math.Min(1, sm))
-				p.state.style.Smoothness = &clamped
+				p.editExtra().smoothness = &clamped
 				continue
 			}
 			smCopy := sm
-			p.state.style.Smoothness = &smCopy
+			p.editExtra().smoothness = &smCopy
 			if cacheable {
 				snap.mask |= extMaskSmoothness
 				snap.smoothness = &smCopy
@@ -3886,7 +5023,7 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 				continue
 			}
 			v := bool(flag)
-			p.state.style.Antialias = &v
+			p.editExtra().antialias = &v
 			if cacheable {
 				snap.mask |= extMaskAntialias
 				snap.antialias = &v
@@ -3904,10 +5041,11 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 					return false, err
 				}
 			}
+			ex := p.editExtra()
 			if key == "BG" || key == "BG2" {
-				p.state.style.ColorConversion.BlackGeneration = function
+				ex.colorConversion.BlackGeneration = function
 			} else {
-				p.state.style.ColorConversion.UndercolorRemoval = function
+				ex.colorConversion.UndercolorRemoval = function
 			}
 		}
 	}
@@ -3948,7 +5086,7 @@ func (r *Reader) readBlendMode(ctx context.Context, value Object) (Name, error) 
 // 入参: opName 操作符名称, args 值类型操作数切片
 // 返回: int 估算字节数, bool 是否可复用
 func formArgOpSize(opName string, args []contentArg) (int, bool) {
-	size := 128 + len(opName)
+	size := 64 + len(opName)
 	for _, arg := range args {
 		var cost int
 		var ok bool
@@ -3957,6 +5095,18 @@ func formArgOpSize(opName string, args []contentArg) (int, bool) {
 			cost, ok = 48, true
 		case contentArgName:
 			cost, ok = 48+len(arg.name), true
+		case contentArgBytes:
+			cost, ok = 48+len(arg.raw), true
+		case contentArgTJ:
+			cost, ok = 48+len(arg.items)*32, true
+			for _, item := range arg.items {
+				if !item.isNum {
+					if len(item.raw) > formCacheLimit-cost {
+						return 0, false
+					}
+					cost += len(item.raw)
+				}
+			}
 		default:
 			cost, ok = formOperandSize(arg.obj)
 		}
@@ -3993,7 +5143,7 @@ func formOperandSize(operand Object) (int, bool) {
 	return size, size <= formCacheLimit
 }
 
-// formData 解码表单并有界保留内容，大型或超额表单仍正常访问
+// formData 解码表单并有界保留内容，记录命中次数以在二次命中后延迟构建重放Arena
 // 入参: stream 表单数据流
 // 返回: []byte 解码内容, *formContent 可复用内容, error 解码或取消错误
 func (p *pageInterpreter) formData(stream *Stream) ([]byte, *formContent, error) {
@@ -4004,6 +5154,7 @@ func (p *pageInterpreter) formData(stream *Stream) ([]byte, *formContent, error)
 		p.forms = &formCache{}
 	}
 	if content := p.forms.entries[stream]; content != nil {
+		content.hits++
 		return content.data, content, nil
 	}
 	data, err := p.reader.DecodeStreamContext(p.ctx, stream)
@@ -4016,50 +5167,99 @@ func (p *pageInterpreter) formData(stream *Stream) ([]byte, *formContent, error)
 	if p.forms.entries == nil {
 		p.forms.entries = make(map[*Stream]*formContent)
 	}
-	content := &formContent{data: data}
+	content := &formContent{data: data, hits: 1}
 	p.forms.entries[stream] = content
 	p.forms.bytes += len(data) + 256
 	return data, content, nil
 }
 
-// walkContent 顺序访问内容，直连值类型操作数栈消除装箱并仅收集可安全重放的表单操作
+// walkContent 顺序访问内容，二次命中表单时录制到扁平连续Arena，其余路径零录制分配
 // 入参: data 解码内容
-// 返回: []cachedContentOp 可保留操作, int 估算字节数, error 解析、访问或取消错误
-func (p *pageInterpreter) walkContent(data []byte) ([]cachedContentOp, int, error) {
-	if p.content != nil && p.content.operations != nil {
+// 返回: *formContent 本次录制产物, int 估算字节数, error 解析、访问或取消错误
+func (p *pageInterpreter) walkContent(data []byte) (*formContent, int, error) {
+	if p.content != nil && p.content.parsed && p.content.operations != nil {
+		argArena := p.content.argArena
 		for _, item := range p.content.operations {
 			if err := p.ctx.Err(); err != nil {
 				return nil, 0, err
 			}
-			if err := p.operationArgs(item.operator, item.args, item.offset); err != nil {
+			var args []contentArg
+			if item.argLen > 0 {
+				args = argArena[item.argStart : item.argStart+item.argLen]
+			}
+			if err := p.operationArgs(item.operator, args, item.offset); err != nil {
 				return nil, 0, fmt.Errorf("content offset %d: %w", item.offset, err)
 			}
 		}
 		return nil, 0, p.ctx.Err()
 	}
-	var operations []cachedContentOp
-	if p.content != nil && !p.content.parsed {
-		operations = []cachedContentOp{}
+	record := p.content != nil && !p.content.parsed && p.content.hits >= 2
+	var recorded *formContent
+	var rawRefs, tjRefs, tjRawRefs []formArenaRef
+	if record {
+		recorded = &formContent{operations: []cachedContentOp{}}
 	}
 	size := 0
 	err := walkContentArgsReader(p.ctx, data, func(opName string, args []contentArg, offset int64) error {
-		if operations != nil {
+		if recorded != nil && recorded.operations != nil {
 			cost, ok := formArgOpSize(opName, args)
 			if !ok || cost > formCacheLimit-p.forms.bytes-size {
-				operations = nil
+				recorded.operations = nil
+				recorded.argArena = nil
+				recorded.tjArena = nil
+				recorded.strArena = nil
+				rawRefs, tjRefs, tjRawRefs = nil, nil, nil
 				size = 0
 			} else {
-				var copied []contentArg
-				if len(args) != 0 {
-					copied = slices.Clone(args)
+				argStart := len(recorded.argArena)
+				for _, arg := range args {
+					argIdx := len(recorded.argArena)
+					copied := arg
+					switch arg.kind {
+					case contentArgBytes:
+						s := len(recorded.strArena)
+						recorded.strArena = append(recorded.strArena, arg.raw...)
+						copied.raw = nil
+						rawRefs = append(rawRefs, formArenaRef{idx: argIdx, start: s, n: len(arg.raw)})
+					case contentArgTJ:
+						ts := len(recorded.tjArena)
+						for _, ti := range arg.items {
+							tIdx := len(recorded.tjArena)
+							if ti.isNum {
+								recorded.tjArena = append(recorded.tjArena, ti)
+							} else {
+								s := len(recorded.strArena)
+								recorded.strArena = append(recorded.strArena, ti.raw...)
+								recorded.tjArena = append(recorded.tjArena, tjItem{})
+								tjRawRefs = append(tjRawRefs, formArenaRef{idx: tIdx, start: s, n: len(ti.raw)})
+							}
+						}
+						copied.items = nil
+						tjRefs = append(tjRefs, formArenaRef{idx: argIdx, start: ts, n: len(arg.items)})
+					}
+					recorded.argArena = append(recorded.argArena, copied)
 				}
-				operations = append(operations, cachedContentOp{operator: opName, args: copied, offset: offset})
+				recorded.operations = append(recorded.operations, cachedContentOp{operator: opName, argStart: argStart, argLen: len(args), offset: offset})
 				size += cost
 			}
 		}
 		return p.operationArgs(opName, args, offset)
 	}, p.contentColorSpace, p.visitor.Warning, p.reader)
-	return operations, size, err
+	if err != nil {
+		return nil, 0, err
+	}
+	if recorded != nil && recorded.operations != nil {
+		for _, ref := range tjRawRefs {
+			recorded.tjArena[ref.idx].raw = recorded.strArena[ref.start : ref.start+ref.n : ref.start+ref.n]
+		}
+		for _, ref := range rawRefs {
+			recorded.argArena[ref.idx].raw = recorded.strArena[ref.start : ref.start+ref.n : ref.start+ref.n]
+		}
+		for _, ref := range tjRefs {
+			recorded.argArena[ref.idx].items = recorded.tjArena[ref.start : ref.start+ref.n : ref.start+ref.n]
+		}
+	}
+	return recorded, size, nil
 }
 
 // contentColorSpace 在当前资源作用域解析内联图像的颜色空间并循环展开资源别名链
@@ -4120,9 +5320,8 @@ func (p *pageInterpreter) postscript(stream *Stream) error {
 	if err != nil {
 		return err
 	}
-	style := p.state.style
+	style := p.state.toStyle()
 	style.Dash = slices.Clone(style.Dash)
-	style.Clips = slices.Clone(style.Clips)
 	if style.Smoothness != nil {
 		v := *style.Smoothness
 		style.Smoothness = &v

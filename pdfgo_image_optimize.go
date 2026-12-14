@@ -650,7 +650,7 @@ func encodeBestPNG16(ctx context.Context, img image.Image, best []byte) ([]byte,
 		return nil, err
 	}
 	bounds := img.Bounds()
-	encoder, err := newPNGImageEncoderWithCompression(ctx, limit, bounds, depth, channels, kind, true)
+	encoder, err := newGFXPNGStreamEncoder(ctx, limit, bounds, depth, kind, nil, nil, true)
 	if err != nil {
 		if limit.exceeded {
 			if len(best) == 0 {
@@ -660,7 +660,9 @@ func encodeBestPNG16(ctx context.Context, img image.Image, best []byte) ([]byte,
 		}
 		return nil, err
 	}
-	defer encoder.release()
+	defer func() { _ = encoder.Close() }()
+	pixelBytes := max(1, channels*depth/8)
+	row := make([]byte, encoder.RowBytes())
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -668,7 +670,6 @@ func encodeBestPNG16(ctx context.Context, img image.Image, best []byte) ([]byte,
 		if err := sampler.prepare(ctx, y); err != nil {
 			return nil, err
 		}
-		row := encoder.row
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {
 			if (x-bounds.Min.X)&4095 == 4095 {
 				if err := ctx.Err(); err != nil {
@@ -678,7 +679,7 @@ func encodeBestPNG16(ctx context.Context, img image.Image, best []byte) ([]byte,
 			pixel := sampler.sample(x, y)
 			values := [4]uint16{pixel.R, pixel.G, pixel.B, pixel.A}
 			for c := 0; c < channels; c++ {
-				offset := (x-bounds.Min.X)*encoder.pixelBytes + c*depth/8
+				offset := (x-bounds.Min.X)*pixelBytes + c*depth/8
 				if depth == 8 {
 					row[offset] = byte(values[c] >> 8)
 				} else {
@@ -686,7 +687,7 @@ func encodeBestPNG16(ctx context.Context, img image.Image, best []byte) ([]byte,
 				}
 			}
 		}
-		if err := encoder.writeRow(); err != nil {
+		if err := encoder.WritePackedRow(row); err != nil {
 			if limit.exceeded {
 				if len(best) == 0 {
 					return nil, io.ErrShortBuffer
@@ -696,7 +697,7 @@ func encodeBestPNG16(ctx context.Context, img image.Image, best []byte) ([]byte,
 			return nil, err
 		}
 	}
-	if err := encoder.finish(); err != nil {
+	if err := encoder.Close(); err != nil {
 		if limit.exceeded {
 			if len(best) == 0 {
 				return nil, io.ErrShortBuffer

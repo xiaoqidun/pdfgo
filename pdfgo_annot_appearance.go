@@ -31,6 +31,15 @@ import (
 // maxSquigglyWaves 限制波浪线注释外观全部四边形的累计最大锯齿数，防止极端长宽比或多段四边形耗尽内存
 const maxSquigglyWaves = 65536
 
+// annotationCaptionSize 定义直线标题的缺省字号
+const annotationCaptionSize float64 = 12
+
+// annotationCaptionLeading 定义直线标题的缺省行距
+const annotationCaptionLeading = annotationCaptionSize * 1.2
+
+// annotationShapeCacheLimit 按字符与字形总数限制临时缓存，单个超限结果仅保留最近一次
+const annotationShapeCacheLimit = 1 << 16
+
 // annotationBorder 保存注解边框和笔画的公共样式
 type annotationBorder struct {
 	width, rx, ry float64
@@ -46,12 +55,6 @@ type annotationIconFit struct {
 	full bool
 }
 
-// annotationCaptionSize 定义直线标题的缺省字号
-const annotationCaptionSize float64 = 12
-
-// annotationCaptionLeading 定义直线标题的缺省行距
-const annotationCaptionLeading = annotationCaptionSize * 1.2
-
 // annotationLineCaption 保存标题编码、度量和相对主线的布局
 type annotationLineCaption struct {
 	font          Object
@@ -65,9 +68,6 @@ type annotationLineCaption struct {
 	offset        [2]float64
 	top           bool
 }
-
-// annotationShapeCacheLimit 按字符与字形总数限制临时缓存，单个超限结果仅保留最近一次
-const annotationShapeCacheLimit = 1 << 16
 
 // annotationShapedText 保存整形文字的外观范围、默认状态和对齐方式
 type annotationShapedText struct {
@@ -2098,7 +2098,7 @@ func (r *Reader) lineAppearance(ctx context.Context, page *Page, annotation Anno
 					return nil, err
 				}
 				if caption.shaper != nil {
-					if err := caption.shaper.writeLine(&content, caption.shaper.paragraphs[i].line, graphicsState{hscale: 1}, annotationCaptionSize, Identity(), -caption.widths[i]/2, baseline-float64(i)*annotationCaptionLeading); err != nil {
+					if err := caption.shaper.writeLine(&content, caption.shaper.paragraphs[i].line, newDefaultGraphicsState(Identity()), annotationCaptionSize, Identity(), -caption.widths[i]/2, baseline-float64(i)*annotationCaptionLeading); err != nil {
 						return nil, err
 					}
 					continue
@@ -2210,7 +2210,7 @@ func (r *Reader) readLineCaption(ctx context.Context, page *Page, annotation Ann
 		return nil, err
 	}
 	caption.font, caption.shaper = encoded.object, encoded.shaper
-	state := graphicsState{hscale: 1}
+	state := newDefaultGraphicsState(Identity())
 	if caption.shaper != nil {
 		caption.widths = make([]float64, len(caption.shaper.paragraphs))
 		for i, paragraph := range caption.shaper.paragraphs {
@@ -2254,7 +2254,7 @@ func writeRichLineCaption(ctx context.Context, content *strings.Builder, caption
 	if contentLimit > 0 && content.Len() > contentLimit {
 		return fmt.Errorf("%w: rich text appearance content limit exceeded", ErrStreamLimitExceeded)
 	}
-	state := graphicsState{hscale: 1}
+	state := newDefaultGraphicsState(Identity())
 	top := caption.height / 2
 	for _, line := range caption.rich {
 		if err := ctx.Err(); err != nil {
@@ -2369,7 +2369,7 @@ func (r *Reader) readRichLineCaption(ctx context.Context, page *Page, object Obj
 	if err != nil {
 		return nil, err
 	}
-	caption.rich, caption.height, err = annotationRichLayout(ctx, glyphs, paragraphs, graphicsState{hscale: 1}, annotationCaptionSize, math.Inf(1), true)
+	caption.rich, caption.height, err = annotationRichLayout(ctx, glyphs, paragraphs, newDefaultGraphicsState(Identity()), annotationCaptionSize, math.Inf(1), true)
 	if err != nil {
 		return nil, err
 	}
@@ -2585,7 +2585,8 @@ func (s *annotationShaper) fontResource() (*Font, error) {
 // 入参: state 文字状态, size 字号
 // 返回: float64 行宽
 func (l *annotationShapedLine) width(state graphicsState, size float64) float64 {
-	return (l.advance*size/1000 + float64(max(0, len(l.clusters)-1))*state.spacing + float64(l.words)*state.wordSpacing) * state.hscale
+	ex := state.readExtra()
+	return (l.advance*size/1000 + float64(max(0, len(l.clusters)-1))*ex.spacing + float64(l.words)*ex.wordSpacing) * ex.hscale
 }
 
 // prepare 保留本次原文的段落整形，避免自动字号计算反复处理完整段落
@@ -2626,6 +2627,7 @@ func (s *annotationShaper) lines(text string, state graphicsState, size, width f
 	if err != nil {
 		return nil, err
 	}
+	ex := state.readExtra()
 	var lines []*annotationShapedLine
 	for _, paragraph := range paragraphs {
 		if err := s.ctx.Err(); err != nil {
@@ -2651,9 +2653,9 @@ func (s *annotationShaper) lines(text string, state graphicsState, size, width f
 				}
 				next := full.clusters[end].advance * size / 1000
 				if end > start {
-					next += state.spacing + float64(full.clusters[end-1].words)*state.wordSpacing
+					next += ex.spacing + float64(full.clusters[end-1].words)*ex.wordSpacing
 				}
-				if (advance+next)*state.hscale > width && end > start {
+				if (advance+next)*ex.hscale > width && end > start {
 					break
 				}
 				advance += next
@@ -2694,6 +2696,7 @@ func (v annotationShapedText) write(ctx context.Context, shape TextShaper, p *pa
 	limit := annotationRichContentLimit(p.reader)
 	s := annotationShaper{ctx: ctx, shape: shape, font: p.state.font, cache: make(map[annotationShapeKey]*annotationShapedLine), entries: make(map[uint16]fontEncodedGlyph), maxBytes: limit}
 	state := p.state
+	ex := state.readExtra()
 	width, height := v.frame.XMax-v.frame.XMin, v.frame.YMax-v.frame.YMin
 	size := state.fontSize
 	list := v.choice != nil && !v.choice.Combo
@@ -2711,7 +2714,7 @@ func (v annotationShapedText) write(ctx context.Context, shape TextShaper, p *pa
 			if err != nil {
 				return err
 			}
-			leading := state.leading
+			leading := ex.leading
 			if leading <= 0 {
 				leading = candidate * 1.2
 			}
@@ -2733,7 +2736,7 @@ func (v annotationShapedText) write(ctx context.Context, shape TextShaper, p *pa
 	if size <= 0 || math.IsNaN(size) || math.IsInf(size, 0) {
 		return fmt.Errorf("invalid shaped font size")
 	}
-	leading := state.leading
+	leading := ex.leading
 	if leading <= 0 {
 		leading = size * 1.2
 	}
@@ -2812,9 +2815,9 @@ func (v annotationShapedText) write(ctx context.Context, shape TextShaper, p *pa
 	if content.Len() > limit {
 		return fmt.Errorf("%w: shaped text appearance content limit exceeded", ErrStreamLimitExceeded)
 	}
-	baseline := v.frame.YMin + (height-size)/2 + size*.2 - state.rise
+	baseline := v.frame.YMin + (height-size)/2 + size*.2 - ex.rise
 	if v.multiline {
-		baseline = v.frame.YMax - size - state.rise
+		baseline = v.frame.YMax - size - ex.rise
 	}
 	for i, line := range lines {
 		if err := ctx.Err(); err != nil {
@@ -2851,9 +2854,10 @@ func (v annotationShapedText) write(ctx context.Context, shape TextShaper, p *pa
 // 入参: content 外观内容, line 整形行, state 文字状态, size 字号, matrix 定位矩阵, left 左边界, baseline 基线
 // 返回: error 定位、超限或取消错误
 func (s *annotationShaper) writeLine(content *strings.Builder, line *annotationShapedLine, state graphicsState, size float64, matrix Matrix, left, baseline float64) error {
+	ex := state.readExtra()
 	extra := make([]float64, len(line.clusters))
 	for _, cluster := range line.clusters {
-		extra[cluster.visual] = state.spacing + float64(cluster.words)*state.wordSpacing
+		extra[cluster.visual] = ex.spacing + float64(cluster.words)*ex.wordSpacing
 	}
 	shift := 0.0
 	for order, spacing := range extra {
@@ -2866,7 +2870,7 @@ func (s *annotationShaper) writeLine(content *strings.Builder, line *annotationS
 				return err
 			}
 		}
-		x := left + (glyph.X*size/1000+extra[glyph.VisualOrder])*state.hscale
+		x := left + (glyph.X*size/1000+extra[glyph.VisualOrder])*ex.hscale
 		y := baseline + glyph.Y*size/1000
 		if err := writeAnnotationTextMatrix(content, matrix, x, y); err != nil {
 			return err

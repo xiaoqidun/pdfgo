@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,6 +49,71 @@ const (
 	predefinedUnicodeUTF8
 	predefinedUnicodeUTF32
 )
+
+// errFontCmapUnavailable 表示缺少适用字符表，非符号字体可改用名称表
+var errFontCmapUnavailable = errors.New("TrueType cmap unavailable")
+
+// errRecoveredCmapGlyphUnavailable 表示恢复字符表与名称表均未提供实际字形
+var errRecoveredCmapGlyphUnavailable = errors.New("recovered cmap has no valid glyph mapping")
+
+// coreFontResources 保存标准14种字体的原始度量资源及授权文件
+// https://github.com/apache/pdfbox/tree/trunk/pdfbox/src/main/resources/org/apache/pdfbox/resources/afm
+//
+//go:embed assets/afm
+var coreFontResources embed.FS
+
+// adobeGlyphResources 保存Adobe字形映射、命名资源及授权文件
+// https://github.com/adobe-type-tools/agl-aglfn
+//
+//go:embed assets/glyph/agl-aglfn
+var adobeGlyphResources embed.FS
+
+// coreFontSlots 为标准14种字体分别维护独立的sync.Once懒加载槽，避免触发单字体时解析全部14个AFM
+var coreFontSlots = [14]coreFontSlot{
+	{name: "Courier"},
+	{name: "Courier-Bold"},
+	{name: "Courier-Oblique"},
+	{name: "Courier-BoldOblique"},
+	{name: "Helvetica"},
+	{name: "Helvetica-Bold"},
+	{name: "Helvetica-Oblique"},
+	{name: "Helvetica-BoldOblique"},
+	{name: "Times-Roman"},
+	{name: "Times-Bold"},
+	{name: "Times-Italic"},
+	{name: "Times-BoldItalic"},
+	{name: "Symbol"},
+	{name: "ZapfDingbats"},
+}
+
+// adobeGlyphTable 按需懒加载紧凑排序通用Adobe字形映射表
+var adobeGlyphTable = sync.OnceValue(func() glyphNameTable {
+	return loadGlyphNameTable("glyphlist.txt")
+})
+
+// dingbatGlyphTable 按需懒加载ZapfDingbats专用小表，未命中再回退adobeGlyphTable免复制主表
+var dingbatGlyphTable = sync.OnceValue(func() glyphNameTable {
+	return loadGlyphNameTable("zapfdingbats.txt")
+})
+
+// macPostNames 按需懒加载TrueType标准Macintosh 258项字形名表，消除进程启动堆分配
+var macPostNames = sync.OnceValue(func() [258]string {
+	var names [258]string
+	names[0] = ".notdef"
+	names[1] = ".null"
+	names[2] = "nonmarkingreturn"
+	copy(names[3:98], pdfMacRomanNames[32:127])
+	copy(names[98:226], pdfMacRomanNames[128:256])
+	names[172] = "nonbreakingspace"
+	extra := [32]string{
+		"Lslash", "lslash", "Scaron", "scaron", "Zcaron", "zcaron", "brokenbar", "Eth",
+		"eth", "Yacute", "yacute", "Thorn", "thorn", "minus", "multiply", "onesuperior",
+		"twosuperior", "threesuperior", "onehalf", "onequarter", "threequarters", "franc", "Gbreve", "gbreve",
+		"Idotaccent", "Scedilla", "scedilla", "Cacute", "cacute", "Ccaron", "ccaron", "dcroat",
+	}
+	copy(names[226:], extra[:])
+	return names
+})
 
 // Font 保存PDF字体程序、字符映射及字宽（不依赖渲染后端），可由阅读器缓存共享，所有字段及切片均只读
 // Vertical为true时采用竖排度量（字形仍以横排原点描述）；Recovered表示已诊断恢复，Dictionary仍保留原始声明
@@ -78,7 +144,7 @@ type Font struct {
 	encoding             Name
 	predefinedUnicode    uint8
 	cidMap               *cidCMap
-	cidUnicode           UnicodeMap
+	cidUnicodeCompact    *compactUnicodeMap
 	cidUnicodeName       Name
 	glyphMap             []byte
 	glyphCount           uint32
@@ -105,6 +171,15 @@ type Font struct {
 type fontRuntimeCache struct {
 	encode      atomic.Pointer[fontEncodeCache]
 	type3Stream atomic.Pointer[type3CharProcCache]
+	decode      atomic.Pointer[fontDecodeFastTable]
+}
+
+// fontDecodeFastTable 缓存字体的无分配字符码到Unicode查找表，消除逐字符string堆分配
+type fontDecodeFastTable struct {
+	u1     [256]string
+	u1Mask [4]uint64
+	u2     map[uint32]string
+	uOther bool
 }
 
 // type3CharProcEntry 保存已解压的只读Type3字形CharProc流数据与d0/d1分类标记
@@ -144,67 +219,24 @@ type coreFontMetrics struct {
 	bounds *Rectangle
 }
 
-// errFontCmapUnavailable 表示缺少适用字符表，非符号字体可改用名称表
-var errFontCmapUnavailable = errors.New("TrueType cmap unavailable")
+// coreFontSlot 保存单个标准14字体的按需懒加载槽位
+type coreFontSlot struct {
+	name    string
+	once    sync.Once
+	metrics *coreFontMetrics
+	err     error
+}
 
-// errRecoveredCmapGlyphUnavailable 表示恢复字符表与名称表均未提供实际字形
-var errRecoveredCmapGlyphUnavailable = errors.New("recovered cmap has no valid glyph mapping")
+// glyphNameEntry 保存按名称排序的紧凑字形到Unicode条目
+type glyphNameEntry struct {
+	name  string
+	value string
+}
 
-// coreFontResources 保存标准14种字体的原始度量资源及授权文件
-// https://github.com/apache/pdfbox/tree/trunk/pdfbox/src/main/resources/org/apache/pdfbox/resources/afm
-//
-//go:embed assets/afm
-var coreFontResources embed.FS
-
-// coreFonts 按需加载标准字体度量，后续解码共享只读数据
-var coreFonts = sync.OnceValues(func() (map[string]*coreFontMetrics, error) {
-	fonts := make(map[string]*coreFontMetrics, 14)
-	for _, name := range []string{"Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique", "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique", "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic", "Symbol", "ZapfDingbats"} {
-		data, err := coreFontResources.ReadFile("assets/afm/" + name + ".afm")
-		if err != nil {
-			return nil, err
-		}
-		metrics, err := parseCoreFontMetrics(data)
-		if err != nil {
-			return nil, fmt.Errorf("font %s: %w", name, err)
-		}
-		fonts[name] = metrics
-	}
-	return fonts, nil
-})
-
-// adobeGlyphResources 保存Adobe字形映射、命名资源及授权文件
-// https://github.com/adobe-type-tools/agl-aglfn
-//
-//go:embed assets/glyph/agl-aglfn
-var adobeGlyphResources embed.FS
-
-// adobeGlyphNames 按需构建字形名称与Unicode映射
-var adobeGlyphNames = sync.OnceValue(func() map[string]string {
-	return loadGlyphNames("glyphlist.txt")
-})
-
-// dingbatGlyphNames 按需合并特殊符号与通用字形名称映射
-var dingbatGlyphNames = sync.OnceValue(func() map[string]string {
-	names := loadGlyphNames("glyphlist.txt")
-	for name, value := range loadGlyphNames("zapfdingbats.txt") {
-		names[name] = value
-	}
-	return names
-})
-
-// macPostNames 保存TrueType标准Macintosh字形编号对应的名称，不等同于字符编码
-var macPostNames = func() []string {
-	names := make([]string, 0, 258)
-	names = append(names, ".notdef", ".null", "nonmarkingreturn")
-	names = append(names, pdfMacRomanNames[32:127]...)
-	names = append(names, pdfMacRomanNames[128:256]...)
-	names[172] = "nonbreakingspace"
-	return append(names, strings.Fields(`
-Lslash lslash Scaron scaron Zcaron zcaron brokenbar Eth eth Yacute yacute Thorn thorn minus multiply onesuperior
-twosuperior threesuperior onehalf onequarter threequarters franc Gbreve gbreve Idotaccent Scedilla scedilla Cacute cacute Ccaron ccaron dcroat
-`)...)
-}()
+// glyphNameTable 以紧凑排序切片保存只读字形名映射，二分查找免大map分配
+type glyphNameTable struct {
+	entries []glyphNameEntry
+}
 
 // fontPostMapping 延迟解析只读名称表，字体副本共用映射而不复制同步状态
 type fontPostMapping struct {
@@ -231,6 +263,88 @@ type ShapedGlyph struct {
 	VisualOrder   int
 	X, Y, Advance float64
 	Width         float64
+}
+
+// coreFontSlotIndex 返回标准14字体在coreFontSlots中的下标，非标准字体返回-1
+// 入参: name 字体名称
+// 返回: int 槽位下标或-1
+func coreFontSlotIndex(name string) int {
+	switch name {
+	case "Courier":
+		return 0
+	case "Courier-Bold":
+		return 1
+	case "Courier-Oblique":
+		return 2
+	case "Courier-BoldOblique":
+		return 3
+	case "Helvetica":
+		return 4
+	case "Helvetica-Bold":
+		return 5
+	case "Helvetica-Oblique":
+		return 6
+	case "Helvetica-BoldOblique":
+		return 7
+	case "Times-Roman":
+		return 8
+	case "Times-Bold":
+		return 9
+	case "Times-Italic":
+		return 10
+	case "Times-BoldItalic":
+		return 11
+	case "Symbol":
+		return 12
+	case "ZapfDingbats":
+		return 13
+	default:
+		return -1
+	}
+}
+
+// loadCoreFontMetrics 按单字体名称独立懒加载对应的标准14字体AFM度量
+// 入参: name 字体名称
+// 返回: *coreFontMetrics 字体度量（非标准字体返回nil）, error 解析错误
+func loadCoreFontMetrics(name string) (*coreFontMetrics, error) {
+	idx := coreFontSlotIndex(name)
+	if idx < 0 {
+		return nil, nil
+	}
+	slot := &coreFontSlots[idx]
+	slot.once.Do(func() {
+		data, err := coreFontResources.ReadFile("assets/afm/" + slot.name + ".afm")
+		if err != nil {
+			slot.err = err
+			return
+		}
+		metrics, err := parseCoreFontMetrics(data)
+		if err != nil {
+			slot.err = fmt.Errorf("font %s: %w", slot.name, err)
+			return
+		}
+		slot.metrics = metrics
+	})
+	return slot.metrics, slot.err
+}
+
+// lookup 在有序字形表中二分查找字形名称对应的Unicode文本
+// 入参: name 字形名称
+// 返回: string Unicode文本, bool 是否命中
+func (t glyphNameTable) lookup(name string) (string, bool) {
+	lo, hi := 0, len(t.entries)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if t.entries[mid].name < name {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(t.entries) && t.entries[lo].name == name {
+		return t.entries[lo].value, true
+	}
+	return "", false
 }
 
 // classifyPredefinedUnicode 预判定以Unicode编码命名的官方CMap枚举，避免逐字符扫描字符串
@@ -1326,7 +1440,7 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object) (*Font, er
 							}
 							name := Name("Adobe-" + string(ord) + "-UCS2")
 							if _, exists := index[name]; exists {
-								font.cidUnicode, err = loadUnicodeCMapContext(ctx, name, nil)
+								font.cidUnicodeCompact, err = loadCompactUnicodeCMapContext(ctx, name)
 								if err != nil {
 									return nil, err
 								}
@@ -1351,15 +1465,15 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object) (*Font, er
 		}
 		isCore := false
 		if font.Subtype == "Type1" || font.coreName != "" {
-			fonts, err := coreFonts()
-			if err != nil {
-				return nil, err
-			}
 			name := font.Name
 			if font.coreName != "" {
 				name = font.coreName
 			}
-			isCore = fonts[name] != nil
+			metrics, err := loadCoreFontMetrics(name)
+			if err != nil {
+				return nil, err
+			}
+			isCore = metrics != nil
 		}
 		if !isCore {
 			font.MissingWidths = true
@@ -1368,15 +1482,15 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object) (*Font, er
 		}
 	}
 	if (font.Subtype == "Type1" || font.coreName != "") && len(font.Program) == 0 && !boundsDeclared {
-		fonts, err := coreFonts()
-		if err != nil {
-			return nil, err
-		}
 		name := font.Name
 		if font.coreName != "" {
 			name = font.coreName
 		}
-		if metrics := fonts[name]; metrics != nil && metrics.bounds != nil {
+		metrics, err := loadCoreFontMetrics(name)
+		if err != nil {
+			return nil, err
+		}
+		if metrics != nil && metrics.bounds != nil {
 			bounds := *metrics.bounds
 			font.FallbackBoundingBox = &bounds
 		}
@@ -1441,10 +1555,8 @@ func fontMemoryBytes(f *Font) int64 {
 	for k, v := range f.Unicode {
 		cost += 64 + int64(len(k)) + int64(len(v))
 	}
-	if f.cidUnicodeName == "" {
-		for k, v := range f.cidUnicode {
-			cost += 64 + int64(len(k)) + int64(len(v))
-		}
+	if f.cidUnicodeName == "" && f.cidUnicodeCompact != nil {
+		cost += int64(len(f.cidUnicodeCompact.ranges))*8 + int64(len(f.cidUnicodeCompact.special))*32
 	}
 	for _, name := range f.cffNames {
 		cost += 48 + int64(len(name))
@@ -1576,18 +1688,112 @@ func (f *Font) Decode(data []byte) ([]Glyph, error) {
 	return f.DecodeContext(context.Background(), data)
 }
 
+// buildDecodeFastTable 为字体的Unicode与CID映射构建无分配快速查找表
+// 返回: *fontDecodeFastTable 快速查找表
+func (f *Font) buildDecodeFastTable() *fontDecodeFastTable {
+	t := &fontDecodeFastTable{}
+	for k, v := range f.Unicode {
+		switch len(k) {
+		case 1:
+			b := k[0]
+			t.u1[b] = v
+			t.u1Mask[b>>6] |= 1 << (b & 63)
+		case 2:
+			if t.u2 == nil {
+				t.u2 = make(map[uint32]string, len(f.Unicode))
+			}
+			key := uint32(k[0])<<8 | uint32(k[1]) | (2 << 24)
+			t.u2[key] = v
+		case 3:
+			if t.u2 == nil {
+				t.u2 = make(map[uint32]string, len(f.Unicode))
+			}
+			key := uint32(k[0])<<16 | uint32(k[1])<<8 | uint32(k[2]) | (3 << 24)
+			t.u2[key] = v
+		default:
+			t.uOther = true
+		}
+	}
+	return t
+}
+
+// decodeFastTable 获取或惰性构建字体的无分配Unicode查找表
+// 返回: *fontDecodeFastTable 快速查找表
+func (f *Font) decodeFastTable() *fontDecodeFastTable {
+	if f.runtime == nil {
+		return nil
+	}
+	if t := f.runtime.decode.Load(); t != nil {
+		return t
+	}
+	t := f.buildDecodeFastTable()
+	if f.runtime.decode.CompareAndSwap(nil, t) {
+		return t
+	}
+	return f.runtime.decode.Load()
+}
+
+// lookupUnicodeFast 无分配查找原始字符码与CID对应的Unicode字符串
+// 入参: ft 快速查找表, raw 原始字符码字节, cid 映射后的CID
+// 返回: string Unicode文本, bool 是否命中
+func (f *Font) lookupUnicodeFast(ft *fontDecodeFastTable, raw []byte, cid uint32) (string, bool) {
+	if ft != nil {
+		switch len(raw) {
+		case 1:
+			b := raw[0]
+			if ft.u1Mask[b>>6]&(1<<(b&63)) != 0 {
+				return ft.u1[b], true
+			}
+		case 2:
+			if ft.u2 != nil {
+				if text, ok := ft.u2[uint32(raw[0])<<8|uint32(raw[1])|(2<<24)]; ok {
+					return text, true
+				}
+			}
+		case 3:
+			if ft.u2 != nil {
+				if text, ok := ft.u2[uint32(raw[0])<<16|uint32(raw[1])<<8|uint32(raw[2])|(3<<24)]; ok {
+					return text, true
+				}
+			}
+		default:
+			if ft.uOther {
+				if text, ok := f.Unicode[string(raw)]; ok {
+					return text, true
+				}
+			}
+		}
+		if f.cidUnicodeCompact != nil {
+			return f.cidUnicodeCompact.lookup(uint16(cid))
+		}
+		return "", false
+	}
+	text, ok := f.Unicode[string(raw)]
+	if !ok && f.cidUnicodeCompact != nil {
+		text, ok = f.cidUnicodeCompact.lookup(uint16(cid))
+	}
+	return text, ok
+}
+
 // DecodeContext 解码文字串并检查取消，不返回不完整的字形列表
 // 入参: ctx 取消上下文, data 原始文字字节
 // 返回: []Glyph 字符信息, error 解码或取消错误
 func (f *Font) DecodeContext(ctx context.Context, data []byte) ([]Glyph, error) {
+	return f.DecodeInto(ctx, data, nil)
+}
+
+// DecodeInto 解码文字串并追加到目标Glyph切片，复用调用方缓冲并零分配查表
+// 入参: ctx 取消上下文, data 原始文字字节, dst 可选目标Glyph切片
+// 返回: []Glyph 追加后的字符信息切片, error 解码或取消错误
+func (f *Font) DecodeInto(ctx context.Context, data []byte, dst []Glyph) ([]Glyph, error) {
 	if f == nil || ctx == nil {
-		return nil, fmt.Errorf("invalid font context")
+		return dst, fmt.Errorf("invalid font context")
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return dst, err
 	}
 	if len(data) == 0 {
-		return nil, nil
+		return dst, nil
 	}
 	var type1Metrics *type1FontMetrics
 	var cffMetrics *cffFontMetrics
@@ -1595,29 +1801,39 @@ func (f *Font) DecodeContext(ctx context.Context, data []byte) ([]Glyph, error) 
 		var err error
 		type1Metrics, cffMetrics, err = f.programMetrics.load(ctx)
 		if err != nil {
-			return nil, err
+			return dst, err
 		}
 	}
 	var core *coreFontMetrics
 	if (f.Subtype == "Type1" || f.coreName != "") && len(f.Program) == 0 {
-		fonts, err := coreFonts()
-		if err != nil {
-			return nil, err
-		}
 		name := f.Name
 		if f.coreName != "" {
 			name = f.coreName
 		}
-		core = fonts[name]
+		var err error
+		core, err = loadCoreFontMetrics(name)
+		if err != nil {
+			return dst, err
+		}
 	}
 	step := 1
 	if f.composite {
 		step = 2
 	}
 	if f.cidMap == nil && len(data)%step != 0 {
-		return nil, fmt.Errorf("incomplete font character code")
+		return dst, fmt.Errorf("incomplete font character code")
 	}
-	glyphs := make([]Glyph, 0, len(data)/step)
+	var ft *fontDecodeFastTable
+	if len(f.Unicode) > 0 {
+		ft = f.decodeFastTable()
+	}
+	need := len(dst) + len(data)/step
+	if cap(dst) < need {
+		grown := make([]Glyph, len(dst), need)
+		copy(grown, dst)
+		dst = grown
+	}
+	glyphs := dst
 	for n := 0; n < len(data); n += step {
 		if len(glyphs)&255 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -1652,10 +1868,7 @@ func (f *Font) DecodeContext(ctx context.Context, data []byte) ([]Glyph, error) 
 				cid = 0
 			}
 		}
-		text, ok := f.Unicode[string(raw)]
-		if !ok && f.cidUnicode != nil {
-			text, ok = f.cidUnicode[string([]byte{byte(cid >> 8), byte(cid)})]
-		}
+		text, ok := f.lookupUnicodeFast(ft, raw, cid)
 		name := ""
 		if !f.composite && !(f.simpleCmap != nil && f.symbolic) {
 			name = f.simpleGlyphName(code, core)
@@ -1671,7 +1884,7 @@ func (f *Font) DecodeContext(ctx context.Context, data []byte) ([]Glyph, error) 
 		if !ok && !f.composite {
 			if name != "" && name != ".notdef" {
 				if f.Name == "ZapfDingbats" {
-					text, ok = glyphNameUnicodeMap(name, dingbatGlyphNames())
+					text, ok = glyphNameUnicodeDingbat(name)
 				} else {
 					text, ok = glyphNameUnicode(name)
 				}
@@ -1831,15 +2044,15 @@ func (f *Font) simpleGlyphName(code uint32, core *coreFontMetrics) string {
 	if mapped {
 		return name
 	}
-	encoding := pdfStandardNames
+	encoding := pdfStandardNames[:]
 	if core != nil && f.encoding == "" {
 		encoding = core.names[:]
 	}
 	switch f.encoding {
 	case Name("WinAnsiEncoding"):
-		encoding = pdfWinAnsiNames
+		encoding = pdfWinAnsiNames[:]
 	case Name("MacRomanEncoding"):
-		encoding = pdfMacRomanNames
+		encoding = pdfMacRomanNames[:]
 	case Name("MacExpertEncoding"):
 		encoding = pdfMacExpertNames[:]
 	case "", Name("StandardEncoding"):
@@ -2654,22 +2867,23 @@ func parseCoreFontMetrics(data []byte) (*coreFontMetrics, error) {
 	return nil, fmt.Errorf("missing AFM character metrics terminator")
 }
 
-// loadGlyphNames 加载内置字形映射
+// loadGlyphNameTable 加载并排序内置字形映射表
 // 入参: name 内置映射文件名
-// 返回: map[string]string 名称映射
-func loadGlyphNames(name string) map[string]string {
+// 返回: glyphNameTable 有序紧凑映射表
+func loadGlyphNameTable(name string) glyphNameTable {
 	data, err := adobeGlyphResources.ReadFile("assets/glyph/agl-aglfn/" + name)
 	if err != nil {
 		panic(err)
 	}
-	return parseGlyphNames(data)
+	return parseGlyphNameTable(data)
 }
 
-// parseGlyphNames 读取Adobe字形列表的名称和Unicode字段
+// parseGlyphNameTable 读取Adobe字形列表并构建紧凑排序切片，按后写覆盖去重
 // 入参: data 字形列表资源
-// 返回: map[string]string 名称映射
-func parseGlyphNames(data []byte) map[string]string {
-	names := make(map[string]string)
+// 返回: glyphNameTable 有序紧凑映射表
+func parseGlyphNameTable(data []byte) glyphNameTable {
+	lines := strings.Count(string(data), "\n") + 1
+	entries := make([]glyphNameEntry, 0, lines)
 	for _, line := range strings.Split(string(data), "\n") {
 		if line == "" || line[0] == '#' {
 			continue
@@ -2686,30 +2900,53 @@ func parseGlyphNames(data []byte) map[string]string {
 			}
 			value.WriteRune(rune(n))
 		}
-		names[name] = value.String()
+		entries = append(entries, glyphNameEntry{name: name, value: value.String()})
 	}
-	return names
+	slices.SortStableFunc(entries, func(a, b glyphNameEntry) int {
+		return strings.Compare(a.name, b.name)
+	})
+	out := entries[:0]
+	for _, e := range entries {
+		if n := len(out); n > 0 && out[n-1].name == e.name {
+			out[n-1].value = e.value
+			continue
+		}
+		out = append(out, e)
+	}
+	return glyphNameTable{entries: slices.Clip(out)}
 }
 
 // glyphNameUnicode 按Adobe字形名称规则取得Unicode文本
 // 入参: name 字形名称
 // 返回: string Unicode文本, bool 是否有明确映射
 func glyphNameUnicode(name string) (string, bool) {
-	return glyphNameUnicodeMap(name, adobeGlyphNames())
+	return glyphNameUnicodeLookup(name, false)
 }
 
-// glyphNameUnicodeMap 按指定字形列表解析名称、后缀及组合字形
-// 入参: name 字形名称, names 字形列表
+// glyphNameUnicodeDingbat 优先查ZapfDingbats表并回退Adobe通用字形表解析Unicode文本
+// 入参: name 字形名称
 // 返回: string Unicode文本, bool 是否有明确映射
-func glyphNameUnicodeMap(name string, names map[string]string) (string, bool) {
+func glyphNameUnicodeDingbat(name string) (string, bool) {
+	return glyphNameUnicodeLookup(name, true)
+}
+
+// glyphNameUnicodeLookup 按紧凑排序表解析字形名称、后缀及组合字形
+// 入参: name 字形名称, dingbat 是否优先查询ZapfDingbats表
+// 返回: string Unicode文本, bool 是否有明确映射
+func glyphNameUnicodeLookup(name string, dingbat bool) (string, bool) {
 	name, _, _ = strings.Cut(name, ".")
-	if value, ok := names[name]; ok {
+	if dingbat {
+		if value, ok := dingbatGlyphTable().lookup(name); ok {
+			return value, true
+		}
+	}
+	if value, ok := adobeGlyphTable().lookup(name); ok {
 		return value, true
 	}
 	if strings.Contains(name, "_") {
 		var value strings.Builder
 		for _, part := range strings.Split(name, "_") {
-			text, ok := glyphNameUnicodeMap(part, names)
+			text, ok := glyphNameUnicodeLookup(part, dingbat)
 			if !ok {
 				return "", false
 			}
@@ -2781,12 +3018,13 @@ func fontPostGlyphsContext(ctx context.Context, data []byte) (map[string]uint16,
 			}
 		}
 	}
+	macNames := macPostNames()
 	switch format {
 	case 0x10000:
-		if count != len(macPostNames) {
+		if count != len(macNames) {
 			return nil, fmt.Errorf("invalid TrueType post standard glyph count")
 		}
-		for index, name := range macPostNames {
+		for index, name := range macNames {
 			add(index, name)
 		}
 	case 0x20000, 0x25000:
@@ -2804,10 +3042,10 @@ func fontPostGlyphsContext(ctx context.Context, data []byte) (map[string]uint16,
 					}
 				}
 				nameIndex := index + int(int8(offset))
-				if nameIndex < 0 || nameIndex >= len(macPostNames) {
+				if nameIndex < 0 || nameIndex >= len(macNames) {
 					return nil, fmt.Errorf("invalid TrueType post name offset")
 				}
-				add(index, macPostNames[nameIndex])
+				add(index, macNames[nameIndex])
 			}
 			break
 		}
@@ -2822,7 +3060,7 @@ func fontPostGlyphsContext(ctx context.Context, data []byte) (map[string]uint16,
 				}
 			}
 			name := int(binary.BigEndian.Uint16(table[34+index*2:]))
-			customCount = max(customCount, name-len(macPostNames)+1)
+			customCount = max(customCount, name-len(macNames)+1)
 		}
 		position := 34 + count*2
 		if customCount > len(table)-position {
@@ -2853,10 +3091,10 @@ func fontPostGlyphsContext(ctx context.Context, data []byte) (map[string]uint16,
 				}
 			}
 			name := int(binary.BigEndian.Uint16(table[34+index*2:]))
-			if name < len(macPostNames) {
-				add(index, macPostNames[name])
+			if name < len(macNames) {
+				add(index, macNames[name])
 			} else {
-				add(index, custom[name-len(macPostNames)])
+				add(index, custom[name-len(macNames)])
 			}
 		}
 	case 0x40000:
