@@ -562,13 +562,15 @@ func (p *pageInterpreter) referencePage(page *Page) error {
 	}
 	p.state.detach()
 	initial := *p
-	data, err := page.readContentBytes(p.ctx)
+	pooled, data, err := page.readContentPooled(p.ctx)
 	if err != nil {
 		return err
 	}
 	if err := p.run(data); err != nil {
+		releaseStreamBuffer(pooled)
 		return err
 	}
+	releaseStreamBuffer(pooled)
 	annotations, err := page.AnnotationsContext(p.ctx)
 	if err != nil {
 		return err

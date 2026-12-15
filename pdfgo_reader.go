@@ -2427,10 +2427,12 @@ func (r *Reader) readXrefStream(offset int64, limit int64) (Dictionary, map[int6
 		}
 		total += int64(count)
 	}
-	data, err := stream.decodeWith(context.Background(), nil, r.warning, 0)
+	expectedXRef := total * int64(stride)
+	pooled, data, err := stream.decodePooledWithHint(context.Background(), nil, r.warning, 0, 0, expectedXRef)
 	if err != nil {
 		return nil, nil, err
 	}
+	defer releaseStreamBuffer(pooled)
 	entries := map[int64]xrefEntry{}
 	pos := 0
 	for i := 0; i < len(index); i += 2 {
@@ -2765,15 +2767,17 @@ func (r *Reader) readObjectStreamLimit(ref Reference, limit int64) (*objectStrea
 	if !ok1 || !ok2 || count <= 0 || first < 0 {
 		return nil, fmt.Errorf("invalid object stream header")
 	}
-	data, err := stream.decodeWith(context.Background(), r, r.warning, limit)
+	pooled, data, err := stream.decodePooledWithHint(context.Background(), r, r.warning, limit, 0, 0)
 	if err != nil {
 		return nil, err
 	}
+	defer releaseStreamBuffer(pooled)
 	if first > int64(len(data)) || count > (first+1)/4 {
 		return nil, fmt.Errorf("invalid object stream dimensions")
 	}
+	bodyLen := int64(len(data)) - first
 	if limit > 0 {
-		if int64(cap(data))+8 > limit || count > (limit-int64(cap(data))-8)/80 {
+		if bodyLen+8 > limit || count > (limit-bodyLen-8)/80 {
 			return nil, fmt.Errorf("object stream recovery index %w", ErrStreamLimitExceeded)
 		}
 	} else if maxBytes, _ := effectiveStreamLimits(r, stream); maxBytes > 0 && count > max(maxBytes, int64(objectStreamCacheLimit))/64 {
@@ -2819,8 +2823,10 @@ func (r *Reader) readObjectStreamLimit(ref Reference, limit int64) (*objectStrea
 	if p.pos != len(p.data) {
 		return nil, fmt.Errorf("object stream index mismatch")
 	}
-	offsets = append(offsets, int64(len(data))-first)
-	return &objectStream{reference: ref, data: data[first:], ids: ids, offsets: offsets, bytes: int64(cap(data)) + 8*(count*2+1)}, nil
+	offsets = append(offsets, bodyLen)
+	body := make([]byte, bodyLen)
+	copy(body, data[first:])
+	return &objectStream{reference: ref, data: body, ids: ids, offsets: offsets, bytes: int64(cap(body)) + 8*(count*2+1)}, nil
 }
 
 // get 查询指定对象编号的交叉引用条目

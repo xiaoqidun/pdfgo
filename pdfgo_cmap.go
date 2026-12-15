@@ -59,6 +59,9 @@ const maxPredefinedCMapCache = 16
 // errInvalidUnicodeSurrogate 表示Unicode映射中的代理项配对无效
 var errInvalidUnicodeSurrogate = errors.New("invalid Unicode surrogate")
 
+// errNotCMapString 标识当前词法对象不是十六进制或字面量字符串
+var errNotCMapString = errors.New("not a CMap string")
+
 // cmapResources 保存Adobe官方原始映射，按上游目录区分编码和Unicode资源
 // https://github.com/adobe-type-tools/cmap-resources
 // https://github.com/adobe-type-tools/mapping-resources-pdf
@@ -715,8 +718,70 @@ func parseUnicodeMapContext(ctx context.Context, data []byte, active map[Name]bo
 	return result, nil
 }
 
+// appendCMapString 直接从CMap解析器解码<hex>或(...)字符串并追加至dst，常规<hex>使用hexNibbleTable零分配零装箱
+// 入参: ctx 取消Context, p 对象解析器, dst 目标字节切片
+// 返回: []byte 追加解码结果后的切片, error 语法、类型不匹配或取消错误
+func appendCMapString(ctx context.Context, p *objectParser, dst []byte) ([]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return dst, err
+		}
+	}
+	p.skipSpace()
+	if p.pos >= len(p.data) {
+		return dst, p.fail("unexpected end of object")
+	}
+	b := p.data[p.pos]
+	if b == '<' {
+		if p.pos+1 < len(p.data) && p.data[p.pos+1] == '<' {
+			return dst, errNotCMapString
+		}
+		p.pos++
+		high := int8(-1)
+		steps := 0
+		for p.pos < len(p.data) {
+			if ctx != nil && steps&4095 == 4095 {
+				if err := ctx.Err(); err != nil {
+					return dst, err
+				}
+			}
+			steps++
+			c := p.data[p.pos]
+			p.pos++
+			if c == '>' {
+				if high >= 0 {
+					dst = append(dst, byte(high<<4))
+				}
+				return dst, nil
+			}
+			if isSpace(c) {
+				continue
+			}
+			n := hexNibbleTable[c]
+			if n < 0 {
+				return dst, p.fail("invalid hex string")
+			}
+			if high < 0 {
+				high = n
+			} else {
+				dst = append(dst, byte(high<<4|n))
+				high = -1
+			}
+		}
+		return dst, p.fail("unterminated hex string")
+	}
+	if b == '(' {
+		obj, err := p.literalString(ctx)
+		if err != nil {
+			return dst, err
+		}
+		return append(dst, obj.(String)...), nil
+	}
+	return dst, errNotCMapString
+}
+
 // parseUnicodeMapIntoContext 读取映射并增量写入目标表，跳过已由流字典UseCMap加载的同名父流继承
-// 入参: ctx 取消上下文, target 目标映射, data 映射数据, active 当前命名继承链, baseStreamName 已由流字典UseCMap加载的父流CMapName
+// 入参: ctx 取消Context, target 目标映射, data 映射数据, active 当前命名继承链, baseStreamName 已由流字典UseCMap加载的父流CMapName
 // 返回: error 解析、超限或取消错误
 func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []byte, active map[Name]bool, baseStreamName Name) error {
 	p := objectParser{data: data}
@@ -730,8 +795,16 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 	if err != nil {
 		return err
 	}
-	previous := ""
+	var prevBytes []byte
 	var name Name
+	var fromBuf [8]byte
+	var lastBuf [8]byte
+	var toStack [64]byte
+	toBuf := toStack[:0]
+	var scratchStack [64]byte
+	scratchBuf := scratchStack[:0]
+	var arrBytes []byte
+	var arrEnds []int
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -789,16 +862,16 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 				return err
 			}
 			name, _ = object.(Name)
-			previous = ""
+			prevBytes = nil
 			continue
 		}
-		token := p.token()
-		if token == "" {
+		tok := p.tokenBytes()
+		if len(tok) == 0 {
 			p.pos++
-			previous = ""
+			prevBytes = nil
 			continue
 		}
-		if token == "usecmap" {
+		if string(tok) == "usecmap" {
 			if name == "" || hasUseCMap {
 				return p.fail("invalid ToUnicode CMap inheritance")
 			}
@@ -822,38 +895,44 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 			name = ""
 			continue
 		}
-		if token != "beginbfchar" && token != "beginbfrange" {
-			previous = token
+		isRange := false
+		if string(tok) == "beginbfrange" {
+			isRange = true
+		} else if string(tok) != "beginbfchar" {
+			prevBytes = tok
 			name = ""
 			continue
 		}
-		count, err := strconv.Atoi(previous)
-		if err != nil || count < 0 || count > 65536 {
+		count64, ok := parseNonNegIntBytes(prevBytes)
+		if !ok || count64 > 65536 {
 			return p.fail("invalid CMap mapping count")
 		}
+		count := int(count64)
 		for index := range count {
 			if index&255 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
 			}
-			from, err := p.objectContext(ctx)
+			first, err := appendCMapString(ctx, &p, fromBuf[:0])
 			if err != nil {
+				if errors.Is(err, errNotCMapString) {
+					return p.fail("invalid CMap source code")
+				}
 				return err
 			}
-			first, ok := from.(String)
-			if !ok || len(first) == 0 || len(first) > 4 {
+			if len(first) == 0 || len(first) > 4 {
 				return p.fail("invalid CMap source code")
 			}
-			if token == "beginbfchar" {
-				to, err := p.objectContext(ctx)
+			if !isRange {
+				str, err := appendCMapString(ctx, &p, toBuf[:0])
 				if err != nil {
+					if errors.Is(err, errNotCMapString) {
+						return p.fail("invalid CMap Unicode value")
+					}
 					return err
 				}
-				str, ok := to.(String)
-				if !ok {
-					return p.fail("invalid CMap Unicode value")
-				}
+				toBuf = str
 				if len(str) > maxCMapTargetBytes {
 					return fmt.Errorf("%w: unicode cmap value limit exceeded", ErrStreamLimitExceeded)
 				}
@@ -877,10 +956,10 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 					}
 					totalBytes += extra
 				}
-				key := string(first)
-				if _, exists := target[key]; !exists && uint64(len(target)) >= maxCMapEntries {
+				if _, exists := target[string(first)]; !exists && uint64(len(target)) >= maxCMapEntries {
 					return fmt.Errorf("%w: unicode cmap entry limit exceeded", ErrStreamLimitExceeded)
 				}
+				key := string(first)
 				target[key] = value
 				if trackLocal {
 					if localWritten == nil {
@@ -890,12 +969,14 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 				}
 				wroteLocal = true
 			} else {
-				lastObject, err := p.objectContext(ctx)
+				last, err := appendCMapString(ctx, &p, lastBuf[:0])
 				if err != nil {
+					if errors.Is(err, errNotCMapString) {
+						return p.fail("invalid CMap source range")
+					}
 					return err
 				}
-				last, ok := lastObject.(String)
-				if !ok || len(last) != len(first) {
+				if len(last) != len(first) {
 					return p.fail("invalid CMap source range")
 				}
 				a, b := codeNumber(first), codeNumber(last)
@@ -907,47 +988,85 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 					return fmt.Errorf("%w: unicode cmap entry limit exceeded", ErrStreamLimitExceeded)
 				}
 				expanded += span
-				to, err := p.objectContext(ctx)
-				if err != nil {
-					return err
+				p.skipSpace()
+				if p.pos >= len(p.data) {
+					return p.fail("unexpected end of object")
 				}
-				var baseTarget String
-				var listTarget Array
-				var scratch String
+				var baseTarget []byte
+				var scratch []byte
 				var baseRune rune
 				hasSurrogateTail := false
-				switch v := to.(type) {
-				case String:
-					if len(v) > maxCMapTargetBytes {
+				isArray := false
+				if p.data[p.pos] == '[' {
+					isArray = true
+					p.pos++
+					arrBytes = arrBytes[:0]
+					arrEnds = arrEnds[:0]
+					for steps := 0; ; steps++ {
+						if steps&255 == 255 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						p.skipSpace()
+						if p.pos >= len(p.data) {
+							return p.fail("unexpected end of object")
+						}
+						if p.data[p.pos] == ']' {
+							p.pos++
+							break
+						}
+						elemStart := len(arrBytes)
+						arrBytes, err = appendCMapString(ctx, &p, arrBytes)
+						if err != nil {
+							if errors.Is(err, errNotCMapString) {
+								return p.fail("invalid CMap destination")
+							}
+							return err
+						}
+						if len(arrBytes)-elemStart > maxCMapTargetBytes {
+							return fmt.Errorf("%w: unicode cmap value limit exceeded", ErrStreamLimitExceeded)
+						}
+						arrEnds = append(arrEnds, len(arrBytes))
+					}
+					if uint64(len(arrEnds)) != span {
+						return p.fail("CMap destination count mismatch")
+					}
+				} else {
+					baseTarget, err = appendCMapString(ctx, &p, toBuf[:0])
+					if err != nil {
+						if errors.Is(err, errNotCMapString) {
+							return p.fail("invalid CMap destination")
+						}
+						return err
+					}
+					toBuf = baseTarget
+					if len(baseTarget) > maxCMapTargetBytes {
 						return fmt.Errorf("%w: unicode cmap value limit exceeded", ErrStreamLimitExceeded)
 					}
-					baseTarget = v
-					scratch = make(String, len(v))
-					if len(v) >= 4 && len(v)%2 == 0 {
-						hi := binary.BigEndian.Uint16(v[len(v)-4:])
-						lo := binary.BigEndian.Uint16(v[len(v)-2:])
+					if cap(scratchBuf) < len(baseTarget) {
+						scratchBuf = make([]byte, len(baseTarget))
+					}
+					scratch = scratchBuf[:len(baseTarget)]
+					if len(baseTarget) >= 4 && len(baseTarget)%2 == 0 {
+						hi := binary.BigEndian.Uint16(baseTarget[len(baseTarget)-4:])
+						lo := binary.BigEndian.Uint16(baseTarget[len(baseTarget)-2:])
 						if hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF {
 							baseRune = utf16.DecodeRune(rune(hi), rune(lo))
 							hasSurrogateTail = true
 							copy(scratch, baseTarget)
 						}
 					}
-				case Array:
-					if uint64(len(v)) != span {
-						return p.fail("CMap destination count mismatch")
-					}
-					listTarget = v
-				default:
-					return p.fail("invalid CMap destination")
 				}
+				arrPrev := 0
 				for code := a; code <= b; code++ {
 					if (code-a)&255 == 0 {
 						if err := ctx.Err(); err != nil {
 							return err
 						}
 					}
-					var targetCode String
-					if listTarget == nil {
+					var targetCode []byte
+					if !isArray {
 						if hasSurrogateTail {
 							delta := code - a
 							if delta > uint64(utf8.MaxRune-baseRune) {
@@ -970,14 +1089,9 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 						}
 						targetCode = scratch
 					} else {
-						var ok bool
-						targetCode, ok = listTarget[code-a].(String)
-						if !ok {
-							return p.fail("invalid CMap destination")
-						}
-						if len(targetCode) > maxCMapTargetBytes {
-							return fmt.Errorf("%w: unicode cmap value limit exceeded", ErrStreamLimitExceeded)
-						}
+						endPos := arrEnds[code-a]
+						targetCode = arrBytes[arrPrev:endPos]
+						arrPrev = endPos
 					}
 					rawBytes := uint64(len(first) + len(targetCode))
 					if rawBytes > maxCMapTotalBytes-totalBytes {
@@ -1005,10 +1119,10 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 						keyBytes[n] = byte(v)
 						v >>= 8
 					}
-					key := string(keyBytes)
-					if _, exists := target[key]; !exists && uint64(len(target)) >= maxCMapEntries {
+					if _, exists := target[string(keyBytes)]; !exists && uint64(len(target)) >= maxCMapEntries {
 						return fmt.Errorf("%w: unicode cmap entry limit exceeded", ErrStreamLimitExceeded)
 					}
+					key := string(keyBytes)
 					target[key] = value
 					if trackLocal {
 						if localWritten == nil {
@@ -1021,13 +1135,13 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 			}
 		}
 		end := "endbfchar"
-		if token == "beginbfrange" {
+		if isRange {
 			end = "endbfrange"
 		}
-		if p.token() != end {
+		if string(p.tokenBytes()) != end {
 			return p.fail("missing CMap block terminator")
 		}
-		previous = ""
+		prevBytes = nil
 	}
 }
 
@@ -2356,11 +2470,12 @@ func (r *Reader) readCIDCMapChainContext(ctx context.Context, object Object, act
 	}
 	activeStreams[stream] = true
 	defer delete(activeStreams, stream)
-	data, err := r.DecodeStreamContext(ctx, stream)
+	pooled, data, err := r.decodeStreamPooled(ctx, stream)
 	if err != nil {
 		return nil, false, err
 	}
 	mapping, err := parseCIDCMapBudgetIndexContext(ctx, data, r.warning, budget, false)
+	releaseStreamBuffer(pooled)
 	if err != nil {
 		return nil, false, err
 	}
@@ -2488,11 +2603,13 @@ func (r *Reader) readUnicodeCMapContext(ctx context.Context, object Object, acti
 	} else {
 		mapping = UnicodeMap{}
 	}
-	data, err := r.DecodeStreamContext(ctx, stream)
+	pooled, data, err := r.decodeStreamPooled(ctx, stream)
 	if err != nil {
 		return nil, err
 	}
-	if err := parseUnicodeMapIntoContext(ctx, mapping, data, nil, baseStreamName); err != nil {
+	err = parseUnicodeMapIntoContext(ctx, mapping, data, nil, baseStreamName)
+	releaseStreamBuffer(pooled)
+	if err != nil {
 		return nil, err
 	}
 	return mapping, nil

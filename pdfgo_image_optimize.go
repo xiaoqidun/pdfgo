@@ -43,6 +43,12 @@ const optimizationBufferLimit = 64 << 20
 // pngBufferPoolMaxWidth 限制跨调用池化保留的PNG编码缓冲对应的最大图像宽度
 const pngBufferPoolMaxWidth = 8192
 
+// pngEncoderBufferPool 跨调用复用符合尺寸上限的标准库PNG编码缓冲
+var pngEncoderBufferPool sync.Pool
+
+// pngOptGfxEncoder 跨调用并发安全复用gfxgo无损PNG编码器，消除重复分配DEFLATE工作缓冲
+var pngOptGfxEncoder = gfxgo.NewPNGEncoder()
+
 // optimizationBuffer 限制候选编码缓冲，超过上限时终止当前编码
 type optimizationBuffer struct {
 	buffer   *bytes.Buffer
@@ -121,21 +127,18 @@ type jpxPlaneSampler struct {
 	yBase   int64
 	y0      int64
 	firstX  int
+	span    int
 	bias    int64
 	maximum uint64
 	prec    uint8
+	rawBuf8 []byte
+	lut16   *[256]uint16
 	rawBuf  []int64
 	valBuf  []uint16
 	row16   []uint16
 	xMap    []int
 	lastPY  int
 }
-
-// pngEncoderBufferPool 跨调用复用符合尺寸上限的标准库PNG编码缓冲
-var pngEncoderBufferPool sync.Pool
-
-// pngOptGfxEncoder 跨调用并发安全复用gfxgo无损PNG编码器，消除重复分配DEFLATE工作缓冲
-var pngOptGfxEncoder = gfxgo.NewPNGEncoder()
 
 // OptimizeImageResource 优化资源图片，有损模式允许无元数据不透明照片改用JPEG（调用方须更新格式声明，固定格式请用OptimizeImage），不修改输入且返回值只读
 // 入参: ctx 取消上下文, data 图片数据, options 压缩配置, size 像素需求
@@ -3209,18 +3212,13 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 // 入参: s JPEG2000样本图, chIndex 输出通道索引, b 源图像边界
 // 返回: *jpxPlaneSampler 平面采样器
 func newJPXPlaneSampler(s *jpxSampleImage, chIndex int, b image.Rectangle) *jpxPlaneSampler {
-	var palette []uint16
-	compIdx := chIndex
-	if len(s.mapping) != 0 {
-		palette = s.mapping[chIndex].palette
-		compIdx = s.mapping[chIndex].component
-	}
-	plane := s.planes[compIdx]
-	spec, pb := plane.Info(), s.planeBounds(compIdx)
+	cl := &s.chCache[chIndex]
+	pm := &s.planeMeta[cl.comp]
+	plane := s.planes[cl.comp]
+	spec, pb := pm.spec, pm.bounds
 	srcW := b.Dx()
-	xStep, yStep := int64(spec.XStep), int64(spec.YStep)
-	xBase := (s.x0 + xStep - 1) / xStep
-	yBase := (s.y0 + yStep - 1) / yStep
+	xStep, yStep := pm.xStep, pm.yStep
+	xBase, yBase := pm.xBase, pm.yBase
 	var bias int64
 	if spec.Signed {
 		bias = int64(1) << (spec.Precision - 1)
@@ -3238,18 +3236,30 @@ func newJPXPlaneSampler(s *jpxSampleImage, chIndex int, b image.Rectangle) *jpxP
 	ps := &jpxPlaneSampler{
 		plane:   plane,
 		bounds:  pb,
-		palette: palette,
+		palette: cl.palette,
 		yStep:   yStep,
 		yBase:   yBase,
 		y0:      s.y0,
 		firstX:  firstX,
+		span:    span,
 		bias:    bias,
 		maximum: uint64(1)<<spec.Precision - 1,
 		prec:    uint8(spec.Precision),
-		rawBuf:  make([]int64, span),
 		row16:   make([]uint16, srcW),
 		lastPY:  -1,
 	}
+	if spec.Precision > 0 && spec.Precision <= 8 {
+		ps.rawBuf8 = make([]byte, pb.Dx())
+		ps.lut16 = cl.lut16
+		if xStep != 1 || span != srcW {
+			ps.xMap = make([]int, srcW)
+			for sx := 0; sx < srcW; sx++ {
+				ps.xMap[sx] = mapX(b.Min.X+sx) - firstX
+			}
+		}
+		return ps
+	}
+	ps.rawBuf = make([]int64, span)
 	if xStep != 1 || span != srcW {
 		ps.valBuf = make([]uint16, span)
 		ps.xMap = make([]int, srcW)
@@ -3270,6 +3280,24 @@ func (p *jpxPlaneSampler) readRow(y int) ([]uint16, error) {
 	}
 	py = min(p.bounds.Dy()-1, max(0, py))
 	if py == p.lastPY {
+		return p.row16, nil
+	}
+	if p.lut16 != nil {
+		if _, err := p.plane.ReadRowUint8(p.rawBuf8, p.bounds.Min.Y+py); err != nil {
+			return nil, err
+		}
+		src := p.rawBuf8[p.firstX : p.firstX+p.span]
+		lut := p.lut16
+		if p.xMap != nil {
+			for sx, idx := range p.xMap {
+				p.row16[sx] = lut[src[idx]]
+			}
+		} else {
+			for i, v := range src {
+				p.row16[i] = lut[v]
+			}
+		}
+		p.lastPY = py
 		return p.row16, nil
 	}
 	if err := p.plane.ReadSamples(p.rawBuf, p.bounds.Min.X+p.firstX, p.bounds.Min.Y+py); err != nil {

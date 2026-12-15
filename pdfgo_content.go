@@ -1658,7 +1658,7 @@ func (p *objectParser) inlineImage(ctx context.Context, resolve func(Object) (Ob
 	if length > len(data) {
 		return nil, io.ErrUnexpectedEOF
 	}
-	stream.Data = data[:length]
+	stream.Data = bytes.Clone(data[:length])
 	p.pos += length
 	if p.pos == len(p.data) || !isSpace(p.data[p.pos]) {
 		if p.warning == nil || !bytes.HasPrefix(p.data[p.pos:], []byte("EI")) || p.pos+2 < len(p.data) && !isDelimiter(p.data[p.pos+2]) {

@@ -43,6 +43,12 @@ const jpegRecoveryPixelLimit = 128 << 20
 // pngRowCacheLimit 限制单个重采样器的临时缓存，超限仍按原图像采样
 const pngRowCacheLimit = 8 << 20
 
+// jpxPrec8To16与jpxPrec8To8预计算1..8位无符号分量到16位和8位的精确归一化查表
+var (
+	jpxPrec8To16 = buildJPXPrec8To16()
+	jpxPrec8To8  = buildJPXPrec8To8()
+)
+
 // jpxDecoderSlot 并发安全缓存同一JPX码流的已解析解码器与无损检测结果，消除双重NewDecoder
 type jpxDecoderSlot struct {
 	mu            sync.Mutex
@@ -85,18 +91,69 @@ type jpxMapping struct {
 	palette   []uint16
 }
 
+// jpxPlaneMeta 缓存JPEG2000原始分量的规格、完整边界与采样坐标偏移
+type jpxPlaneMeta struct {
+	spec   j2kgo.ComponentInfo
+	bounds image.Rectangle
+	xStep  int64
+	yStep  int64
+	xBase  int64
+	yBase  int64
+	xLast  int64
+	yLast  int64
+}
+
+// jpxChannelCache 缓存JPEG2000输出通道的平面映射、静态LUT与快速路径标记
+type jpxChannelCache struct {
+	comp    int
+	palette []uint16
+	useLUT8 bool
+	lut8    *[256]byte
+	lut16   *[256]uint16
+	directX bool
+	direct8 bool
+	maxVal  uint32
+	step16  uint32
+}
+
+// jpxYCCLUT 保存sYCC 8位色度到RGB的只读预计算色差系数表
+type jpxYCCLUT struct {
+	crR [256]float64
+	cbG [256]float64
+	crG [256]float64
+	cbB [256]float64
+}
+
+// jpxRowScratch 保存单次行遍历局部复用的临时行缓冲与sYCC色度行缓存，禁止跨Goroutine共享
+type jpxRowScratch struct {
+	buf8       []byte
+	buf16      []uint16
+	tmp8       []byte
+	yccValid8  [2]bool
+	yccValid16 [2]bool
+	yccLastY8  [2]int
+	yccLastY16 [2]int
+	yccRow8    [2][]byte
+	yccRow16   [2][]uint16
+}
+
 // jpxSampleImage 保留原始分量平面，按通道定义和采样间隔读取
 type jpxSampleImage struct {
-	planes   []*j2kgo.Component
-	channels []int
-	mapping  []jpxMapping
-	alpha    int
-	bounds   image.Rectangle
-	x0, y0   int64
-	cmyk     bool
-	ycc      bool
-	chroma   [2]float64
-	rows     *jpxRowReader
+	planes       []*j2kgo.Component
+	channels     []int
+	mapping      []jpxMapping
+	alpha        int
+	bounds       image.Rectangle
+	x0, y0       int64
+	cmyk         bool
+	ycc          bool
+	chroma       [2]float64
+	rows         *jpxRowReader
+	planeMeta    []jpxPlaneMeta
+	chCache      []jpxChannelCache
+	planeMetaBuf [4]jpxPlaneMeta
+	chCacheBuf   [4]jpxChannelCache
+	yccLUT       *jpxYCCLUT
 }
 
 // pngContextWriter 在分块写入前检查取消及短写
@@ -139,6 +196,88 @@ type pngPrecisionImage struct {
 type pngNormalizedPaletteImage struct {
 	image.PalettedImage
 	palette color.Palette
+}
+
+// buildJPXPrec8To16 构建1..8位JPEG2000精度到16位无符号分量的静态查找表
+// 返回: [9][256]uint16 精度查找表
+func buildJPXPrec8To16() [9][256]uint16 {
+	var t [9][256]uint16
+	for prec := 1; prec <= 8; prec++ {
+		maximum := uint32(1)<<prec - 1
+		for v := range 256 {
+			u := min(uint32(v), maximum)
+			t[prec][v] = uint16((u*65535 + maximum/2) / maximum)
+		}
+	}
+	return t
+}
+
+// buildJPXPrec8To8 构建1..8位JPEG2000精度到8位无符号分量的静态查找表
+// 返回: [9][256]byte 精度查找表
+func buildJPXPrec8To8() [9][256]byte {
+	var t [9][256]byte
+	for prec := 1; prec <= 8; prec++ {
+		maximum := uint32(1)<<prec - 1
+		for v := range 256 {
+			u := min(uint32(v), maximum)
+			s16 := (u*65535 + maximum/2) / maximum
+			t[prec][v] = byte((s16 + 128) / 257)
+		}
+	}
+	return t
+}
+
+// newJPXSampleImage 构造JPEG2000分量样本视图并在构造期一次性预计算只读平面、通道与sYCC查找表
+// 入参: planes 原始分量平面, channels 输出颜色通道映射, mapping 容器通道映射, alpha 透明通道索引（无则为-1）, bounds 图像边界, x0/y0 参考网格原点, cmyk 是否四色印刷, ycc 是否sYCC色彩空间, rows 可选分带行读取器
+// 返回: *jpxSampleImage 只读元数据已就绪的样本图
+func newJPXSampleImage(planes []*j2kgo.Component, channels []int, mapping []jpxMapping, alpha int, bounds image.Rectangle, x0, y0 int64, cmyk, ycc bool, rows *jpxRowReader) *jpxSampleImage {
+	out := &jpxSampleImage{
+		planes:   planes,
+		channels: channels,
+		mapping:  mapping,
+		alpha:    alpha,
+		bounds:   bounds,
+		x0:       x0,
+		y0:       y0,
+		cmyk:     cmyk,
+		ycc:      ycc && len(channels) >= 3,
+		rows:     rows,
+	}
+	if out.ycc {
+		for n := range out.chroma {
+			precision := out.precision(channels[n+1])
+			out.chroma[n] = float64(uint64(1)<<(precision-1)) * 65535 / float64(uint64(1)<<precision-1)
+		}
+	}
+	out.initCache()
+	return out
+}
+
+// reset 重置sYCC色度行缓存有效性并在容量超限时释放过大切片，便于跨图安全复用
+// 入参: maxKeep 允许保留的单个切片字节上限，非正数表示不裁剪容量
+func (s *jpxRowScratch) reset(maxKeep int) {
+	s.yccValid8 = [2]bool{}
+	s.yccValid16 = [2]bool{}
+	if maxKeep <= 0 {
+		return
+	}
+	if cap(s.buf8) > maxKeep {
+		s.buf8 = nil
+	}
+	if cap(s.buf16)*2 > maxKeep {
+		s.buf16 = nil
+	}
+	if cap(s.tmp8) > maxKeep {
+		s.tmp8 = nil
+	}
+	for i := range s.yccRow8 {
+		if cap(s.yccRow8[i]) > maxKeep {
+			s.yccRow8[i] = nil
+		}
+		if cap(s.yccRow16[i])*2 > maxKeep {
+			s.yccRow16[i] = nil
+		}
+	}
 }
 
 // ColorModel 返回十六位非预乘sRGB颜色模型
@@ -1755,20 +1894,349 @@ func (s *jpxSampleImage) ColorModel() color.Model { return color.NRGBA64Model }
 // 返回: image.Rectangle 图像边界
 func (s *jpxSampleImage) Bounds() image.Rectangle { return s.bounds }
 
-// Opaque 仅检查透明度通道，不执行逐像素颜色变换
-// 返回: bool 是否完全不透明
-func (s *jpxSampleImage) Opaque() bool {
-	if s.alpha < 0 {
-		return true
+// initCache 构造期预缓存各分量规格、边界、xBase/yBase与8/16位只读静态LUT
+func (s *jpxSampleImage) initCache() {
+	nPlanes := len(s.planes)
+	if nPlanes <= len(s.planeMetaBuf) {
+		s.planeMeta = s.planeMetaBuf[:nPlanes]
+	} else {
+		s.planeMeta = make([]jpxPlaneMeta, nPlanes)
 	}
-	for y := s.bounds.Min.Y; y < s.bounds.Max.Y; y++ {
-		for x := s.bounds.Min.X; x < s.bounds.Max.X; x++ {
-			if s.sample(s.alpha, x, y) != 65535 {
-				return false
+	for i, c := range s.planes {
+		if c == nil {
+			continue
+		}
+		spec := c.Info()
+		pb := s.planeBounds(i)
+		xStep := max(int64(spec.XStep), 1)
+		yStep := max(int64(spec.YStep), 1)
+		s.planeMeta[i] = jpxPlaneMeta{
+			spec:   spec,
+			bounds: pb,
+			xStep:  xStep,
+			yStep:  yStep,
+			xBase:  (s.x0 + xStep - 1) / xStep,
+			yBase:  (s.y0 + yStep - 1) / yStep,
+			xLast:  int64(pb.Dx() - 1),
+			yLast:  int64(pb.Dy() - 1),
+		}
+	}
+	nCh := nPlanes
+	if len(s.mapping) != 0 {
+		nCh = len(s.mapping)
+	}
+	if nCh <= len(s.chCacheBuf) {
+		s.chCache = s.chCacheBuf[:nCh]
+	} else {
+		s.chCache = make([]jpxChannelCache, nCh)
+	}
+	minX, maxX := s.bounds.Min.X, s.bounds.Max.X
+	for idx := range nCh {
+		comp := idx
+		var pal []uint16
+		if len(s.mapping) != 0 {
+			comp = s.mapping[idx].component
+			pal = s.mapping[idx].palette
+		}
+		if comp < 0 || comp >= nPlanes {
+			continue
+		}
+		pm := &s.planeMeta[comp]
+		prec := pm.spec.Precision
+		var maxVal, step16 uint32
+		if prec > 0 && prec <= 16 {
+			maxVal = uint32(1)<<prec - 1
+			if 65535%maxVal == 0 {
+				step16 = 65535 / maxVal
+			}
+		}
+		var lut8 *[256]byte
+		var lut16 *[256]uint16
+		useLUT8 := false
+		if prec > 0 && prec <= 8 {
+			if pal != nil {
+				useLUT8 = true
+				var t8 [256]byte
+				var t16 [256]uint16
+				last := len(pal) - 1
+				for v := range 256 {
+					p := pal[min(v, last)]
+					t16[v] = p
+					t8[v] = byte((uint32(p) + 128) / 257)
+				}
+				lut8 = &t8
+				lut16 = &t16
+			} else {
+				lut8 = &jpxPrec8To8[prec]
+				lut16 = &jpxPrec8To16[prec]
+				useLUT8 = prec != 8
+			}
+		}
+		directX := pm.xStep == 1 && minX >= 0 && pm.bounds.Dx() >= maxX
+		direct8 := !useLUT8 && prec == 8 && directX
+		s.chCache[idx] = jpxChannelCache{
+			comp:    comp,
+			palette: pal,
+			useLUT8: useLUT8,
+			lut8:    lut8,
+			lut16:   lut16,
+			directX: directX,
+			direct8: direct8,
+			maxVal:  maxVal,
+			step16:  step16,
+		}
+	}
+	s.yccLUT = nil
+	if s.ycc && len(s.channels) >= 3 {
+		cbCh, crCh := s.channels[1], s.channels[2]
+		if cbCh >= 0 && cbCh < len(s.chCache) && crCh >= 0 && crCh < len(s.chCache) {
+			cbLUT, crLUT := s.chCache[cbCh].lut16, s.chCache[crCh].lut16
+			if cbLUT != nil && crLUT != nil {
+				yl := &jpxYCCLUT{}
+				c0, c1 := s.chroma[0], s.chroma[1]
+				for i := range 256 {
+					cb := float64(cbLUT[i]) - c0
+					cr := float64(crLUT[i]) - c1
+					yl.crR[i] = 1.402 * cr
+					yl.cbG[i] = 0.344136 * cb
+					yl.crG[i] = 0.714136 * cr
+					yl.cbB[i] = 1.772 * cb
+				}
+				s.yccLUT = yl
 			}
 		}
 	}
+}
+
+// channelsMax8 检查当前输出颜色通道及可选Alpha通道的底层码流精度是否均不超过8位
+// 入参: includeAlpha 是否同时检查Alpha通道
+// 返回: bool 是否均不超过8位
+func (s *jpxSampleImage) channelsMax8(includeAlpha bool) bool {
+	if s == nil {
+		return false
+	}
+	for _, idx := range s.channels {
+		if idx < 0 || idx >= len(s.chCache) {
+			return false
+		}
+		prec := s.planeMeta[s.chCache[idx].comp].spec.Precision
+		if prec == 0 || prec > 8 {
+			return false
+		}
+	}
+	if includeAlpha && s.alpha >= 0 {
+		if s.alpha >= len(s.chCache) {
+			return false
+		}
+		prec := s.planeMeta[s.chCache[s.alpha].comp].spec.Precision
+		if prec == 0 || prec > 8 {
+			return false
+		}
+	}
 	return true
+}
+
+// mapPlaneY 将图像行坐标映射为分量平面行索引并钳位至有效范围
+// 入参: pm 分量元信息, y 图像纵坐标
+// 返回: int 分量平面内相对行索引
+func (s *jpxSampleImage) mapPlaneY(pm *jpxPlaneMeta, y int) int {
+	sy := y
+	if pm.yStep != 1 {
+		sy = int((int64(y)+s.y0)/pm.yStep - pm.yBase)
+	}
+	return min(int(pm.yLast), max(0, sy))
+}
+
+// mapPlaneX 将图像列坐标映射为分量平面列索引并钳位至有效范围
+// 入参: pm 分量元信息, x 图像横坐标
+// 返回: int 分量平面内相对列索引
+func (s *jpxSampleImage) mapPlaneX(pm *jpxPlaneMeta, x int) int {
+	sx := x
+	if pm.xStep != 1 {
+		sx = int((int64(x)+s.x0)/pm.xStep - pm.xBase)
+	}
+	return min(int(pm.xLast), max(0, sx))
+}
+
+// opaqueContext 按行批量扫描JPEG2000的Alpha平面判定是否完全不透明，分带懒加载时按条带准备行窗口，8位无调色板路径以64位字步进检查
+// 入参: ctx 可选取消Context
+// 返回: bool 是否完全不透明, error 取消或分带解码错误
+func (s *jpxSampleImage) opaqueContext(ctx context.Context) (bool, error) {
+	if s.alpha < 0 || s.bounds.Empty() {
+		return true, nil
+	}
+	if s.alpha >= len(s.chCache) {
+		return true, nil
+	}
+	cl := &s.chCache[s.alpha]
+	pm := &s.planeMeta[cl.comp]
+	prec := pm.spec.Precision
+	pw := pm.bounds.Dx()
+	prepCtx := ctx
+	if prepCtx == nil {
+		prepCtx = context.Background()
+	}
+	strip := 64
+	if s.rows != nil && s.rows.height > 0 && s.rows.height < strip {
+		strip = s.rows.height
+	}
+	ensureStrip := func(y int) error {
+		if s.rows == nil {
+			return nil
+		}
+		if y >= s.rows.ready.Min.Y && y < s.rows.ready.Max.Y && s.planes[cl.comp] != nil {
+			return nil
+		}
+		return s.prepareRows(prepCtx, y, min(y+strip, s.bounds.Max.Y))
+	}
+	if (s.rows == nil && s.planes[cl.comp] == nil) || prec == 0 || prec > 16 || pw <= 0 || pm.bounds.Dy() <= 0 {
+		for y := s.bounds.Min.Y; y < s.bounds.Max.Y; y++ {
+			if err := ensureStrip(y); err != nil {
+				return false, err
+			}
+			for x := s.bounds.Min.X; x < s.bounds.Max.X; x++ {
+				if ctx != nil && (x-s.bounds.Min.X)&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return false, err
+					}
+				}
+				if s.sample(s.alpha, x, y) != 65535 {
+					return false, nil
+				}
+			}
+		}
+		return true, nil
+	}
+	firstSX := s.mapPlaneX(pm, s.bounds.Min.X)
+	lastSX := s.mapPlaneX(pm, s.bounds.Max.X-1)
+	if firstSX > lastSX {
+		firstSX, lastSX = lastSX, firstSX
+	}
+	lastSY := -1
+	if prec <= 8 {
+		var stackBuf [4096]byte
+		var rowBuf []byte
+		if pw <= len(stackBuf) {
+			rowBuf = stackBuf[:pw]
+		} else {
+			rowBuf = make([]byte, pw)
+		}
+		maxByte := byte(cl.maxVal)
+		for y := s.bounds.Min.Y; y < s.bounds.Max.Y; y++ {
+			if ctx != nil && (y-s.bounds.Min.Y)&15 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			sy := s.mapPlaneY(pm, y)
+			if sy == lastSY {
+				continue
+			}
+			lastSY = sy
+			if err := ensureStrip(y); err != nil {
+				return false, err
+			}
+			plane := s.planes[cl.comp]
+			if _, err := plane.ReadRowUint8(rowBuf, pm.bounds.Min.Y+sy); err != nil {
+				for x := s.bounds.Min.X; x < s.bounds.Max.X; x++ {
+					if s.sample(s.alpha, x, y) != 65535 {
+						return false, nil
+					}
+				}
+				continue
+			}
+			sub := rowBuf[firstSX : lastSX+1]
+			if cl.palette != nil {
+				lut := cl.lut16
+				for _, v := range sub {
+					if lut[v] != 65535 {
+						return false, nil
+					}
+				}
+			} else if prec == 8 {
+				i := 0
+				for ; i+8 <= len(sub); i += 8 {
+					if binary.LittleEndian.Uint64(sub[i:]) != ^uint64(0) {
+						return false, nil
+					}
+				}
+				for ; i < len(sub); i++ {
+					if sub[i] != 0xFF {
+						return false, nil
+					}
+				}
+			} else {
+				for _, v := range sub {
+					if v < maxByte {
+						return false, nil
+					}
+				}
+			}
+		}
+		if ctx != nil {
+			return true, ctx.Err()
+		}
+		return true, nil
+	}
+	var stackBuf16 [2048]uint16
+	var rowBuf16 []uint16
+	if pw <= len(stackBuf16) {
+		rowBuf16 = stackBuf16[:pw]
+	} else {
+		rowBuf16 = make([]uint16, pw)
+	}
+	maxU16 := uint16(cl.maxVal)
+	for y := s.bounds.Min.Y; y < s.bounds.Max.Y; y++ {
+		if ctx != nil && (y-s.bounds.Min.Y)&15 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		sy := s.mapPlaneY(pm, y)
+		if sy == lastSY {
+			continue
+		}
+		lastSY = sy
+		if err := ensureStrip(y); err != nil {
+			return false, err
+		}
+		plane := s.planes[cl.comp]
+		if _, err := plane.ReadRowUint16(rowBuf16, pm.bounds.Min.Y+sy); err != nil {
+			for x := s.bounds.Min.X; x < s.bounds.Max.X; x++ {
+				if s.sample(s.alpha, x, y) != 65535 {
+					return false, nil
+				}
+			}
+			continue
+		}
+		sub := rowBuf16[firstSX : lastSX+1]
+		if cl.palette != nil {
+			pal := cl.palette
+			last := len(pal) - 1
+			for _, v := range sub {
+				if pal[min(int(v), last)] != 65535 {
+					return false, nil
+				}
+			}
+		} else {
+			for _, v := range sub {
+				if v < maxU16 {
+					return false, nil
+				}
+			}
+		}
+	}
+	if ctx != nil {
+		return true, ctx.Err()
+	}
+	return true, nil
+}
+
+// Opaque 按行批量扫描透明度通道，不执行逐像素颜色变换
+// 返回: bool 是否完全不透明
+func (s *jpxSampleImage) Opaque() bool {
+	ok, _ := s.opaqueContext(context.Background())
+	return ok
 }
 
 // At 读取映射后的颜色和透明度，不应用PDF色彩管理
@@ -1816,9 +2284,13 @@ func (s *jpxSampleImage) pixel(x, y int) jpxSample {
 	if s.ycc {
 		cb, cr := float64(pixel.values[1])-s.chroma[0], float64(pixel.values[2])-s.chroma[1]
 		y := float64(pixel.values[0])
-		pixel.values[0] = uint16(math.Round(math.Max(0, math.Min(65535, y+1.402*cr))))
-		pixel.values[1] = uint16(math.Round(math.Max(0, math.Min(65535, y-.344136*cb-.714136*cr))))
-		pixel.values[2] = uint16(math.Round(math.Max(0, math.Min(65535, y+1.772*cb))))
+		crR := 1.402 * cr
+		cbG := 0.344136 * cb
+		crG := 0.714136 * cr
+		cbB := 1.772 * cb
+		pixel.values[0] = uint16(math.Round(math.Max(0, math.Min(65535, y+crR))))
+		pixel.values[1] = uint16(math.Round(math.Max(0, math.Min(65535, y-cbG-crG))))
+		pixel.values[2] = uint16(math.Round(math.Max(0, math.Min(65535, y+cbB))))
 	}
 	if s.alpha >= 0 {
 		pixel.alpha = s.sample(s.alpha, x, y)
@@ -1830,39 +2302,27 @@ func (s *jpxSampleImage) pixel(x, y int) jpxSample {
 // 入参: index 平面索引, x 横向坐标, y 纵向坐标
 // 返回: uint16 样本值
 func (s *jpxSampleImage) sample(index, x, y int) uint16 {
-	var palette []uint16
-	if len(s.mapping) != 0 {
-		palette = s.mapping[index].palette
-		index = s.mapping[index].component
+	cl := &s.chCache[index]
+	pm := &s.planeMeta[cl.comp]
+	c := s.planes[cl.comp]
+	sx := s.mapPlaneX(pm, x)
+	sy := s.mapPlaneY(pm, y)
+	raw := c.Sample(pm.bounds.Min.X+sx, pm.bounds.Min.Y+sy)
+	if pm.spec.Signed {
+		raw += int64(1) << (pm.spec.Precision - 1)
 	}
-	c := s.planes[index]
-	spec, bounds := c.Info(), s.planeBounds(index)
-	sx, sy := x, y
-	if spec.XStep != 1 {
-		ratio := int64(spec.XStep)
-		sx = int((int64(x)+s.x0)/ratio - (s.x0+ratio-1)/ratio)
-	}
-	if spec.YStep != 1 {
-		ratio := int64(spec.YStep)
-		sy = int((int64(y)+s.y0)/ratio - (s.y0+ratio-1)/ratio)
-	}
-	sx, sy = min(bounds.Dx()-1, max(0, sx)), min(bounds.Dy()-1, max(0, sy))
-	raw := c.Sample(bounds.Min.X+sx, bounds.Min.Y+sy)
-	if spec.Signed {
-		raw += int64(1) << (spec.Precision - 1)
-	}
-	if palette != nil {
+	if cl.palette != nil {
 		if raw < 0 {
 			raw = 0
 		}
-		return palette[min(uint64(raw), uint64(len(palette)-1))]
+		return cl.palette[min(uint64(raw), uint64(len(cl.palette)-1))]
 	}
-	maximum := uint64(1)<<spec.Precision - 1
+	maximum := uint64(1)<<pm.spec.Precision - 1
 	var value uint64
 	if raw > 0 {
 		value = min(uint64(raw), maximum)
 	}
-	switch spec.Precision {
+	switch pm.spec.Precision {
 	case 1:
 		return uint16(value * 65535)
 	case 2:
@@ -1884,18 +2344,120 @@ func (s *jpxSampleImage) precision(index int) int {
 	if len(s.mapping) != 0 {
 		return s.mapping[index].precision
 	}
+	if index >= 0 && index < len(s.planeMeta) {
+		return int(s.planeMeta[index].spec.Precision)
+	}
 	return int(s.planes[index].Info().Precision)
 }
 
-// readRowPacked8 使用j2kgo.Component.ReadRowUint8整行批量提取8位及以下交错分量，支持4:2:0/4:2:2水平展开与调色板
-// 入参: ctx 取消上下文, dst 目标交错字节切片, y 图像行坐标, includeAlpha 是否附加Alpha通道, scratch 可选复用临时缓冲
+// readYCCChromaRow8 读取并按调用方局部缓冲缓存8位及以下sYCC色度分量行，避免4:2:0/4:2:2奇偶行重复读取
+// 入参: slot 色度槽位(0为Cb，1为Cr), chIdx 通道索引, y 图像纵坐标, scratch 可选调用方局部行缓冲
+// 返回: []byte 完整分量行, error 读取错误
+func (s *jpxSampleImage) readYCCChromaRow8(slot, chIdx, y int, scratch *jpxRowScratch) ([]byte, error) {
+	cl := &s.chCache[chIdx]
+	pm := &s.planeMeta[cl.comp]
+	sy := s.mapPlaneY(pm, y)
+	pw := pm.bounds.Dx()
+	if scratch != nil && scratch.yccValid8[slot] && scratch.yccLastY8[slot] == sy && len(scratch.yccRow8[slot]) == pw {
+		return scratch.yccRow8[slot], nil
+	}
+	var row []byte
+	if scratch != nil {
+		if cap(scratch.yccRow8[slot]) < pw {
+			scratch.yccRow8[slot] = make([]byte, pw)
+		}
+		row = scratch.yccRow8[slot][:pw]
+	} else {
+		row = make([]byte, pw)
+	}
+	if _, err := s.planes[cl.comp].ReadRowUint8(row, pm.bounds.Min.Y+sy); err != nil {
+		return nil, err
+	}
+	if scratch != nil {
+		scratch.yccRow8[slot] = row
+		scratch.yccLastY8[slot] = sy
+		scratch.yccValid8[slot] = true
+	}
+	return row, nil
+}
+
+// readYCCChromaRow16 读取并按调用方局部缓冲缓存16位sYCC色度归一化分量行，避免4:2:0/4:2:2奇偶行重复读取
+// 入参: slot 色度槽位(0为Cb，1为Cr), chIdx 通道索引, y 图像纵坐标, scratch 可选调用方局部行缓冲, tmp8 可选8位临时缓冲
+// 返回: []uint16 完整归一化分量行, error 读取错误
+func (s *jpxSampleImage) readYCCChromaRow16(slot, chIdx, y int, scratch *jpxRowScratch, tmp8 *[]byte) ([]uint16, error) {
+	cl := &s.chCache[chIdx]
+	pm := &s.planeMeta[cl.comp]
+	sy := s.mapPlaneY(pm, y)
+	pw := pm.bounds.Dx()
+	if scratch != nil && scratch.yccValid16[slot] && scratch.yccLastY16[slot] == sy && len(scratch.yccRow16[slot]) == pw {
+		return scratch.yccRow16[slot], nil
+	}
+	var row []uint16
+	if scratch != nil {
+		if cap(scratch.yccRow16[slot]) < pw {
+			scratch.yccRow16[slot] = make([]uint16, pw)
+		}
+		row = scratch.yccRow16[slot][:pw]
+	} else {
+		row = make([]uint16, pw)
+	}
+	if pm.spec.Precision <= 8 {
+		if cap(*tmp8) < pw {
+			*tmp8 = make([]byte, pw)
+		}
+		buf8 := (*tmp8)[:pw]
+		if _, err := s.planes[cl.comp].ReadRowUint8(buf8, pm.bounds.Min.Y+sy); err != nil {
+			return nil, err
+		}
+		lut := cl.lut16
+		for i, v := range buf8 {
+			row[i] = lut[v]
+		}
+	} else {
+		if _, err := s.planes[cl.comp].ReadRowUint16(row, pm.bounds.Min.Y+sy); err != nil {
+			return nil, err
+		}
+		if cl.palette != nil {
+			pal := cl.palette
+			last := len(pal) - 1
+			for i, v := range row {
+				row[i] = pal[min(int(v), last)]
+			}
+		} else if pm.spec.Precision != 16 {
+			maximum := cl.maxVal
+			step := cl.step16
+			if step != 0 {
+				for i, v := range row {
+					row[i] = uint16(min(uint32(v), maximum) * step)
+				}
+			} else {
+				half := maximum / 2
+				for i, v := range row {
+					row[i] = uint16((min(uint32(v), maximum)*65535 + half) / maximum)
+				}
+			}
+		}
+	}
+	if scratch != nil {
+		scratch.yccRow16[slot] = row
+		scratch.yccLastY16[slot] = sy
+		scratch.yccValid16[slot] = true
+	}
+	return row, nil
+}
+
+// readRowPacked8 使用j2kgo.Component.ReadRowUint8整行批量提取8位及以下交错分量，支持sYCC、非零Min、4:2:0/4:2:2水平展开与调色板
+// 入参: ctx 取消Context, dst 目标交错字节切片, y 图像绝对行坐标, includeAlpha 是否附加Alpha通道, scratch 可选调用方局部行缓冲
 // 返回: bool 是否完成批量提取, error 读取或取消错误
-func (s *jpxSampleImage) readRowPacked8(ctx context.Context, dst []byte, y int, includeAlpha bool, scratch *[]byte) (bool, error) {
-	if s == nil || s.bounds.Min != (image.Point{}) || s.ycc {
+func (s *jpxSampleImage) readRowPacked8(ctx context.Context, dst []byte, y int, includeAlpha bool, scratch *jpxRowScratch) (bool, error) {
+	if s == nil {
 		return false, nil
 	}
 	nCh := len(s.channels)
 	if nCh != 1 && nCh != 3 && nCh != 4 {
+		return false, nil
+	}
+	if s.ycc && (nCh != 3 || s.yccLUT == nil) {
 		return false, nil
 	}
 	outCh := nCh
@@ -1903,7 +2465,7 @@ func (s *jpxSampleImage) readRowPacked8(ctx context.Context, dst []byte, y int, 
 		outCh++
 	}
 	width := s.bounds.Dx()
-	if y < 0 || y >= s.bounds.Dy() || len(dst) < width*outCh {
+	if width <= 0 || y < s.bounds.Min.Y || y >= s.bounds.Max.Y || len(dst) < width*outCh {
 		return false, nil
 	}
 	var indices [5]int
@@ -1912,57 +2474,162 @@ func (s *jpxSampleImage) readRowPacked8(ctx context.Context, dst []byte, y int, 
 		indices[nCh] = s.alpha
 	}
 	maxPlaneW := 0
-	allDirect8 := len(s.mapping) == 0 && (!includeAlpha || s.alpha >= 0)
+	allDirect8 := !s.ycc && (!includeAlpha || s.alpha >= 0)
 	for c := 0; c < outCh; c++ {
 		idx := indices[c]
 		if idx < 0 {
 			allDirect8 = false
 			continue
 		}
-		if len(s.mapping) != 0 {
-			idx = s.mapping[idx].component
-		}
-		plane := s.planes[idx]
-		spec := plane.Info()
-		pb := s.planeBounds(idx)
-		if spec.Precision == 0 || spec.Precision > 8 || pb.Dx() <= 0 || pb.Dy() <= 0 {
+		if idx >= len(s.chCache) {
 			return false, nil
 		}
-		if spec.Precision != 8 || spec.XStep != 1 || pb.Dx() < width {
+		cl := &s.chCache[idx]
+		pm := &s.planeMeta[cl.comp]
+		if s.planes[cl.comp] == nil || pm.spec.Precision == 0 || pm.spec.Precision > 8 || pm.bounds.Dx() <= 0 || pm.bounds.Dy() <= 0 {
+			return false, nil
+		}
+		if !cl.direct8 {
 			allDirect8 = false
 		}
-		if pb.Dx() > maxPlaneW {
-			maxPlaneW = pb.Dx()
+		if pm.bounds.Dx() > maxPlaneW {
+			maxPlaneW = pm.bounds.Dx()
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if allDirect8 && nCh == 1 && !includeAlpha {
-		idx := indices[0]
-		plane := s.planes[idx]
-		spec, pb := plane.Info(), s.planeBounds(idx)
-		sy := y
-		if spec.YStep != 1 {
-			ratio := int64(spec.YStep)
-			sy = min(pb.Dy()-1, max(0, int((int64(y)+s.y0)/ratio-(s.y0+ratio-1)/ratio)))
+	minX := s.bounds.Min.X
+	if s.ycc {
+		need := maxPlaneW
+		var buf []byte
+		var stackBuf [4096]byte
+		if scratch != nil {
+			if cap(scratch.buf8) < need {
+				scratch.buf8 = make([]byte, need)
+			}
+			buf = scratch.buf8[:need]
+		} else if need <= len(stackBuf) {
+			buf = stackBuf[:need]
+		} else {
+			buf = make([]byte, need)
 		}
-		if _, err := plane.ReadRowUint8(dst[:width], pb.Min.Y+sy); err != nil {
+		clY := &s.chCache[indices[0]]
+		pmY := &s.planeMeta[clY.comp]
+		yRow := buf[:pmY.bounds.Dx()]
+		if _, err := s.planes[clY.comp].ReadRowUint8(yRow, pmY.bounds.Min.Y+s.mapPlaneY(pmY, y)); err != nil {
+			return false, err
+		}
+		cbRow, err := s.readYCCChromaRow8(0, indices[1], y, scratch)
+		if err != nil {
+			return false, err
+		}
+		crRow, err := s.readYCCChromaRow8(1, indices[2], y, scratch)
+		if err != nil {
+			return false, err
+		}
+		clCb, clCr := &s.chCache[indices[1]], &s.chCache[indices[2]]
+		pmCb, pmCr := &s.planeMeta[clCb.comp], &s.planeMeta[clCr.comp]
+		yLUT16 := clY.lut16
+		crR, cbG, crG, cbB := &s.yccLUT.crR, &s.yccLUT.cbG, &s.yccLUT.crG, &s.yccLUT.cbB
+		out := dst[:width*outCh]
+		if clY.directX && clCb.directX && clCr.directX {
+			ys, cbs, crs := yRow[minX:minX+width], cbRow[minX:minX+width], crRow[minX:minX+width]
+			for x := range width {
+				yv := float64(yLUT16[ys[x]])
+				cbIdx, crIdx := cbs[x], crs[x]
+				r16 := uint16(math.Round(math.Max(0, math.Min(65535, yv+crR[crIdx]))))
+				g16 := uint16(math.Round(math.Max(0, math.Min(65535, yv-cbG[cbIdx]-crG[crIdx]))))
+				b16 := uint16(math.Round(math.Max(0, math.Min(65535, yv+cbB[cbIdx]))))
+				off := x * outCh
+				out[off], out[off+1], out[off+2] = byte(r16>>8), byte(g16>>8), byte(b16>>8)
+			}
+		} else {
+			for x := range width {
+				gx := minX + x
+				var rawY, rawCb, rawCr byte
+				if clY.directX {
+					rawY = yRow[gx]
+				} else {
+					rawY = yRow[s.mapPlaneX(pmY, gx)]
+				}
+				if clCb.directX {
+					rawCb = cbRow[gx]
+				} else {
+					rawCb = cbRow[s.mapPlaneX(pmCb, gx)]
+				}
+				if clCr.directX {
+					rawCr = crRow[gx]
+				} else {
+					rawCr = crRow[s.mapPlaneX(pmCr, gx)]
+				}
+				yv := float64(yLUT16[rawY])
+				r16 := uint16(math.Round(math.Max(0, math.Min(65535, yv+crR[rawCr]))))
+				g16 := uint16(math.Round(math.Max(0, math.Min(65535, yv-cbG[rawCb]-crG[rawCr]))))
+				b16 := uint16(math.Round(math.Max(0, math.Min(65535, yv+cbB[rawCb]))))
+				off := x * outCh
+				out[off], out[off+1], out[off+2] = byte(r16>>8), byte(g16>>8), byte(b16>>8)
+			}
+		}
+		if includeAlpha {
+			aIdx := indices[3]
+			if aIdx < 0 {
+				for x := range width {
+					out[x*4+3] = 255
+				}
+			} else {
+				clA := &s.chCache[aIdx]
+				pmA := &s.planeMeta[clA.comp]
+				aRow := buf[:pmA.bounds.Dx()]
+				if _, err := s.planes[clA.comp].ReadRowUint8(aRow, pmA.bounds.Min.Y+s.mapPlaneY(pmA, y)); err != nil {
+					return false, err
+				}
+				if clA.directX {
+					as := aRow[minX : minX+width]
+					if !clA.useLUT8 {
+						for x := range width {
+							out[x*4+3] = as[x]
+						}
+					} else {
+						lut := clA.lut8
+						for x := range width {
+							out[x*4+3] = lut[as[x]]
+						}
+					}
+				} else if !clA.useLUT8 {
+					for x := range width {
+						out[x*4+3] = aRow[s.mapPlaneX(pmA, minX+x)]
+					}
+				} else {
+					lut := clA.lut8
+					for x := range width {
+						out[x*4+3] = lut[aRow[s.mapPlaneX(pmA, minX+x)]]
+					}
+				}
+			}
+		}
+		return true, nil
+	}
+	if allDirect8 && nCh == 1 && !includeAlpha && minX == 0 {
+		cl := &s.chCache[indices[0]]
+		pm := &s.planeMeta[cl.comp]
+		if _, err := s.planes[cl.comp].ReadRowUint8(dst[:width], pm.bounds.Min.Y+s.mapPlaneY(pm, y)); err != nil {
 			return false, err
 		}
 		return true, nil
 	}
 	need := maxPlaneW
+	stride := minX + width
 	if allDirect8 {
-		need = width * outCh
+		need = stride * outCh
 	}
 	var buf []byte
 	var stackBuf [4096]byte
 	if scratch != nil {
-		if cap(*scratch) < need {
-			*scratch = make([]byte, need)
+		if cap(scratch.buf8) < need {
+			scratch.buf8 = make([]byte, need)
 		}
-		buf = (*scratch)[:need]
+		buf = scratch.buf8[:need]
 	} else if need <= len(stackBuf) {
 		buf = stackBuf[:need]
 	} else {
@@ -1970,40 +2637,36 @@ func (s *jpxSampleImage) readRowPacked8(ctx context.Context, dst []byte, y int, 
 	}
 	if allDirect8 {
 		for c := 0; c < outCh; c++ {
-			idx := indices[c]
-			plane := s.planes[idx]
-			spec, pb := plane.Info(), s.planeBounds(idx)
-			sy := y
-			if spec.YStep != 1 {
-				ratio := int64(spec.YStep)
-				sy = min(pb.Dy()-1, max(0, int((int64(y)+s.y0)/ratio-(s.y0+ratio-1)/ratio)))
-			}
-			if _, err := plane.ReadRowUint8(buf[c*width:c*width+width], pb.Min.Y+sy); err != nil {
+			cl := &s.chCache[indices[c]]
+			pm := &s.planeMeta[cl.comp]
+			if _, err := s.planes[cl.comp].ReadRowUint8(buf[c*stride:c*stride+stride], pm.bounds.Min.Y+s.mapPlaneY(pm, y)); err != nil {
 				return false, err
 			}
 		}
 		out := dst[:width*outCh]
 		switch outCh {
+		case 1:
+			copy(out, buf[minX:minX+width])
 		case 2:
-			c0, c1 := buf[:width], buf[width:width*2]
+			c0, c1 := buf[minX:minX+width], buf[stride+minX:stride+minX+width]
 			for x := range width {
 				off := x * 2
 				out[off], out[off+1] = c0[x], c1[x]
 			}
 		case 3:
-			c0, c1, c2 := buf[:width], buf[width:width*2], buf[width*2:width*3]
+			c0, c1, c2 := buf[minX:minX+width], buf[stride+minX:stride+minX+width], buf[stride*2+minX:stride*2+minX+width]
 			for x := range width {
 				off := x * 3
 				out[off], out[off+1], out[off+2] = c0[x], c1[x], c2[x]
 			}
 		case 4:
-			c0, c1, c2, c3 := buf[:width], buf[width:width*2], buf[width*2:width*3], buf[width*3:width*4]
+			c0, c1, c2, c3 := buf[minX:minX+width], buf[stride+minX:stride+minX+width], buf[stride*2+minX:stride*2+minX+width], buf[stride*3+minX:stride*3+minX+width]
 			for x := range width {
 				off := x * 4
 				out[off], out[off+1], out[off+2], out[off+3] = c0[x], c1[x], c2[x], c3[x]
 			}
 		default:
-			c0, c1, c2, c3, c4 := buf[:width], buf[width:width*2], buf[width*2:width*3], buf[width*3:width*4], buf[width*4:width*5]
+			c0, c1, c2, c3, c4 := buf[minX:minX+width], buf[stride+minX:stride+minX+width], buf[stride*2+minX:stride*2+minX+width], buf[stride*3+minX:stride*3+minX+width], buf[stride*4+minX:stride*4+minX+width]
 			for x := range width {
 				off := x * 5
 				out[off], out[off+1], out[off+2], out[off+3], out[off+4] = c0[x], c1[x], c2[x], c3[x], c4[x]
@@ -2019,78 +2682,52 @@ func (s *jpxSampleImage) readRowPacked8(ctx context.Context, dst []byte, y int, 
 			}
 			continue
 		}
-		var palette []uint16
-		if len(s.mapping) != 0 {
-			palette = s.mapping[idx].palette
-			idx = s.mapping[idx].component
-		}
-		plane := s.planes[idx]
-		spec, pb := plane.Info(), s.planeBounds(idx)
-		sy := y
-		if spec.YStep != 1 {
-			ratio := int64(spec.YStep)
-			sy = int((int64(y)+s.y0)/ratio - (s.y0+ratio-1)/ratio)
-		}
-		sy = min(pb.Dy()-1, max(0, sy))
-		compRow := buf[:pb.Dx()]
-		if _, err := plane.ReadRowUint8(compRow, pb.Min.Y+sy); err != nil {
+		cl := &s.chCache[idx]
+		pm := &s.planeMeta[cl.comp]
+		compRow := buf[:pm.bounds.Dx()]
+		if _, err := s.planes[cl.comp].ReadRowUint8(compRow, pm.bounds.Min.Y+s.mapPlaneY(pm, y)); err != nil {
 			return false, err
 		}
-		var lut [256]byte
-		useLUT := palette != nil || spec.Precision != 8
-		if palette != nil {
-			last := len(palette) - 1
-			for v := range 256 {
-				p := palette[min(v, last)]
-				lut[v] = byte((uint32(p) + 128) / 257)
-			}
-		} else if spec.Precision != 8 {
-			maximum := uint32(1)<<spec.Precision - 1
-			for v := range 256 {
-				u := min(uint32(v), maximum)
-				s16 := (u*65535 + maximum/2) / maximum
-				lut[v] = byte((s16 + 128) / 257)
-			}
-		}
-		if spec.XStep == 1 && pb.Dx() >= width {
-			if !useLUT {
+		if cl.directX {
+			src := compRow[minX : minX+width]
+			if !cl.useLUT8 {
 				for x := range width {
-					dst[x*outCh+c] = compRow[x]
+					dst[x*outCh+c] = src[x]
 				}
 			} else {
+				lut := cl.lut8
 				for x := range width {
-					dst[x*outCh+c] = lut[compRow[x]]
+					dst[x*outCh+c] = lut[src[x]]
 				}
 			}
 			continue
 		}
-		xStep := int64(spec.XStep)
-		xBase := (s.x0 + xStep - 1) / xStep
-		xLast := int64(pb.Dx() - 1)
-		if !useLUT {
+		if !cl.useLUT8 {
 			for x := range width {
-				sx := int(min(xLast, max(0, (int64(x)+s.x0)/xStep-xBase)))
-				dst[x*outCh+c] = compRow[sx]
+				dst[x*outCh+c] = compRow[s.mapPlaneX(pm, minX+x)]
 			}
 		} else {
+			lut := cl.lut8
 			for x := range width {
-				sx := int(min(xLast, max(0, (int64(x)+s.x0)/xStep-xBase)))
-				dst[x*outCh+c] = lut[compRow[sx]]
+				dst[x*outCh+c] = lut[compRow[s.mapPlaneX(pm, minX+x)]]
 			}
 		}
 	}
 	return true, nil
 }
 
-// readRowPacked16 使用j2kgo.Component.ReadRowUint16整行批量提取16位交错分量，与sample逐bit一致
-// 入参: ctx 取消上下文, dst 目标交错uint16切片, y 图像行坐标, includeAlpha 是否附加Alpha通道, scratch 可选复用临时缓冲
+// readRowPacked16 使用j2kgo.Component.ReadRowUint8/ReadRowUint16整行批量提取16位交错分量，支持sYCC与非零Min且与sample逐bit一致
+// 入参: ctx 取消Context, dst 目标交错uint16切片, y 图像绝对行坐标, includeAlpha 是否附加Alpha通道, scratch 可选调用方局部行缓冲
 // 返回: bool 是否完成批量提取, error 读取或取消错误
-func (s *jpxSampleImage) readRowPacked16(ctx context.Context, dst []uint16, y int, includeAlpha bool, scratch *[]uint16) (bool, error) {
-	if s == nil || s.bounds.Min != (image.Point{}) || s.ycc {
+func (s *jpxSampleImage) readRowPacked16(ctx context.Context, dst []uint16, y int, includeAlpha bool, scratch *jpxRowScratch) (bool, error) {
+	if s == nil {
 		return false, nil
 	}
 	nCh := len(s.channels)
 	if nCh != 1 && nCh != 3 && nCh != 4 {
+		return false, nil
+	}
+	if s.ycc && nCh != 3 {
 		return false, nil
 	}
 	outCh := nCh
@@ -2098,7 +2735,7 @@ func (s *jpxSampleImage) readRowPacked16(ctx context.Context, dst []uint16, y in
 		outCh++
 	}
 	width := s.bounds.Dx()
-	if y < 0 || y >= s.bounds.Dy() || len(dst) < width*outCh {
+	if width <= 0 || y < s.bounds.Min.Y || y >= s.bounds.Max.Y || len(dst) < width*outCh {
 		return false, nil
 	}
 	var indices [5]int
@@ -2112,33 +2749,160 @@ func (s *jpxSampleImage) readRowPacked16(ctx context.Context, dst []uint16, y in
 		if idx < 0 {
 			continue
 		}
-		if len(s.mapping) != 0 {
-			idx = s.mapping[idx].component
-		}
-		plane := s.planes[idx]
-		spec := plane.Info()
-		pb := s.planeBounds(idx)
-		if spec.Precision == 0 || spec.Precision > 16 || pb.Dx() <= 0 || pb.Dy() <= 0 {
+		if idx >= len(s.chCache) {
 			return false, nil
 		}
-		if pb.Dx() > maxPlaneW {
-			maxPlaneW = pb.Dx()
+		cl := &s.chCache[idx]
+		pm := &s.planeMeta[cl.comp]
+		if s.planes[cl.comp] == nil || pm.spec.Precision == 0 || pm.spec.Precision > 16 || pm.bounds.Dx() <= 0 || pm.bounds.Dy() <= 0 {
+			return false, nil
+		}
+		if pm.bounds.Dx() > maxPlaneW {
+			maxPlaneW = pm.bounds.Dx()
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	minX := s.bounds.Min.X
 	var buf []uint16
 	var stackBuf [2048]uint16
 	if scratch != nil {
-		if cap(*scratch) < maxPlaneW {
-			*scratch = make([]uint16, maxPlaneW)
+		if cap(scratch.buf16) < maxPlaneW {
+			scratch.buf16 = make([]uint16, maxPlaneW)
 		}
-		buf = (*scratch)[:maxPlaneW]
+		buf = scratch.buf16[:maxPlaneW]
 	} else if maxPlaneW <= len(stackBuf) {
 		buf = stackBuf[:maxPlaneW]
 	} else {
 		buf = make([]uint16, maxPlaneW)
+	}
+	var stackTmp8 [2048]byte
+	var localTmp8 []byte
+	tmp8 := &localTmp8
+	if scratch != nil {
+		tmp8 = &scratch.tmp8
+	}
+	if s.ycc {
+		clY := &s.chCache[indices[0]]
+		pmY := &s.planeMeta[clY.comp]
+		yRow16 := buf[:pmY.bounds.Dx()]
+		if pmY.spec.Precision <= 8 {
+			var b8 []byte
+			if pmY.bounds.Dx() <= len(stackTmp8) {
+				b8 = stackTmp8[:pmY.bounds.Dx()]
+			} else {
+				if cap(*tmp8) < pmY.bounds.Dx() {
+					*tmp8 = make([]byte, pmY.bounds.Dx())
+				}
+				b8 = (*tmp8)[:pmY.bounds.Dx()]
+			}
+			if _, err := s.planes[clY.comp].ReadRowUint8(b8, pmY.bounds.Min.Y+s.mapPlaneY(pmY, y)); err != nil {
+				return false, err
+			}
+			lut := clY.lut16
+			for i, v := range b8 {
+				yRow16[i] = lut[v]
+			}
+		} else {
+			if _, err := s.planes[clY.comp].ReadRowUint16(yRow16, pmY.bounds.Min.Y+s.mapPlaneY(pmY, y)); err != nil {
+				return false, err
+			}
+			if clY.palette != nil {
+				pal := clY.palette
+				last := len(pal) - 1
+				for i, v := range yRow16 {
+					yRow16[i] = pal[min(int(v), last)]
+				}
+			} else if pmY.spec.Precision != 16 {
+				maximum, step := clY.maxVal, clY.step16
+				if step != 0 {
+					for i, v := range yRow16 {
+						yRow16[i] = uint16(min(uint32(v), maximum) * step)
+					}
+				} else {
+					half := maximum / 2
+					for i, v := range yRow16 {
+						yRow16[i] = uint16((min(uint32(v), maximum)*65535 + half) / maximum)
+					}
+				}
+			}
+		}
+		cbRow16, err := s.readYCCChromaRow16(0, indices[1], y, scratch, tmp8)
+		if err != nil {
+			return false, err
+		}
+		crRow16, err := s.readYCCChromaRow16(1, indices[2], y, scratch, tmp8)
+		if err != nil {
+			return false, err
+		}
+		clCb, clCr := &s.chCache[indices[1]], &s.chCache[indices[2]]
+		pmCb, pmCr := &s.planeMeta[clCb.comp], &s.planeMeta[clCr.comp]
+		c0, c1 := s.chroma[0], s.chroma[1]
+		out := dst[:width*outCh]
+		for x := range width {
+			gx := minX + x
+			var vY, vCb, vCr uint16
+			if clY.directX {
+				vY = yRow16[gx]
+			} else {
+				vY = yRow16[s.mapPlaneX(pmY, gx)]
+			}
+			if clCb.directX {
+				vCb = cbRow16[gx]
+			} else {
+				vCb = cbRow16[s.mapPlaneX(pmCb, gx)]
+			}
+			if clCr.directX {
+				vCr = crRow16[gx]
+			} else {
+				vCr = crRow16[s.mapPlaneX(pmCr, gx)]
+			}
+			cb, cr := float64(vCb)-c0, float64(vCr)-c1
+			yv := float64(vY)
+			crR := 1.402 * cr
+			cbG := 0.344136 * cb
+			crG := 0.714136 * cr
+			cbB := 1.772 * cb
+			off := x * outCh
+			out[off] = uint16(math.Round(math.Max(0, math.Min(65535, yv+crR))))
+			out[off+1] = uint16(math.Round(math.Max(0, math.Min(65535, yv-cbG-crG))))
+			out[off+2] = uint16(math.Round(math.Max(0, math.Min(65535, yv+cbB))))
+		}
+		if includeAlpha {
+			aIdx := indices[3]
+			if aIdx < 0 {
+				for x := range width {
+					out[x*4+3] = 65535
+				}
+			} else {
+				clA := &s.chCache[aIdx]
+				pmA := &s.planeMeta[clA.comp]
+				compRow := buf[:pmA.bounds.Dx()]
+				if _, err := s.planes[clA.comp].ReadRowUint16(compRow, pmA.bounds.Min.Y+s.mapPlaneY(pmA, y)); err != nil {
+					return false, err
+				}
+				maximum, step := clA.maxVal, clA.step16
+				for x := range width {
+					var raw uint16
+					if clA.directX {
+						raw = compRow[minX+x]
+					} else {
+						raw = compRow[s.mapPlaneX(pmA, minX+x)]
+					}
+					if clA.palette != nil {
+						out[x*4+3] = clA.palette[min(int(raw), len(clA.palette)-1)]
+					} else if pmA.spec.Precision == 16 {
+						out[x*4+3] = raw
+					} else if step != 0 {
+						out[x*4+3] = uint16(min(uint32(raw), maximum) * step)
+					} else {
+						out[x*4+3] = uint16((min(uint32(raw), maximum)*65535 + maximum/2) / maximum)
+					}
+				}
+			}
+		}
+		return true, nil
 	}
 	for c := 0; c < outCh; c++ {
 		idx := indices[c]
@@ -2148,44 +2912,51 @@ func (s *jpxSampleImage) readRowPacked16(ctx context.Context, dst []uint16, y in
 			}
 			continue
 		}
-		var palette []uint16
-		if len(s.mapping) != 0 {
-			palette = s.mapping[idx].palette
-			idx = s.mapping[idx].component
+		cl := &s.chCache[idx]
+		pm := &s.planeMeta[cl.comp]
+		pw := pm.bounds.Dx()
+		if pm.spec.Precision <= 8 {
+			var b8 []byte
+			if pw <= len(stackTmp8) {
+				b8 = stackTmp8[:pw]
+			} else {
+				if cap(*tmp8) < pw {
+					*tmp8 = make([]byte, pw)
+				}
+				b8 = (*tmp8)[:pw]
+			}
+			if _, err := s.planes[cl.comp].ReadRowUint8(b8, pm.bounds.Min.Y+s.mapPlaneY(pm, y)); err != nil {
+				return false, err
+			}
+			lut := cl.lut16
+			if cl.directX {
+				src := b8[minX : minX+width]
+				for x := range width {
+					dst[x*outCh+c] = lut[src[x]]
+				}
+			} else {
+				for x := range width {
+					dst[x*outCh+c] = lut[b8[s.mapPlaneX(pm, minX+x)]]
+				}
+			}
+			continue
 		}
-		plane := s.planes[idx]
-		spec, pb := plane.Info(), s.planeBounds(idx)
-		sy := y
-		if spec.YStep != 1 {
-			ratio := int64(spec.YStep)
-			sy = int((int64(y)+s.y0)/ratio - (s.y0+ratio-1)/ratio)
-		}
-		sy = min(pb.Dy()-1, max(0, sy))
-		compRow := buf[:pb.Dx()]
-		if _, err := plane.ReadRowUint16(compRow, pb.Min.Y+sy); err != nil {
+		compRow := buf[:pw]
+		if _, err := s.planes[cl.comp].ReadRowUint16(compRow, pm.bounds.Min.Y+s.mapPlaneY(pm, y)); err != nil {
 			return false, err
 		}
-		maximum := uint32(1)<<spec.Precision - 1
-		var step uint32
-		if 65535%maximum == 0 {
-			step = 65535 / maximum
-		}
-		xStep := int64(spec.XStep)
-		xBase := (s.x0 + xStep - 1) / xStep
-		xLast := int64(pb.Dx() - 1)
-		directX := spec.XStep == 1 && pb.Dx() >= width
+		maximum, step := cl.maxVal, cl.step16
 		for x := range width {
 			var raw uint16
-			if directX {
-				raw = compRow[x]
+			if cl.directX {
+				raw = compRow[minX+x]
 			} else {
-				sx := int(min(xLast, max(0, (int64(x)+s.x0)/xStep-xBase)))
-				raw = compRow[sx]
+				raw = compRow[s.mapPlaneX(pm, minX+x)]
 			}
 			var val uint16
-			if palette != nil {
-				val = palette[min(int(raw), len(palette)-1)]
-			} else if spec.Precision == 16 {
+			if cl.palette != nil {
+				val = cl.palette[min(int(raw), len(cl.palette)-1)]
+			} else if pm.spec.Precision == 16 {
 				val = raw
 			} else if step != 0 {
 				val = uint16(min(uint32(raw), maximum) * step)
@@ -2793,14 +3564,7 @@ func (i *Image) jpxSamplesRowsContext(ctx context.Context, data []byte, cmyk boo
 	}
 	bounds := image.Rect(0, 0, info.Bounds.Dx(), info.Bounds.Dy())
 	x0, y0 := int64(info.Bounds.Min.X), int64(info.Bounds.Min.Y)
-	ycc = ycc && len(channels) >= 3
-	out := &jpxSampleImage{planes: components, channels: channels, mapping: mapping, alpha: alpha, bounds: bounds, x0: x0, y0: y0, cmyk: count == 4, ycc: ycc, rows: rowReader}
-	if ycc && len(channels) >= 3 {
-		for n := range out.chroma {
-			precision := out.precision(channels[n+1])
-			out.chroma[n] = float64(uint64(1)<<(precision-1)) * 65535 / float64(uint64(1)<<precision-1)
-		}
-	}
+	out := newJPXSampleImage(components, channels, mapping, alpha, bounds, x0, y0, count == 4, ycc, rowReader)
 	if rowReader != nil {
 		rows.sources = append(rows.sources, out)
 		retained = true
@@ -2946,13 +3710,13 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 				return err
 			}
 			jpxOpaque, _ := src.source.(*jpxSampleImage)
-			useJPXRGB := opaque && jpxOpaque != nil && !jpxOpaque.cmyk && !jpxOpaque.ycc && len(jpxOpaque.channels) == 3
+			useJPXRGB := opaque && jpxOpaque != nil && !jpxOpaque.cmyk && len(jpxOpaque.channels) == 3
 			var rowBuf []byte
 			var rgbBuf []byte
 			if useJPXRGB {
 				rgbBuf = make([]byte, width*3)
 			}
-			var jpxScratch []byte
+			var jpxScratch jpxRowScratch
 			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 				if err := ctx.Err(); err != nil {
 					_ = streamEnc.Close()
@@ -2978,7 +3742,7 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 					rowBuf = make([]byte, width*4)
 				}
 				if !src.writeRowRGBA8(rowBuf, y, false) {
-					written, jerr := pngJPXRow(ctx, rowBuf, src, y, 8, 4)
+					written, jerr := pngJPXRow(ctx, rowBuf, src, y, 8, 4, &jpxScratch)
 					if jerr != nil {
 						_ = streamEnc.Close()
 						return jerr
@@ -3023,7 +3787,7 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 				return err
 			}
 			rowBuf := make([]byte, streamEnc.RowBytes())
-			var jpxScratch []byte
+			var jpxScratch jpxRowScratch
 			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 				if err := ctx.Err(); err != nil {
 					_ = streamEnc.Close()
@@ -3038,7 +3802,7 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 				if (channels == 1 && len(src.channels) == 1) || (channels == 3 && len(src.channels) == 3) || (channels == 4 && len(src.channels) == 3) {
 					written, jerr = src.readRowPacked8(ctx, rowBuf, y, channels == 4, &jpxScratch)
 				} else {
-					written, jerr = pngJPXRow(ctx, rowBuf, src, y, 8, channels)
+					written, jerr = pngJPXRow(ctx, rowBuf, src, y, 8, channels, &jpxScratch)
 				}
 				if jerr != nil {
 					_ = streamEnc.Close()
@@ -3157,6 +3921,7 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 	}()
 	pixelBytes := max(1, channels*depth/8)
 	row := make([]byte, streamEnc.RowBytes())
+	var jpxScratch jpxRowScratch
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -3169,7 +3934,7 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 				return err
 			}
 		} else {
-			written, err := pngJPXRow(ctx, row, source, y, depth, channels)
+			written, err := pngJPXRow(ctx, row, source, y, depth, channels, &jpxScratch)
 			if err != nil {
 				return err
 			}
@@ -3257,9 +4022,9 @@ func newGFXPNGStreamEncoder(ctx context.Context, writer io.Writer, bounds image.
 }
 
 // pngJPXRow 使用j2kgo.ReadRowUint8/16批量读取分量行并按采样间隔展开，保留通道顺序、调色板及透明度精度
-// 入参: ctx 取消上下文, row 输出行, source 图像, y 行坐标, depth 输出位深, channels 输出通道数
+// 入参: ctx 取消上下文, row 输出行, source 图像, y 行坐标, depth 输出位深, channels 输出通道数, scratch 可选调用方局部行缓冲
 // 返回: bool 是否完成直接采样, error 读取或取消错误
-func pngJPXRow(ctx context.Context, row []byte, source image.Image, y, depth, channels int) (bool, error) {
+func pngJPXRow(ctx context.Context, row []byte, source image.Image, y, depth, channels int, scratch *jpxRowScratch) (bool, error) {
 	var samples *jpxSampleImage
 	embedded := true
 	switch s := source.(type) {
@@ -3272,7 +4037,7 @@ func pngJPXRow(ctx context.Context, row []byte, source image.Image, y, depth, ch
 		samples, _ = s.source.(*jpxSampleImage)
 		embedded = s.embedded
 	}
-	if samples == nil || samples.bounds.Min != (image.Point{}) || samples.cmyk || samples.ycc || len(samples.channels) != 1 && len(samples.channels) != 3 {
+	if samples == nil || samples.cmyk || len(samples.channels) != 1 && len(samples.channels) != 3 {
 		return false, nil
 	}
 	width := samples.bounds.Dx()
@@ -3281,14 +4046,14 @@ func pngJPXRow(ctx context.Context, row []byte, source image.Image, y, depth, ch
 	if depth == 8 {
 		nCh := len(samples.channels)
 		if (nCh == 1 && channels == 1) || (nCh == 3 && (channels == 3 || (channels == 4 && embedded))) {
-			return samples.readRowPacked8(ctx, row, y, useAlpha, nil)
+			return samples.readRowPacked8(ctx, row, y, useAlpha, scratch)
 		}
 		packedCh := nCh
 		if useAlpha {
 			packedCh++
 		}
 		tmp := make([]byte, width*packedCh)
-		ok, err := samples.readRowPacked8(ctx, tmp, y, useAlpha, nil)
+		ok, err := samples.readRowPacked8(ctx, tmp, y, useAlpha, scratch)
 		if err != nil || !ok {
 			return ok, err
 		}
@@ -3327,7 +4092,7 @@ func pngJPXRow(ctx context.Context, row []byte, source image.Image, y, depth, ch
 		packedCh++
 	}
 	tmp16 := make([]uint16, width*packedCh)
-	ok, err := samples.readRowPacked16(ctx, tmp16, y, useAlpha, nil)
+	ok, err := samples.readRowPacked16(ctx, tmp16, y, useAlpha, scratch)
 	if err != nil || !ok {
 		return ok, err
 	}

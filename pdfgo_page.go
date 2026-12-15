@@ -224,26 +224,26 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
-// readContentBytes 按生效流字节上限读取并拼接页面内容流，单流页面零拷贝直返解压切片
-// 入参: ctx 取消上下文
-// 返回: []byte 页面内容字节, error 读取、超限、关闭或取消错误
-func (p *Page) readContentBytes(ctx context.Context) ([]byte, error) {
+// readContentPooled 按生效流字节上限借池读取页面内容流，单流页面零拷贝复用缓冲池，调用方用毕须归还
+// 入参: ctx 取消Context
+// 返回: *bytes.Buffer 可归还池化缓冲（可能为nil）, []byte 只读页面内容字节, error 读取、超限、关闭或取消错误
+func (p *Page) readContentPooled(ctx context.Context) (*bytes.Buffer, []byte, error) {
 	if p == nil || p.reader == nil || ctx == nil {
-		return nil, fmt.Errorf("invalid page reader")
+		return nil, nil, fmt.Errorf("invalid page reader")
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if p.reader.isClosed() {
-		return nil, os.ErrClosed
+		return nil, nil, os.ErrClosed
 	}
 	maxBytes, _ := effectiveStreamLimits(p.reader, nil)
 	value, err := p.reader.Resolve(p.Dictionary["Contents"])
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if value == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var single *Stream
 	if stream, ok := value.(*Stream); ok {
@@ -251,36 +251,61 @@ func (p *Page) readContentBytes(ctx context.Context) ([]byte, error) {
 	} else if array, ok := value.(Array); ok && len(array) == 1 {
 		resolved, err := p.reader.Resolve(array[0])
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if resolved == nil && p.reader.warning != nil {
 			p.reader.warning(Diagnostic{Message: "null entry in page Contents array has no content"})
-			return nil, nil
+			return nil, nil, nil
 		}
 		stream, ok := resolved.(*Stream)
 		if !ok {
-			return nil, fmt.Errorf("page content is not a stream")
+			return nil, nil, fmt.Errorf("page content is not a stream")
 		}
 		single = stream
 	}
 	if single != nil {
-		data, err := p.reader.DecodeStreamContext(ctx, single)
+		pooled, data, err := p.reader.decodeStreamPooled(ctx, single)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		if err = ctx.Err(); err == nil && maxBytes > 0 && int64(len(data)) > maxBytes {
+			err = fmt.Errorf("page content %w", ErrStreamLimitExceeded)
 		}
-		if maxBytes > 0 && int64(len(data)) > maxBytes {
-			return nil, fmt.Errorf("page content %w", ErrStreamLimitExceeded)
+		if err != nil {
+			releaseStreamBuffer(pooled)
+			return nil, nil, err
 		}
-		return data, nil
+		return pooled, data, nil
 	}
-	out := limitedBuffer{limit: maxBytes}
+	buf := acquireStreamBuffer(0)
+	out := limitedBuffer{buf: *buf, limit: maxBytes}
 	if _, err := p.WriteContent(ctx, &out); err != nil {
+		*buf = out.buf
+		releaseStreamBuffer(buf)
+		return nil, nil, err
+	}
+	*buf = out.buf
+	return buf, buf.Bytes(), nil
+}
+
+// readContentBytes 按生效流字节上限读取并拼接页面内容流，返回独立字节副本
+// 入参: ctx 取消Context
+// 返回: []byte 页面内容字节, error 读取、超限、关闭或取消错误
+func (p *Page) readContentBytes(ctx context.Context) ([]byte, error) {
+	pooled, data, err := p.readContentPooled(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return out.buf.Bytes(), nil
+	if pooled != nil {
+		out := make([]byte, len(data))
+		copy(out, data)
+		releaseStreamBuffer(pooled)
+		return out, nil
+	}
+	if data == nil {
+		return nil, nil
+	}
+	return bytes.Clone(data), nil
 }
 
 // ContentContext 按取消上下文读取并依次连接页面内容流，保留流间的图形状态语义
@@ -331,14 +356,16 @@ func (p *Page) WriteContent(ctx context.Context, writer io.Writer) (int64, error
 		if !ok {
 			return written, fmt.Errorf("page content is not a stream")
 		}
-		data, err := p.reader.DecodeStreamContext(ctx, stream)
+		pooled, data, err := p.reader.decodeStreamPooled(ctx, stream)
 		if err != nil {
 			return written, err
 		}
-		if err := ctx.Err(); err != nil {
-			return written, err
+		var n int
+		err = ctx.Err()
+		if err == nil {
+			n, err = writer.Write(data)
 		}
-		n, err := writer.Write(data)
+		releaseStreamBuffer(pooled)
 		written += int64(n)
 		if err != nil {
 			return written, err

@@ -1494,10 +1494,11 @@ func (r *Reader) WalkPage(ctx context.Context, page *Page, visitor Visitor) erro
 			}
 		}
 	}
-	data, err := page.readContentBytes(ctx)
+	pooled, data, err := page.readContentPooled(ctx)
 	if err != nil {
 		return err
 	}
+	defer releaseStreamBuffer(pooled)
 	interpreter := acquirePageInterpreter()
 	defer releasePageInterpreter(interpreter)
 	interpreter.reader = r

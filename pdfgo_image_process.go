@@ -3802,9 +3802,7 @@ func imageOpaqueContext(ctx context.Context, source image.Image) (bool, error) {
 	case *image.Gray, *image.Gray16, *image.CMYK, *image.YCbCr, *jbig2.Image, *packedGrayImage, *mappedGrayImage, *packedCMYKImage:
 		return true, nil
 	case *jpxSampleImage:
-		if s.alpha < 0 {
-			return true, nil
-		}
+		return s.opaqueContext(ctx)
 	case *deviceSampleImage:
 		if s.mask == nil && !s.embedded && s.palette == nil {
 			return true, nil
@@ -3820,8 +3818,6 @@ func imageOpaqueContext(ctx context.Context, source image.Image) (bool, error) {
 			}
 			var alpha uint16
 			switch s := source.(type) {
-			case *jpxSampleImage:
-				alpha = s.sample(s.alpha, x, y)
 			case image.RGBA64Image:
 				alpha = s.RGBA64At(x, y).A
 			default:
@@ -4086,7 +4082,7 @@ func readGraySourceRow8(src image.Image, dst []byte, sy int) {
 			out[x] = uint8((v + 128) / 257)
 		}
 	case *jpxSampleImage:
-		if ok, err := s.readRowPacked8(context.Background(), out, sy-b.Min.Y, false, nil); err == nil && ok {
+		if ok, err := s.readRowPacked8(context.Background(), out, sy, false, nil); err == nil && ok {
 			return
 		}
 		for x := range w {

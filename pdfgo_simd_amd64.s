@@ -1,0 +1,393 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build amd64 && !purego
+
+#include "textflag.h"
+
+DATA srgbMinVec<>+0(SB)/8, $0x3f20000000000000
+DATA srgbMinVec<>+8(SB)/8, $0x3f20000000000000
+GLOBL srgbMinVec<>(SB), (RODATA|NOPTR), $16
+
+DATA srgbOneVec<>+0(SB)/8, $0x3ff0000000000000
+DATA srgbOneVec<>+8(SB)/8, $0x3ff0000000000000
+GLOBL srgbOneVec<>(SB), (RODATA|NOPTR), $16
+
+TEXT ·iccMatrixRowNRGBA8(SB), NOSPLIT, $0-72
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	TESTQ CX, CX
+	JLE done
+	MOVQ rCol+24(FP), R8
+	MOVQ gCol+32(FP), R9
+	MOVQ bCol+40(FP), R10
+	MOVQ bits8+48(FP), R11
+	MOVQ thresh8+56(FP), R12
+	MOVQ srcXOR+64(FP), R13
+	MOVQ $0x3f20000000000000, R15
+	MOVUPD srgbMinVec<>(SB), X6
+	MOVUPD srgbOneVec<>(SB), X7
+	CMPQ CX, $2
+	JL tail
+loop2:
+	MOVBLZX 0(SI), AX
+	MOVBLZX 4(SI), BX
+	XORQ R13, AX
+	XORQ R13, BX
+	LEAQ (AX)(AX*2), AX
+	LEAQ (BX)(BX*2), BX
+	MOVUPD (R8)(AX*8), X0
+	MOVSD 16(R8)(AX*8), X1
+	MOVUPD (R8)(BX*8), X8
+	MOVSD 16(R8)(BX*8), X9
+	MOVBLZX 1(SI), AX
+	MOVBLZX 5(SI), BX
+	XORQ R13, AX
+	XORQ R13, BX
+	LEAQ (AX)(AX*2), AX
+	LEAQ (BX)(BX*2), BX
+	MOVUPD (R9)(AX*8), X3
+	ADDPD X3, X0
+	ADDSD 16(R9)(AX*8), X1
+	MOVUPD (R9)(BX*8), X4
+	ADDPD X4, X8
+	ADDSD 16(R9)(BX*8), X9
+	MOVBLZX 2(SI), AX
+	MOVBLZX 6(SI), BX
+	XORQ R13, AX
+	XORQ R13, BX
+	LEAQ (AX)(AX*2), AX
+	LEAQ (BX)(BX*2), BX
+	MOVUPD (R10)(AX*8), X3
+	ADDPD X3, X0
+	ADDSD 16(R10)(AX*8), X1
+	MOVUPD (R10)(BX*8), X4
+	ADDPD X4, X8
+	ADDSD 16(R10)(BX*8), X9
+	MAXPD X6, X0
+	MAXPD X6, X8
+	MINPD X7, X0
+	MINPD X7, X8
+	MAXSD X6, X1
+	MAXSD X6, X9
+	MINSD X7, X1
+	MINSD X7, X9
+	MOVHLPS X0, X2
+	MOVQ X0, AX
+	MOVQ X2, BX
+	MOVQ X1, DX
+	SUBQ R15, AX
+	SUBQ R15, BX
+	SUBQ R15, DX
+	SHRQ $45, AX
+	SHRQ $45, BX
+	SHRQ $45, DX
+	MOVBLZX (R11)(AX*1), AX
+	MOVBLZX (R11)(BX*1), BX
+	MOVBLZX (R11)(DX*1), DX
+	UCOMISD (R12)(AX*8), X0
+	SBBB $0xff, AL
+	UCOMISD (R12)(BX*8), X2
+	SBBB $0xff, BL
+	UCOMISD (R12)(DX*8), X1
+	SBBB $0xff, DL
+	SHLL $8, BX
+	SHLL $16, DX
+	ORL BX, AX
+	ORL DX, AX
+	ORL $0xff000000, AX
+	MOVL AX, 0(DI)
+	MOVHLPS X8, X10
+	MOVQ X8, AX
+	MOVQ X10, BX
+	MOVQ X9, DX
+	SUBQ R15, AX
+	SUBQ R15, BX
+	SUBQ R15, DX
+	SHRQ $45, AX
+	SHRQ $45, BX
+	SHRQ $45, DX
+	MOVBLZX (R11)(AX*1), AX
+	MOVBLZX (R11)(BX*1), BX
+	MOVBLZX (R11)(DX*1), DX
+	UCOMISD (R12)(AX*8), X8
+	SBBB $0xff, AL
+	UCOMISD (R12)(BX*8), X10
+	SBBB $0xff, BL
+	UCOMISD (R12)(DX*8), X9
+	SBBB $0xff, DL
+	SHLL $8, BX
+	SHLL $16, DX
+	ORL BX, AX
+	ORL DX, AX
+	ORL $0xff000000, AX
+	MOVL AX, 4(DI)
+	ADDQ $8, SI
+	ADDQ $8, DI
+	SUBQ $2, CX
+	CMPQ CX, $2
+	JGE loop2
+	TESTQ CX, CX
+	JLE done
+tail:
+	MOVBLZX 0(SI), AX
+	XORQ R13, AX
+	LEAQ (AX)(AX*2), AX
+	MOVUPD (R8)(AX*8), X0
+	MOVSD 16(R8)(AX*8), X1
+	MOVBLZX 1(SI), AX
+	XORQ R13, AX
+	LEAQ (AX)(AX*2), AX
+	MOVUPD (R9)(AX*8), X3
+	ADDPD X3, X0
+	ADDSD 16(R9)(AX*8), X1
+	MOVBLZX 2(SI), AX
+	XORQ R13, AX
+	LEAQ (AX)(AX*2), AX
+	MOVUPD (R10)(AX*8), X3
+	ADDPD X3, X0
+	ADDSD 16(R10)(AX*8), X1
+	MAXPD X6, X0
+	MINPD X7, X0
+	MAXSD X6, X1
+	MINSD X7, X1
+	MOVHLPS X0, X2
+	MOVQ X0, AX
+	MOVQ X2, BX
+	MOVQ X1, DX
+	SUBQ R15, AX
+	SUBQ R15, BX
+	SUBQ R15, DX
+	SHRQ $45, AX
+	SHRQ $45, BX
+	SHRQ $45, DX
+	MOVBLZX (R11)(AX*1), AX
+	MOVBLZX (R11)(BX*1), BX
+	MOVBLZX (R11)(DX*1), DX
+	UCOMISD (R12)(AX*8), X0
+	SBBB $0xff, AL
+	UCOMISD (R12)(BX*8), X2
+	SBBB $0xff, BL
+	UCOMISD (R12)(DX*8), X1
+	SBBB $0xff, DL
+	SHLL $8, BX
+	SHLL $16, DX
+	ORL BX, AX
+	ORL DX, AX
+	ORL $0xff000000, AX
+	MOVL AX, 0(DI)
+done:
+	RET
+
+TEXT ·iccMatrixRowRGB8(SB), NOSPLIT, $0-72
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	TESTQ CX, CX
+	JLE done
+	MOVQ rCol+24(FP), R8
+	MOVQ gCol+32(FP), R9
+	MOVQ bCol+40(FP), R10
+	MOVQ bits8+48(FP), R11
+	MOVQ thresh8+56(FP), R12
+	MOVQ srcXOR+64(FP), R13
+	MOVQ $0x3f20000000000000, R15
+	MOVUPD srgbMinVec<>(SB), X6
+	MOVUPD srgbOneVec<>(SB), X7
+loop:
+	MOVBLZX 0(SI), AX
+	XORQ R13, AX
+	LEAQ (AX)(AX*2), AX
+	MOVUPD (R8)(AX*8), X0
+	MOVSD 16(R8)(AX*8), X1
+	MOVBLZX 1(SI), AX
+	XORQ R13, AX
+	LEAQ (AX)(AX*2), AX
+	MOVUPD (R9)(AX*8), X3
+	ADDPD X3, X0
+	ADDSD 16(R9)(AX*8), X1
+	MOVBLZX 2(SI), AX
+	XORQ R13, AX
+	LEAQ (AX)(AX*2), AX
+	MOVUPD (R10)(AX*8), X3
+	ADDPD X3, X0
+	ADDSD 16(R10)(AX*8), X1
+	MAXPD X6, X0
+	MINPD X7, X0
+	MAXSD X6, X1
+	MINSD X7, X1
+	MOVHLPS X0, X2
+	MOVQ X0, AX
+	MOVQ X2, BX
+	MOVQ X1, DX
+	SUBQ R15, AX
+	SUBQ R15, BX
+	SUBQ R15, DX
+	SHRQ $45, AX
+	SHRQ $45, BX
+	SHRQ $45, DX
+	MOVBLZX (R11)(AX*1), AX
+	MOVBLZX (R11)(BX*1), BX
+	MOVBLZX (R11)(DX*1), DX
+	UCOMISD (R12)(AX*8), X0
+	SBBB $0xff, AL
+	MOVB AL, 0(DI)
+	UCOMISD (R12)(BX*8), X2
+	SBBB $0xff, BL
+	MOVB BL, 1(DI)
+	UCOMISD (R12)(DX*8), X1
+	SBBB $0xff, DL
+	MOVB DL, 2(DI)
+	ADDQ $3, SI
+	ADDQ $3, DI
+	DECQ CX
+	JNZ loop
+done:
+	RET
+
+TEXT ·iccMatrixRowRGBToNRGBA8(SB), NOSPLIT, $0-72
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	TESTQ CX, CX
+	JLE done
+	MOVQ rCol+24(FP), R8
+	MOVQ gCol+32(FP), R9
+	MOVQ bCol+40(FP), R10
+	MOVQ bits8+48(FP), R11
+	MOVQ thresh8+56(FP), R12
+	MOVQ srcXOR+64(FP), R13
+	MOVQ $0x3f20000000000000, R15
+	MOVUPD srgbMinVec<>(SB), X6
+	MOVUPD srgbOneVec<>(SB), X7
+loop:
+	MOVBLZX 0(SI), AX
+	XORQ R13, AX
+	LEAQ (AX)(AX*2), AX
+	MOVUPD (R8)(AX*8), X0
+	MOVSD 16(R8)(AX*8), X1
+	MOVBLZX 1(SI), AX
+	XORQ R13, AX
+	LEAQ (AX)(AX*2), AX
+	MOVUPD (R9)(AX*8), X3
+	ADDPD X3, X0
+	ADDSD 16(R9)(AX*8), X1
+	MOVBLZX 2(SI), AX
+	XORQ R13, AX
+	LEAQ (AX)(AX*2), AX
+	MOVUPD (R10)(AX*8), X3
+	ADDPD X3, X0
+	ADDSD 16(R10)(AX*8), X1
+	MAXPD X6, X0
+	MINPD X7, X0
+	MAXSD X6, X1
+	MINSD X7, X1
+	MOVHLPS X0, X2
+	MOVQ X0, AX
+	MOVQ X2, BX
+	MOVQ X1, DX
+	SUBQ R15, AX
+	SUBQ R15, BX
+	SUBQ R15, DX
+	SHRQ $45, AX
+	SHRQ $45, BX
+	SHRQ $45, DX
+	MOVBLZX (R11)(AX*1), AX
+	MOVBLZX (R11)(BX*1), BX
+	MOVBLZX (R11)(DX*1), DX
+	UCOMISD (R12)(AX*8), X0
+	SBBB $0xff, AL
+	UCOMISD (R12)(BX*8), X2
+	SBBB $0xff, BL
+	UCOMISD (R12)(DX*8), X1
+	SBBB $0xff, DL
+	SHLL $8, BX
+	SHLL $16, DX
+	ORL BX, AX
+	ORL DX, AX
+	ORL $0xff000000, AX
+	MOVL AX, 0(DI)
+	ADDQ $3, SI
+	ADDQ $4, DI
+	DECQ CX
+	JNZ loop
+done:
+	RET
+
+TEXT ·iccMatrixRowNRGBAToRGB8(SB), NOSPLIT, $0-72
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	TESTQ CX, CX
+	JLE done
+	MOVQ rCol+24(FP), R8
+	MOVQ gCol+32(FP), R9
+	MOVQ bCol+40(FP), R10
+	MOVQ bits8+48(FP), R11
+	MOVQ thresh8+56(FP), R12
+	MOVQ srcXOR+64(FP), R13
+	MOVQ $0x3f20000000000000, R15
+	MOVUPD srgbMinVec<>(SB), X6
+	MOVUPD srgbOneVec<>(SB), X7
+loop:
+	MOVBLZX 0(SI), AX
+	XORQ R13, AX
+	LEAQ (AX)(AX*2), AX
+	MOVUPD (R8)(AX*8), X0
+	MOVSD 16(R8)(AX*8), X1
+	MOVBLZX 1(SI), AX
+	XORQ R13, AX
+	LEAQ (AX)(AX*2), AX
+	MOVUPD (R9)(AX*8), X3
+	ADDPD X3, X0
+	ADDSD 16(R9)(AX*8), X1
+	MOVBLZX 2(SI), AX
+	XORQ R13, AX
+	LEAQ (AX)(AX*2), AX
+	MOVUPD (R10)(AX*8), X3
+	ADDPD X3, X0
+	ADDSD 16(R10)(AX*8), X1
+	MAXPD X6, X0
+	MINPD X7, X0
+	MAXSD X6, X1
+	MINSD X7, X1
+	MOVHLPS X0, X2
+	MOVQ X0, AX
+	MOVQ X2, BX
+	MOVQ X1, DX
+	SUBQ R15, AX
+	SUBQ R15, BX
+	SUBQ R15, DX
+	SHRQ $45, AX
+	SHRQ $45, BX
+	SHRQ $45, DX
+	MOVBLZX (R11)(AX*1), AX
+	MOVBLZX (R11)(BX*1), BX
+	MOVBLZX (R11)(DX*1), DX
+	UCOMISD (R12)(AX*8), X0
+	SBBB $0xff, AL
+	MOVB AL, 0(DI)
+	UCOMISD (R12)(BX*8), X2
+	SBBB $0xff, BL
+	MOVB BL, 1(DI)
+	UCOMISD (R12)(DX*8), X1
+	SBBB $0xff, DL
+	MOVB DL, 2(DI)
+	ADDQ $4, SI
+	ADDQ $3, DI
+	DECQ CX
+	JNZ loop
+done:
+	RET

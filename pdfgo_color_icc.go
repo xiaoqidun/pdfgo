@@ -46,6 +46,23 @@ const maxCanonicalDigestBytes int64 = 4 << 20
 // maxICCLUTBytes 限制单个ICC配置展开多维查找表与管线浮点网格的累计内存上限
 const maxICCLUTBytes int64 = 64 << 20
 
+// errICCSourceProfileClass 区分非源配置类别，不将设备链接或抽象变换替换为设备色
+var errICCSourceProfileClass = errors.New("invalid ICC source profile class")
+
+// iccD50ToLinearSRGB 保存D50白点经Bradford适应到D65并转线性sRGB的合并矩阵
+var iccD50ToLinearSRGB = [9]float64{
+	3.133782735081906, -1.616878091008565, -0.490623328209115,
+	-0.978761812801972, 1.916136685826815, 0.033441008074734,
+	0.071966941276779, -0.229027051584764, 1.405790510443146,
+}
+
+// canonicalDigestHashPool 复用canonicalObjectDigest的单一SHA-256哈希实例
+var canonicalDigestHashPool = sync.Pool{
+	New: func() any {
+		return sha256.New()
+	},
+}
+
 // colorParseStateKey 作为Context键传递单次颜色空间解析状态
 type colorParseStateKey struct{}
 
@@ -164,15 +181,22 @@ type iccLUTSpace struct {
 	fromPCS    [3]*iccLUT
 }
 
-// iccRGBFastLUT 预计算8位3通道矩阵曲线ICC到线性sRGB的单矩阵无分配快速变换器
+// iccRGBFastLUT 预计算8位3通道矩阵曲线ICC到线性sRGB的预乘矩阵列、通道解耦1D表与sRGB恒等标记
 type iccRGBFastLUT struct {
-	rLin   [256]float64
-	gLin   [256]float64
-	bLin   [256]float64
-	curves [3]iccToneCurve
-	offset [3]float64
-	mat    [9]float64
-	enc    *srgbEncodeLUT
+	rLin         [256]float64
+	gLin         [256]float64
+	bLin         [256]float64
+	rCol         [256][3]float64
+	gCol         [256][3]float64
+	bCol         [256][3]float64
+	lut1D        [3][256]uint8
+	decoupled    [3]bool
+	allDecoupled bool
+	identitySRGB bool
+	curves       [3]iccToneCurve
+	offset       [3]float64
+	mat          [9]float64
+	enc          *srgbEncodeLUT
 }
 
 // iccLUTFast 保存紧凑float32 3D/4D层级线性查找表与8位轴步长表，加速CMYK与多通道ICC转换
@@ -192,23 +216,6 @@ type iccLUTFast struct {
 	labScale       float64
 	d50ToSRGB      [9]float64
 	enc            *srgbEncodeLUT
-}
-
-// errICCSourceProfileClass 区分非源配置类别，不将设备链接或抽象变换替换为设备色
-var errICCSourceProfileClass = errors.New("invalid ICC source profile class")
-
-// iccD50ToLinearSRGB 保存D50白点经Bradford适应到D65并转线性sRGB的合并矩阵
-var iccD50ToLinearSRGB = [9]float64{
-	3.133782735081906, -1.616878091008565, -0.490623328209115,
-	-0.978761812801972, 1.916136685826815, 0.033441008074734,
-	0.071966941276779, -0.229027051584764, 1.405790510443146,
-}
-
-// canonicalDigestHashPool 复用canonicalObjectDigest的单一SHA-256哈希实例
-var canonicalDigestHashPool = sync.Pool{
-	New: func() any {
-		return sha256.New()
-	},
 }
 
 // colorParseICCLimit 计算单次颜色空间解析允许累计驻留的ICC字节上限
@@ -1456,8 +1463,98 @@ func (s *iccColorSpace) rgbFastLUT(intent Name) (*iccRGBFastLUT, bool) {
 			return nil, false
 		}
 		f.rLin[i], f.gLin[i], f.bLin[i] = vr, vg, vb
+		f.rCol[i] = [3]float64{combinedOff[0] + combined[0]*vr, combinedOff[1] + combined[3]*vr, combinedOff[2] + combined[6]*vr}
+		f.gCol[i] = [3]float64{combined[1] * vg, combined[4] * vg, combined[7] * vg}
+		f.bCol[i] = [3]float64{combined[2] * vb, combined[5] * vb, combined[8] * vb}
 	}
+	f.analyzeDecoupling()
 	return f, true
+}
+
+// analyzeDecoupling 在构造期以O(256)区间极值夹逼严格证明全256^3空间通道解耦与8位sRGB恒等性
+func (f *iccRGBFastLUT) analyzeDecoupling() {
+	gMin0, gMax0 := f.gCol[0][0], f.gCol[0][0]
+	bMin0, bMax0 := f.bCol[0][0], f.bCol[0][0]
+	rMin1, rMax1 := f.rCol[0][1], f.rCol[0][1]
+	bMin1, bMax1 := f.bCol[0][1], f.bCol[0][1]
+	rMin2, rMax2 := f.rCol[0][2], f.rCol[0][2]
+	gMin2, gMax2 := f.gCol[0][2], f.gCol[0][2]
+	for i := 1; i < 256; i++ {
+		if v := f.gCol[i][0]; v < gMin0 {
+			gMin0 = v
+		} else if v > gMax0 {
+			gMax0 = v
+		}
+		if v := f.bCol[i][0]; v < bMin0 {
+			bMin0 = v
+		} else if v > bMax0 {
+			bMax0 = v
+		}
+		if v := f.rCol[i][1]; v < rMin1 {
+			rMin1 = v
+		} else if v > rMax1 {
+			rMax1 = v
+		}
+		if v := f.bCol[i][1]; v < bMin1 {
+			bMin1 = v
+		} else if v > bMax1 {
+			bMax1 = v
+		}
+		if v := f.rCol[i][2]; v < rMin2 {
+			rMin2 = v
+		} else if v > rMax2 {
+			rMax2 = v
+		}
+		if v := f.gCol[i][2]; v < gMin2 {
+			gMin2 = v
+		} else if v > gMax2 {
+			gMax2 = v
+		}
+	}
+	enc := f.enc
+	d0, d1, d2 := true, true, true
+	for i := range 256 {
+		if d0 {
+			lo := srgbEncodeLinear8(enc, (f.rCol[i][0]+gMin0)+bMin0)
+			hi := srgbEncodeLinear8(enc, (f.rCol[i][0]+gMax0)+bMax0)
+			if lo != hi {
+				d0 = false
+			} else {
+				f.lut1D[0][i] = lo
+			}
+		}
+		if d1 {
+			lo := srgbEncodeLinear8(enc, (rMin1+f.gCol[i][1])+bMin1)
+			hi := srgbEncodeLinear8(enc, (rMax1+f.gCol[i][1])+bMax1)
+			if lo != hi {
+				d1 = false
+			} else {
+				f.lut1D[1][i] = lo
+			}
+		}
+		if d2 {
+			lo := srgbEncodeLinear8(enc, (rMin2+gMin2)+f.bCol[i][2])
+			hi := srgbEncodeLinear8(enc, (rMax2+gMax2)+f.bCol[i][2])
+			if lo != hi {
+				d2 = false
+			} else {
+				f.lut1D[2][i] = lo
+			}
+		}
+	}
+	f.decoupled = [3]bool{d0, d1, d2}
+	f.allDecoupled = d0 && d1 && d2
+	if f.allDecoupled {
+		id := true
+		for i := range 256 {
+			b := byte(i)
+			if f.lut1D[0][i] != b || f.lut1D[1][i] != b || f.lut1D[2][i] != b {
+				id = false
+				break
+			}
+		}
+		f.identitySRGB = id
+	}
 }
 
 // evalRGBFloat 使用预乘矩阵与高精度查找表将单位浮点RGB转换为单位sRGB
@@ -1474,42 +1571,403 @@ func (f *iccRGBFastLUT) evalRGBFloat(r, g, b float64) (float64, float64, float64
 		srgbEncodeLinear(f.enc, o[2]+m[6]*vr+m[7]*vg+m[8]*vb)
 }
 
-// evalRGB8 将单个8位RGB像素按预乘单矩阵快速路径转换为16位sRGB
+// evalRGB8 将单个8位RGB像素按预乘矩阵列快速路径转换为16位sRGB
 // 入参: r 红色分量, g 绿色分量, b 蓝色分量
 // 返回: uint16 红16位, uint16 绿16位, uint16 蓝16位
 func (f *iccRGBFastLUT) evalRGB8(r, g, b uint8) (uint16, uint16, uint16) {
-	vr, vg, vb := f.rLin[r], f.gLin[g], f.bLin[b]
-	m := f.mat
-	o := f.offset
-	sr := srgbEncodeLinear(f.enc, o[0]+m[0]*vr+m[1]*vg+m[2]*vb)
-	sg := srgbEncodeLinear(f.enc, o[1]+m[3]*vr+m[4]*vg+m[5]*vb)
-	sb := srgbEncodeLinear(f.enc, o[2]+m[6]*vr+m[7]*vg+m[8]*vb)
+	rc, gc, bc := &f.rCol[r], &f.gCol[g], &f.bCol[b]
+	sr := srgbEncodeLinear(f.enc, rc[0]+gc[0]+bc[0])
+	sg := srgbEncodeLinear(f.enc, rc[1]+gc[1]+bc[1])
+	sb := srgbEncodeLinear(f.enc, rc[2]+gc[2]+bc[2])
 	return uint16(math.Round(sr * 65535)), uint16(math.Round(sg * 65535)), uint16(math.Round(sb * 65535))
 }
 
-// evalRGB8To8 将单个8位RGB像素按预乘单矩阵快速路径直接转换为8位sRGB
+// evalRGB8To8 将单个8位RGB像素按恒等、解耦1D或预乘矩阵列路径直接转换为8位sRGB
 // 入参: r 红色分量, g 绿色分量, b 蓝色分量
 // 返回: uint8 红8位, uint8 绿8位, uint8 蓝8位
 func (f *iccRGBFastLUT) evalRGB8To8(r, g, b uint8) (uint8, uint8, uint8) {
-	vr, vg, vb := f.rLin[r], f.gLin[g], f.bLin[b]
-	m := f.mat
-	o := f.offset
-	return srgbEncodeLinear8(f.enc, o[0]+m[0]*vr+m[1]*vg+m[2]*vb),
-		srgbEncodeLinear8(f.enc, o[1]+m[3]*vr+m[4]*vg+m[5]*vb),
-		srgbEncodeLinear8(f.enc, o[2]+m[6]*vr+m[7]*vg+m[8]*vb)
+	if f.identitySRGB {
+		return r, g, b
+	}
+	if f.allDecoupled {
+		return f.lut1D[0][r], f.lut1D[1][g], f.lut1D[2][b]
+	}
+	rc, gc, bc := &f.rCol[r], &f.gCol[g], &f.bCol[b]
+	enc := f.enc
+	var dr, dg, db uint8
+	if f.decoupled[0] {
+		dr = f.lut1D[0][r]
+	} else {
+		dr = srgbEncodeLinear8(enc, rc[0]+gc[0]+bc[0])
+	}
+	if f.decoupled[1] {
+		dg = f.lut1D[1][g]
+	} else {
+		dg = srgbEncodeLinear8(enc, rc[1]+gc[1]+bc[1])
+	}
+	if f.decoupled[2] {
+		db = f.lut1D[2][b]
+	} else {
+		db = srgbEncodeLinear8(enc, rc[2]+gc[2]+bc[2])
+	}
+	return dr, dg, db
 }
 
 // convertRowRGB8 批量将一行连续8位RGB字节转换为8位sRGB字节
 // 入参: dst 目标RGB行, src 源RGB行
 func (f *iccRGBFastLUT) convertRowRGB8(dst, src []byte) {
-	m := f.mat
-	o := f.offset
-	enc := f.enc
-	for i := 0; i < len(src); i += 3 {
-		vr, vg, vb := f.rLin[src[i]], f.gLin[src[i+1]], f.bLin[src[i+2]]
-		dst[i] = srgbEncodeLinear8(enc, o[0]+m[0]*vr+m[1]*vg+m[2]*vb)
-		dst[i+1] = srgbEncodeLinear8(enc, o[1]+m[3]*vr+m[4]*vg+m[5]*vb)
-		dst[i+2] = srgbEncodeLinear8(enc, o[2]+m[6]*vr+m[7]*vg+m[8]*vb)
+	f.convertRowRGB8XOR(dst, src, len(src)/3, 0)
+}
+
+// convertRowRGB8XOR 批量将一行连续8位RGB字节经可选反相掩码转换为8位sRGB字节
+// 入参: dst 目标RGB行, src 源RGB行, w 像素宽度, srcXOR 源分量反相掩码
+func (f *iccRGBFastLUT) convertRowRGB8XOR(dst, src []byte, w int, srcXOR byte) {
+	if w <= 0 {
+		return
+	}
+	n := w * 3
+	dst = dst[:n]
+	src = src[:n]
+	if f.identitySRGB {
+		if srcXOR == 0 {
+			copy(dst, src)
+			return
+		}
+		i := 0
+		xor64 := uint64(srcXOR) * 0x0101010101010101
+		for ; i+8 <= n; i += 8 {
+			binary.LittleEndian.PutUint64(dst[i:], binary.LittleEndian.Uint64(src[i:])^xor64)
+		}
+		for ; i < n; i++ {
+			dst[i] = src[i] ^ srcXOR
+		}
+		return
+	}
+	if f.allDecoupled {
+		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
+		if srcXOR == 0 {
+			for i := 0; i < n; i += 3 {
+				dst[i] = l0[src[i]]
+				dst[i+1] = l1[src[i+1]]
+				dst[i+2] = l2[src[i+2]]
+			}
+			return
+		}
+		for i := 0; i < n; i += 3 {
+			dst[i] = l0[src[i]^srcXOR]
+			dst[i+1] = l1[src[i+1]^srcXOR]
+			dst[i+2] = l2[src[i+2]^srcXOR]
+		}
+		return
+	}
+	rCol, gCol, bCol, enc := &f.rCol, &f.gCol, &f.bCol, f.enc
+	if f.decoupled[0] || f.decoupled[1] || f.decoupled[2] {
+		d0, d1, d2 := f.decoupled[0], f.decoupled[1], f.decoupled[2]
+		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
+		for i := 0; i < n; i += 3 {
+			sr, sg, sb := src[i]^srcXOR, src[i+1]^srcXOR, src[i+2]^srcXOR
+			rc, gc, bc := &rCol[sr], &gCol[sg], &bCol[sb]
+			if d0 {
+				dst[i] = l0[sr]
+			} else {
+				dst[i] = srgbEncodeLinear8(enc, rc[0]+gc[0]+bc[0])
+			}
+			if d1 {
+				dst[i+1] = l1[sg]
+			} else {
+				dst[i+1] = srgbEncodeLinear8(enc, rc[1]+gc[1]+bc[1])
+			}
+			if d2 {
+				dst[i+2] = l2[sb]
+			} else {
+				dst[i+2] = srgbEncodeLinear8(enc, rc[2]+gc[2]+bc[2])
+			}
+		}
+		return
+	}
+	iccMatrixRowRGB8(&dst[0], &src[0], w, rCol, gCol, bCol, &enc.bits8, &enc.thresh8, uint64(srcXOR))
+}
+
+// convertRowNRGBA8 批量将一行8位NRGBA像素转换为不透明8位sRGB NRGBA行
+// 入参: dst 目标4字节NRGBA行, src 源4字节NRGBA行, w 像素宽度, srcXOR 源分量反相掩码
+func (f *iccRGBFastLUT) convertRowNRGBA8(dst, src []byte, w int, srcXOR byte) {
+	if w <= 0 {
+		return
+	}
+	n := w * 4
+	dst = dst[:n]
+	src = src[:n]
+	if f.identitySRGB {
+		const alphaMask64 = uint64(0xFF000000FF000000)
+		const alphaMask32 = uint32(0xFF000000)
+		if srcXOR == 0 {
+			i := 0
+			for ; i+8 <= n; i += 8 {
+				binary.LittleEndian.PutUint64(dst[i:], binary.LittleEndian.Uint64(src[i:])|alphaMask64)
+			}
+			for ; i < n; i += 4 {
+				binary.LittleEndian.PutUint32(dst[i:], binary.LittleEndian.Uint32(src[i:])|alphaMask32)
+			}
+			return
+		}
+		xor32 := uint32(srcXOR) | uint32(srcXOR)<<8 | uint32(srcXOR)<<16
+		xor64 := uint64(xor32) | uint64(xor32)<<32
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			binary.LittleEndian.PutUint64(dst[i:], (binary.LittleEndian.Uint64(src[i:])^xor64)|alphaMask64)
+		}
+		for ; i < n; i += 4 {
+			binary.LittleEndian.PutUint32(dst[i:], (binary.LittleEndian.Uint32(src[i:])^xor32)|alphaMask32)
+		}
+		return
+	}
+	if f.allDecoupled {
+		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
+		if srcXOR == 0 {
+			for i := 0; i < n; i += 4 {
+				dst[i] = l0[src[i]]
+				dst[i+1] = l1[src[i+1]]
+				dst[i+2] = l2[src[i+2]]
+				dst[i+3] = 255
+			}
+			return
+		}
+		for i := 0; i < n; i += 4 {
+			dst[i] = l0[src[i]^srcXOR]
+			dst[i+1] = l1[src[i+1]^srcXOR]
+			dst[i+2] = l2[src[i+2]^srcXOR]
+			dst[i+3] = 255
+		}
+		return
+	}
+	rCol, gCol, bCol, enc := &f.rCol, &f.gCol, &f.bCol, f.enc
+	if f.decoupled[0] || f.decoupled[1] || f.decoupled[2] {
+		d0, d1, d2 := f.decoupled[0], f.decoupled[1], f.decoupled[2]
+		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
+		for i := 0; i < n; i += 4 {
+			sr, sg, sb := src[i]^srcXOR, src[i+1]^srcXOR, src[i+2]^srcXOR
+			rc, gc, bc := &rCol[sr], &gCol[sg], &bCol[sb]
+			if d0 {
+				dst[i] = l0[sr]
+			} else {
+				dst[i] = srgbEncodeLinear8(enc, rc[0]+gc[0]+bc[0])
+			}
+			if d1 {
+				dst[i+1] = l1[sg]
+			} else {
+				dst[i+1] = srgbEncodeLinear8(enc, rc[1]+gc[1]+bc[1])
+			}
+			if d2 {
+				dst[i+2] = l2[sb]
+			} else {
+				dst[i+2] = srgbEncodeLinear8(enc, rc[2]+gc[2]+bc[2])
+			}
+			dst[i+3] = 255
+		}
+		return
+	}
+	iccMatrixRowNRGBA8(&dst[0], &src[0], w, rCol, gCol, bCol, &enc.bits8, &enc.thresh8, uint64(srcXOR))
+}
+
+// convertRowNRGBAToRGB8 批量将一行8位NRGBA像素转换为连续8位sRGB RGB行
+// 入参: dst 目标3字节RGB行, src 源4字节NRGBA行, w 像素宽度, srcXOR 源分量反相掩码
+func (f *iccRGBFastLUT) convertRowNRGBAToRGB8(dst, src []byte, w int, srcXOR byte) {
+	if w <= 0 {
+		return
+	}
+	dst = dst[:w*3]
+	src = src[:w*4]
+	if f.identitySRGB {
+		if srcXOR == 0 {
+			for si, di := 0, 0; si < len(src); si, di = si+4, di+3 {
+				dst[di], dst[di+1], dst[di+2] = src[si], src[si+1], src[si+2]
+			}
+			return
+		}
+		for si, di := 0, 0; si < len(src); si, di = si+4, di+3 {
+			dst[di], dst[di+1], dst[di+2] = src[si]^srcXOR, src[si+1]^srcXOR, src[si+2]^srcXOR
+		}
+		return
+	}
+	if f.allDecoupled {
+		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
+		if srcXOR == 0 {
+			for si, di := 0, 0; si < len(src); si, di = si+4, di+3 {
+				dst[di], dst[di+1], dst[di+2] = l0[src[si]], l1[src[si+1]], l2[src[si+2]]
+			}
+			return
+		}
+		for si, di := 0, 0; si < len(src); si, di = si+4, di+3 {
+			dst[di], dst[di+1], dst[di+2] = l0[src[si]^srcXOR], l1[src[si+1]^srcXOR], l2[src[si+2]^srcXOR]
+		}
+		return
+	}
+	rCol, gCol, bCol, enc := &f.rCol, &f.gCol, &f.bCol, f.enc
+	if f.decoupled[0] || f.decoupled[1] || f.decoupled[2] {
+		d0, d1, d2 := f.decoupled[0], f.decoupled[1], f.decoupled[2]
+		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
+		for si, di := 0, 0; si < len(src); si, di = si+4, di+3 {
+			sr, sg, sb := src[si]^srcXOR, src[si+1]^srcXOR, src[si+2]^srcXOR
+			rc, gc, bc := &rCol[sr], &gCol[sg], &bCol[sb]
+			if d0 {
+				dst[di] = l0[sr]
+			} else {
+				dst[di] = srgbEncodeLinear8(enc, rc[0]+gc[0]+bc[0])
+			}
+			if d1 {
+				dst[di+1] = l1[sg]
+			} else {
+				dst[di+1] = srgbEncodeLinear8(enc, rc[1]+gc[1]+bc[1])
+			}
+			if d2 {
+				dst[di+2] = l2[sb]
+			} else {
+				dst[di+2] = srgbEncodeLinear8(enc, rc[2]+gc[2]+bc[2])
+			}
+		}
+		return
+	}
+	iccMatrixRowNRGBAToRGB8(&dst[0], &src[0], w, rCol, gCol, bCol, &enc.bits8, &enc.thresh8, uint64(srcXOR))
+}
+
+// convertRowRGBToNRGBA8 批量将一行连续8位RGB像素转换为不透明8位sRGB NRGBA行
+// 入参: dst 目标4字节NRGBA行, src 源3字节RGB行, w 像素宽度, srcXOR 源分量反相掩码
+func (f *iccRGBFastLUT) convertRowRGBToNRGBA8(dst, src []byte, w int, srcXOR byte) {
+	if w <= 0 {
+		return
+	}
+	dst = dst[:w*4]
+	src = src[:w*3]
+	if f.identitySRGB {
+		if srcXOR == 0 {
+			for si, di := 0, 0; si < len(src); si, di = si+3, di+4 {
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = src[si], src[si+1], src[si+2], 255
+			}
+			return
+		}
+		for si, di := 0, 0; si < len(src); si, di = si+3, di+4 {
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = src[si]^srcXOR, src[si+1]^srcXOR, src[si+2]^srcXOR, 255
+		}
+		return
+	}
+	if f.allDecoupled {
+		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
+		if srcXOR == 0 {
+			for si, di := 0, 0; si < len(src); si, di = si+3, di+4 {
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = l0[src[si]], l1[src[si+1]], l2[src[si+2]], 255
+			}
+			return
+		}
+		for si, di := 0, 0; si < len(src); si, di = si+3, di+4 {
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = l0[src[si]^srcXOR], l1[src[si+1]^srcXOR], l2[src[si+2]^srcXOR], 255
+		}
+		return
+	}
+	rCol, gCol, bCol, enc := &f.rCol, &f.gCol, &f.bCol, f.enc
+	if f.decoupled[0] || f.decoupled[1] || f.decoupled[2] {
+		d0, d1, d2 := f.decoupled[0], f.decoupled[1], f.decoupled[2]
+		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
+		for si, di := 0, 0; si < len(src); si, di = si+3, di+4 {
+			sr, sg, sb := src[si]^srcXOR, src[si+1]^srcXOR, src[si+2]^srcXOR
+			rc, gc, bc := &rCol[sr], &gCol[sg], &bCol[sb]
+			if d0 {
+				dst[di] = l0[sr]
+			} else {
+				dst[di] = srgbEncodeLinear8(enc, rc[0]+gc[0]+bc[0])
+			}
+			if d1 {
+				dst[di+1] = l1[sg]
+			} else {
+				dst[di+1] = srgbEncodeLinear8(enc, rc[1]+gc[1]+bc[1])
+			}
+			if d2 {
+				dst[di+2] = l2[sb]
+			} else {
+				dst[di+2] = srgbEncodeLinear8(enc, rc[2]+gc[2]+bc[2])
+			}
+			dst[di+3] = 255
+		}
+		return
+	}
+	iccMatrixRowRGBToNRGBA8(&dst[0], &src[0], w, rCol, gCol, bCol, &enc.bits8, &enc.thresh8, uint64(srcXOR))
+}
+
+// convertRowYCbCrToNRGBA8 批量将一行YCbCr样本转换为不透明8位sRGB NRGBA行
+// 入参: dst 目标4字节NRGBA行, yRow 亮度行, cbRow 蓝差行, crRow 红差行, w 像素宽度, shiftX 色度水平右移位数, srcXOR 源分量反相掩码
+func (f *iccRGBFastLUT) convertRowYCbCrToNRGBA8(dst, yRow, cbRow, crRow []byte, w int, shiftX uint, srcXOR byte) {
+	if w <= 0 {
+		return
+	}
+	dst = dst[:w*4]
+	yRow = yRow[:w]
+	if f.identitySRGB {
+		for x := range w {
+			ci := x >> shiftX
+			r, g, b := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+			off := x * 4
+			dst[off], dst[off+1], dst[off+2], dst[off+3] = r^srcXOR, g^srcXOR, b^srcXOR, 255
+		}
+		return
+	}
+	if f.allDecoupled {
+		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
+		for x := range w {
+			ci := x >> shiftX
+			sr, sg, sb := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+			off := x * 4
+			dst[off], dst[off+1], dst[off+2], dst[off+3] = l0[sr^srcXOR], l1[sg^srcXOR], l2[sb^srcXOR], 255
+		}
+		return
+	}
+	rCol, gCol, bCol, enc := &f.rCol, &f.gCol, &f.bCol, f.enc
+	for x := range w {
+		ci := x >> shiftX
+		sr, sg, sb := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+		rc, gc, bc := &rCol[sr^srcXOR], &gCol[sg^srcXOR], &bCol[sb^srcXOR]
+		off := x * 4
+		dst[off] = srgbEncodeLinear8(enc, rc[0]+gc[0]+bc[0])
+		dst[off+1] = srgbEncodeLinear8(enc, rc[1]+gc[1]+bc[1])
+		dst[off+2] = srgbEncodeLinear8(enc, rc[2]+gc[2]+bc[2])
+		dst[off+3] = 255
+	}
+}
+
+// convertRowYCbCrToRGB8 批量将一行YCbCr样本转换为连续8位sRGB RGB行
+// 入参: dst 目标3字节RGB行, yRow 亮度行, cbRow 蓝差行, crRow 红差行, w 像素宽度, shiftX 色度水平右移位数, srcXOR 源分量反相掩码
+func (f *iccRGBFastLUT) convertRowYCbCrToRGB8(dst, yRow, cbRow, crRow []byte, w int, shiftX uint, srcXOR byte) {
+	if w <= 0 {
+		return
+	}
+	dst = dst[:w*3]
+	yRow = yRow[:w]
+	if f.identitySRGB {
+		for x := range w {
+			ci := x >> shiftX
+			r, g, b := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+			di := x * 3
+			dst[di], dst[di+1], dst[di+2] = r^srcXOR, g^srcXOR, b^srcXOR
+		}
+		return
+	}
+	if f.allDecoupled {
+		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
+		for x := range w {
+			ci := x >> shiftX
+			sr, sg, sb := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+			di := x * 3
+			dst[di], dst[di+1], dst[di+2] = l0[sr^srcXOR], l1[sg^srcXOR], l2[sb^srcXOR]
+		}
+		return
+	}
+	rCol, gCol, bCol, enc := &f.rCol, &f.gCol, &f.bCol, f.enc
+	for x := range w {
+		ci := x >> shiftX
+		sr, sg, sb := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+		rc, gc, bc := &rCol[sr^srcXOR], &gCol[sg^srcXOR], &bCol[sb^srcXOR]
+		di := x * 3
+		dst[di] = srgbEncodeLinear8(enc, rc[0]+gc[0]+bc[0])
+		dst[di+1] = srgbEncodeLinear8(enc, rc[1]+gc[1]+bc[1])
+		dst[di+2] = srgbEncodeLinear8(enc, rc[2]+gc[2]+bc[2])
 	}
 }
 
@@ -1958,30 +2416,182 @@ func (f *iccLUTFast) convertRowCMYKToNRGBA8(dst, src []byte, w int, srcXOR byte)
 	}
 }
 
-// convertRow8 批量将一行8位3通道或4通道像素转换为8位sRGB字节
+// convertRow8 批量将一行8位3通道或4通道像素转换为8位sRGB字节，复用相邻像素结果消除连续纯色重复插值
 // 入参: dst 目标RGB行, src 源3或4通道行
 func (f *iccLUTFast) convertRow8(dst, src []byte) {
 	if f.channels == 4 {
-		if len(src) < 4 {
-			return
-		}
-		c0, m0, y0, k0 := src[0], src[1], src[2], src[3]
-		pr, pg, pb := f.eval4D8(c0, m0, y0, k0)
-		dst[0], dst[1], dst[2] = pr, pg, pb
-		prevKey := uint32(c0) | uint32(m0)<<8 | uint32(y0)<<16 | uint32(k0)<<24
-		for sOff, dOff := 4, 3; sOff < len(src); sOff, dOff = sOff+4, dOff+3 {
-			c, m, y, k := src[sOff], src[sOff+1], src[sOff+2], src[sOff+3]
-			key := uint32(c) | uint32(m)<<8 | uint32(y)<<16 | uint32(k)<<24
-			if key != prevKey {
-				pr, pg, pb = f.eval4D8(c, m, y, k)
-				prevKey = key
-			}
-			dst[dOff], dst[dOff+1], dst[dOff+2] = pr, pg, pb
-		}
+		f.convertRowCMYKToRGB8(dst, src, len(src)/4, 0)
 		return
 	}
-	for off := 0; off < len(src); off += 3 {
-		dst[off], dst[off+1], dst[off+2] = f.eval3D8(src[off], src[off+1], src[off+2])
+	f.convertRowRGB8XOR(dst, src, len(src)/3, 0)
+}
+
+// convertRowCMYKToRGB8 批量将一行8位CMYK像素转换为连续8位sRGB RGB行
+// 入参: dst 目标3字节RGB行, src 源4字节CMYK行, w 像素宽度, srcXOR 源分量反相掩码
+func (f *iccLUTFast) convertRowCMYKToRGB8(dst, src []byte, w int, srcXOR byte) {
+	if w <= 0 {
+		return
+	}
+	dst = dst[:w*3]
+	src = src[:w*4]
+	c0, m0, y0, k0 := src[0]^srcXOR, src[1]^srcXOR, src[2]^srcXOR, src[3]^srcXOR
+	pr, pg, pb := f.eval4D8(c0, m0, y0, k0)
+	dst[0], dst[1], dst[2] = pr, pg, pb
+	prevKey := uint32(c0) | uint32(m0)<<8 | uint32(y0)<<16 | uint32(k0)<<24
+	for sOff, dOff := 4, 3; sOff < len(src); sOff, dOff = sOff+4, dOff+3 {
+		c, m, y, k := src[sOff]^srcXOR, src[sOff+1]^srcXOR, src[sOff+2]^srcXOR, src[sOff+3]^srcXOR
+		key := uint32(c) | uint32(m)<<8 | uint32(y)<<16 | uint32(k)<<24
+		if key != prevKey {
+			pr, pg, pb = f.eval4D8(c, m, y, k)
+			prevKey = key
+		}
+		dst[dOff], dst[dOff+1], dst[dOff+2] = pr, pg, pb
+	}
+}
+
+// convertRowRGB8XOR 批量将一行8位3通道像素经可选反相掩码转换为连续8位sRGB RGB行
+// 入参: dst 目标3字节RGB行, src 源3字节行, w 像素宽度, srcXOR 源分量反相掩码
+func (f *iccLUTFast) convertRowRGB8XOR(dst, src []byte, w int, srcXOR byte) {
+	if w <= 0 {
+		return
+	}
+	dst = dst[:w*3]
+	src = src[:w*3]
+	r0, g0, b0 := src[0]^srcXOR, src[1]^srcXOR, src[2]^srcXOR
+	pr, pg, pb := f.eval3D8(r0, g0, b0)
+	dst[0], dst[1], dst[2] = pr, pg, pb
+	prevKey := uint32(r0) | uint32(g0)<<8 | uint32(b0)<<16
+	for off := 3; off < len(src); off += 3 {
+		r, g, b := src[off]^srcXOR, src[off+1]^srcXOR, src[off+2]^srcXOR
+		key := uint32(r) | uint32(g)<<8 | uint32(b)<<16
+		if key != prevKey {
+			pr, pg, pb = f.eval3D8(r, g, b)
+			prevKey = key
+		}
+		dst[off], dst[off+1], dst[off+2] = pr, pg, pb
+	}
+}
+
+// convertRowRGBToNRGBA8 批量将一行8位3通道像素转换为不透明8位sRGB NRGBA行
+// 入参: dst 目标4字节NRGBA行, src 源3字节行, w 像素宽度, srcXOR 源分量反相掩码
+func (f *iccLUTFast) convertRowRGBToNRGBA8(dst, src []byte, w int, srcXOR byte) {
+	if w <= 0 {
+		return
+	}
+	dst = dst[:w*4]
+	src = src[:w*3]
+	r0, g0, b0 := src[0]^srcXOR, src[1]^srcXOR, src[2]^srcXOR
+	pr, pg, pb := f.eval3D8(r0, g0, b0)
+	dst[0], dst[1], dst[2], dst[3] = pr, pg, pb, 255
+	prevKey := uint32(r0) | uint32(g0)<<8 | uint32(b0)<<16
+	for si, di := 3, 4; si < len(src); si, di = si+3, di+4 {
+		r, g, b := src[si]^srcXOR, src[si+1]^srcXOR, src[si+2]^srcXOR
+		key := uint32(r) | uint32(g)<<8 | uint32(b)<<16
+		if key != prevKey {
+			pr, pg, pb = f.eval3D8(r, g, b)
+			prevKey = key
+		}
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = pr, pg, pb, 255
+	}
+}
+
+// convertRowNRGBA8 批量将一行8位NRGBA像素转换为不透明8位sRGB NRGBA行
+// 入参: dst 目标4字节NRGBA行, src 源4字节NRGBA行, w 像素宽度, srcXOR 源分量反相掩码
+func (f *iccLUTFast) convertRowNRGBA8(dst, src []byte, w int, srcXOR byte) {
+	if w <= 0 {
+		return
+	}
+	dst = dst[:w*4]
+	src = src[:w*4]
+	r0, g0, b0 := src[0]^srcXOR, src[1]^srcXOR, src[2]^srcXOR
+	pr, pg, pb := f.eval3D8(r0, g0, b0)
+	dst[0], dst[1], dst[2], dst[3] = pr, pg, pb, 255
+	prevKey := uint32(r0) | uint32(g0)<<8 | uint32(b0)<<16
+	for off := 4; off < len(src); off += 4 {
+		r, g, b := src[off]^srcXOR, src[off+1]^srcXOR, src[off+2]^srcXOR
+		key := uint32(r) | uint32(g)<<8 | uint32(b)<<16
+		if key != prevKey {
+			pr, pg, pb = f.eval3D8(r, g, b)
+			prevKey = key
+		}
+		dst[off], dst[off+1], dst[off+2], dst[off+3] = pr, pg, pb, 255
+	}
+}
+
+// convertRowNRGBAToRGB8 批量将一行8位NRGBA像素转换为连续8位sRGB RGB行
+// 入参: dst 目标3字节RGB行, src 源4字节NRGBA行, w 像素宽度, srcXOR 源分量反相掩码
+func (f *iccLUTFast) convertRowNRGBAToRGB8(dst, src []byte, w int, srcXOR byte) {
+	if w <= 0 {
+		return
+	}
+	dst = dst[:w*3]
+	src = src[:w*4]
+	r0, g0, b0 := src[0]^srcXOR, src[1]^srcXOR, src[2]^srcXOR
+	pr, pg, pb := f.eval3D8(r0, g0, b0)
+	dst[0], dst[1], dst[2] = pr, pg, pb
+	prevKey := uint32(r0) | uint32(g0)<<8 | uint32(b0)<<16
+	for si, di := 4, 3; si < len(src); si, di = si+4, di+3 {
+		r, g, b := src[si]^srcXOR, src[si+1]^srcXOR, src[si+2]^srcXOR
+		key := uint32(r) | uint32(g)<<8 | uint32(b)<<16
+		if key != prevKey {
+			pr, pg, pb = f.eval3D8(r, g, b)
+			prevKey = key
+		}
+		dst[di], dst[di+1], dst[di+2] = pr, pg, pb
+	}
+}
+
+// convertRowYCbCrToNRGBA8 批量将一行YCbCr样本经3D查找表转换为不透明8位sRGB NRGBA行
+// 入参: dst 目标4字节NRGBA行, yRow 亮度行, cbRow 蓝差行, crRow 红差行, w 像素宽度, shiftX 色度水平右移位数, srcXOR 源分量反相掩码
+func (f *iccLUTFast) convertRowYCbCrToNRGBA8(dst, yRow, cbRow, crRow []byte, w int, shiftX uint, srcXOR byte) {
+	if w <= 0 {
+		return
+	}
+	dst = dst[:w*4]
+	yRow = yRow[:w]
+	r0, g0, b0 := ycbcrToRGB8(yRow[0], cbRow[0], crRow[0])
+	r0, g0, b0 = r0^srcXOR, g0^srcXOR, b0^srcXOR
+	pr, pg, pb := f.eval3D8(r0, g0, b0)
+	dst[0], dst[1], dst[2], dst[3] = pr, pg, pb, 255
+	prevKey := uint32(r0) | uint32(g0)<<8 | uint32(b0)<<16
+	for x := 1; x < w; x++ {
+		ci := x >> shiftX
+		r, g, b := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+		r, g, b = r^srcXOR, g^srcXOR, b^srcXOR
+		key := uint32(r) | uint32(g)<<8 | uint32(b)<<16
+		if key != prevKey {
+			pr, pg, pb = f.eval3D8(r, g, b)
+			prevKey = key
+		}
+		off := x * 4
+		dst[off], dst[off+1], dst[off+2], dst[off+3] = pr, pg, pb, 255
+	}
+}
+
+// convertRowYCbCrToRGB8 批量将一行YCbCr样本经3D查找表转换为连续8位sRGB RGB行
+// 入参: dst 目标3字节RGB行, yRow 亮度行, cbRow 蓝差行, crRow 红差行, w 像素宽度, shiftX 色度水平右移位数, srcXOR 源分量反相掩码
+func (f *iccLUTFast) convertRowYCbCrToRGB8(dst, yRow, cbRow, crRow []byte, w int, shiftX uint, srcXOR byte) {
+	if w <= 0 {
+		return
+	}
+	dst = dst[:w*3]
+	yRow = yRow[:w]
+	r0, g0, b0 := ycbcrToRGB8(yRow[0], cbRow[0], crRow[0])
+	r0, g0, b0 = r0^srcXOR, g0^srcXOR, b0^srcXOR
+	pr, pg, pb := f.eval3D8(r0, g0, b0)
+	dst[0], dst[1], dst[2] = pr, pg, pb
+	prevKey := uint32(r0) | uint32(g0)<<8 | uint32(b0)<<16
+	for x := 1; x < w; x++ {
+		ci := x >> shiftX
+		r, g, b := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+		r, g, b = r^srcXOR, g^srcXOR, b^srcXOR
+		key := uint32(r) | uint32(g)<<8 | uint32(b)<<16
+		if key != prevKey {
+			pr, pg, pb = f.eval3D8(r, g, b)
+			prevKey = key
+		}
+		di := x * 3
+		dst[di], dst[di+1], dst[di+2] = pr, pg, pb
 	}
 }
 

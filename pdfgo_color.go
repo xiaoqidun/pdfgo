@@ -32,6 +32,14 @@ import (
 // maxColorSpaceRemapNodes 限制单次颜色空间重映射允许访问的最大节点数，防止共享DAG指数展开
 const maxColorSpaceRemapNodes = 4096
 
+// IEEE-754双精度位索引sRGB编码查找表参数，覆盖[2^-13,1)共13个指数区间每区间128桶
+const (
+	srgbBitExpMin  = 1010
+	srgbBitShift   = 45
+	srgbBitBase    = uint64(srgbBitExpMin) << 52
+	srgbBitBuckets = 13 * 128
+)
+
 // deviceGraySpace、deviceRGBSpace、deviceCMYKSpace为只读全局标准设备色空间单例
 var (
 	deviceGraySpace = &ColorSpace{Model: "DeviceGray"}
@@ -39,7 +47,7 @@ var (
 	deviceCMYKSpace = &ColorSpace{Model: "DeviceCMYK"}
 )
 
-// srgbHighPrecTable 懒构建高精度两段式16位与双段4096项无分支8位sRGB编码查找表
+// srgbHighPrecTable 懒构建高精度两段式16位与IEEE-754位索引8位sRGB编码查找表
 var srgbHighPrecTable = sync.OnceValue(func() *srgbEncodeLUT {
 	t := new(srgbEncodeLUT)
 	const lowCut = 0.0031308
@@ -64,12 +72,12 @@ var srgbHighPrecTable = sync.OnceValue(func() *srgbEncodeLUT {
 		} else {
 			v = math.Pow((target+0.055)/1.055, 2.4)
 		}
-		for srgbExactTransfer(v)*255.0 < float64(k)+0.5 {
+		for srgbExactEncode8(v) <= uint8(k) {
 			v = math.Nextafter(v, 1)
 		}
 		for {
 			prev := math.Nextafter(v, 0)
-			if srgbExactTransfer(prev)*255.0 < float64(k)+0.5 {
+			if srgbExactEncode8(prev) <= uint8(k) {
 				break
 			}
 			v = prev
@@ -77,13 +85,11 @@ var srgbHighPrecTable = sync.OnceValue(func() *srgbEncodeLUT {
 		t.thresh8[k] = v
 	}
 	t.thresh8[255] = math.Inf(1)
-	for i := range t.low8 {
-		t.low8[i] = srgbExactEncode8(float64(i) / 65536.0)
+	for i := range srgbBitBuckets {
+		v := math.Float64frombits(srgbBitBase + uint64(i)<<srgbBitShift)
+		t.bits8[i] = srgbExactEncode8(v)
 	}
-	high8Step := (1.0 - midCut) / 4096.0
-	for i := range t.high8 {
-		t.high8[i] = srgbExactEncode8(midCut + float64(i)*high8Step)
-	}
+	t.bits8[srgbBitBuckets] = 255
 	return t
 })
 
@@ -123,12 +129,11 @@ type labSpace struct {
 	xyzToLinearSRGB [9]float64
 }
 
-// srgbEncodeLUT 保存两段式高精度16位与双段4096项无分支8位线性sRGB编码查找表
+// srgbEncodeLUT 保存两段式高精度16位与IEEE-754位索引8位线性sRGB编码查找表
 type srgbEncodeLUT struct {
 	low     [2049]float64
 	high    [4097]float64
-	low8    [4096]uint8
-	high8   [4096]uint8
+	bits8   [srgbBitBuckets + 1]uint8
 	thresh8 [256]float64
 }
 
@@ -275,26 +280,22 @@ func srgbEncodeLinear(t *srgbEncodeLUT, v float64) float64 {
 	return a + (x-float64(i))*(t.high[i+1]-a)
 }
 
-// srgbEncodeLinear8 使用双段4096项静态LUT与精确阈值校准将线性分量映射为8位sRGB值，全定义域零偏差
+// srgbEncodeLinear8 使用IEEE-754位索引紧凑表与精确单调阈值校准将线性分量映射为8位sRGB值，全定义域零偏差
 // 入参: t 高精度查找表, v 线性颜色分量
 // 返回: uint8 8位sRGB分量
 func srgbEncodeLinear8(t *srgbEncodeLUT, v float64) uint8 {
-	if !(v > 0) {
-		return 0
+	idx := (math.Float64bits(v) - srgbBitBase) >> srgbBitShift
+	if idx < srgbBitBuckets {
+		q := t.bits8[idx]
+		if v >= t.thresh8[q] {
+			q++
+		}
+		return q
 	}
 	if v >= 1 {
 		return 255
 	}
-	var q uint8
-	if v < 0.0625 {
-		q = t.low8[int(v*65536.0)&4095]
-	} else {
-		q = t.high8[int((v-0.0625)*(4096.0/0.9375))&4095]
-	}
-	if v >= t.thresh8[q] {
-		q++
-	}
-	return q
+	return 0
 }
 
 // mulMat3 计算两个行主序3x3矩阵的乘积
