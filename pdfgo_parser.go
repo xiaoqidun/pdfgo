@@ -60,10 +60,33 @@ type objectParser struct {
 	content   bool
 	warning   func(Diagnostic)
 	src       io.Reader
+	srcAt     io.ReaderAt
+	srcOff    int64
 	srcRem    int64
 	srcChunk  int
 	readErr   error
 	readOff   int64
+}
+
+// hasSource 判断解析器是否绑定增量底层数据源
+// 返回: bool 是否可按需增量补给
+func (p *objectParser) hasSource() bool {
+	return p.src != nil || p.srcAt != nil
+}
+
+// readSource 从流式或随机读底层数据源完整读取至dst，消除io.SectionReader堆分配
+// 入参: dst 目标字节切片
+// 返回: int 实际读取字节数, error 读取或EOF错误
+func (p *objectParser) readSource(dst []byte) (int, error) {
+	if p.src != nil {
+		return io.ReadFull(p.src, dst)
+	}
+	if p.srcAt != nil {
+		n, err := readAtFull(p.srcAt, dst, p.srcOff)
+		p.srcOff += int64(n)
+		return n, err
+	}
+	return 0, io.EOF
 }
 
 // offset 返回相对当前解析起点的已消费字节偏移
@@ -82,7 +105,7 @@ func (p *objectParser) baseOffset(pos int) int64 {
 // refill 按需从流式数据源增量补充字节，避免从头重复扫描
 // 返回: bool 是否成功读入新字节
 func (p *objectParser) refill() bool {
-	if p.src == nil || p.srcRem <= 0 || p.readErr != nil {
+	if !p.hasSource() || p.srcRem <= 0 || p.readErr != nil {
 		p.exhausted = true
 		return false
 	}
@@ -99,7 +122,7 @@ func (p *objectParser) refill() bool {
 		p.data = buf
 	}
 	dst := p.data[oldLen : oldLen+want]
-	n, err := io.ReadFull(p.src, dst)
+	n, err := p.readSource(dst)
 	if err != nil {
 		p.readErr = err
 		p.readOff = p.discarded + int64(oldLen+n)
@@ -134,13 +157,198 @@ func (p *objectParser) ensure(n int) bool {
 
 // compact 丢弃流式解析器中已安全消费的前缀字节，将峰值内存固定在窗口大小内
 func (p *objectParser) compact() {
-	if p.src == nil || p.pos == 0 {
+	if !p.hasSource() || p.pos == 0 {
 		return
 	}
 	rem := copy(p.data, p.data[p.pos:])
 	p.discarded += int64(p.pos)
 	p.data = p.data[:rem]
 	p.pos = 0
+}
+
+// readAtFull 直接从io.ReaderAt按偏移完整填满dst，语义等价于io.ReadFull(io.NewSectionReader(...))且零堆分配
+// 入参: src 随机数据源, dst 目标字节切片, offset 起始偏移
+// 返回: int 实际读取字节数, error 读取或截断错误
+func readAtFull(src io.ReaderAt, dst []byte, offset int64) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	total := 0
+	for total < len(dst) {
+		n, err := src.ReadAt(dst[total:], offset+int64(total))
+		total += n
+		if total == len(dst) {
+			return total, nil
+		}
+		if err != nil {
+			if err == io.EOF {
+				if total > 0 {
+					return total, io.ErrUnexpectedEOF
+				}
+				return 0, io.EOF
+			}
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrUnexpectedEOF
+		}
+	}
+	return total, nil
+}
+
+// internPDFName 将高频标准PDF字典键与名称值映射到静态常量，消除对象解析中的重复字符串堆分配
+// 入参: raw 无转义原始名称字节
+// 返回: Name 规范PDF名称
+func internPDFName(raw []byte) Name {
+	switch string(raw) {
+	case "Type":
+		return "Type"
+	case "Subtype":
+		return "Subtype"
+	case "Page":
+		return "Page"
+	case "Pages":
+		return "Pages"
+	case "Kids":
+		return "Kids"
+	case "Count":
+		return "Count"
+	case "Parent":
+		return "Parent"
+	case "Resources":
+		return "Resources"
+	case "MediaBox":
+		return "MediaBox"
+	case "CropBox":
+		return "CropBox"
+	case "Contents":
+		return "Contents"
+	case "Rotate":
+		return "Rotate"
+	case "Font":
+		return "Font"
+	case "XObject":
+		return "XObject"
+	case "ExtGState":
+		return "ExtGState"
+	case "ColorSpace":
+		return "ColorSpace"
+	case "Pattern":
+		return "Pattern"
+	case "Shading":
+		return "Shading"
+	case "Properties":
+		return "Properties"
+	case "ProcSet":
+		return "ProcSet"
+	case "Filter":
+		return "Filter"
+	case "FlateDecode":
+		return "FlateDecode"
+	case "DCTDecode":
+		return "DCTDecode"
+	case "DecodeParms":
+		return "DecodeParms"
+	case "Length":
+		return "Length"
+	case "Width":
+		return "Width"
+	case "Height":
+		return "Height"
+	case "BitsPerComponent":
+		return "BitsPerComponent"
+	case "Image":
+		return "Image"
+	case "Form":
+		return "Form"
+	case "DeviceRGB":
+		return "DeviceRGB"
+	case "DeviceGray":
+		return "DeviceGray"
+	case "DeviceCMYK":
+		return "DeviceCMYK"
+	case "ICCBased":
+		return "ICCBased"
+	case "Indexed":
+		return "Indexed"
+	case "BaseFont":
+		return "BaseFont"
+	case "Encoding":
+		return "Encoding"
+	case "ToUnicode":
+		return "ToUnicode"
+	case "FontDescriptor":
+		return "FontDescriptor"
+	case "Widths":
+		return "Widths"
+	case "FirstChar":
+		return "FirstChar"
+	case "LastChar":
+		return "LastChar"
+	case "DescendantFonts":
+		return "DescendantFonts"
+	case "CIDSystemInfo":
+		return "CIDSystemInfo"
+	case "Type0":
+		return "Type0"
+	case "Type1":
+		return "Type1"
+	case "TrueType":
+		return "TrueType"
+	case "CIDFontType2":
+		return "CIDFontType2"
+	case "Identity-H":
+		return "Identity-H"
+	case "WinAnsiEncoding":
+		return "WinAnsiEncoding"
+	case "ObjStm":
+		return "ObjStm"
+	case "XRef":
+		return "XRef"
+	case "N":
+		return "N"
+	case "First":
+		return "First"
+	case "W":
+		return "W"
+	case "Size":
+		return "Size"
+	case "Root":
+		return "Root"
+	case "Info":
+		return "Info"
+	case "ID":
+		return "ID"
+	case "BBox":
+		return "BBox"
+	case "Matrix":
+		return "Matrix"
+	case "Group":
+		return "Group"
+	case "SMask":
+		return "SMask"
+	case "Mask":
+		return "Mask"
+	case "Predictor":
+		return "Predictor"
+	case "Columns":
+		return "Columns"
+	case "Colors":
+		return "Colors"
+	case "Annots":
+		return "Annots"
+	case "Rect":
+		return "Rect"
+	case "Catalog":
+		return "Catalog"
+	case "F1":
+		return "F1"
+	case "F2":
+		return "F2"
+	case "F3":
+		return "F3"
+	}
+	return Name(raw)
 }
 
 // parseNonNegIntBytes 直接按字节解析非负十进制整数，避免字符串分配与strconv开销
@@ -582,7 +790,7 @@ func (p *objectParser) name(ctx context.Context) (Object, error) {
 		p.pos++
 	}
 	if p.pos == len(p.data) || isDelimiter(p.data[p.pos]) {
-		return Name(p.data[start:p.pos]), nil
+		return internPDFName(p.data[start:p.pos]), nil
 	}
 	value := append([]byte(nil), p.data[start:p.pos]...)
 	for steps := 0; !p.atEOF() && !isDelimiter(p.data[p.pos]); steps++ {

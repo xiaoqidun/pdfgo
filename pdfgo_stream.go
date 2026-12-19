@@ -32,6 +32,7 @@ import (
 	"sync"
 
 	"github.com/andybalholm/brotli"
+	"github.com/xiaoqidun/gfxgo"
 )
 
 // defaultMaxStreamBytes 限制单个流默认最大解压字节数，防止压缩炸弹耗尽内存
@@ -62,10 +63,11 @@ const (
 	CompressionStrong
 )
 
-// 流解码双层缓冲池容量阈值，隔离常规内容流与大尺寸图像流避免池污染与常驻膨胀
+// 流解码双层缓冲池容量阈值与切片直通输入上限，隔离常规内容流与大尺寸图像流避免池污染与压缩炸弹
 const (
 	streamBufSmallLimit = 256 << 10
 	streamBufLargeLimit = 8 << 20
+	flateDirectMaxInput = 256 << 10
 )
 
 // streamFilterAliases 保存内联图像的标准过滤器缩写
@@ -79,8 +81,15 @@ var streamFilterAliases = map[Name]Name{
 	"DCT": "DCTDecode",
 }
 
-// flateReaderPool 复用zlib解码器，降低高频Flate流解压的堆分配
+// flateReaderPool 复用精确不超读的标准库zlib解码器，专用于内联图像与PNG直通边界定位
 var flateReaderPool sync.Pool
+
+// gfxZlibReaderPool 复用gfxgo高速zlib解码器错误归一化包装器
+var gfxZlibReaderPool = sync.Pool{
+	New: func() any {
+		return new(gfxZlibReader)
+	},
+}
 
 // brotliReaderPool 复用标准窗口Brotli解码器，降低高频Brotli流解压的堆分配
 var brotliReaderPool sync.Pool
@@ -98,14 +107,14 @@ var lzwScratchPool = sync.Pool{
 // streamBufPool 复用256KiB以内的常规流解码缓冲
 var streamBufPool = sync.Pool{
 	New: func() any {
-		return new(bytes.Buffer)
+		return new(streamBuffer)
 	},
 }
 
 // streamBufLargePool 复用256KiB至8MiB的大尺寸图像流解码缓冲
 var streamBufLargePool = sync.Pool{
 	New: func() any {
-		return new(bytes.Buffer)
+		return new(streamBuffer)
 	},
 }
 
@@ -209,6 +218,16 @@ type brotliSkipStatus uint8
 // emptyZlibReader 实现无状态零分配zlib头读取器与ByteReader接口，用于在归还zlib解码器时解除原输入引用
 type emptyZlibReader struct{}
 
+// streamBuffer 持有池化可复用解压字节切片，支持切片直通追加与零拷贝交接
+type streamBuffer struct {
+	data []byte
+}
+
+// gfxZlibReader 包装gfxgo高速流式zlib解码器并统一映射标准zlib错误哨兵
+type gfxZlibReader struct {
+	zr *gfxgo.ZlibReader
+}
+
 // Read 写出标准RFC 1950两字节zlib头以供zlib.Resetter校验并断开原输入流引用
 // 入参: p 目标字节切片
 // 返回: int 写入字节数, error 恒为nil
@@ -232,35 +251,36 @@ func (emptyZlibReader) ReadByte() (byte, error) {
 
 // acquireStreamBuffer 按预估容量从双层缓冲池借用流解码临时缓冲
 // 入参: hint 预估字节容量
-// 返回: *bytes.Buffer 可写缓冲
-func acquireStreamBuffer(hint int) *bytes.Buffer {
+// 返回: *streamBuffer 可写切片缓冲
+func acquireStreamBuffer(hint int) *streamBuffer {
 	if hint > streamBufLargeLimit {
-		return bytes.NewBuffer(make([]byte, 0, hint))
+		return &streamBuffer{data: make([]byte, 0, hint)}
 	}
-	var buf *bytes.Buffer
+	var sb *streamBuffer
 	if hint > streamBufSmallLimit {
-		buf = streamBufLargePool.Get().(*bytes.Buffer)
+		sb = streamBufLargePool.Get().(*streamBuffer)
 	} else {
-		buf = streamBufPool.Get().(*bytes.Buffer)
+		sb = streamBufPool.Get().(*streamBuffer)
 	}
-	buf.Reset()
-	if hint > 0 && buf.Cap() < hint {
-		buf.Grow(hint)
+	sb.data = sb.data[:0]
+	if hint > 0 && cap(sb.data) < hint {
+		sb.data = make([]byte, 0, hint)
 	}
-	return buf
+	return sb
 }
 
 // releaseStreamBuffer 按容量分级将未超限的流解码缓冲归还缓冲池
 // 入参: buf 待归还缓冲
-func releaseStreamBuffer(buf *bytes.Buffer) {
+func releaseStreamBuffer(buf *streamBuffer) {
 	if buf == nil {
 		return
 	}
-	c := buf.Cap()
+	c := cap(buf.data)
 	if c > streamBufLargeLimit {
+		buf.data = nil
 		return
 	}
-	buf.Reset()
+	buf.data = buf.data[:0]
 	if c > streamBufSmallLimit {
 		streamBufLargePool.Put(buf)
 		return
@@ -1203,10 +1223,54 @@ func paeth(a, b, c byte) byte {
 	return byte(result)
 }
 
-// acquireZlibReader 从池中获取并重置zlib解码器，池为空时新建实例
+// normalizeGfxZlibErr 将gfxgo的zlib哨兵错误映射为标准库compress/zlib错误以保持上游errors.Is语义一致
+// 入参: err 原始解压错误
+// 返回: error 归一化错误
+func normalizeGfxZlibErr(err error) error {
+	if err == nil || err == io.EOF || err == io.ErrUnexpectedEOF {
+		return err
+	}
+	switch err.Error() {
+	case "gfxgo: invalid zlib checksum":
+		return zlib.ErrChecksum
+	case "gfxgo: invalid zlib header":
+		return zlib.ErrHeader
+	case "gfxgo: unsupported zlib preset dictionary":
+		return zlib.ErrDictionary
+	}
+	return err
+}
+
+// acquireZlibReader 从gfxgo高速池借出并初始化zlib解码器，统一映射标准库zlib错误哨兵
+// 入参: input 压缩数据输入流
+// 返回: *gfxZlibReader 可用高速解码器, error 头部解析错误
+func acquireZlibReader(input io.Reader) (*gfxZlibReader, error) {
+	zr, err := gfxgo.AcquireZlibReader(input)
+	if err != nil {
+		return nil, normalizeGfxZlibErr(err)
+	}
+	w := gfxZlibReaderPool.Get().(*gfxZlibReader)
+	w.zr = zr
+	return w, nil
+}
+
+// releaseZlibReader 释放gfxgo高速zlib解码器与包装器至复用池
+// 入参: reader 待归还的解码器
+func releaseZlibReader(reader *gfxZlibReader) {
+	if reader == nil {
+		return
+	}
+	if reader.zr != nil {
+		gfxgo.ReleaseZlibReader(reader.zr)
+		reader.zr = nil
+	}
+	gfxZlibReaderPool.Put(reader)
+}
+
+// acquireExactZlibReader 从池中获取精确逐字节不超读的标准库zlib解码器，专用于定位原始字节边界
 // 入参: input 压缩数据输入流
 // 返回: io.ReadCloser 可用解码器, error 头部解析错误
-func acquireZlibReader(input io.Reader) (io.ReadCloser, error) {
+func acquireExactZlibReader(input io.Reader) (io.ReadCloser, error) {
 	if cached, ok := flateReaderPool.Get().(io.ReadCloser); ok {
 		if resetter, ok := cached.(zlib.Resetter); ok {
 			if err := resetter.Reset(input, nil); err != nil {
@@ -1218,14 +1282,45 @@ func acquireZlibReader(input io.Reader) (io.ReadCloser, error) {
 	return zlib.NewReader(input)
 }
 
-// releaseZlibReader 零分配清除输入引用后归还zlib解码器到缓冲池
+// releaseExactZlibReader 零分配清除输入引用后归还精确标准库zlib解码器到缓冲池
 // 入参: reader 待归还的解码器
-func releaseZlibReader(reader io.ReadCloser) {
+func releaseExactZlibReader(reader io.ReadCloser) {
 	if resetter, ok := reader.(zlib.Resetter); ok {
 		if resetter.Reset(emptyZlibReader{}, nil) == nil {
 			flateReaderPool.Put(reader)
 		}
 	}
+}
+
+// Read 从底层gfxgo流式zlib解码器读取解压数据并归一化校验和错误
+// 入参: p 目标输出切片
+// 返回: int 实际读取字节数, error 读取或校验错误
+func (r *gfxZlibReader) Read(p []byte) (int, error) {
+	n, err := r.zr.Read(p)
+	if err != nil {
+		return n, normalizeGfxZlibErr(err)
+	}
+	return n, nil
+}
+
+// WriteTo 将底层gfxgo流式zlib解码器数据零中间缓冲直写至w并归一化错误
+// 入参: w 目标输出流
+// 返回: int64 写入字节数, error 写入或校验错误
+func (r *gfxZlibReader) WriteTo(w io.Writer) (int64, error) {
+	n, err := r.zr.WriteTo(w)
+	if err != nil {
+		return n, normalizeGfxZlibErr(err)
+	}
+	return n, nil
+}
+
+// Close 关闭底层gfxgo流式zlib解码器并归一化历史错误
+// 返回: error 归一化后的错误
+func (r *gfxZlibReader) Close() error {
+	if r == nil || r.zr == nil {
+		return nil
+	}
+	return normalizeGfxZlibErr(r.zr.Close())
 }
 
 // readBits 从比特流中顺序读取指定位数的无符号整数
@@ -2182,26 +2277,141 @@ func readAllEstimated(input io.Reader, hint int) ([]byte, error) {
 	}
 }
 
-// readAllEstimatedPooled 使用池化临时缓冲区读取多级过滤器中间数据
+// readAllEstimatedPooled 使用池化临时切片读取多级过滤器数据，并在满额时先探测EOF避免尾部倍增
 // 入参: input 数据源, hint 预估字节数
-// 返回: *bytes.Buffer 池化缓冲, []byte 读取数据切片, error 读取错误
-func readAllEstimatedPooled(input io.Reader, hint int) (*bytes.Buffer, []byte, error) {
-	buf := acquireStreamBuffer(hint + 512)
-	_, err := buf.ReadFrom(input)
-	return buf, buf.Bytes(), err
+// 返回: *streamBuffer 池化缓冲, []byte 读取数据切片, error 读取错误
+func readAllEstimatedPooled(input io.Reader, hint int) (*streamBuffer, []byte, error) {
+	sb := acquireStreamBuffer(hint + 512)
+	buf := sb.data[:0]
+	for {
+		if len(buf) == cap(buf) {
+			var probe [512]byte
+			n, err := input.Read(probe[:])
+			if n > 0 {
+				nextCap := max(cap(buf)*2, len(buf)+n)
+				grown := make([]byte, len(buf)+n, nextCap)
+				copy(grown, buf)
+				copy(grown[len(buf):], probe[:n])
+				buf = grown
+			}
+			if err == io.EOF {
+				sb.data = buf
+				return sb, buf, nil
+			}
+			if err != nil {
+				sb.data = buf
+				return sb, buf, err
+			}
+			continue
+		}
+		n, err := input.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err == io.EOF {
+			sb.data = buf
+			return sb, buf, nil
+		}
+		if err != nil {
+			sb.data = buf
+			return sb, buf, err
+		}
+	}
+}
+
+// readZlibStreamPooled 零逃逸流式消费gfxgo高速zlib解码器并实时校验取消与字节上限
+// 入参: ctx 取消Context, zr gfxgo流式zlib解码器, maxBytes 解压字节上限（非正数不限）, hint 预估字节容量
+// 返回: *streamBuffer 池化缓冲, []byte 已解压数据切片, error 读取、校验或取消错误
+func readZlibStreamPooled(ctx context.Context, zr *gfxgo.ZlibReader, maxBytes int64, hint int) (*streamBuffer, []byte, error) {
+	sb := acquireStreamBuffer(hint + 512)
+	buf := sb.data[:0]
+	limit := int64(0)
+	if maxBytes > 0 && maxBytes < math.MaxInt64 {
+		limit = maxBytes + 1
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			sb.data = buf
+			return sb, buf, err
+		}
+		if len(buf) == cap(buf) {
+			var probe [512]byte
+			dst := probe[:]
+			if limit > 0 {
+				remain := limit - int64(len(buf))
+				if remain <= 0 {
+					sb.data = buf
+					return sb, buf, nil
+				}
+				if int64(len(dst)) > remain {
+					dst = dst[:remain]
+				}
+			}
+			n, err := zr.Read(dst)
+			if n > 0 {
+				nextCap := max(cap(buf)*2, len(buf)+n+4096)
+				if limit > 0 && int64(nextCap) > limit {
+					nextCap = int(limit)
+				}
+				if nextCap < len(buf)+n {
+					nextCap = len(buf) + n
+				}
+				grown := make([]byte, len(buf)+n, nextCap)
+				copy(grown, buf)
+				copy(grown[len(buf):], dst[:n])
+				buf = grown
+			}
+			if err == io.EOF {
+				sb.data = buf
+				return sb, buf, nil
+			}
+			if err != nil {
+				sb.data = buf
+				return sb, buf, normalizeGfxZlibErr(err)
+			}
+			if limit > 0 && int64(len(buf)) >= limit {
+				sb.data = buf
+				return sb, buf, nil
+			}
+			continue
+		}
+		dst := buf[len(buf):cap(buf)]
+		if limit > 0 {
+			remain := limit - int64(len(buf))
+			if remain <= 0 {
+				sb.data = buf
+				return sb, buf, nil
+			}
+			if int64(len(dst)) > remain {
+				dst = dst[:remain]
+			}
+		}
+		n, err := zr.Read(dst)
+		buf = buf[:len(buf)+n]
+		if err == io.EOF {
+			sb.data = buf
+			return sb, buf, nil
+		}
+		if err != nil {
+			sb.data = buf
+			return sb, buf, normalizeGfxZlibErr(err)
+		}
+		if limit > 0 && int64(len(buf)) >= limit {
+			sb.data = buf
+			return sb, buf, nil
+		}
+	}
 }
 
 // decodeStreamPooled 使用当前阅读器及诊断配置借池解码流，调用方消费完毕后须调用releaseStreamBuffer
 // 入参: ctx 取消Context, stream 数据流
-// 返回: *bytes.Buffer 可归还池化缓冲（可能为nil）, []byte 只读解码数据, error 解码、关闭或取消错误
-func (r *Reader) decodeStreamPooled(ctx context.Context, stream *Stream) (*bytes.Buffer, []byte, error) {
+// 返回: *streamBuffer 可归还池化缓冲（可能为nil）, []byte 只读解码数据, error 解码、关闭或取消错误
+func (r *Reader) decodeStreamPooled(ctx context.Context, stream *Stream) (*streamBuffer, []byte, error) {
 	return r.decodeStreamPooledWithHint(ctx, stream, 0)
 }
 
 // decodeStreamPooledWithHint 按预期字节数借池解码流，调用方消费完毕后须调用releaseStreamBuffer
 // 入参: ctx 取消Context, stream 数据流, expectedHint 末级预期解压字节数
-// 返回: *bytes.Buffer 可归还池化缓冲（可能为nil）, []byte 只读解码数据, error 解码、关闭或取消错误
-func (r *Reader) decodeStreamPooledWithHint(ctx context.Context, stream *Stream, expectedHint int64) (*bytes.Buffer, []byte, error) {
+// 返回: *streamBuffer 可归还池化缓冲（可能为nil）, []byte 只读解码数据, error 解码、关闭或取消错误
+func (r *Reader) decodeStreamPooledWithHint(ctx context.Context, stream *Stream, expectedHint int64) (*streamBuffer, []byte, error) {
 	if ctx == nil {
 		return nil, nil, fmt.Errorf("invalid stream context")
 	}
@@ -2360,8 +2570,8 @@ func (s *Stream) decodeWithHint(ctx context.Context, reader *Reader, warning fun
 
 // decodePooledWithHint 按预期字节数借池解码通用流并返回只读视图与待归还缓冲句柄，无过滤器时零拷贝直返原始切片
 // 入参: ctx 取消Context, reader 解析间接过滤器用的阅读器, warning 恢复诊断, limit 恢复数据上限, maxBytesLimit 解压上限覆盖, expectedHint 末级解码预期字节数
-// 返回: *bytes.Buffer 待归还池化缓冲（可能为nil）, []byte 只读解码数据, error 解码、超限或取消错误
-func (s *Stream) decodePooledWithHint(ctx context.Context, reader *Reader, warning func(Diagnostic), limit, maxBytesLimit, expectedHint int64) (*bytes.Buffer, []byte, error) {
+// 返回: *streamBuffer 待归还池化缓冲（可能为nil）, []byte 只读解码数据, error 解码、超限或取消错误
+func (s *Stream) decodePooledWithHint(ctx context.Context, reader *Reader, warning func(Diagnostic), limit, maxBytesLimit, expectedHint int64) (*streamBuffer, []byte, error) {
 	if ctx == nil {
 		return nil, nil, fmt.Errorf("invalid stream context")
 	}
@@ -2393,8 +2603,8 @@ func (s *Stream) decodePooledWithHint(ctx context.Context, reader *Reader, warni
 
 // decodePooledChain 按已解析过滤器链借池解码流，避免图像等已解链路径重复构造字典与解析过滤器链
 // 入参: ctx 取消Context, filters 已解析过滤器数组, params 已解析参数数组, reader 解析间接过滤器用的阅读器, warning 恢复诊断, limit 恢复数据上限, maxBytesLimit 解压上限覆盖, expectedHint 末级解码预期字节数
-// 返回: *bytes.Buffer 待归还池化缓冲（可能为nil）, []byte 只读解码数据, error 解码、超限或取消错误
-func (s *Stream) decodePooledChain(ctx context.Context, filters, params Array, reader *Reader, warning func(Diagnostic), limit, maxBytesLimit, expectedHint int64) (*bytes.Buffer, []byte, error) {
+// 返回: *streamBuffer 待归还池化缓冲（可能为nil）, []byte 只读解码数据, error 解码、超限或取消错误
+func (s *Stream) decodePooledChain(ctx context.Context, filters, params Array, reader *Reader, warning func(Diagnostic), limit, maxBytesLimit, expectedHint int64) (*streamBuffer, []byte, error) {
 	if ctx == nil {
 		return nil, nil, fmt.Errorf("invalid stream context")
 	}
@@ -2415,7 +2625,7 @@ func (s *Stream) decodePooledChain(ctx context.Context, filters, params Array, r
 	if maxBytes > 0 && int64(len(data)) > maxBytes && (len(filters) == 0 || (len(filters) == 1 && filters[0] == Name("Crypt"))) {
 		return nil, nil, ErrStreamLimitExceeded
 	}
-	var prevPooled *bytes.Buffer
+	var prevPooled *streamBuffer
 	for i, filter := range filters {
 		if err := ctx.Err(); err != nil {
 			releaseStreamBuffer(prevPooled)
@@ -2431,7 +2641,7 @@ func (s *Stream) decodePooledChain(ctx context.Context, filters, params Array, r
 			}
 		}
 		isIntermediate := i+1 < len(filters)
-		var nextPooled *bytes.Buffer
+		var nextPooled *streamBuffer
 		var err error
 		switch name {
 		case "Crypt":
@@ -2441,41 +2651,51 @@ func (s *Stream) decodePooledChain(ctx context.Context, filters, params Array, r
 			}
 		case "FlateDecode":
 			encoded := data
-			br := acquireBytesReader(data)
-			var zr io.ReadCloser
-			zr, err = acquireZlibReader(br)
-			if err == nil {
-				input := limitStreamReader(&contextInput{ctx: ctx, reader: zr}, maxBytes)
-				finalHint := int64(0)
-				if !isIntermediate {
-					finalHint = expectedHint
-				}
-				hint := estimateFlateCapacityHint(len(encoded), maxBytes, finalHint)
-				nextPooled, data, err = readAllEstimatedPooled(input, hint)
-				closeErr := zr.Close()
-				releaseZlibReader(zr)
-				releaseBytesReader(br)
-				if maxBytes > 0 && int64(len(data)) > maxBytes {
-					releaseStreamBuffer(nextPooled)
-					releaseStreamBuffer(prevPooled)
-					if limit > 0 {
-						return nil, nil, fmt.Errorf("stream recovery %w", ErrStreamLimitExceeded)
-					}
-					return nil, nil, fmt.Errorf("Flate %w", ErrStreamLimitExceeded)
-				}
-				if err == nil {
-					err = closeErr
-				}
-				if warning != nil && ctx.Err() == nil && (errors.Is(err, zlib.ErrChecksum) || err == io.ErrUnexpectedEOF && completeFlatePayload(ctx, encoded, int64(len(data)))) {
-					message := "Flate checksum truncated; complete compressed data retained"
-					if errors.Is(err, zlib.ErrChecksum) {
-						message = "Flate checksum mismatch; complete compressed data retained"
-					}
-					warning(Diagnostic{Message: message})
-					err = nil
-				}
+			finalHint := int64(0)
+			if !isIntermediate {
+				finalHint = expectedHint
+			}
+			hint := estimateFlateCapacityHint(len(encoded), maxBytes, finalHint)
+			directSafe := len(encoded) >= 6 && (maxBytes > 0 && len(encoded) <= flateDirectMaxInput && int64(len(encoded))*1032+4096 <= maxBytes || maxBytes == 0 && len(encoded) <= 64<<10)
+			if directSafe {
+				nextPooled = acquireStreamBuffer(max(hint, len(encoded)*2))
+				var out []byte
+				out, err = gfxgo.DecompressZlibAppend(nextPooled.data[:0], encoded)
+				nextPooled.data = out
+				data = out
+				err = normalizeGfxZlibErr(err)
 			} else {
-				releaseBytesReader(br)
+				br := acquireBytesReader(encoded)
+				var zr *gfxgo.ZlibReader
+				zr, err = gfxgo.AcquireZlibReader(br)
+				if err == nil {
+					nextPooled, data, err = readZlibStreamPooled(ctx, zr, maxBytes, hint)
+					closeErr := normalizeGfxZlibErr(zr.Close())
+					gfxgo.ReleaseZlibReader(zr)
+					releaseBytesReader(br)
+					if err == nil {
+						err = closeErr
+					}
+				} else {
+					releaseBytesReader(br)
+					err = normalizeGfxZlibErr(err)
+				}
+			}
+			if maxBytes > 0 && int64(len(data)) > maxBytes {
+				releaseStreamBuffer(nextPooled)
+				releaseStreamBuffer(prevPooled)
+				if limit > 0 {
+					return nil, nil, fmt.Errorf("stream recovery %w", ErrStreamLimitExceeded)
+				}
+				return nil, nil, fmt.Errorf("Flate %w", ErrStreamLimitExceeded)
+			}
+			if err != nil && warning != nil && ctx.Err() == nil && (errors.Is(err, zlib.ErrChecksum) || err == io.ErrUnexpectedEOF && completeFlatePayload(ctx, encoded, int64(len(data)))) {
+				message := "Flate checksum truncated; complete compressed data retained"
+				if errors.Is(err, zlib.ErrChecksum) {
+					message = "Flate checksum mismatch; complete compressed data retained"
+				}
+				warning(Diagnostic{Message: message})
+				err = nil
 			}
 		case "BrotliDecode":
 			encoded := data

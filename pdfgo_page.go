@@ -55,7 +55,7 @@ type pageAttributes struct {
 
 // limitedBuffer 将写入数据缓存在内存中，超出正数字节上限时中止写入
 type limitedBuffer struct {
-	buf   bytes.Buffer
+	buf   *streamBuffer
 	limit int64
 }
 
@@ -218,16 +218,17 @@ func (p *Page) Content() ([]byte, error) {
 // 入参: p 待写入字节
 // 返回: int 已写字节数, error 超限错误
 func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if b.limit > 0 && int64(len(p)) > b.limit-int64(b.buf.Len()) {
+	if b.limit > 0 && int64(len(p)) > b.limit-int64(len(b.buf.data)) {
 		return 0, fmt.Errorf("page content %w", ErrStreamLimitExceeded)
 	}
-	return b.buf.Write(p)
+	b.buf.data = append(b.buf.data, p...)
+	return len(p), nil
 }
 
 // readContentPooled 按生效流字节上限借池读取页面内容流，单流页面零拷贝复用缓冲池，调用方用毕须归还
 // 入参: ctx 取消Context
-// 返回: *bytes.Buffer 可归还池化缓冲（可能为nil）, []byte 只读页面内容字节, error 读取、超限、关闭或取消错误
-func (p *Page) readContentPooled(ctx context.Context) (*bytes.Buffer, []byte, error) {
+// 返回: *streamBuffer 可归还池化缓冲（可能为nil）, []byte 只读页面内容字节, error 读取、超限、关闭或取消错误
+func (p *Page) readContentPooled(ctx context.Context) (*streamBuffer, []byte, error) {
 	if p == nil || p.reader == nil || ctx == nil {
 		return nil, nil, fmt.Errorf("invalid page reader")
 	}
@@ -278,14 +279,12 @@ func (p *Page) readContentPooled(ctx context.Context) (*bytes.Buffer, []byte, er
 		return pooled, data, nil
 	}
 	buf := acquireStreamBuffer(0)
-	out := limitedBuffer{buf: *buf, limit: maxBytes}
+	out := limitedBuffer{buf: buf, limit: maxBytes}
 	if _, err := p.WriteContent(ctx, &out); err != nil {
-		*buf = out.buf
 		releaseStreamBuffer(buf)
 		return nil, nil, err
 	}
-	*buf = out.buf
-	return buf, buf.Bytes(), nil
+	return buf, buf.data, nil
 }
 
 // readContentBytes 按生效流字节上限读取并拼接页面内容流，返回独立字节副本

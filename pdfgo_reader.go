@@ -31,6 +31,9 @@ import (
 // objectStreamCacheSlots 限制单个Reader共享或本地缓存的对象流最大槽位数
 const objectStreamCacheSlots = 64
 
+// objStmCacheShards 定义共享对象流缓存分段锁与单飞分片数，必须为2的幂
+const objStmCacheShards = 16
+
 // objectCacheShards 定义大文档对象缓存分段锁分片数，必须为2的幂
 const objectCacheShards = 64
 
@@ -80,6 +83,13 @@ const (
 var parserBufioPool = sync.Pool{
 	New: func() any {
 		return bufio.NewReaderSize(nil, 32<<10)
+	},
+}
+
+// parseAtScratchPool 复用单次对象定位解析状态与初始512B预读缓冲，消除频繁parseAt堆逃逸
+var parseAtScratchPool = sync.Pool{
+	New: func() any {
+		return new(parseAtScratch)
 	},
 }
 
@@ -275,6 +285,29 @@ type objStmCacheNode struct {
 	next   *objStmCacheNode
 }
 
+// objStmSnapSlot 保存对象流分片不可变只读原子快照中的单个条目
+type objStmSnapSlot struct {
+	key  objStmKey
+	node *objStmCacheNode
+}
+
+// objStmCacheShard 管理单个对象流缓存分片的原子只读快照、Clock环与单飞去重状态
+type objStmCacheShard struct {
+	mu     sync.RWMutex
+	items  map[objStmKey]*objStmCacheNode
+	hand   *objStmCacheNode
+	used   int64
+	snap   atomic.Pointer[[]objStmSnapSlot]
+	flight singleFlight[objStmKey, *cachedObjStm]
+	_      [56]byte
+}
+
+// parseAtScratch 池化单次对象定位解析器状态与512B初始缓冲
+type parseAtScratch struct {
+	parser  objectParser
+	initial [512]byte
+}
+
 // iccRefCacheKey 标识文档内间接引用ICC流的缓存键
 type iccRefCacheKey struct {
 	ref   Reference
@@ -287,23 +320,22 @@ type iccRefCacheEntry struct {
 	isV5  bool
 }
 
-// readerSharedCache 保存可跨Fork安全共享的字体、对象流及ICC配置缓存
+// readerSharedCache 保存可跨Fork安全共享的字体、分片对象流及ICC配置缓存
 type readerSharedCache struct {
-	fontMu         sync.RWMutex
-	fonts          map[fontCacheKey]*sharedFontNode
-	fontHand       *sharedFontNode
-	fontCacheBytes int64
-	fontFlight     singleFlight[fontCacheKey, cachedFont]
-	objStmMu       sync.RWMutex
-	objStms        map[objStmKey]*objStmCacheNode
-	objStmHand     *objStmCacheNode
-	objStmUsed     int64
-	objStmFlight   singleFlight[objStmKey, *cachedObjStm]
-	iccMu          sync.RWMutex
-	colorProfiles  map[[32]byte]*iccColorSpace
-	iccByRef       map[iccRefCacheKey]iccRefCacheEntry
-	iccCacheBytes  int64
-	iccFlight      singleFlight[[32]byte, *iccColorSpace]
+	fontMu            sync.RWMutex
+	fonts             map[fontCacheKey]*sharedFontNode
+	fontHand          *sharedFontNode
+	fontCacheBytes    int64
+	fontFlight        singleFlight[fontCacheKey, cachedFont]
+	objStmShards      [objStmCacheShards]objStmCacheShard
+	objStmSlots       atomic.Int64
+	objStmUsed        atomic.Int64
+	objStmEvictCursor atomic.Uint32
+	iccMu             sync.RWMutex
+	colorProfiles     map[[32]byte]*iccColorSpace
+	iccByRef          map[iccRefCacheKey]iccRefCacheEntry
+	iccCacheBytes     int64
+	iccFlight         singleFlight[[32]byte, *iccColorSpace]
 }
 
 // objectCacheShard 管理单个对象缓存分片的读写锁、非流对象Clock环及流Clock环
@@ -567,6 +599,50 @@ func newXrefStore(table *xrefTable) *xrefStore {
 // 返回: *readerSharedCache 共享缓存实例
 func newReaderSharedCache() *readerSharedCache {
 	return &readerSharedCache{}
+}
+
+// objStmShardIndex 计算对象流缓存键对应的分片下标
+// 入参: key 对象流缓存键
+// 返回: uint32 分片下标
+func objStmShardIndex(key objStmKey) uint32 {
+	h := uint64(key.ref.Number)*0x9e3779b97f4a7c15 ^ uint64(key.ref.Generation)*0xbf58476d1ce4e5b9
+	if key.lenient {
+		h ^= 0x94d049bb133111eb
+	}
+	return uint32(h^(h>>32)) & (objStmCacheShards - 1)
+}
+
+// wrapParseSyntaxError 在解析失败时将相对语法错误偏移平移到文档绝对偏移
+// 入参: offset 起始绝对偏移, err 原始错误
+// 返回: error 修正偏移后的错误
+func wrapParseSyntaxError(offset int64, err error) error {
+	var syntax *SyntaxError
+	if errors.As(err, &syntax) {
+		return &SyntaxError{Offset: offset + syntax.Offset, Message: syntax.Message}
+	}
+	return err
+}
+
+// parseAtWithWarnings 在启用诊断回调时收集并重放平移偏移后的解析诊断，避免常规无诊断路径产生闭包逃逸
+// 入参: r PDF阅读器, p 解析器实例, offset 起始绝对偏移, parse 解析回调
+// 返回: error 解析错误
+func parseAtWithWarnings(r *Reader, p *objectParser, offset int64, parse func(*objectParser) error) error {
+	var warnings []Diagnostic
+	p.warning = func(d Diagnostic) {
+		d.Offset += offset
+		warnings = append(warnings, d)
+	}
+	err := parse(p)
+	if p.readErr != nil {
+		return &ReadError{Offset: offset + p.readOff, Err: p.readErr}
+	}
+	for _, warning := range warnings {
+		r.warning(warning)
+	}
+	if err != nil {
+		return wrapParseSyntaxError(offset, err)
+	}
+	return nil
 }
 
 // resolveCacheBudgets 按缓存策略与显式覆写值计算非流对象与流对象的字节预算
@@ -1675,7 +1751,7 @@ func (r *Reader) readRange(offset, length int64) ([]byte, error) {
 		return nil, fmt.Errorf("invalid file range")
 	}
 	data := make([]byte, int(length))
-	n, err := io.ReadFull(io.NewSectionReader(r.source, offset, length), data)
+	n, err := readAtFull(r.source, data, offset)
 	if err != nil {
 		return data, &ReadError{Offset: offset + int64(n), Err: err}
 	}
@@ -1689,7 +1765,7 @@ func (r *Reader) parseAt(offset int64, parse func(*objectParser) error) error {
 	return r.parseAtBuffered(offset, false, parse)
 }
 
-// parseAtBuffered 执行流式增量解析，大区段（如传统XRef表）启用32KiB池化bufio.Reader直读
+// parseAtBuffered 执行流式增量解析，常规路径池化状态与初始缓冲并直读ReaderAt，大区段启用32KiB池化bufio.Reader
 // 入参: offset 起始字节偏移, streamBufio 是否启用bufio流式预读, parse 解析回调
 // 返回: error 读取或解析错误
 func (r *Reader) parseAtBuffered(offset int64, streamBufio bool, parse func(*objectParser) error) error {
@@ -1697,12 +1773,16 @@ func (r *Reader) parseAtBuffered(offset int64, streamBufio bool, parse func(*obj
 		return fmt.Errorf("object offset outside file")
 	}
 	remaining := min(r.size-offset, int64(readerRecoveryLimit))
-	var p objectParser
-	p.final = offset+remaining == r.size
-	var br *bufio.Reader
+	scratch := parseAtScratchPool.Get().(*parseAtScratch)
+	p := &scratch.parser
+	*p = objectParser{final: offset+remaining == r.size}
+	defer func() {
+		*p = objectParser{}
+		parseAtScratchPool.Put(scratch)
+	}()
 	if streamBufio {
 		sr := io.NewSectionReader(r.source, offset, remaining)
-		br = parserBufioPool.Get().(*bufio.Reader)
+		br := parserBufioPool.Get().(*bufio.Reader)
 		br.Reset(sr)
 		defer func() {
 			br.Reset(nil)
@@ -1712,37 +1792,29 @@ func (r *Reader) parseAtBuffered(offset int64, streamBufio bool, parse func(*obj
 		p.srcRem = remaining
 		p.srcChunk = 32 << 10
 	} else {
-		var initial [512]byte
-		initLen := int(min(remaining, int64(len(initial))))
-		if n, err := io.ReadFull(io.NewSectionReader(r.source, offset, int64(initLen)), initial[:initLen]); err != nil {
+		initLen := int(min(remaining, int64(len(scratch.initial))))
+		if n, err := readAtFull(r.source, scratch.initial[:initLen], offset); err != nil {
 			return &ReadError{Offset: offset + int64(n), Err: err}
 		}
-		p.data = initial[:initLen]
+		p.data = scratch.initial[:initLen]
 		if int64(initLen) < remaining {
-			p.src = io.NewSectionReader(r.source, offset+int64(initLen), remaining-int64(initLen))
+			p.srcAt = r.source
+			p.srcOff = offset + int64(initLen)
 			p.srcRem = remaining - int64(initLen)
 			p.srcChunk = 1024
 		}
 	}
-	var warnings []Diagnostic
 	if r.warning != nil {
-		p.warning = func(d Diagnostic) {
-			d.Offset += offset
-			warnings = append(warnings, d)
-		}
+		return parseAtWithWarnings(r, p, offset, parse)
 	}
-	err := parse(&p)
+	err := parse(p)
 	if p.readErr != nil {
 		return &ReadError{Offset: offset + p.readOff, Err: p.readErr}
 	}
-	for _, warning := range warnings {
-		r.warning(warning)
+	if err != nil {
+		return wrapParseSyntaxError(offset, err)
 	}
-	var syntax *SyntaxError
-	if errors.As(err, &syntax) {
-		return &SyntaxError{Offset: offset + syntax.Offset, Message: syntax.Message}
-	}
-	return err
+	return nil
 }
 
 // indirect 从文件偏移读取完整间接对象
@@ -1797,12 +1869,12 @@ func (r *Reader) indirect(offset int64) (Reference, Object, error) {
 						relEnd := relStart + int(rawLen)
 						tailWant := relEnd + 24
 						buf := p.data
-						if len(buf) < tailWant && p.src != nil && p.srcRem > 0 {
+						if len(buf) < tailWant && p.hasSource() && p.srcRem > 0 {
 							need := min(int64(relEnd+32)-int64(len(buf)), p.srcRem)
 							if need > 0 {
 								grown := make([]byte, len(buf)+int(need))
 								copy(grown, buf)
-								n, rerr := io.ReadFull(p.src, grown[len(buf):])
+								n, rerr := p.readSource(grown[len(buf):])
 								if rerr != nil {
 									p.readOff = p.base + int64(len(buf)+n)
 									p.readErr = rerr
@@ -2485,18 +2557,23 @@ func (r *Reader) readXrefStream(offset int64, limit int64) (Dictionary, map[int6
 func (r *Reader) snapshotObjectStreams() objectStreamSnapshot {
 	snap := objectStreamSnapshot{local: r.objectStreams}
 	if r.shared != nil {
-		r.shared.objStmMu.RLock()
-		if r.shared.objStmHand != nil {
-			snap.shared = make([]objStmSnapshotEntry, 0, len(r.shared.objStms))
-			for cur := r.shared.objStmHand; ; {
-				snap.shared = append(snap.shared, objStmSnapshotEntry{key: cur.key, entry: cur.entry, refBit: cur.refBit.Load()})
-				cur = cur.next
-				if cur == r.shared.objStmHand {
-					break
+		if total := int(r.shared.objStmSlots.Load()); total > 0 {
+			snap.shared = make([]objStmSnapshotEntry, 0, total)
+		}
+		for i := range r.shared.objStmShards {
+			sh := &r.shared.objStmShards[i]
+			sh.mu.RLock()
+			if sh.hand != nil {
+				for cur := sh.hand; ; {
+					snap.shared = append(snap.shared, objStmSnapshotEntry{key: cur.key, entry: cur.entry, refBit: cur.refBit.Load()})
+					cur = cur.next
+					if cur == sh.hand {
+						break
+					}
 				}
 			}
+			sh.mu.RUnlock()
 		}
-		r.shared.objStmMu.RUnlock()
 	}
 	return snap
 }
@@ -2505,101 +2582,124 @@ func (r *Reader) snapshotObjectStreams() objectStreamSnapshot {
 // 入参: snap 先前采集的快照
 func (r *Reader) restoreObjectStreams(snap objectStreamSnapshot) {
 	if r.shared != nil {
-		r.shared.objStmMu.Lock()
-		r.shared.objStmHand = nil
-		r.shared.objStmUsed = 0
-		if len(snap.shared) == 0 {
-			r.shared.objStms = nil
-		} else {
-			r.shared.objStms = make(map[objStmKey]*objStmCacheNode, len(snap.shared))
-			for _, item := range snap.shared {
-				node := &objStmCacheNode{key: item.key, entry: item.entry}
-				node.refBit.Store(item.refBit)
-				r.shared.objStms[item.key] = node
-				r.shared.linkObjStmLocked(node)
-				r.shared.objStmUsed += item.entry.stream.bytes
-			}
+		s := r.shared
+		for i := range s.objStmShards {
+			sh := &s.objStmShards[i]
+			sh.mu.Lock()
+			clear(sh.items)
+			sh.items = nil
+			sh.hand = nil
+			sh.used = 0
+			sh.snap.Store(nil)
+			sh.mu.Unlock()
 		}
-		r.shared.objStmMu.Unlock()
+		var totalSlots, totalUsed int64
+		for _, item := range snap.shared {
+			sh := &s.objStmShards[objStmShardIndex(item.key)]
+			sh.mu.Lock()
+			if sh.items == nil {
+				sh.items = make(map[objStmKey]*objStmCacheNode, 4)
+			}
+			node := &objStmCacheNode{key: item.key, entry: item.entry}
+			node.refBit.Store(item.refBit)
+			sh.items[item.key] = node
+			sh.linkLocked(node)
+			sh.used += item.entry.stream.bytes
+			sh.publishSnapLocked()
+			sh.mu.Unlock()
+			totalSlots++
+			totalUsed += item.entry.stream.bytes
+		}
+		s.objStmSlots.Store(totalSlots)
+		s.objStmUsed.Store(totalUsed)
 	}
 	if r.isUnsharedRoot() || r.shared == nil {
 		r.objectStreams = snap.local
 	}
 }
 
-// syncLocalObjectStreams 在未共享根阅读器上同步本地对象流视图，调用方须持有objStmMu写锁
+// syncLocalObjectStreams 在未共享根阅读器上同步本地对象流视图
 func (r *Reader) syncLocalObjectStreams() {
 	if !r.isUnsharedRoot() || r.shared == nil {
 		return
 	}
 	clear(r.objectStreams[:])
-	if r.shared.objStmHand == nil {
-		return
-	}
 	i := 0
-	for cur := r.shared.objStmHand; i < len(r.objectStreams); {
-		r.objectStreams[i] = cur.entry.stream
-		i++
-		cur = cur.next
-		if cur == r.shared.objStmHand {
-			break
+	for idx := range r.shared.objStmShards {
+		snap := r.shared.objStmShards[idx].snap.Load()
+		if snap == nil {
+			continue
+		}
+		for _, slot := range *snap {
+			if i >= len(r.objectStreams) {
+				return
+			}
+			r.objectStreams[i] = slot.node.entry.stream
+			i++
 		}
 	}
 }
 
-// lookupSharedObjectStream 从共享缓存按引用与恢复模式查询已解码对象流，命中仅持读锁不升级写锁
+// lookupSharedObjectStream 从分片只读原子快照无锁查询已解码对象流，热命中零锁零写争用
 // 入参: key 缓存键
 // 返回: *cachedObjStm 命中条目，未命中返回nil
 func (r *Reader) lookupSharedObjectStream(key objStmKey) *cachedObjStm {
-	s := r.shared
-	s.objStmMu.RLock()
-	node := s.objStms[key]
-	if node != nil {
-		if node.refBit.Load() == 0 {
-			node.refBit.Store(1)
-		}
-		entry := node.entry
-		s.objStmMu.RUnlock()
-		return entry
+	sh := &r.shared.objStmShards[objStmShardIndex(key)]
+	snap := sh.snap.Load()
+	if snap == nil {
+		return nil
 	}
-	s.objStmMu.RUnlock()
+	for _, slot := range *snap {
+		if slot.key == key {
+			if slot.node.refBit.Load() == 0 {
+				slot.node.refBit.Store(1)
+			}
+			return slot.node.entry
+		}
+	}
 	return nil
 }
 
-// storeSharedObjectStream 按槽数上限与字节预算将对象流写入共享Clock缓存
+// storeSharedObjectStream 按分片写锁、不可变节点替换与跨分片Clock淘汰将对象流写入共享缓存
 // 入参: key 缓存键, entry 对象流缓存项
 func (r *Reader) storeSharedObjectStream(key objStmKey, entry *cachedObjStm) {
 	s := r.shared
-	s.objStmMu.Lock()
-	defer s.objStmMu.Unlock()
+	idx := objStmShardIndex(key)
+	sh := &s.objStmShards[idx]
+	sh.mu.Lock()
 	if r.isClosed() {
+		sh.mu.Unlock()
 		return
 	}
-	if s.objStms == nil {
-		s.objStms = make(map[objStmKey]*objStmCacheNode, 8)
+	if sh.items == nil {
+		sh.items = make(map[objStmKey]*objStmCacheNode, 4)
 	}
-	if existing, ok := s.objStms[key]; ok {
-		s.objStmUsed -= existing.entry.stream.bytes
-		existing.entry = entry
-		existing.refBit.Store(1)
-		s.objStmUsed += entry.stream.bytes
-		for len(s.objStms) > objectStreamCacheSlots || s.objStmUsed > objectStreamCacheLimit {
-			if !s.evictOneObjStmLocked(existing) {
-				break
-			}
-		}
-		r.syncLocalObjectStreams()
-		return
+	if existing, ok := sh.items[key]; ok {
+		sh.unlinkLocked(existing)
+		delete(sh.items, key)
+		sh.used -= existing.entry.stream.bytes
+		s.objStmUsed.Add(-existing.entry.stream.bytes)
+		s.objStmSlots.Add(-1)
 	}
 	node := &objStmCacheNode{key: key, entry: entry}
 	node.refBit.Store(1)
-	s.objStms[key] = node
-	s.linkObjStmLocked(node)
-	s.objStmUsed += entry.stream.bytes
-	for len(s.objStms) > objectStreamCacheSlots || s.objStmUsed > objectStreamCacheLimit {
-		if !s.evictOneObjStmLocked(node) {
+	sh.items[key] = node
+	sh.linkLocked(node)
+	sh.used += entry.stream.bytes
+	totalSlots := s.objStmSlots.Add(1)
+	totalUsed := s.objStmUsed.Add(entry.stream.bytes)
+	for totalSlots > objectStreamCacheSlots || totalUsed > objectStreamCacheLimit {
+		freed, ok := sh.evictOneLocked(node)
+		if !ok {
 			break
 		}
+		totalSlots = s.objStmSlots.Add(-1)
+		totalUsed = s.objStmUsed.Add(-freed)
+	}
+	sh.publishSnapLocked()
+	sh.mu.Unlock()
+	if totalSlots > objectStreamCacheSlots || totalUsed > objectStreamCacheLimit {
+		s.evictObjStmsAcrossShards(idx, node)
 	}
 	r.syncLocalObjectStreams()
 }
@@ -2643,7 +2743,8 @@ func (r *Reader) compressedObject(ref Reference, entry xrefEntry) (Object, error
 		cached := r.lookupSharedObjectStream(key)
 		if cached == nil {
 			var err error
-			cached, err = r.shared.objStmFlight.do(nil, key, func() (*cachedObjStm, error) {
+			sh := &r.shared.objStmShards[objStmShardIndex(key)]
+			cached, err = sh.flight.do(nil, key, func() (*cachedObjStm, error) {
 				if hit := r.lookupSharedObjectStream(key); hit != nil {
 					return hit, nil
 				}
@@ -2982,7 +3083,7 @@ func (g *singleFlight[K, V]) runCall(key K, call *flightCall[V], fn func() (V, e
 	return call.val, call.err
 }
 
-// clear 释放共享缓存中保留的全部字体、对象流及ICC配置引用
+// clear 释放共享缓存中保留的全部字体、分片对象流及ICC配置引用
 func (s *readerSharedCache) clear() {
 	if s == nil {
 		return
@@ -2993,12 +3094,18 @@ func (s *readerSharedCache) clear() {
 	s.fontHand = nil
 	s.fontCacheBytes = 0
 	s.fontMu.Unlock()
-	s.objStmMu.Lock()
-	clear(s.objStms)
-	s.objStms = nil
-	s.objStmHand = nil
-	s.objStmUsed = 0
-	s.objStmMu.Unlock()
+	for i := range s.objStmShards {
+		sh := &s.objStmShards[i]
+		sh.mu.Lock()
+		clear(sh.items)
+		sh.items = nil
+		sh.hand = nil
+		sh.used = 0
+		sh.snap.Store(nil)
+		sh.mu.Unlock()
+	}
+	s.objStmSlots.Store(0)
+	s.objStmUsed.Store(0)
 	s.iccMu.Lock()
 	clear(s.colorProfiles)
 	s.colorProfiles = nil
@@ -3008,69 +3115,111 @@ func (s *readerSharedCache) clear() {
 	s.iccMu.Unlock()
 }
 
-// linkObjStmLocked 将对象流缓存节点插入共享Clock循环链表，调用方须持有objStmMu写锁
-// 入参: node 待插入节点
-func (s *readerSharedCache) linkObjStmLocked(node *objStmCacheNode) {
-	if s.objStmHand == nil {
-		node.prev = node
-		node.next = node
-		s.objStmHand = node
-		return
+// evictObjStmsAcrossShards 按跨分片Clock轮询公平释放共享对象流缓存直至槽数与字节均满足预算
+// 入参: skipShard 首轮跳过的新写入分片, skipNode 保留不淘汰的新写入节点
+func (s *readerSharedCache) evictObjStmsAcrossShards(skipShard uint32, skipNode *objStmCacheNode) {
+	for round := 0; s.objStmSlots.Load() > objectStreamCacheSlots || s.objStmUsed.Load() > objectStreamCacheLimit; round++ {
+		progressed := false
+		for step := 0; step < objStmCacheShards && (s.objStmSlots.Load() > objectStreamCacheSlots || s.objStmUsed.Load() > objectStreamCacheLimit); step++ {
+			idx := s.objStmEvictCursor.Add(1) & (objStmCacheShards - 1)
+			if round == 0 && idx == skipShard {
+				continue
+			}
+			sh := &s.objStmShards[idx]
+			sh.mu.Lock()
+			if s.objStmSlots.Load() > objectStreamCacheSlots || s.objStmUsed.Load() > objectStreamCacheLimit {
+				if freed, ok := sh.evictOneLocked(skipNode); ok {
+					sh.publishSnapLocked()
+					s.objStmSlots.Add(-1)
+					s.objStmUsed.Add(-freed)
+					progressed = true
+				}
+			}
+			sh.mu.Unlock()
+		}
+		if !progressed && round > 0 {
+			return
+		}
 	}
-	prev := s.objStmHand.prev
-	node.prev = prev
-	node.next = s.objStmHand
-	prev.next = node
-	s.objStmHand.prev = node
 }
 
-// unlinkObjStmLocked 将对象流缓存节点从共享Clock循环链表摘除，调用方须持有objStmMu写锁
+// linkLocked 将对象流缓存节点插入分片Clock循环链表，调用方须持有分片写锁
+// 入参: node 待插入节点
+func (sh *objStmCacheShard) linkLocked(node *objStmCacheNode) {
+	if sh.hand == nil {
+		node.prev = node
+		node.next = node
+		sh.hand = node
+		return
+	}
+	prev := sh.hand.prev
+	node.prev = prev
+	node.next = sh.hand
+	prev.next = node
+	sh.hand.prev = node
+}
+
+// unlinkLocked 将对象流缓存节点从分片Clock循环链表摘除，调用方须持有分片写锁
 // 入参: node 待摘除节点
-func (s *readerSharedCache) unlinkObjStmLocked(node *objStmCacheNode) {
+func (sh *objStmCacheShard) unlinkLocked(node *objStmCacheNode) {
 	if node.next == node {
-		s.objStmHand = nil
+		sh.hand = nil
 	} else {
 		node.prev.next = node.next
 		node.next.prev = node.prev
-		if s.objStmHand == node {
-			s.objStmHand = node.next
+		if sh.hand == node {
+			sh.hand = node.next
 		}
 	}
 	node.prev = nil
 	node.next = nil
 }
 
-// evictOneObjStmLocked 按Clock算法淘汰共享缓存中一个非skip对象流，调用方须持有objStmMu写锁
-// 入参: skip 保留不淘汰的新插入节点
-// 返回: bool 是否成功淘汰节点
-func (s *readerSharedCache) evictOneObjStmLocked(skip *objStmCacheNode) bool {
-	if s.objStmHand == nil {
-		return false
+// publishSnapLocked 构造并原子发布当前分片不可变只读快照切片，调用方须持有分片写锁
+func (sh *objStmCacheShard) publishSnapLocked() {
+	if len(sh.items) == 0 {
+		sh.snap.Store(nil)
+		return
 	}
-	maxSteps := len(s.objStms)*2 + 2
+	slots := make([]objStmSnapSlot, 0, len(sh.items))
+	for k, node := range sh.items {
+		slots = append(slots, objStmSnapSlot{key: k, node: node})
+	}
+	sh.snap.Store(&slots)
+}
+
+// evictOneLocked 按Clock算法在分片内淘汰一个非skip对象流节点并返回释放字节数，调用方须持有分片写锁
+// 入参: skip 保留不淘汰的新插入节点
+// 返回: int64 释放的字节数, bool 是否成功淘汰节点
+func (sh *objStmCacheShard) evictOneLocked(skip *objStmCacheNode) (int64, bool) {
+	if sh.hand == nil {
+		return 0, false
+	}
+	maxSteps := len(sh.items)*2 + 2
 	for range maxSteps {
-		cur := s.objStmHand
+		cur := sh.hand
 		if cur == nil {
-			return false
+			return 0, false
 		}
 		if cur == skip {
 			if cur.next == cur {
-				return false
+				return 0, false
 			}
-			s.objStmHand = cur.next
+			sh.hand = cur.next
 			continue
 		}
 		if cur.refBit.Load() != 0 {
 			cur.refBit.Store(0)
-			s.objStmHand = cur.next
+			sh.hand = cur.next
 			continue
 		}
-		s.unlinkObjStmLocked(cur)
-		delete(s.objStms, cur.key)
-		s.objStmUsed -= cur.entry.stream.bytes
-		return true
+		sh.unlinkLocked(cur)
+		delete(sh.items, cur.key)
+		freed := cur.entry.stream.bytes
+		sh.used -= freed
+		return freed, true
 	}
-	return false
+	return 0, false
 }
 
 // linkStreamLocked 将流缓存节点插入分片Clock循环链表，调用方须持有分片写锁

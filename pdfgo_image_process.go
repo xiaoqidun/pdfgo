@@ -1615,11 +1615,13 @@ func clampIndexedPNGRow(row []byte, width, bits int, maxIdx byte) {
 // 入参: ctx 取消上下文, raw 压缩流字节, expectedBytes 期望样本字节数, maxBytes 流解压字节上限
 // 返回: bool 是否验证通过可安全流式写出, error 取消或超限错误
 func validateFlateRawImageStream(ctx context.Context, raw []byte, expectedBytes, maxBytes int64) (bool, error) {
-	zr, err := acquireZlibReader(bytes.NewReader(raw))
+	br := acquireBytesReader(raw)
+	zr, err := acquireZlibReader(br)
 	if err != nil {
+		releaseBytesReader(br)
 		return false, nil
 	}
-	var buf [4096]byte
+	var buf [16384]byte
 	var total int64
 	valid := true
 	var fatalErr error
@@ -1676,6 +1678,7 @@ func validateFlateRawImageStream(ctx context.Context, raw []byte, expectedBytes,
 	}
 	cerr := zr.Close()
 	releaseZlibReader(zr)
+	releaseBytesReader(br)
 	if fatalErr != nil {
 		return false, fatalErr
 	}
@@ -1783,7 +1786,7 @@ func (i *Image) tryEncodePNGDirect(ctx context.Context, writer io.Writer) (bool,
 			return false, nil
 		}
 		br := bytes.NewReader(raw)
-		zr, err := acquireZlibReader(pngDirectReader{r: br})
+		zr, err := acquireExactZlibReader(pngDirectReader{r: br})
 		if err != nil {
 			return false, nil
 		}
@@ -1793,7 +1796,7 @@ func (i *Image) tryEncodePNGDirect(ctx context.Context, writer io.Writer) (bool,
 			if y&63 == 0 {
 				if cerr := ctx.Err(); cerr != nil {
 					_ = zr.Close()
-					releaseZlibReader(zr)
+					releaseExactZlibReader(zr)
 					return true, cerr
 				}
 			}
@@ -1810,7 +1813,7 @@ func (i *Image) tryEncodePNGDirect(ctx context.Context, writer io.Writer) (bool,
 			}
 		}
 		cerr := zr.Close()
-		releaseZlibReader(zr)
+		releaseExactZlibReader(zr)
 		if !valid || cerr != nil {
 			return false, nil
 		}
@@ -1857,7 +1860,8 @@ func (i *Image) tryEncodePNGDirect(ctx context.Context, writer io.Writer) (bool,
 	}
 	expectedBytes := int64(spec.rowBytes) * int64(i.Height)
 	var srcReader io.Reader
-	var zr io.ReadCloser
+	var zr *gfxZlibReader
+	var zbr *bytes.Reader
 	if isFlate {
 		valid, verr := validateFlateRawImageStream(ctx, raw, expectedBytes, maxBytes)
 		if verr != nil {
@@ -1867,13 +1871,16 @@ func (i *Image) tryEncodePNGDirect(ctx context.Context, writer io.Writer) (bool,
 			return false, nil
 		}
 		var zerr error
-		zr, zerr = acquireZlibReader(bytes.NewReader(raw))
+		zbr = acquireBytesReader(raw)
+		zr, zerr = acquireZlibReader(zbr)
 		if zerr != nil {
+			releaseBytesReader(zbr)
 			return false, nil
 		}
 		defer func() {
 			_ = zr.Close()
 			releaseZlibReader(zr)
+			releaseBytesReader(zbr)
 		}()
 		srcReader = zr
 	} else {

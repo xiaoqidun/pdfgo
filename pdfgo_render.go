@@ -145,6 +145,16 @@ type type3SceneKey struct {
 	scaleBucket int
 }
 
+// sceneCache 懒初始化并跨父子sceneBuilder共享单页内的图像、软蒙版、图案与Type3字形缓存
+type sceneCache struct {
+	images          map[imageSurfaceKey]*cachedImageSurface
+	softMasks       map[*SoftMask]*gfxgo.SoftMask
+	softMaskByKey   map[softMaskSceneKey]*gfxgo.SoftMask
+	tilingScenes    map[tilingSceneKey]*gfxgo.Scene
+	transferFilters map[*TransferFunction]*pdfTransferFilter
+	type3Scenes     map[type3SceneKey]*gfxgo.Scene
+}
+
 // sceneBuilder 将PDFGo Visitor图元流增量录制为gfxgo.Scene
 type sceneBuilder struct {
 	ctx             context.Context
@@ -157,12 +167,8 @@ type sceneBuilder struct {
 	recordTags      bool
 	oc              func(Object) (bool, error)
 	warn            func(Diagnostic)
-	images          map[imageSurfaceKey]*cachedImageSurface
-	softMasks       map[*SoftMask]*gfxgo.SoftMask
-	softMaskByKey   map[softMaskSceneKey]*gfxgo.SoftMask
-	tilingScenes    map[tilingSceneKey]*gfxgo.Scene
-	transferFilters map[*TransferFunction]*pdfTransferFilter
-	type3Scenes     map[type3SceneKey]*gfxgo.Scene
+	cache           *sceneCache
+	rootCache       sceneCache
 	activeClipNode  *ClipNode
 	activeClips     []Path
 	knockoutObj     *TextObject
@@ -654,22 +660,17 @@ func pageViewportTransform(box Rectangle, rotation int, scale float64) (gfxgo.Ma
 func (r *Reader) buildPageScene(ctx context.Context, page *Page, box Rectangle, renderScale float64, renderAnnots, recordTags bool, fonts *fontRegistry, oc func(Object) (bool, error), warn func(Diagnostic)) (*gfxgo.Scene, error) {
 	rec := gfxgo.NewRecorder()
 	b := &sceneBuilder{
-		ctx:             ctx,
-		reader:          r,
-		fonts:           fonts,
-		rec:             rec,
-		pageBox:         box,
-		renderScale:     renderScale,
-		recordTags:      recordTags,
-		oc:              oc,
-		warn:            warn,
-		images:          make(map[imageSurfaceKey]*cachedImageSurface),
-		softMasks:       make(map[*SoftMask]*gfxgo.SoftMask),
-		softMaskByKey:   make(map[softMaskSceneKey]*gfxgo.SoftMask),
-		tilingScenes:    make(map[tilingSceneKey]*gfxgo.Scene),
-		transferFilters: make(map[*TransferFunction]*pdfTransferFilter),
-		type3Scenes:     make(map[type3SceneKey]*gfxgo.Scene),
+		ctx:         ctx,
+		reader:      r,
+		fonts:       fonts,
+		rec:         rec,
+		pageBox:     box,
+		renderScale: renderScale,
+		recordTags:  recordTags,
+		oc:          oc,
+		warn:        warn,
 	}
+	b.cache = &b.rootCache
 	var clipPB gfxgo.PathBuilder
 	clipPB.AddRect(rectToGFX(b.pageBox))
 	rec.PushClip(clipPB.Build(), gfxgo.FillNonZero)
@@ -922,12 +923,15 @@ func (b *sceneBuilder) transferFilter(tf *TransferFunction) *pdfTransferFilter {
 	if tf == nil {
 		return nil
 	}
-	if cached := b.transferFilters[tf]; cached != nil {
+	if cached := b.cache.transferFilters[tf]; cached != nil {
 		return cached
 	}
 	f := &pdfTransferFilter{transfer: tf}
-	if b.transferFilters != nil && len(b.transferFilters) < 256 {
-		b.transferFilters[tf] = f
+	if len(b.cache.transferFilters) < 256 {
+		if b.cache.transferFilters == nil {
+			b.cache.transferFilters = make(map[*TransferFunction]*pdfTransferFilter)
+		}
+		b.cache.transferFilters[tf] = f
 	}
 	return f
 }
@@ -1310,7 +1314,7 @@ func (b *sceneBuilder) renderType3Glyph(mark TextMark, index int) error {
 		sub.resetTransientLayers()
 		return err
 	}
-	if b.type3Scenes == nil || mark.depth != 0 || mark.uncoloredPattern || mark.uncoloredType3 || mark.opaqueGroup || len(mark.Style.Dash) != 0 || index < 0 || index >= len(mark.Glyphs) || index >= len(mark.Positions) {
+	if mark.depth != 0 || mark.uncoloredPattern || mark.uncoloredType3 || mark.opaqueGroup || len(mark.Style.Dash) != 0 || index < 0 || index >= len(mark.Glyphs) || index >= len(mark.Positions) {
 		return direct()
 	}
 	if !paintIsSimpleSolid(mark.Style.Fill) || !paintIsSimpleSolid(mark.Style.Stroke) {
@@ -1369,7 +1373,7 @@ func (b *sceneBuilder) renderType3Glyph(mark TextMark, index int) error {
 		key.strokeRGB = mark.Style.Stroke.RGB
 		key.strokeAlpha = mark.Style.Stroke.Alpha
 	}
-	if cached, found := b.type3Scenes[key]; found {
+	if cached, found := b.cache.type3Scenes[key]; found {
 		if cached != nil && !cached.Empty() {
 			b.rec.DrawScene(cached, placement, 1)
 		}
@@ -1419,8 +1423,11 @@ func (b *sceneBuilder) renderType3Glyph(mark TextMark, index int) error {
 		return direct()
 	}
 	sc := glyphRec.Finish()
-	if len(b.type3Scenes) < 2048 {
-		b.type3Scenes[key] = sc
+	if len(b.cache.type3Scenes) < 2048 {
+		if b.cache.type3Scenes == nil {
+			b.cache.type3Scenes = make(map[type3SceneKey]*gfxgo.Scene)
+		}
+		b.cache.type3Scenes[key] = sc
 	}
 	for _, d := range pendingWarnings {
 		b.warn(d)
@@ -1436,23 +1443,18 @@ func (b *sceneBuilder) renderType3Glyph(mark TextMark, index int) error {
 // 返回: *sceneBuilder 子构建器
 func (b *sceneBuilder) forkSubBuilder(rec *gfxgo.Recorder) *sceneBuilder {
 	return &sceneBuilder{
-		ctx:             b.ctx,
-		reader:          b.reader,
-		fonts:           b.fonts,
-		rec:             rec,
-		pageBox:         b.pageBox,
-		renderScale:     b.renderScale,
-		recordTags:      b.recordTags,
-		oc:              b.oc,
-		warn:            b.warn,
-		images:          b.images,
-		softMasks:       b.softMasks,
-		softMaskByKey:   b.softMaskByKey,
-		tilingScenes:    b.tilingScenes,
-		transferFilters: b.transferFilters,
-		type3Scenes:     b.type3Scenes,
-		patternDepth:    b.patternDepth,
-		softMaskDepth:   b.softMaskDepth,
+		ctx:           b.ctx,
+		reader:        b.reader,
+		fonts:         b.fonts,
+		rec:           rec,
+		pageBox:       b.pageBox,
+		renderScale:   b.renderScale,
+		recordTags:    b.recordTags,
+		oc:            b.oc,
+		warn:          b.warn,
+		cache:         b.cache,
+		patternDepth:  b.patternDepth,
+		softMaskDepth: b.softMaskDepth,
 	}
 }
 
@@ -1830,7 +1832,7 @@ func (b *sceneBuilder) buildTilingPaint(p Paint, alpha float64) (gfxgo.Paint, bo
 	}
 	tpPaint := tp.initial.readPaint()
 	tpExtra := tp.initial.readExtra()
-	canCache := tp.stream != nil && b.tilingScenes != nil && tpExtra.transfer == nil && tpExtra.softMask == nil && len(tpExtra.dash) == 0 && tp.initial.lineWidth == 1 && tp.initial.lineCap == 0 && tp.initial.lineJoin == 0 && tpExtra.miterLimit == 10 && tpPaint.fillSpace == "DeviceGray" && tpPaint.strokeSpace == "DeviceGray" && tpPaint.fill.RGB == ([3]float64{}) && tpPaint.stroke.RGB == ([3]float64{})
+	canCache := tp.stream != nil && tpExtra.transfer == nil && tpExtra.softMask == nil && len(tpExtra.dash) == 0 && tp.initial.lineWidth == 1 && tp.initial.lineCap == 0 && tp.initial.lineJoin == 0 && tpExtra.miterLimit == 10 && tpPaint.fillSpace == "DeviceGray" && tpPaint.strokeSpace == "DeviceGray" && tpPaint.fill.RGB == ([3]float64{}) && tpPaint.stroke.RGB == ([3]float64{})
 	var key tilingSceneKey
 	if canCache {
 		key = tilingSceneKey{
@@ -1848,7 +1850,7 @@ func (b *sceneBuilder) buildTilingPaint(p Paint, alpha float64) (gfxgo.Paint, bo
 			key.rgb = p.RGB
 			key.none = p.None
 		}
-		if cached := b.tilingScenes[key]; cached != nil {
+		if cached := b.cache.tilingScenes[key]; cached != nil {
 			return gfxgo.PatternPaint(gfxgo.PatternSpec{
 				Scene:  cached,
 				Bounds: rectToGFX(bbox),
@@ -1882,8 +1884,11 @@ func (b *sceneBuilder) buildTilingPaint(p Paint, alpha float64) (gfxgo.Paint, bo
 	}
 	rec.PopClip()
 	scene := rec.Finish()
-	if canCache && len(b.tilingScenes) < 512 {
-		b.tilingScenes[key] = scene
+	if canCache && len(b.cache.tilingScenes) < 512 {
+		if b.cache.tilingScenes == nil {
+			b.cache.tilingScenes = make(map[tilingSceneKey]*gfxgo.Scene)
+		}
+		b.cache.tilingScenes[key] = scene
 	}
 	return gfxgo.PatternPaint(gfxgo.PatternSpec{
 		Scene:  scene,
@@ -1899,7 +1904,7 @@ func (b *sceneBuilder) buildTilingPaint(p Paint, alpha float64) (gfxgo.Paint, bo
 // 入参: sm PDF软蒙版
 // 返回: *gfxgo.SoftMask GFXGo软蒙版, error 录制错误
 func (b *sceneBuilder) buildSoftMask(sm *SoftMask) (*gfxgo.SoftMask, error) {
-	if cached, ok := b.softMasks[sm]; ok {
+	if cached, ok := b.cache.softMasks[sm]; ok {
 		return cached, nil
 	}
 	mode := gfxgo.MaskAlpha
@@ -1917,7 +1922,7 @@ func (b *sceneBuilder) buildSoftMask(sm *SoftMask) (*gfxgo.SoftMask, error) {
 	} else if len(sm.Backdrop) >= 3 {
 		backdrop = pdfRGBAColor([3]float64{sm.Backdrop[0], sm.Backdrop[1], sm.Backdrop[2]}, 1)
 	}
-	canKeyCache := sm.stream != nil && b.softMaskByKey != nil && len(sm.interpreter.formStreams) == 0
+	canKeyCache := sm.stream != nil && len(sm.interpreter.formStreams) == 0
 	var key softMaskSceneKey
 	if canKeyCache {
 		key = softMaskSceneKey{
@@ -1933,8 +1938,11 @@ func (b *sceneBuilder) buildSoftMask(sm *SoftMask) (*gfxgo.SoftMask, error) {
 			softMaskDepth: b.softMaskDepth,
 			renderScale:   b.renderScale,
 		}
-		if cached := b.softMaskByKey[key]; cached != nil {
-			b.softMasks[sm] = cached
+		if cached := b.cache.softMaskByKey[key]; cached != nil {
+			if b.cache.softMasks == nil {
+				b.cache.softMasks = make(map[*SoftMask]*gfxgo.SoftMask)
+			}
+			b.cache.softMasks[sm] = cached
 			return cached, nil
 		}
 	}
@@ -1963,9 +1971,15 @@ func (b *sceneBuilder) buildSoftMask(sm *SoftMask) (*gfxgo.SoftMask, error) {
 		Backdrop: backdrop,
 		Transfer: tf,
 	}
-	b.softMasks[sm] = built
-	if canKeyCache && len(b.softMaskByKey) < 256 {
-		b.softMaskByKey[key] = built
+	if b.cache.softMasks == nil {
+		b.cache.softMasks = make(map[*SoftMask]*gfxgo.SoftMask)
+	}
+	b.cache.softMasks[sm] = built
+	if canKeyCache && len(b.cache.softMaskByKey) < 256 {
+		if b.cache.softMaskByKey == nil {
+			b.cache.softMaskByKey = make(map[softMaskSceneKey]*gfxgo.SoftMask)
+		}
+		b.cache.softMaskByKey[key] = built
 	}
 	return built, nil
 }
@@ -2049,7 +2063,7 @@ func (b *sceneBuilder) decodeImageSurface(img *Image, maskStream *Stream, reqSiz
 	var key imageSurfaceKey
 	if img.Stream != nil {
 		key = imageSurfaceKey{stream: img.Stream, maskStream: maskStream, reqW: reqSize.X, reqH: reqSize.Y}
-		if cached, ok := b.images[key]; ok {
+		if cached, ok := b.cache.images[key]; ok {
 			return cached, nil
 		}
 	}
@@ -2085,7 +2099,10 @@ func (b *sceneBuilder) decodeImageSurface(img *Image, maskStream *Stream, reqSiz
 		res.surf = surf
 	}
 	if img.Stream != nil {
-		b.images[key] = res
+		if b.cache.images == nil {
+			b.cache.images = make(map[imageSurfaceKey]*cachedImageSurface)
+		}
+		b.cache.images[key] = res
 	}
 	return res, nil
 }

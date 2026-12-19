@@ -16,7 +16,6 @@ package pdfgo
 
 import (
 	"bytes"
-	"compress/zlib"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -2079,7 +2078,7 @@ func (i *Image) decodeSamplesRowsContext(ctx context.Context, size image.Point, 
 		}
 	}
 	data := i.Stream.Data
-	var pooled *bytes.Buffer
+	var pooled *streamBuffer
 	sharedSrc := true
 	defer func() {
 		releaseStreamBuffer(pooled)
@@ -2307,12 +2306,16 @@ func (i *Image) recoverArrayPredictorSamplesContext(ctx context.Context, filters
 	if expected >= imageBufferLimit() {
 		return nil, originalErr
 	}
-	decoder, err := zlib.NewReader(bytes.NewReader(i.Stream.Data))
+	br := acquireBytesReader(i.Stream.Data)
+	decoder, err := acquireZlibReader(br)
 	if err != nil {
+		releaseBytesReader(br)
 		return nil, err
 	}
-	raw, err := io.ReadAll(io.LimitReader(&contextInput{ctx: ctx, reader: decoder}, int64(expected)+1))
+	raw, err := readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: decoder}, int64(expected)+1), expected)
 	closeErr := decoder.Close()
+	releaseZlibReader(decoder)
+	releaseBytesReader(br)
 	if canceled := ctx.Err(); canceled != nil {
 		return nil, canceled
 	}
@@ -6362,7 +6365,7 @@ func (i *Image) rawSamplesSize(ctx context.Context, data []byte, target image.Po
 // rawSamplesSizePooled 将借用或独立原始样本解释为图像，3通道拷贝路径零逃逸归还池缓冲，直持路径按容量择优接管或克隆
 // 入参: ctx 取消Context, data 原始样本字节, target 目标尺寸限制, maxBytes 流解压字节上限, pooled 指向调用方池化缓冲指针, sharedSrc 是否别名源流只读数据
 // 返回: image.Image 样本图像, error 错误信息
-func (i *Image) rawSamplesSizePooled(ctx context.Context, data []byte, target image.Point, maxBytes int64, pooled **bytes.Buffer, sharedSrc bool) (image.Image, error) {
+func (i *Image) rawSamplesSizePooled(ctx context.Context, data []byte, target image.Point, maxBytes int64, pooled **streamBuffer, sharedSrc bool) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -6463,6 +6466,7 @@ func (i *Image) rawSamplesSizePooled(ctx context.Context, data []byte, target im
 	if !ownedData {
 		if pooled != nil && *pooled != nil {
 			if cap(data) <= len(data)+4096 {
+				(*pooled).data = nil
 				*pooled = nil
 			} else {
 				owned := make([]byte, len(data))

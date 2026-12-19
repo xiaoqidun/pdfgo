@@ -1998,7 +1998,8 @@ func (i *Image) downsampleRawStreamContext(ctx context.Context, filters, paramet
 	}
 	declaredBytes := int64(stride) * int64(i.Height)
 	var reader io.Reader
-	var flateCloser io.ReadCloser
+	var flateCloser *gfxZlibReader
+	var flateBytes *bytes.Reader
 	var brotliReader *brotli.Reader
 	var limited *io.LimitedReader
 	flateClosed := false
@@ -2023,8 +2024,10 @@ func (i *Image) downsampleRawStreamContext(ctx context.Context, filters, paramet
 		if maxBytes > 0 && declaredBytes > maxBytes {
 			return nil, true, ErrStreamLimitExceeded
 		}
-		flateCloser, err = acquireZlibReader(bytes.NewReader(i.Stream.Data))
+		flateBytes = acquireBytesReader(i.Stream.Data)
+		flateCloser, err = acquireZlibReader(flateBytes)
 		if err != nil {
+			releaseBytesReader(flateBytes)
 			return nil, false, nil
 		}
 		defer func() {
@@ -2032,6 +2035,7 @@ func (i *Image) downsampleRawStreamContext(ctx context.Context, filters, paramet
 				_ = flateCloser.Close()
 			}
 			releaseZlibReader(flateCloser)
+			releaseBytesReader(flateBytes)
 		}()
 		reader = &contextInput{ctx: ctx, reader: flateCloser}
 		isFlate = true
@@ -4484,7 +4488,7 @@ func optimizePNGSource(ctx context.Context, data []byte, options CompressionOpti
 		}
 	}
 	if reused == nil {
-		input, err := zlib.NewReader(&contextInput{ctx: ctx, reader: &pngIDATReader{chunks: chunks}})
+		input, err := acquireZlibReader(&contextInput{ctx: ctx, reader: &pngIDATReader{chunks: chunks}})
 		if err != nil {
 			return nil, err
 		}
@@ -4504,6 +4508,7 @@ func optimizePNGSource(ctx context.Context, data []byte, options CompressionOpti
 			_, err = io.Copy(io.Discard, source)
 		}
 		input.Close()
+		releaseZlibReader(input)
 		closeErr := encoder.Close()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -4792,12 +4797,16 @@ func pngICCColorSpace(ctx context.Context, payload []byte) (*ColorSpace, bool, e
 	if sep < 1 || sep > 79 || sep+2 >= len(payload) || payload[sep+1] != 0 {
 		return nil, false, ctx.Err()
 	}
-	reader, err := zlib.NewReader(bytes.NewReader(payload[sep+2:]))
+	br := acquireBytesReader(payload[sep+2:])
+	reader, err := acquireZlibReader(br)
 	if err != nil {
+		releaseBytesReader(br)
 		return nil, false, ctx.Err()
 	}
-	profile, err := io.ReadAll(io.LimitReader(&contextInput{ctx: ctx, reader: reader}, 16<<20+1))
+	profile, err := readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: reader}, 16<<20+1), estimateFlateCapacity(len(payload)-sep-2, 16<<20))
 	closeErr := reader.Close()
+	releaseZlibReader(reader)
+	releaseBytesReader(br)
 	if ctx.Err() != nil {
 		return nil, false, ctx.Err()
 	}
@@ -4992,16 +5001,22 @@ func reusePNGImageData(ctx context.Context, original []pngOptimizationChunk, can
 		}
 		pos += len(raw)
 	}
-	left, err := zlib.NewReader(&contextInput{ctx: ctx, reader: &pngIDATReader{chunks: original}})
+	left, err := acquireZlibReader(&contextInput{ctx: ctx, reader: &pngIDATReader{chunks: original}})
 	if err != nil {
 		return nil, err
 	}
-	defer left.Close()
-	right, err := zlib.NewReader(&contextInput{ctx: ctx, reader: &pngIDATReader{chunks: chunks}})
+	defer func() {
+		left.Close()
+		releaseZlibReader(left)
+	}()
+	right, err := acquireZlibReader(&contextInput{ctx: ctx, reader: &pngIDATReader{chunks: chunks}})
 	if err != nil {
 		return nil, err
 	}
-	defer right.Close()
+	defer func() {
+		right.Close()
+		releaseZlibReader(right)
+	}()
 	a, b := make([]byte, 32<<10), make([]byte, 32<<10)
 	for total := 0; total <= 512<<20; {
 		if err := ctx.Err(); err != nil {

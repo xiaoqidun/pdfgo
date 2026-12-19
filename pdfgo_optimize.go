@@ -47,6 +47,12 @@ import (
 // pageTreeDegree 定义平衡页面树各内部节点的最大分支度
 const pageTreeDegree = 64
 
+// pdfOutputBufioPool 跨调用复用256KiB写缓冲，避免小文档反复分配与清零
+var pdfOutputBufioPool sync.Pool
+
+// embeddedFileSpecKeys 定义文件说明及EF字典中的规范文件键顺序
+var embeddedFileSpecKeys = [5]Name{"UF", "F", "DOS", "Mac", "Unix"}
+
 // OptimizeOptions 配置原生PDF重写，不经过页面渲染
 // 原始模式或包含签名时保留源文件；加密文档保留原安全处理器、密码和权限
 // Creator非空时设置重写结果的制作软件；OnProgress回报scan、compress、write阶段，支持取消
@@ -119,12 +125,6 @@ type balancedPageTree struct {
 	removed   map[Reference]bool
 	added     []Reference
 }
-
-// pdfOutputBufioPool 跨调用复用256KiB写缓冲，避免小文档反复分配与清零
-var pdfOutputBufioPool sync.Pool
-
-// embeddedFileSpecKeys 定义文件说明及EF字典中的规范文件键顺序
-var embeddedFileSpecKeys = [5]Name{"UF", "F", "DOS", "Mac", "Unix"}
 
 // acquireOutputBufioWriter 从全局池借用256KiB写缓冲并绑定目标流
 // 入参: w 目标输出流
@@ -268,13 +268,16 @@ func recompressPDFBytes(ctx context.Context, data []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	input, err := acquireZlibReader(bytes.NewReader(data))
+	br := acquireBytesReader(data)
+	input, err := acquireZlibReader(br)
 	if err != nil {
+		releaseBytesReader(br)
 		return data, ctx.Err()
 	}
 	defer func() {
 		input.Close()
 		releaseZlibReader(input)
+		releaseBytesReader(br)
 	}()
 	var result bytes.Buffer
 	output := &optimizationBuffer{buffer: &result, limit: min(len(data), optimizationBufferLimit)}
@@ -3186,13 +3189,16 @@ func (r *Reader) optimizeImagePixels(ctx context.Context, stream *Stream) (*Stre
 	}
 	pixels := stream.Data
 	if len(filters) == 1 {
-		input, err := acquireZlibReader(bytes.NewReader(pixels))
+		br := acquireBytesReader(pixels)
+		input, err := acquireZlibReader(br)
 		if err != nil {
+			releaseBytesReader(br)
 			return stream, nil
 		}
 		pixels, err = readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1), estimateFlateCapacityHint(len(pixels), int64(limit), int64(limit)))
 		input.Close()
 		releaseZlibReader(input)
+		releaseBytesReader(br)
 		if err != nil || len(pixels) > limit {
 			return stream, ctx.Err()
 		}

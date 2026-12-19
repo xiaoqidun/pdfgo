@@ -1791,13 +1791,16 @@ func (r *Reader) optimizationContentData(ctx context.Context, stream *Stream, li
 				return nil, &UnsupportedError{Feature: "stream crypt filter"}
 			}
 		case "FlateDecode":
-			input, err := acquireZlibReader(bytes.NewReader(data))
+			br := acquireBytesReader(data)
+			input, err := acquireZlibReader(br)
 			if err != nil {
+				releaseBytesReader(br)
 				return nil, err
 			}
 			data, err = readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1), estimateFlateCapacity(len(data), int64(limit)))
 			closeErr := input.Close()
 			releaseZlibReader(input)
+			releaseBytesReader(br)
 			if len(data) > limit {
 				return nil, io.ErrShortBuffer
 			}
@@ -1886,13 +1889,16 @@ func (r *Reader) optimizationFontData(ctx context.Context, stream *Stream, limit
 	}
 	data := stream.Data
 	if len(filters) == 1 {
-		input, err := acquireZlibReader(bytes.NewReader(data))
+		br := acquireBytesReader(data)
+		input, err := acquireZlibReader(br)
 		if err != nil {
+			releaseBytesReader(br)
 			return nil, err
 		}
 		data, err = readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1), estimateFlateCapacity(len(data), int64(limit)))
 		input.Close()
 		releaseZlibReader(input)
+		releaseBytesReader(br)
 		if err != nil {
 			return nil, err
 		}

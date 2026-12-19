@@ -16,7 +16,6 @@ package pdfgo
 
 import (
 	"bytes"
-	"compress/zlib"
 	"context"
 	"errors"
 	"fmt"
@@ -843,12 +842,19 @@ func (r *Reader) unwrapImageStream(ctx context.Context, stream *Stream, filters,
 		dict, _ := params[i].(Dictionary)
 		switch filter {
 		case Name("FlateDecode"):
-			input, e := zlib.NewReader(bytes.NewReader(data))
+			br := acquireBytesReader(data)
+			input, e := acquireZlibReader(br)
 			if e != nil {
+				releaseBytesReader(br)
 				return nil, nil
 			}
-			data, err = io.ReadAll(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1))
-			input.Close()
+			data, err = readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1), estimateFlateCapacity(len(data), int64(limit)))
+			closeErr := input.Close()
+			releaseZlibReader(input)
+			releaseBytesReader(br)
+			if err == nil {
+				err = closeErr
+			}
 			if err == nil && len(data) <= limit {
 				data, err = restorePredictorContext(ctx, data, dict)
 			}
@@ -3545,12 +3551,18 @@ func (r *Reader) optimizePDFPixelImage(ctx context.Context, orig *Stream, dict D
 		pixels := orig.Data
 		var decodeErr error
 		if len(filters) == 1 {
-			input, openErr := zlib.NewReader(bytes.NewReader(orig.Data))
+			br := acquireBytesReader(orig.Data)
+			input, openErr := acquireZlibReader(br)
 			decodeErr = openErr
 			if decodeErr == nil {
-				pixels, decodeErr = io.ReadAll(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1))
-				input.Close()
+				pixels, decodeErr = readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1), estimateFlateCapacityHint(len(orig.Data), int64(limit), int64(w)*int64(h)*int64(channels)))
+				closeErr := input.Close()
+				releaseZlibReader(input)
+				if decodeErr == nil {
+					decodeErr = closeErr
+				}
 			}
+			releaseBytesReader(br)
 			if decodeErr == nil && len(pixels) <= limit {
 				pdict, _ := params[0].(Dictionary)
 				pixels, decodeErr = restorePredictorContext(ctx, pixels, pdict)

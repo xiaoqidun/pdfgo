@@ -1137,14 +1137,14 @@ func inlineFilterLength(ctx context.Context, data []byte, filter Name, params Ob
 	switch filter {
 	case "FlateDecode":
 		r := bytes.NewReader(data)
-		z, err := acquireZlibReader(r)
+		z, err := acquireExactZlibReader(r)
 		if err != nil {
 			return 0, err
 		}
 		input := limitStreamReader(&contextInput{ctx: ctx, reader: z}, maxBytes)
 		written, err := io.Copy(io.Discard, input)
 		closeErr := z.Close()
-		releaseZlibReader(z)
+		releaseExactZlibReader(z)
 		if canceled := ctx.Err(); canceled != nil {
 			return 0, canceled
 		}
