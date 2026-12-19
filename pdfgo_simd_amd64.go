@@ -16,26 +16,124 @@
 
 package pdfgo
 
-// iccMatrixRowNRGBA8 使用SSE2无分支预乘矩阵列与IEEE-754位索引批量转换NRGBA8行至不透明sRGB NRGBA8行
-// 入参: dst 目标4字节行首指针, src 源4字节行首指针, n 像素数, rCol/gCol/bCol 预乘矩阵列, bits8 位索引表, thresh8 阈值表, srcXOR 源反相掩码
-//
-//go:noescape
-func iccMatrixRowNRGBA8(dst, src *byte, n int, rCol, gCol, bCol *[256][3]float64, bits8 *[srgbBitBuckets + 1]uint8, thresh8 *[256]float64, srcXOR uint64)
+// cpuHasAVX2FMA 记录当前CPU与操作系统是否共同支持AVX2与FMA指令集
+var cpuHasAVX2FMA = cpuHasAVX2FMAAsm()
 
-// iccMatrixRowRGB8 使用SSE2无分支预乘矩阵列与IEEE-754位索引批量转换RGB8行至sRGB RGB8行
-// 入参: dst 目标3字节行首指针, src 源3字节行首指针, n 像素数, rCol/gCol/bCol 预乘矩阵列, bits8 位索引表, thresh8 阈值表, srcXOR 源反相掩码
-//
-//go:noescape
-func iccMatrixRowRGB8(dst, src *byte, n int, rCol, gCol, bCol *[256][3]float64, bits8 *[srgbBitBuckets + 1]uint8, thresh8 *[256]float64, srcXOR uint64)
+// labCurveConstsF32 保存CIELAB逆变换单精度曲线阈值、斜率与偏移常量供SIMD汇编共享
+var labCurveConstsF32 = [3]float32{
+	6.0 / 29.0,
+	3 * (6.0 / 29.0) * (6.0 / 29.0),
+	4.0 / 29.0,
+}
 
-// iccMatrixRowRGBToNRGBA8 使用SSE2无分支预乘矩阵列与IEEE-754位索引批量转换RGB8行至不透明sRGB NRGBA8行
-// 入参: dst 目标4字节行首指针, src 源3字节行首指针, n 像素数, rCol/gCol/bCol 预乘矩阵列, bits8 位索引表, thresh8 阈值表, srcXOR 源反相掩码
-//
-//go:noescape
-func iccMatrixRowRGBToNRGBA8(dst, src *byte, n int, rCol, gCol, bCol *[256][3]float64, bits8 *[srgbBitBuckets + 1]uint8, thresh8 *[256]float64, srcXOR uint64)
+// iccLUTAsmParams 打包3D/4D CLUT汇编内核所需的只读表指针与字节步长
+type iccLUTAsmParams struct {
+	values *float32
+	inIdx  *[4][256]int32
+	inFrac *[4][256]float32
+	mat    *[24]float32
+	lab    *[24]float32
+	s0     int64
+	s1     int64
+	s2     int64
+}
 
-// iccMatrixRowNRGBAToRGB8 使用SSE2无分支预乘矩阵列与IEEE-754位索引批量转换NRGBA8行至sRGB RGB8行
-// 入参: dst 目标3字节行首指针, src 源4字节行首指针, n 像素数, rCol/gCol/bCol 预乘矩阵列, bits8 位索引表, thresh8 阈值表, srcXOR 源反相掩码
+// cpuHasAVX2FMAAsm 通过CPUID与XGETBV零依赖探测OS与CPU对AVX2和FMA的完整支持
+// 返回: bool 是否支持AVX2与FMA
+func cpuHasAVX2FMAAsm() bool
+
+// iccMatrixRowNRGBA8 按CPU能力分发AVX2或SSE2无分支内核转换NRGBA8行至不透明sRGB NRGBA8行
+// 入参: dst 目标4字节行首指针, src 源4字节行首指针, n 像素数, f 预计算矩阵查表器, srcXOR 源反相掩码
+func iccMatrixRowNRGBA8(dst, src *byte, n int, f *iccRGBFastLUT, srcXOR uint64) {
+	if cpuHasAVX2FMA {
+		iccMatrixRowNRGBA8AVX2(dst, src, n, &f.rColF32, &f.gColF32, &f.bColF32, srcXOR)
+		return
+	}
+	enc := f.enc
+	iccMatrixRowNRGBA8SSE2(dst, src, n, &f.rCol, &f.gCol, &f.bCol, &enc.bits8, &enc.thresh8, srcXOR)
+}
+
+// iccMatrixRowRGB8 按CPU能力分发AVX2或SSE2无分支内核转换RGB8行至sRGB RGB8行
+// 入参: dst 目标3字节行首指针, src 源3字节行首指针, n 像素数, f 预计算矩阵查表器, srcXOR 源反相掩码
+func iccMatrixRowRGB8(dst, src *byte, n int, f *iccRGBFastLUT, srcXOR uint64) {
+	if cpuHasAVX2FMA {
+		iccMatrixRowRGB8AVX2(dst, src, n, &f.rColF32, &f.gColF32, &f.bColF32, srcXOR)
+		return
+	}
+	enc := f.enc
+	iccMatrixRowRGB8SSE2(dst, src, n, &f.rCol, &f.gCol, &f.bCol, &enc.bits8, &enc.thresh8, srcXOR)
+}
+
+// iccMatrixRowRGBToNRGBA8 按CPU能力分发AVX2或SSE2无分支内核转换RGB8行至不透明sRGB NRGBA8行
+// 入参: dst 目标4字节行首指针, src 源3字节行首指针, n 像素数, f 预计算矩阵查表器, srcXOR 源反相掩码
+func iccMatrixRowRGBToNRGBA8(dst, src *byte, n int, f *iccRGBFastLUT, srcXOR uint64) {
+	if cpuHasAVX2FMA {
+		iccMatrixRowRGBToNRGBA8AVX2(dst, src, n, &f.rColF32, &f.gColF32, &f.bColF32, srcXOR)
+		return
+	}
+	enc := f.enc
+	iccMatrixRowRGBToNRGBA8SSE2(dst, src, n, &f.rCol, &f.gCol, &f.bCol, &enc.bits8, &enc.thresh8, srcXOR)
+}
+
+// iccMatrixRowNRGBAToRGB8 按CPU能力分发AVX2或SSE2无分支内核转换NRGBA8行至sRGB RGB8行
+// 入参: dst 目标3字节行首指针, src 源4字节行首指针, n 像素数, f 预计算矩阵查表器, srcXOR 源反相掩码
+func iccMatrixRowNRGBAToRGB8(dst, src *byte, n int, f *iccRGBFastLUT, srcXOR uint64) {
+	if cpuHasAVX2FMA {
+		iccMatrixRowNRGBAToRGB8AVX2(dst, src, n, &f.rColF32, &f.gColF32, &f.bColF32, srcXOR)
+		return
+	}
+	enc := f.enc
+	iccMatrixRowNRGBAToRGB8SSE2(dst, src, n, &f.rCol, &f.gCol, &f.bCol, &enc.bits8, &enc.thresh8, srcXOR)
+}
+
+// iccMatrixRowNRGBA8SSE2 使用SSE2无分支预乘矩阵列与IEEE-754位索引批量转换NRGBA8行至不透明sRGB NRGBA8行
 //
 //go:noescape
-func iccMatrixRowNRGBAToRGB8(dst, src *byte, n int, rCol, gCol, bCol *[256][3]float64, bits8 *[srgbBitBuckets + 1]uint8, thresh8 *[256]float64, srcXOR uint64)
+func iccMatrixRowNRGBA8SSE2(dst, src *byte, n int, rCol, gCol, bCol *[256][4]float64, bits8 *[srgbBitBuckets + 1]uint8, thresh8 *[256]float64, srcXOR uint64)
+
+// iccMatrixRowRGB8SSE2 使用SSE2无分支预乘矩阵列与IEEE-754位索引批量转换RGB8行至sRGB RGB8行
+//
+//go:noescape
+func iccMatrixRowRGB8SSE2(dst, src *byte, n int, rCol, gCol, bCol *[256][4]float64, bits8 *[srgbBitBuckets + 1]uint8, thresh8 *[256]float64, srcXOR uint64)
+
+// iccMatrixRowRGBToNRGBA8SSE2 使用SSE2无分支预乘矩阵列与IEEE-754位索引批量转换RGB8行至不透明sRGB NRGBA8行
+//
+//go:noescape
+func iccMatrixRowRGBToNRGBA8SSE2(dst, src *byte, n int, rCol, gCol, bCol *[256][4]float64, bits8 *[srgbBitBuckets + 1]uint8, thresh8 *[256]float64, srcXOR uint64)
+
+// iccMatrixRowNRGBAToRGB8SSE2 使用SSE2无分支预乘矩阵列与IEEE-754位索引批量转换NRGBA8行至sRGB RGB8行
+//
+//go:noescape
+func iccMatrixRowNRGBAToRGB8SSE2(dst, src *byte, n int, rCol, gCol, bCol *[256][4]float64, bits8 *[srgbBitBuckets + 1]uint8, thresh8 *[256]float64, srcXOR uint64)
+
+// iccMatrixRowNRGBA8AVX2 使用AVX2+FMA 4像素全算术多项式内核转换NRGBA8行至不透明sRGB NRGBA8行
+//
+//go:noescape
+func iccMatrixRowNRGBA8AVX2(dst, src *byte, n int, rCol, gCol, bCol *[256][4]float32, srcXOR uint64)
+
+// iccMatrixRowRGB8AVX2 使用AVX2+FMA 4像素全算术多项式内核转换RGB8行至sRGB RGB8行
+//
+//go:noescape
+func iccMatrixRowRGB8AVX2(dst, src *byte, n int, rCol, gCol, bCol *[256][4]float32, srcXOR uint64)
+
+// iccMatrixRowRGBToNRGBA8AVX2 使用AVX2+FMA 4像素全算术多项式内核转换RGB8行至不透明sRGB NRGBA8行
+//
+//go:noescape
+func iccMatrixRowRGBToNRGBA8AVX2(dst, src *byte, n int, rCol, gCol, bCol *[256][4]float32, srcXOR uint64)
+
+// iccMatrixRowNRGBAToRGB8AVX2 使用AVX2+FMA 4像素全算术多项式内核转换NRGBA8行至sRGB RGB8行
+//
+//go:noescape
+func iccMatrixRowNRGBAToRGB8AVX2(dst, src *byte, n int, rCol, gCol, bCol *[256][4]float32, srcXOR uint64)
+
+// iccLUT4DRowCMYKAVX2 使用AVX2+FMA执行双像素并行4D四线性插值与无分支Lab/XYZ到8位sRGB行转换
+// 入参: dst 目标行首指针, src 源4字节CMYK行首指针, n 像素数, p 参数结构体指针, srcXOR 源反相掩码, dstBytes 每输出像素字节数(3或4), isXYZ PCS是否为XYZ(0=Lab,1=XYZ)
+//
+//go:noescape
+func iccLUT4DRowCMYKAVX2(dst, src *byte, n int, p *iccLUTAsmParams, srcXOR uint64, dstBytes, isXYZ int)
+
+// iccLUT3DRowAVX2 使用AVX2+FMA执行双像素并行3D三线性插值与无分支Lab/XYZ到8位sRGB行转换
+// 入参: dst 目标行首指针, src 源行首指针, n 像素数, p 参数结构体指针, srcXOR 源反相掩码, srcBytes 源每像素字节数(3或4), dstBytes 输出每像素字节数(3或4), isXYZ PCS是否为XYZ(0=Lab,1=XYZ)
+//
+//go:noescape
+func iccLUT3DRowAVX2(dst, src *byte, n int, p *iccLUTAsmParams, srcXOR uint64, srcBytes, dstBytes, isXYZ int)

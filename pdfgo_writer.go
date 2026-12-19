@@ -20,7 +20,6 @@ import (
 	"cmp"
 	"compress/zlib"
 	"context"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"maps"
@@ -48,6 +47,9 @@ const (
 	streamXRefCompressed uint8 = 2
 	streamXRefPending    uint8 = 3
 )
+
+// pdfDigits200 预计算00..99两位十进制字符查找表以加速整数与定点小数直写
+const pdfDigits200 = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
 
 // streamPDFHeader 为PDF 1.7标准文件头与二进制标记注释
 var streamPDFHeader = []byte("%PDF-1.7\n%\xE2\xE3\xCF\xD3\n")
@@ -79,8 +81,11 @@ var pdfStringEscapeTable = [256]byte{
 	'\f': 'f',
 }
 
-// flateWriterPools 按合法压缩级别[-2..9]分级池化标准库zlib写入器
-var flateWriterPools [12]sync.Pool
+// pdfPow10Float 预计算0..9位小数对应的精确浮点十进制缩放因子
+var pdfPow10Float = [10]float64{1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9}
+
+// pdfPow10Uint 预计算0..9位小数对应的整数十进制缩放因子
+var pdfPow10Uint = [10]uint64{1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000}
 
 // flateScratchPool 复用无外部目标切片时的临时压缩输出缓冲，避免重复扩容与过度预分配
 var flateScratchPool sync.Pool
@@ -132,7 +137,7 @@ type StreamWriter struct {
 	objStmBody     bytes.Buffer
 	scratchBuf     bytes.Buffer
 	zlibBuf        bytes.Buffer
-	flateWriter    *gfxgo.FlateWriter
+	zlibWriter     *gfxgo.ZlibWriter
 }
 
 // sliceWriter 将压缩输出零拷贝追加到目标字节切片
@@ -228,24 +233,16 @@ func CompressFlate(zw *zlib.Writer, buf *bytes.Buffer, level int, data []byte) (
 			buf.Grow(est)
 		}
 		lvl := gfxFlateLevel(level)
-		h0, h1 := pdfZlibHeader(lvl)
-		buf.WriteByte(h0)
-		buf.WriteByte(h1)
-		fw := gfxgo.AcquireFlateWriter(buf, lvl)
-		_, writeErr := fw.Write(data)
-		closeErr := fw.Close()
-		gfxgo.ReleaseFlateWriter(fw)
+		gzw := gfxgo.AcquireZlibWriter(buf, lvl)
+		_, writeErr := gzw.Write(data)
+		closeErr := gzw.Close()
+		gfxgo.ReleaseZlibWriter(gzw)
 		if writeErr != nil {
 			return nil, nil, writeErr
 		}
 		if closeErr != nil {
 			return nil, nil, closeErr
 		}
-		sum := pdfAdler32Update(1, data)
-		buf.WriteByte(byte(sum >> 24))
-		buf.WriteByte(byte(sum >> 16))
-		buf.WriteByte(byte(sum >> 8))
-		buf.WriteByte(byte(sum))
 		out := make([]byte, buf.Len())
 		copy(out, buf.Bytes())
 		return out, nil, nil
@@ -276,12 +273,11 @@ func CompressFlate(zw *zlib.Writer, buf *bytes.Buffer, level int, data []byte) (
 	return out, zw, nil
 }
 
-// CompressFlateInto 使用gfxgo高速池化DEFLATE编码器将原始数据压缩为标准RFC 1950 PDF FlateDecode字节并追加到目标切片
+// CompressFlateInto 使用gfxgo无锁池化zlib编码器将原始数据压缩为标准RFC 1950 PDF FlateDecode字节并追加到目标切片
 // 入参: dst 可复用目标切片（新数据追加在len(dst)之后）, level zlib压缩级别, data 原始字节
 // 返回: []byte 追加压缩数据后的切片, error 压缩错误
 func CompressFlateInto(dst []byte, level int, data []byte) ([]byte, error) {
 	lvl := gfxFlateLevel(normalizeFlateLevel(level))
-	h0, h1 := pdfZlibHeader(lvl)
 	if dst == nil {
 		var scratch *sliceWriter
 		if v := flateScratchPool.Get(); v != nil {
@@ -290,26 +286,20 @@ func CompressFlateInto(dst []byte, level int, data []byte) ([]byte, error) {
 		} else {
 			scratch = &sliceWriter{buf: make([]byte, 0, 512)}
 		}
-		scratch.buf = append(scratch.buf, h0, h1)
-		fw := gfxgo.AcquireFlateWriter(scratch, lvl)
-		_, writeErr := fw.Write(data)
-		closeErr := fw.Close()
-		gfxgo.ReleaseFlateWriter(fw)
-		if writeErr != nil {
+		zw := gfxgo.AcquireZlibWriter(scratch, lvl)
+		_, writeErr := zw.Write(data)
+		closeErr := zw.Close()
+		gfxgo.ReleaseZlibWriter(zw)
+		if writeErr != nil || closeErr != nil {
 			if cap(scratch.buf) <= 256<<10 {
 				scratch.buf = scratch.buf[:0]
 				flateScratchPool.Put(scratch)
 			}
-			return nil, writeErr
-		}
-		if closeErr != nil {
-			if cap(scratch.buf) <= 256<<10 {
-				scratch.buf = scratch.buf[:0]
-				flateScratchPool.Put(scratch)
+			if writeErr != nil {
+				return nil, writeErr
 			}
 			return nil, closeErr
 		}
-		scratch.buf = binary.BigEndian.AppendUint32(scratch.buf, pdfAdler32Update(1, data))
 		out := make([]byte, len(scratch.buf))
 		copy(out, scratch.buf)
 		if cap(scratch.buf) <= 256<<10 {
@@ -325,14 +315,10 @@ func CompressFlateInto(dst []byte, level int, data []byte) ([]byte, error) {
 	} else {
 		sw = &sliceWriter{buf: dst}
 	}
-	sw.buf = append(sw.buf, h0, h1)
-	fw := gfxgo.AcquireFlateWriter(sw, lvl)
-	_, writeErr := fw.Write(data)
-	closeErr := fw.Close()
-	gfxgo.ReleaseFlateWriter(fw)
-	if writeErr == nil && closeErr == nil {
-		sw.buf = binary.BigEndian.AppendUint32(sw.buf, pdfAdler32Update(1, data))
-	}
+	zw := gfxgo.AcquireZlibWriter(sw, lvl)
+	_, writeErr := zw.Write(data)
+	closeErr := zw.Close()
+	gfxgo.ReleaseZlibWriter(zw)
 	out := sw.buf
 	sw.buf = nil
 	flateSliceWriterPool.Put(sw)
@@ -452,7 +438,7 @@ func AppendString(dst []byte, data []byte) []byte {
 	return append(dst, ')')
 }
 
-// AppendNumber 将有限浮点数以精简PDF实数格式零分配追加到目标字节切片，省略尾随零与前导零
+// AppendNumber 将有限浮点数以精简PDF实数格式零分配追加到目标字节切片，常规范围走FMA精确整数直写快路，省略尾随零与前导零
 // 入参: dst 目标切片, value 浮点值, prec 最大小数位数
 // 返回: []byte 追加后的切片
 func AppendNumber(dst []byte, value float64, prec int) []byte {
@@ -460,7 +446,110 @@ func AppendNumber(dst []byte, value float64, prec int) []byte {
 		return append(dst, '0')
 	}
 	if value >= -9007199254740992 && value <= 9007199254740992 && math.Trunc(value) == value {
-		return strconv.AppendInt(dst, int64(value), 10)
+		neg := value < 0
+		var u uint64
+		if neg {
+			u = uint64(-value)
+		} else {
+			u = uint64(value)
+		}
+		var buf [20]byte
+		i := len(buf)
+		for u >= 100 {
+			q := u / 100
+			r := (u - q*100) * 2
+			i -= 2
+			buf[i] = pdfDigits200[r]
+			buf[i+1] = pdfDigits200[r+1]
+			u = q
+		}
+		if u >= 10 {
+			r := u * 2
+			i -= 2
+			buf[i] = pdfDigits200[r]
+			buf[i+1] = pdfDigits200[r+1]
+		} else {
+			i--
+			buf[i] = byte('0' + u)
+		}
+		if neg {
+			i--
+			buf[i] = '-'
+		}
+		return append(dst, buf[i:]...)
+	}
+	if prec >= 0 && prec <= 9 {
+		neg := value < 0
+		absVal := value
+		if neg {
+			absVal = -absVal
+		}
+		scale := pdfPow10Float[prec]
+		s := absVal * scale
+		if s < 2251799813685248 {
+			fl := math.Floor(s)
+			n := uint64(fl)
+			diff := math.FMA(absVal, scale, -(fl + 0.5))
+			if diff > 0 || (diff == 0 && n&1 != 0) {
+				n++
+			}
+			if n == 0 {
+				return append(dst, '0')
+			}
+			scaleInt := pdfPow10Uint[prec]
+			intPart := n / scaleInt
+			fracPart := n - intPart*scaleInt
+			var buf [32]byte
+			pos := 20
+			if intPart > 0 {
+				u := intPart
+				for u >= 100 {
+					q := u / 100
+					r := (u - q*100) * 2
+					pos -= 2
+					buf[pos] = pdfDigits200[r]
+					buf[pos+1] = pdfDigits200[r+1]
+					u = q
+				}
+				if u >= 10 {
+					r := u * 2
+					pos -= 2
+					buf[pos] = pdfDigits200[r]
+					buf[pos+1] = pdfDigits200[r+1]
+				} else {
+					pos--
+					buf[pos] = byte('0' + u)
+				}
+			}
+			if neg {
+				pos--
+				buf[pos] = '-'
+			}
+			end := 20
+			if fracPart > 0 {
+				buf[end] = '.'
+				end++
+				fEnd := end + prec
+				u := fracPart
+				j := fEnd
+				for j >= end+2 {
+					q := u / 100
+					r := (u - q*100) * 2
+					j -= 2
+					buf[j] = pdfDigits200[r]
+					buf[j+1] = pdfDigits200[r+1]
+					u = q
+				}
+				if j > end {
+					buf[end] = byte('0' + u)
+				}
+				for fEnd > end && buf[fEnd-1] == '0' {
+					fEnd--
+				}
+				end = fEnd
+			}
+			return append(dst, buf[pos:end]...)
+		}
 	}
 	start := len(dst)
 	dst = strconv.AppendFloat(dst, value, 'f', prec, 64)
@@ -643,13 +732,12 @@ func (w *StreamWriter) WriteStreamBatch(items []StreamBatchItem, workers int) er
 	for g := 0; g < workers; g++ {
 		go func() {
 			defer wg.Done()
-			var fw *gfxgo.FlateWriter
+			var zw *gfxgo.ZlibWriter
 			var buf bytes.Buffer
 			lvl := gfxFlateLevel(normalizeFlateLevel(w.compressLevel))
-			h0, h1 := pdfZlibHeader(lvl)
 			defer func() {
-				if fw != nil {
-					gfxgo.ReleaseFlateWriter(fw)
+				if zw != nil {
+					gfxgo.ReleaseZlibWriter(zw)
 				}
 			}()
 			for {
@@ -667,25 +755,18 @@ func (w *StreamWriter) WriteStreamBatch(items []StreamBatchItem, workers int) er
 					if est := estimateCompressedCapacity(len(it.Data)); buf.Cap() < est {
 						buf.Grow(est)
 					}
-					buf.WriteByte(h0)
-					buf.WriteByte(h1)
-					if fw == nil {
-						fw = gfxgo.AcquireFlateWriter(&buf, lvl)
+					if zw == nil {
+						zw = gfxgo.AcquireZlibWriter(&buf, lvl)
 					} else {
-						fw.Reset(&buf)
+						zw.Reset(&buf)
 					}
-					_, writeErr := fw.Write(it.Data)
-					closeErr := fw.Close()
+					_, writeErr := zw.Write(it.Data)
+					closeErr := zw.Close()
 					if writeErr != nil {
 						results[idx] = batchResult{err: writeErr}
 					} else if closeErr != nil {
 						results[idx] = batchResult{err: closeErr}
 					} else {
-						sum := pdfAdler32Update(1, it.Data)
-						buf.WriteByte(byte(sum >> 24))
-						buf.WriteByte(byte(sum >> 16))
-						buf.WriteByte(byte(sum >> 8))
-						buf.WriteByte(byte(sum))
 						out := make([]byte, buf.Len())
 						copy(out, buf.Bytes())
 						results[idx] = batchResult{payload: out, useFlate: true}
@@ -791,15 +872,15 @@ func (w *StreamWriter) Finish(catalog Dictionary, info Dictionary) (retErr error
 	return w.ctx.Err()
 }
 
-// releaseResources 幂等归还池化的输出缓冲与DEFLATE压缩器
+// releaseResources 幂等归还池化的输出缓冲与zlib压缩器
 func (w *StreamWriter) releaseResources() {
 	if w.out != nil {
 		releaseOutputBufioWriter(w.out)
 		w.out = nil
 	}
-	if w.flateWriter != nil {
-		gfxgo.ReleaseFlateWriter(w.flateWriter)
-		w.flateWriter = nil
+	if w.zlibWriter != nil {
+		gfxgo.ReleaseZlibWriter(w.zlibWriter)
+		w.zlibWriter = nil
 	}
 }
 
@@ -826,65 +907,6 @@ func gfxFlateLevel(level int) int {
 	return level
 }
 
-// pdfZlibHeader 返回指定压缩级别对应的两字节RFC 1950 zlib头(CMF,FLG)
-// 入参: level gfxgo压缩级别[0..9]
-// 返回: byte CMF, byte FLG
-func pdfZlibHeader(level int) (byte, byte) {
-	switch {
-	case level <= 1:
-		return 0x78, 0x01
-	case level <= 5:
-		return 0x78, 0x5E
-	case level == 6:
-		return 0x78, 0x9C
-	default:
-		return 0x78, 0xDA
-	}
-}
-
-// pdfAdler32Update 按RFC 1950增量计算Adler-32校验和，零堆分配并展开8字节累加
-// 入参: sum 当前校验和初值（首段为1）, p 待校验字节切片
-// 返回: uint32 更新后的Adler-32校验和
-func pdfAdler32Update(sum uint32, p []byte) uint32 {
-	const mod = 65521
-	const nmax = 5552
-	s1 := sum & 0xffff
-	s2 := (sum >> 16) & 0xffff
-	for len(p) > 0 {
-		q := p
-		if len(q) > nmax {
-			q = q[:nmax]
-		}
-		p = p[len(q):]
-		for len(q) >= 8 {
-			s1 += uint32(q[0])
-			s2 += s1
-			s1 += uint32(q[1])
-			s2 += s1
-			s1 += uint32(q[2])
-			s2 += s1
-			s1 += uint32(q[3])
-			s2 += s1
-			s1 += uint32(q[4])
-			s2 += s1
-			s1 += uint32(q[5])
-			s2 += s1
-			s1 += uint32(q[6])
-			s2 += s1
-			s1 += uint32(q[7])
-			s2 += s1
-			q = q[8:]
-		}
-		for _, b := range q {
-			s1 += uint32(b)
-			s2 += s1
-		}
-		s1 %= mod
-		s2 %= mod
-	}
-	return s2<<16 | s1
-}
-
 // estimateCompressedCapacity 根据原始数据长度估算Flate输出初始容量以减少扩容
 // 入参: rawLen 原始字节长度
 // 返回: int 建议输出容量
@@ -900,29 +922,6 @@ func estimateCompressedCapacity(rawLen int) int {
 		est = 4 << 20
 	}
 	return est
-}
-
-// acquireFlateWriter 按规范化后的压缩级别从分级池获取并重置zlib写入器
-// 入参: level 合法zlib压缩级别[-2..9], dst 目标输出流
-// 返回: *zlib.Writer 已重置的写入器, error 初始化错误
-func acquireFlateWriter(level int, dst io.Writer) (*zlib.Writer, error) {
-	pool := &flateWriterPools[level-zlib.HuffmanOnly]
-	if v := pool.Get(); v != nil {
-		zw := v.(*zlib.Writer)
-		zw.Reset(dst)
-		return zw, nil
-	}
-	return zlib.NewWriterLevel(dst, level)
-}
-
-// releaseFlateWriter 断开底层输出引用并将zlib写入器归还至对应级别池
-// 入参: level 合法zlib压缩级别[-2..9], zw 待归还写入器
-func releaseFlateWriter(level int, zw *zlib.Writer) {
-	if zw == nil {
-		return
-	}
-	zw.Reset(io.Discard)
-	flateWriterPools[level-zlib.HuffmanOnly].Put(zw)
 }
 
 // Write 将字节切片追加到底层缓冲
@@ -1311,7 +1310,7 @@ func (w *StreamWriter) deflate(data []byte) ([]byte, error) {
 	return w.deflateParts(data, nil)
 }
 
-// deflateParts 复用内部gfxgo高速DEFLATE写入器零分配分段压缩字节切片并返回RFC 1950视图
+// deflateParts 复用内部gfxgo无锁zlib写入器零分配分段压缩字节切片并返回RFC 1950视图
 // 入参: part1 前段字节, part2 后段字节
 // 返回: []byte 压缩视图, error 压缩错误
 func (w *StreamWriter) deflateParts(part1, part2 []byte) ([]byte, error) {
@@ -1320,34 +1319,24 @@ func (w *StreamWriter) deflateParts(part1, part2 []byte) ([]byte, error) {
 		w.zlibBuf.Grow(est)
 	}
 	lvl := gfxFlateLevel(normalizeFlateLevel(w.compressLevel))
-	h0, h1 := pdfZlibHeader(lvl)
-	w.zlibBuf.WriteByte(h0)
-	w.zlibBuf.WriteByte(h1)
-	if w.flateWriter == nil {
-		w.flateWriter = gfxgo.AcquireFlateWriter(&w.zlibBuf, lvl)
+	if w.zlibWriter == nil {
+		w.zlibWriter = gfxgo.AcquireZlibWriter(&w.zlibBuf, lvl)
 	} else {
-		w.flateWriter.Reset(&w.zlibBuf)
+		w.zlibWriter.Reset(&w.zlibBuf)
 	}
-	adler := uint32(1)
 	if len(part1) > 0 {
-		adler = pdfAdler32Update(adler, part1)
-		if _, err := w.flateWriter.Write(part1); err != nil {
+		if _, err := w.zlibWriter.Write(part1); err != nil {
 			return nil, err
 		}
 	}
 	if len(part2) > 0 {
-		adler = pdfAdler32Update(adler, part2)
-		if _, err := w.flateWriter.Write(part2); err != nil {
+		if _, err := w.zlibWriter.Write(part2); err != nil {
 			return nil, err
 		}
 	}
-	if err := w.flateWriter.Close(); err != nil {
+	if err := w.zlibWriter.Close(); err != nil {
 		return nil, err
 	}
-	w.zlibBuf.WriteByte(byte(adler >> 24))
-	w.zlibBuf.WriteByte(byte(adler >> 16))
-	w.zlibBuf.WriteByte(byte(adler >> 8))
-	w.zlibBuf.WriteByte(byte(adler))
 	return w.zlibBuf.Bytes(), nil
 }
 

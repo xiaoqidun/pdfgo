@@ -774,36 +774,50 @@ func (r *Reader) readCalibratedSpace(array Array) (*ColorSpace, error) {
 	if err != nil {
 		return nil, err
 	}
+	return calibratedSpaceFrom(calibrated, gray)
+}
+
+// calibratedSpaceFrom 由已解析的calRGBSpace直接构造D50矩阵曲线ColorSpace，避免重复解析字典与计算幂表
+// 入参: calibrated 已解析校准空间, gray 是否为单通道CalGray
+// 返回: *ColorSpace 颜色变换, error 矩阵有效性错误
+func calibratedSpaceFrom(calibrated *calRGBSpace, gray bool) (*ColorSpace, error) {
 	d65 := bradford([3]float64{.95047, 1, 1.08883})
 	d50 := bradford([3]float64{.9642, 1, .8249})
-	matrix := calRGBSpace{gamma: [3]float64{1, 1, 1}}
-	for i := range matrix.adapt {
-		matrix.adapt[i] = d65[i] / d50[i]
+	var adapt [3]float64
+	for i := range adapt {
+		adapt[i] = d65[i] / d50[i]
 	}
+	var mat [9]float64
 	for c := 0; c < 3; c++ {
 		cone := bradford([3]float64(calibrated.matrix[c*3 : c*3+3]))
 		for i := range cone {
 			cone[i] *= calibrated.adapt[i] * d50[i] / d65[i]
 		}
-		matrix.matrix[c*3] = .9869929*cone[0] - .1470543*cone[1] + .1599627*cone[2]
-		matrix.matrix[c*3+1] = .4323053*cone[0] + .5183603*cone[1] + .0492912*cone[2]
-		matrix.matrix[c*3+2] = -.0085287*cone[0] + .0400428*cone[1] + .9684867*cone[2]
+		mat[c*3] = .9869929*cone[0] - .1470543*cone[1] + .1599627*cone[2]
+		mat[c*3+1] = .4323053*cone[0] + .5183603*cone[1] + .0492912*cone[2]
+		mat[c*3+2] = -.0085287*cone[0] + .0400428*cone[1] + .9684867*cone[2]
 	}
 	cone := bradford(calibrated.offset)
 	for i := range cone {
 		cone[i] *= calibrated.adapt[i] * d50[i] / d65[i]
 	}
-	matrix.offset = [3]float64{.9869929*cone[0] - .1470543*cone[1] + .1599627*cone[2], .4323053*cone[0] + .5183603*cone[1] + .0492912*cone[2], -.0085287*cone[0] + .0400428*cone[1] + .9684867*cone[2]}
-	if !finiteFloats(matrix.matrix[:]) || !finiteFloats(matrix.offset[:]) {
+	offset := [3]float64{.9869929*cone[0] - .1470543*cone[1] + .1599627*cone[2], .4323053*cone[0] + .5183603*cone[1] + .0492912*cone[2], -.0085287*cone[0] + .0400428*cone[1] + .9684867*cone[2]}
+	if !finiteFloats(mat[:]) || !finiteFloats(offset[:]) {
 		return nil, fmt.Errorf("invalid calibrated color space matrix")
 	}
 	profile := &iccColorSpace{absoluteScale: [3]float64{1, 1, 1}}
 	model := Name("DeviceRGB")
 	if gray {
-		profile.gray = &iccGraySpace{matrix: matrix, curve: iccToneCurve{parameters: []float64{calibrated.gamma[0]}}}
+		profile.gray = &iccGraySpace{
+			matrix: calRGBSpace{gamma: [3]float64{1, 1, 1}, matrix: mat, adapt: adapt, offset: offset},
+			curve:  iccToneCurve{parameters: []float64{calibrated.gamma[0]}},
+		}
 		model = "DeviceGray"
 	} else {
-		profile.rgb = &iccRGBSpace{matrix: matrix, inverse: iccInverseMatrix(matrix.matrix)}
+		profile.rgb = &iccRGBSpace{
+			matrix:  calRGBSpace{gamma: [3]float64{1, 1, 1}, matrix: mat, adapt: adapt, offset: offset},
+			inverse: iccInverseMatrix(mat),
+		}
 		for i, gamma := range calibrated.gamma {
 			profile.rgb.curves[i] = iccToneCurve{parameters: []float64{gamma}}
 		}

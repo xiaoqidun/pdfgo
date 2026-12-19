@@ -60,15 +60,23 @@ var mul257FloatLUT = func() [256]float64 {
 	return t
 }()
 
+// imageColorCachePool 复用单次图像解码使用的96KiB精确颜色缓存，配合世代号实现O(1)零清零复用
+var imageColorCachePool = sync.Pool{
+	New: func() any {
+		return &imageColorCache{gen: 1}
+	},
+}
+
 // imageColorEntry 保存完全相同输入分量和背景还原透明度的颜色，包含色键透明度但不叠加遮罩
 type imageColorEntry struct {
 	key   [5]uint16
 	pixel color.NRGBA64
-	valid bool
+	gen   uint32
 }
 
 // imageColorCache 在单次图像解码内固定保存4096项，不近似输入或保留颜色配置文件
 type imageColorCache struct {
+	gen     uint32
 	entries [4096]imageColorEntry
 }
 
@@ -193,6 +201,7 @@ type catmullRomHorizScratch struct {
 	premul []uint16
 	rgb16  []uint16
 	gray   []byte
+	row8   []byte
 	rgba64 []color.RGBA64
 }
 
@@ -238,6 +247,44 @@ type pngDirectSpec struct {
 	plte       []byte
 	palette    []color.NRGBA
 	iccp       []byte
+}
+
+// imageResampleRowReader 为8位1/3/4通道重采样源提供2行滚动缓存与预计算水平映射的零虚调用整行读取器
+type imageResampleRowReader struct {
+	resample   *imageResample
+	rawSource  image.Image
+	srcBounds  image.Rectangle
+	channels   int
+	srcW, srcH int
+	dstW, dstH int
+	xNear      []int32
+	xLeft      []int32
+	xRight     []int32
+	xWeight    []uint16
+	rows       [2][]byte
+	rowY       [2]int
+	valid      [2]bool
+	jpxScratch jpxRowScratch
+}
+
+// acquireImageColorCache 从对象池获取并推进世代号以O(1)逻辑清空颜色缓存
+// 返回: *imageColorCache 可用颜色缓存
+func acquireImageColorCache() *imageColorCache {
+	c := imageColorCachePool.Get().(*imageColorCache)
+	c.gen++
+	if c.gen == 0 {
+		clear(c.entries[:])
+		c.gen = 1
+	}
+	return c
+}
+
+// releaseImageColorCache 将颜色缓存归还对象池以供后续图像解码复用
+// 入参: c 待归还缓存
+func releaseImageColorCache(c *imageColorCache) {
+	if c != nil {
+		imageColorCachePool.Put(c)
+	}
 }
 
 // entry 定位颜色缓存，完整分量用于核对散列碰撞
@@ -546,8 +593,39 @@ func (i *ImageComponents) TintsAt(x, y int) []uint16 {
 // 入参: x 横坐标, y 纵坐标
 // 返回: [4]float64 非预乘颜色, float64 透明度
 func (i *ImageComponents) ValuesAt(x, y int) ([4]float64, float64) {
+	if i != nil && i.view == nil && i.Space != nil && i.Space.Model == "DeviceRGB" {
+		w := i.Rect.Max.X - i.Rect.Min.X
+		h := i.Rect.Max.Y - i.Rect.Min.Y
+		if uint(w|h) < 1<<28 {
+			dx := x - i.Rect.Min.X
+			dy := y - i.Rect.Min.Y
+			if uint(dx) < uint(w) && uint(dy) < uint(h) {
+				off := (uint64(dy)*uint64(w) + uint64(dx)) * 4
+				if off+3 < uint64(len(i.Pix)) {
+					pix := i.Pix[off:]
+					const inv65535 = 1.0 / 65535.0
+					return [4]float64{float64(pix[0]) * inv65535, float64(pix[1]) * inv65535, float64(pix[2]) * inv65535, 0}, float64(pix[3]) * inv65535
+				}
+			}
+			return [4]float64{}, 0
+		}
+	}
+	return i.valuesAtSlow(x, y)
+}
+
+// valuesAtSlow 处理非DeviceRGB、延迟视图及超大尺寸坐标的像素分量读取
+// 入参: x 横坐标, y 纵坐标
+// 返回: [4]float64 非预乘颜色, float64 透明度
+func (i *ImageComponents) valuesAtSlow(x, y int) ([4]float64, float64) {
 	var values [4]float64
-	if i == nil || x < i.Rect.Min.X || x >= i.Rect.Max.X || y < i.Rect.Min.Y || y >= i.Rect.Max.Y {
+	if i == nil {
+		return values, 0
+	}
+	w := i.Rect.Max.X - i.Rect.Min.X
+	h := i.Rect.Max.Y - i.Rect.Min.Y
+	dx := x - i.Rect.Min.X
+	dy := y - i.Rect.Min.Y
+	if uint(dx) >= uint(w) || uint(dy) >= uint(h) || w <= 0 || h <= 0 {
 		return values, 0
 	}
 	if i.view != nil {
@@ -558,38 +636,45 @@ func (i *ImageComponents) ValuesAt(x, y int) ([4]float64, float64) {
 		return values, 0
 	}
 	stride := channels + 1
-	w := uint64(i.Rect.Max.X - i.Rect.Min.X)
-	dy := uint64(y - i.Rect.Min.Y)
-	dx := uint64(x - i.Rect.Min.X)
-	hi, prod := bits.Mul64(dy, w)
-	if hi != 0 || prod > math.MaxUint64-dx {
-		return values, 0
+	var off uint64
+	if uint(w|h) < 1<<28 {
+		off = (uint64(dy)*uint64(w) + uint64(dx)) * uint64(stride)
+	} else {
+		hi, prod := bits.Mul64(uint64(dy), uint64(w))
+		if hi != 0 || prod > math.MaxUint64-uint64(dx) {
+			return values, 0
+		}
+		var hi2 uint64
+		hi2, off = bits.Mul64(prod+uint64(dx), uint64(stride))
+		if hi2 != 0 {
+			return values, 0
+		}
 	}
-	hi2, off := bits.Mul64(prod+dx, uint64(stride))
-	if hi2 != 0 || off+uint64(stride) > uint64(len(i.Pix)) {
+	if off+uint64(stride) > uint64(len(i.Pix)) {
 		return values, 0
 	}
 	pix := i.Pix[off : off+uint64(stride) : off+uint64(stride)]
+	const inv65535 = 1.0 / 65535.0
 	switch channels {
-	case 3:
-		values[0] = float64(pix[0]) / 65535
-		values[1] = float64(pix[1]) / 65535
-		values[2] = float64(pix[2]) / 65535
-		return values, float64(pix[3]) / 65535
 	case 4:
-		values[0] = float64(pix[0]) / 65535
-		values[1] = float64(pix[1]) / 65535
-		values[2] = float64(pix[2]) / 65535
-		values[3] = float64(pix[3]) / 65535
-		return values, float64(pix[4]) / 65535
+		values[0] = float64(pix[0]) * inv65535
+		values[1] = float64(pix[1]) * inv65535
+		values[2] = float64(pix[2]) * inv65535
+		values[3] = float64(pix[3]) * inv65535
+		return values, float64(pix[4]) * inv65535
+	case 3:
+		values[0] = float64(pix[0]) * inv65535
+		values[1] = float64(pix[1]) * inv65535
+		values[2] = float64(pix[2]) * inv65535
+		return values, float64(pix[3]) * inv65535
 	case 1:
-		values[0] = float64(pix[0]) / 65535
-		return values, float64(pix[1]) / 65535
+		values[0] = float64(pix[0]) * inv65535
+		return values, float64(pix[1]) * inv65535
 	default:
 		for c := range channels {
-			values[c] = float64(pix[c]) / 65535
+			values[c] = float64(pix[c]) * inv65535
 		}
-		return values, float64(pix[channels]) / 65535
+		return values, float64(pix[channels]) * inv65535
 	}
 }
 
@@ -1021,7 +1106,7 @@ func (s *imageComponentView) valuesAt(x, y int) ([4]float64, float64) {
 			}
 			return values, a
 		case s.srcYCbCr != nil:
-			r, g, b := color.YCbCrToRGB(
+			r, g, b := ycbcrToRGB8(
 				s.srcYCbCr.Y[s.srcYCbCr.YOffset(x, y)],
 				s.srcYCbCr.Cb[s.srcYCbCr.COffset(x, y)],
 				s.srcYCbCr.Cr[s.srcYCbCr.COffset(x, y)],
@@ -2948,6 +3033,114 @@ func computeCatmullRomHorizRow(ctx context.Context, dst [][4]float64, src image.
 			inv := span.invTotalWeightFFFF
 			dst[dx] = [4]float64{pr * inv, pg * inv, pb * inv, pa * inv}
 		}
+	case *packedRGB8Image:
+		row := s.data[(y-bounds.Min.Y)*s.stride:]
+		for dx, span := range spans {
+			hc := contribs[span.start:span.end]
+			var pr, pg, pb, pa float64
+			if len(hc) > 512 {
+				for i, c := range hc {
+					if i&255 == 255 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					off := c.coord * 3
+					w := c.weight
+					pr += mul257FloatLUT[row[off]] * w
+					pg += mul257FloatLUT[row[off+1]] * w
+					pb += mul257FloatLUT[row[off+2]] * w
+					pa += 65535.0 * w
+				}
+			} else {
+				for _, c := range hc {
+					off := c.coord * 3
+					w := c.weight
+					pr += mul257FloatLUT[row[off]] * w
+					pg += mul257FloatLUT[row[off+1]] * w
+					pb += mul257FloatLUT[row[off+2]] * w
+					pa += 65535.0 * w
+				}
+			}
+			inv := span.invTotalWeightFFFF
+			dst[dx] = [4]float64{pr * inv, pg * inv, pb * inv, pa * inv}
+		}
+	case *deviceSampleImage:
+		if s.canWriteRowRGBA8() {
+			if cap(scratch.row8) < srcW*4 {
+				scratch.row8 = make([]byte, srcW*4)
+			}
+			row := scratch.row8[:srcW*4]
+			if s.writeRowRGBA8(row, y, false) {
+				if cap(scratch.premul) < srcW*4 {
+					scratch.premul = make([]uint16, srcW*4)
+				}
+				pm := scratch.premul[:srcW*4]
+				for sx := 0; sx < srcW; sx++ {
+					so := sx * 4
+					a := row[so+3]
+					if a == 255 {
+						pm[so] = uint16(row[so]) * 257
+						pm[so+1] = uint16(row[so+1]) * 257
+						pm[so+2] = uint16(row[so+2]) * 257
+						pm[so+3] = 0xffff
+					} else if a == 0 {
+						pm[so], pm[so+1], pm[so+2], pm[so+3] = 0, 0, 0, 0
+					} else {
+						a32 := uint32(a)
+						pm[so] = uint16((uint32(row[so]) * 257 * a32) / 255)
+						pm[so+1] = uint16((uint32(row[so+1]) * 257 * a32) / 255)
+						pm[so+2] = uint16((uint32(row[so+2]) * 257 * a32) / 255)
+						pm[so+3] = uint16(a) * 257
+					}
+				}
+				for dx, span := range spans {
+					hc := contribs[span.start:span.end]
+					var pr, pg, pb, pa float64
+					for i, c := range hc {
+						if len(hc) > 512 && i&255 == 255 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						off := c.coord * 4
+						w := c.weight
+						pr += float64(pm[off]) * w
+						pg += float64(pm[off+1]) * w
+						pb += float64(pm[off+2]) * w
+						pa += float64(pm[off+3]) * w
+					}
+					inv := span.invTotalWeightFFFF
+					dst[dx] = [4]float64{pr * inv, pg * inv, pb * inv, pa * inv}
+				}
+				return nil
+			}
+		}
+		if cap(scratch.rgba64) < srcW {
+			scratch.rgba64 = make([]color.RGBA64, srcW)
+		}
+		line := scratch.rgba64[:srcW]
+		for sx := 0; sx < srcW; sx++ {
+			if sx&255 == 255 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			line[sx] = s.RGBA64At(bounds.Min.X+sx, y)
+		}
+		for dx, span := range spans {
+			var pr, pg, pb, pa float64
+			for _, c := range contribs[span.start:span.end] {
+				pu := line[c.coord]
+				w := c.weight
+				pr += float64(pu.R) * w
+				pg += float64(pu.G) * w
+				pb += float64(pu.B) * w
+				pa += float64(pu.A) * w
+			}
+			inv := span.invTotalWeightFFFF
+			dst[dx] = [4]float64{pr * inv, pg * inv, pb * inv, pa * inv}
+		}
 	case *jbig2.Image:
 		if cap(scratch.gray) < srcW {
 			scratch.gray = make([]byte, srcW)
@@ -3869,6 +4062,17 @@ func imageNRGBA64At(source image.Image, x, y int) color.NRGBA64 {
 			return color.NRGBA64{}
 		}
 		return imageNRGBASample(s.Palette[idx])
+	case *packedRGB8Image:
+		if x < s.rect.Min.X || x >= s.rect.Max.X || y < s.rect.Min.Y || y >= s.rect.Max.Y {
+			return color.NRGBA64{}
+		}
+		off := (y-s.rect.Min.Y)*s.stride + (x-s.rect.Min.X)*3
+		return color.NRGBA64{
+			R: uint16(s.data[off]) * 257,
+			G: uint16(s.data[off+1]) * 257,
+			B: uint16(s.data[off+2]) * 257,
+			A: 65535,
+		}
 	case *packedGrayImage:
 		if !image.Pt(x, y).In(s.rect) {
 			return color.NRGBA64{}
@@ -3943,7 +4147,11 @@ func imageUnpremultiply(c color.RGBA64) color.NRGBA64 {
 // 入参: x 横向坐标, y 纵向坐标
 // 返回: color.NRGBA64 非预乘颜色
 func (s *imageResample) NRGBA64At(x, y int) color.NRGBA64 {
-	if !image.Pt(x, y).In(s.bounds) {
+	dstW := s.bounds.Max.X - s.bounds.Min.X
+	dstH := s.bounds.Max.Y - s.bounds.Min.Y
+	dx := x - s.bounds.Min.X
+	dy := y - s.bounds.Min.Y
+	if uint(dx) >= uint(dstW) || uint(dy) >= uint(dstH) || dstW <= 0 || dstH <= 0 {
 		return color.NRGBA64{}
 	}
 	b := s.source.Bounds()
@@ -3953,16 +4161,23 @@ func (s *imageResample) NRGBA64At(x, y int) color.NRGBA64 {
 	if s.interpolate {
 		return imageUnpremultiply(s.RGBA64At(x, y))
 	}
-	sx := (float64(x-s.bounds.Min.X)+.5)*float64(b.Dx())/float64(s.bounds.Dx()) - .5
-	sy := (float64(y-s.bounds.Min.Y)+.5)*float64(b.Dy())/float64(s.bounds.Dy()) - .5
-	return imageNRGBA64At(s.source, b.Min.X+min(b.Dx()-1, max(0, int(math.Floor(sx+.5)))), b.Min.Y+min(b.Dy()-1, max(0, int(math.Floor(sy+.5)))))
+	srcW, srcH := b.Dx(), b.Dy()
+	sx := (float64(dx)+.5)*float64(srcW)/float64(dstW) - .5
+	sy := (float64(dy)+.5)*float64(srcH)/float64(dstH) - .5
+	px := b.Min.X + min(srcW-1, max(0, int(math.Floor(sx+.5))))
+	py := b.Min.Y + min(srcH-1, max(0, int(math.Floor(sy+.5))))
+	return imageNRGBA64At(s.source, px, py)
 }
 
-// RGBA64At 直接重采样预乘颜色，不经过反预乘往返，保留原始四色和专色插值
+// RGBA64At 直接重采样预乘颜色，展开2x2双线性插值并对常见底层类型直读，不经过反预乘往返
 // 入参: x 横向坐标, y 纵向坐标
 // 返回: color.RGBA64 预乘颜色
 func (s *imageResample) RGBA64At(x, y int) color.RGBA64 {
-	if !image.Pt(x, y).In(s.bounds) {
+	dstW := s.bounds.Max.X - s.bounds.Min.X
+	dstH := s.bounds.Max.Y - s.bounds.Min.Y
+	dx := x - s.bounds.Min.X
+	dy := y - s.bounds.Min.Y
+	if uint(dx) >= uint(dstW) || uint(dy) >= uint(dstH) || dstW <= 0 || dstH <= 0 {
 		return color.RGBA64{}
 	}
 	b := s.source.Bounds()
@@ -3979,30 +4194,368 @@ func (s *imageResample) RGBA64At(x, y int) color.RGBA64 {
 			}
 		}
 	}
-	sx := (float64(x-s.bounds.Min.X)+.5)*float64(b.Dx())/float64(s.bounds.Dx()) - .5
-	sy := (float64(y-s.bounds.Min.Y)+.5)*float64(b.Dy())/float64(s.bounds.Dy()) - .5
+	srcW, srcH := b.Dx(), b.Dy()
+	sx := (float64(dx)+.5)*float64(srcW)/float64(dstW) - .5
+	sy := (float64(dy)+.5)*float64(srcH)/float64(dstH) - .5
 	if !s.interpolate {
-		return imageRGBA64At(s.source, b.Min.X+min(b.Dx()-1, max(0, int(math.Floor(sx+.5)))), b.Min.Y+min(b.Dy()-1, max(0, int(math.Floor(sy+.5)))))
+		return imageRGBA64At(s.source, b.Min.X+min(srcW-1, max(0, int(math.Floor(sx+.5)))), b.Min.Y+min(srcH-1, max(0, int(math.Floor(sy+.5)))))
 	}
 	x0, y0 := int(math.Floor(sx)), int(math.Floor(sy))
 	fx, fy := sx-float64(x0), sy-float64(y0)
-	var values [4]float64
-	for dy := 0; dy < 2; dy++ {
-		for dx := 0; dx < 2; dx++ {
-			wx, wy := 1-fx, 1-fy
-			if dx == 1 {
-				wx = fx
-			}
-			if dy == 1 {
-				wy = fy
-			}
-			pixel := imageRGBA64At(s.source, b.Min.X+min(b.Dx()-1, max(0, x0+dx)), b.Min.Y+min(b.Dy()-1, max(0, y0+dy)))
-			for c, value := range [4]uint16{pixel.R, pixel.G, pixel.B, pixel.A} {
-				values[c] += float64(value) * wx * wy
-			}
+	px0 := b.Min.X + min(srcW-1, max(0, x0))
+	px1 := b.Min.X + min(srcW-1, max(0, x0+1))
+	py0 := b.Min.Y + min(srcH-1, max(0, y0))
+	py1 := b.Min.Y + min(srcH-1, max(0, y0+1))
+	w00 := (1 - fx) * (1 - fy)
+	w10 := fx * (1 - fy)
+	w01 := (1 - fx) * fy
+	w11 := fx * fy
+	var p00, p10, p01, p11 color.RGBA64
+	switch src := s.source.(type) {
+	case *image.RGBA:
+		o00, o10 := src.PixOffset(px0, py0), src.PixOffset(px1, py0)
+		o01, o11 := src.PixOffset(px0, py1), src.PixOffset(px1, py1)
+		p00 = color.RGBA64{R: uint16(src.Pix[o00]) * 257, G: uint16(src.Pix[o00+1]) * 257, B: uint16(src.Pix[o00+2]) * 257, A: uint16(src.Pix[o00+3]) * 257}
+		p10 = color.RGBA64{R: uint16(src.Pix[o10]) * 257, G: uint16(src.Pix[o10+1]) * 257, B: uint16(src.Pix[o10+2]) * 257, A: uint16(src.Pix[o10+3]) * 257}
+		p01 = color.RGBA64{R: uint16(src.Pix[o01]) * 257, G: uint16(src.Pix[o01+1]) * 257, B: uint16(src.Pix[o01+2]) * 257, A: uint16(src.Pix[o01+3]) * 257}
+		p11 = color.RGBA64{R: uint16(src.Pix[o11]) * 257, G: uint16(src.Pix[o11+1]) * 257, B: uint16(src.Pix[o11+2]) * 257, A: uint16(src.Pix[o11+3]) * 257}
+	case *packedRGB8Image:
+		o00, o10 := (py0-b.Min.Y)*src.stride+(px0-b.Min.X)*3, (py0-b.Min.Y)*src.stride+(px1-b.Min.X)*3
+		o01, o11 := (py1-b.Min.Y)*src.stride+(px0-b.Min.X)*3, (py1-b.Min.Y)*src.stride+(px1-b.Min.X)*3
+		p00 = color.RGBA64{R: uint16(src.data[o00]) * 257, G: uint16(src.data[o00+1]) * 257, B: uint16(src.data[o00+2]) * 257, A: 65535}
+		p10 = color.RGBA64{R: uint16(src.data[o10]) * 257, G: uint16(src.data[o10+1]) * 257, B: uint16(src.data[o10+2]) * 257, A: 65535}
+		p01 = color.RGBA64{R: uint16(src.data[o01]) * 257, G: uint16(src.data[o01+1]) * 257, B: uint16(src.data[o01+2]) * 257, A: 65535}
+		p11 = color.RGBA64{R: uint16(src.data[o11]) * 257, G: uint16(src.data[o11+1]) * 257, B: uint16(src.data[o11+2]) * 257, A: 65535}
+	case *image.Gray:
+		v00 := uint16(src.Pix[src.PixOffset(px0, py0)]) * 257
+		v10 := uint16(src.Pix[src.PixOffset(px1, py0)]) * 257
+		v01 := uint16(src.Pix[src.PixOffset(px0, py1)]) * 257
+		v11 := uint16(src.Pix[src.PixOffset(px1, py1)]) * 257
+		v := uint16(math.Round(float64(v00)*w00 + float64(v10)*w10 + float64(v01)*w01 + float64(v11)*w11))
+		return color.RGBA64{R: v, G: v, B: v, A: 65535}
+	default:
+		p00 = imageRGBA64At(s.source, px0, py0)
+		p10 = imageRGBA64At(s.source, px1, py0)
+		p01 = imageRGBA64At(s.source, px0, py1)
+		p11 = imageRGBA64At(s.source, px1, py1)
+	}
+	return color.RGBA64{
+		R: uint16(math.Round(float64(p00.R)*w00 + float64(p10.R)*w10 + float64(p01.R)*w01 + float64(p11.R)*w11)),
+		G: uint16(math.Round(float64(p00.G)*w00 + float64(p10.G)*w10 + float64(p01.G)*w01 + float64(p11.G)*w11)),
+		B: uint16(math.Round(float64(p00.B)*w00 + float64(p10.B)*w10 + float64(p01.B)*w01 + float64(p11.B)*w11)),
+		A: uint16(math.Round(float64(p00.A)*w00 + float64(p10.A)*w10 + float64(p01.A)*w01 + float64(p11.A)*w11)),
+	}
+}
+
+// unwrapOpaqueResampleSource 解包外层无遮罩无调色板非透明deviceSampleImage以暴露底层原生像素切片
+// 入参: src 原始图像
+// 返回: image.Image 底层原生图像
+func unwrapOpaqueResampleSource(src image.Image) image.Image {
+	if ds, ok := src.(*deviceSampleImage); ok && ds.mask == nil && ds.palette == nil && !ds.embedded && ds.source != nil {
+		return ds.source
+	}
+	return src
+}
+
+// canReadPackedSourceRow8 判断底层图像是否支持按1/3/4通道8位紧凑字节整行直读
+// 入参: src 底层源图像, channels 通道数(1/3/4), allowNRGBA 是否允许将NRGBA视作不透明3通道
+// 返回: bool 是否支持整行直读
+func canReadPackedSourceRow8(src image.Image, channels int, allowNRGBA bool) bool {
+	switch channels {
+	case 1:
+		switch s := src.(type) {
+		case *image.Gray, *packedGrayImage, *mappedGrayImage:
+			return true
+		case *jpxSampleImage:
+			return !s.ycc && !s.cmyk && len(s.channels) == 1 && s.channelsMax8(false)
+		}
+	case 3:
+		switch s := src.(type) {
+		case *packedRGB8Image, *image.YCbCr:
+			return true
+		case *image.NRGBA:
+			return allowNRGBA
+		case *jpxSampleImage:
+			return !s.cmyk && len(s.channels) == 3 && s.channelsMax8(false)
+		}
+	case 4:
+		switch s := src.(type) {
+		case *image.CMYK:
+			return true
+		case *packedCMYKImage:
+			return s.depth == 8
+		case *jpxSampleImage:
+			return !s.ycc && len(s.channels) == 4 && s.channelsMax8(false)
 		}
 	}
-	return color.RGBA64{R: uint16(math.Round(values[0])), G: uint16(math.Round(values[1])), B: uint16(math.Round(values[2])), A: uint16(math.Round(values[3]))}
+	return false
+}
+
+// newImageResampleRowReader 为8位1/3/4通道重采样图像构造行级读取器，不满足条件时返回nil
+// 入参: r 重采样图像, channels 通道数(1/3/4), allowNRGBA 是否允许将NRGBA视作不透明3通道
+// 返回: *imageResampleRowReader 行级重采样读取器
+func newImageResampleRowReader(r *imageResample, channels int, allowNRGBA bool) *imageResampleRowReader {
+	if r == nil || r.source == nil || (channels != 1 && channels != 3 && channels != 4) {
+		return nil
+	}
+	raw := unwrapOpaqueResampleSource(r.source)
+	if !canReadPackedSourceRow8(raw, channels, allowNRGBA) {
+		return nil
+	}
+	sb := raw.Bounds()
+	srcW, srcH := sb.Dx(), sb.Dy()
+	dstW, dstH := r.bounds.Dx(), r.bounds.Dy()
+	if srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 {
+		return nil
+	}
+	rr := &imageResampleRowReader{
+		resample:  r,
+		rawSource: raw,
+		srcBounds: sb,
+		channels:  channels,
+		srcW:      srcW,
+		srcH:      srcH,
+		dstW:      dstW,
+		dstH:      dstH,
+	}
+	if sb == r.bounds {
+		return rr
+	}
+	scaleX := float64(srcW) / float64(dstW)
+	if !r.interpolate {
+		rr.rows[0] = make([]byte, srcW*channels)
+		rr.xNear = make([]int32, dstW)
+		for x := range dstW {
+			sxF := (float64(x)+.5)*scaleX - .5
+			sx := min(srcW-1, max(0, int(math.Floor(sxF+.5))))
+			rr.xNear[x] = int32(sx * channels)
+		}
+		return rr
+	}
+	rr.rows[0] = make([]byte, srcW*channels)
+	rr.rows[1] = make([]byte, srcW*channels)
+	rr.xLeft = make([]int32, dstW)
+	rr.xRight = make([]int32, dstW)
+	rr.xWeight = make([]uint16, dstW)
+	for x := range dstW {
+		sxF := (float64(x)+.5)*scaleX - .5
+		x0 := int(math.Floor(sxF))
+		fx := sxF - float64(x0)
+		rr.xLeft[x] = int32(min(srcW-1, max(0, x0)) * channels)
+		rr.xRight[x] = int32(min(srcW-1, max(0, x0+1)) * channels)
+		rr.xWeight[x] = uint16(math.Round(fx * 32768))
+	}
+	return rr
+}
+
+// readSourceRow 按底层源图像具体类型整行提取8位1/3/4通道紧凑字节
+// 入参: ctx 取消Context, dst 目标源行缓冲, sy 源行绝对纵坐标
+// 返回: error 读取或取消错误
+func (rr *imageResampleRowReader) readSourceRow(ctx context.Context, dst []byte, sy int) error {
+	b := rr.srcBounds
+	w := rr.srcW
+	switch rr.channels {
+	case 1:
+		if s, ok := rr.rawSource.(*jpxSampleImage); ok {
+			if okRead, err := s.readRowPacked8(ctx, dst[:w], sy, false, &rr.jpxScratch); err != nil {
+				return err
+			} else if okRead {
+				return nil
+			}
+		}
+		readGraySourceRow8(rr.rawSource, dst[:w], sy)
+		return nil
+	case 3:
+		out := dst[:w*3]
+		switch s := rr.rawSource.(type) {
+		case *packedRGB8Image:
+			off := (sy - b.Min.Y) * s.stride
+			copy(out, s.data[off:off+w*3])
+		case *image.NRGBA:
+			row := s.Pix[s.PixOffset(b.Min.X, sy):]
+			for x := range w {
+				si, di := x*4, x*3
+				out[di], out[di+1], out[di+2] = row[si], row[si+1], row[si+2]
+			}
+		case *image.YCbCr:
+			yRow := s.Y[s.YOffset(b.Min.X, sy):]
+			cOff := s.COffset(b.Min.X, sy)
+			cbRow, crRow := s.Cb[cOff:], s.Cr[cOff:]
+			shiftX := uint(0)
+			switch s.SubsampleRatio {
+			case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+				shiftX = 1
+			case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+				shiftX = 2
+			}
+			cBaseX := b.Min.X >> shiftX
+			for x := range w {
+				ci := ((b.Min.X + x) >> shiftX) - cBaseX
+				r, g, bl := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+				di := x * 3
+				out[di], out[di+1], out[di+2] = r, g, bl
+			}
+		case *jpxSampleImage:
+			okRead, err := s.readRowPacked8(ctx, out, sy, false, &rr.jpxScratch)
+			if err != nil {
+				return err
+			}
+			if !okRead {
+				for x := range w {
+					sp := s.NRGBA64At(b.Min.X+x, sy)
+					di := x * 3
+					out[di], out[di+1], out[di+2] = uint8(sp.R>>8), uint8(sp.G>>8), uint8(sp.B>>8)
+				}
+			}
+		}
+		return nil
+	case 4:
+		out := dst[:w*4]
+		switch s := rr.rawSource.(type) {
+		case *image.CMYK:
+			off := s.PixOffset(b.Min.X, sy)
+			copy(out, s.Pix[off:off+w*4])
+		case *packedCMYKImage:
+			off := (sy - b.Min.Y) * s.stride
+			copy(out, s.data[off:off+w*4])
+		case *jpxSampleImage:
+			okRead, err := s.readRowPacked8(ctx, out, sy, false, &rr.jpxScratch)
+			if err != nil {
+				return err
+			}
+			if !okRead {
+				for x := range w {
+					p := s.pixel(b.Min.X+x, sy)
+					di := x * 4
+					out[di], out[di+1], out[di+2], out[di+3] = uint8(p.values[0]>>8), uint8(p.values[1]>>8), uint8(p.values[2]>>8), uint8(p.values[3]>>8)
+				}
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
+// readRow 输出重采样后的第y行8位紧凑像素，垂直滑动复用源行缓冲消除重复解码
+// 入参: ctx 取消Context, dst 目标输出行切片, y 输出行绝对纵坐标
+// 返回: error 读取或取消错误
+func (rr *imageResampleRowReader) readRow(ctx context.Context, dst []byte, y int) error {
+	if rr.srcBounds == rr.resample.bounds {
+		return rr.readSourceRow(ctx, dst, y)
+	}
+	b := rr.srcBounds
+	syF := (float64(y-rr.resample.bounds.Min.Y)+.5)*float64(rr.srcH)/float64(rr.dstH) - .5
+	if !rr.resample.interpolate {
+		sy := b.Min.Y + min(rr.srcH-1, max(0, int(math.Floor(syF+.5))))
+		if !rr.valid[0] || rr.rowY[0] != sy {
+			if err := rr.readSourceRow(ctx, rr.rows[0], sy); err != nil {
+				return err
+			}
+			rr.rowY[0] = sy
+			rr.valid[0] = true
+		}
+		r0 := rr.rows[0]
+		xNear := rr.xNear
+		switch rr.channels {
+		case 1:
+			out := dst[:rr.dstW]
+			for x, off := range xNear {
+				out[x] = r0[off]
+			}
+		case 3:
+			out := dst[:rr.dstW*3]
+			for x, off := range xNear {
+				di := x * 3
+				out[di], out[di+1], out[di+2] = r0[off], r0[off+1], r0[off+2]
+			}
+		case 4:
+			out := dst[:rr.dstW*4]
+			for x, off := range xNear {
+				di := x * 4
+				out[di], out[di+1], out[di+2], out[di+3] = r0[off], r0[off+1], r0[off+2], r0[off+3]
+			}
+		}
+		return nil
+	}
+	y0 := int(math.Floor(syF))
+	wy := uint32(math.Round((syF - float64(y0)) * 32768))
+	wy0 := 32768 - wy
+	sy0 := b.Min.Y + min(rr.srcH-1, max(0, y0))
+	sy1 := b.Min.Y + min(rr.srcH-1, max(0, y0+1))
+	if rr.valid[1] && rr.rowY[1] == sy0 {
+		rr.rows[0], rr.rows[1] = rr.rows[1], rr.rows[0]
+		rr.rowY[0], rr.rowY[1] = rr.rowY[1], rr.rowY[0]
+		rr.valid[0], rr.valid[1] = rr.valid[1], rr.valid[0]
+	}
+	if !rr.valid[0] || rr.rowY[0] != sy0 {
+		if err := rr.readSourceRow(ctx, rr.rows[0], sy0); err != nil {
+			return err
+		}
+		rr.rowY[0] = sy0
+		rr.valid[0] = true
+	}
+	var r1 []byte
+	if sy1 == sy0 {
+		r1 = rr.rows[0]
+	} else {
+		if !rr.valid[1] || rr.rowY[1] != sy1 {
+			if err := rr.readSourceRow(ctx, rr.rows[1], sy1); err != nil {
+				return err
+			}
+			rr.rowY[1] = sy1
+			rr.valid[1] = true
+		}
+		r1 = rr.rows[1]
+	}
+	r0 := rr.rows[0]
+	xLeft, xRight, xWeight := rr.xLeft, rr.xRight, rr.xWeight
+	switch rr.channels {
+	case 1:
+		out := dst[:rr.dstW]
+		for x := range rr.dstW {
+			l, r, wx := xLeft[x], xRight[x], uint32(xWeight[x])
+			wx0 := 32768 - wx
+			top := uint32(r0[l])*wx0 + uint32(r0[r])*wx
+			bot := uint32(r1[l])*wx0 + uint32(r1[r])*wx
+			out[x] = byte((uint64(top)*uint64(wy0) + uint64(bot)*uint64(wy) + (1 << 29)) >> 30)
+		}
+	case 3:
+		out := dst[:rr.dstW*3]
+		for x := range rr.dstW {
+			l, r, wx := xLeft[x], xRight[x], uint32(xWeight[x])
+			wx0 := 32768 - wx
+			di := x * 3
+			t0 := uint32(r0[l])*wx0 + uint32(r0[r])*wx
+			b0 := uint32(r1[l])*wx0 + uint32(r1[r])*wx
+			out[di] = byte((uint64(t0)*uint64(wy0) + uint64(b0)*uint64(wy) + (1 << 29)) >> 30)
+			t1 := uint32(r0[l+1])*wx0 + uint32(r0[r+1])*wx
+			b1 := uint32(r1[l+1])*wx0 + uint32(r1[r+1])*wx
+			out[di+1] = byte((uint64(t1)*uint64(wy0) + uint64(b1)*uint64(wy) + (1 << 29)) >> 30)
+			t2 := uint32(r0[l+2])*wx0 + uint32(r0[r+2])*wx
+			b2 := uint32(r1[l+2])*wx0 + uint32(r1[r+2])*wx
+			out[di+2] = byte((uint64(t2)*uint64(wy0) + uint64(b2)*uint64(wy) + (1 << 29)) >> 30)
+		}
+	case 4:
+		out := dst[:rr.dstW*4]
+		for x := range rr.dstW {
+			l, r, wx := xLeft[x], xRight[x], uint32(xWeight[x])
+			wx0 := 32768 - wx
+			di := x * 4
+			t0 := uint32(r0[l])*wx0 + uint32(r0[r])*wx
+			b0 := uint32(r1[l])*wx0 + uint32(r1[r])*wx
+			out[di] = byte((uint64(t0)*uint64(wy0) + uint64(b0)*uint64(wy) + (1 << 29)) >> 30)
+			t1 := uint32(r0[l+1])*wx0 + uint32(r0[r+1])*wx
+			b1 := uint32(r1[l+1])*wx0 + uint32(r1[r+1])*wx
+			out[di+1] = byte((uint64(t1)*uint64(wy0) + uint64(b1)*uint64(wy) + (1 << 29)) >> 30)
+			t2 := uint32(r0[l+2])*wx0 + uint32(r0[r+2])*wx
+			b2 := uint32(r1[l+2])*wx0 + uint32(r1[r+2])*wx
+			out[di+2] = byte((uint64(t2)*uint64(wy0) + uint64(b2)*uint64(wy) + (1 << 29)) >> 30)
+			t3 := uint32(r0[l+3])*wx0 + uint32(r0[r+3])*wx
+			b3 := uint32(r1[l+3])*wx0 + uint32(r1[r+3])*wx
+			out[di+3] = byte((uint64(t3)*uint64(wy0) + uint64(b3)*uint64(wy) + (1 << 29)) >> 30)
+		}
+	}
+	return nil
 }
 
 // readGraySourceRow8 将任意灰度源图像的指定行批量读取为8位通道值

@@ -16,7 +16,6 @@ package pdfgo
 
 import (
 	"bytes"
-	"compress/zlib"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -27,6 +26,8 @@ import (
 	"math"
 	"os"
 	"slices"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
 // ImageWriteOptions 保存图像创建与替换参数
@@ -320,7 +321,7 @@ func encodePDFPaletted(ctx context.Context, img *image.Paletted, options ImageWr
 	var pixels, alpha bytes.Buffer
 	colorWriter := imageCompressor(&pixels)
 	defer releaseImageCompressor(colorWriter)
-	var alphaWriter *zlib.Writer
+	var alphaWriter *gfxgo.ZlibWriter
 	defer func() {
 		if alphaWriter != nil {
 			releaseImageCompressor(alphaWriter)
@@ -538,7 +539,7 @@ func encodePDFImagePass(ctx context.Context, img image.Image, bounds image.Recta
 	var pixels, alpha bytes.Buffer
 	colorWriter := imageCompressor(&pixels)
 	defer releaseImageCompressor(colorWriter)
-	var alphaWriter *zlib.Writer
+	var alphaWriter *gfxgo.ZlibWriter
 	defer func() {
 		if alphaWriter != nil {
 			releaseImageCompressor(alphaWriter)
@@ -1025,16 +1026,15 @@ func (r *Reader) prepareImageReplacements(ctx context.Context, images map[Refere
 	return lazy, nil
 }
 
-// imageCompressor 从统一分级编码器池取得默认级别压缩器，每次使用后须归还
+// imageCompressor 从gfxgo无锁池取得默认级别zlib压缩器，每次使用后须归还
 // 入参: writer 压缩数据输出
-// 返回: *zlib.Writer 默认级别压缩器
-func imageCompressor(writer io.Writer) *zlib.Writer {
-	zw, _ := acquireFlateWriter(zlib.DefaultCompression, writer)
-	return zw
+// 返回: *gfxgo.ZlibWriter 默认级别压缩器
+func imageCompressor(writer io.Writer) *gfxgo.ZlibWriter {
+	return gfxgo.AcquireZlibWriter(writer, 6)
 }
 
-// releaseImageCompressor 解除输出引用并归还压缩器至统一分级池，允许编码错误后复用
+// releaseImageCompressor 解除输出引用并归还压缩器至gfxgo无锁池，允许编码错误后复用
 // 入参: writer 本次独占的压缩器
-func releaseImageCompressor(writer *zlib.Writer) {
-	releaseFlateWriter(zlib.DefaultCompression, writer)
+func releaseImageCompressor(writer *gfxgo.ZlibWriter) {
+	gfxgo.ReleaseZlibWriter(writer)
 }

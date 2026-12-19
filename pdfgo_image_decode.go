@@ -2270,27 +2270,62 @@ func (s *jpxSampleImage) NRGBA64At(x, y int) color.NRGBA64 {
 	return color.NRGBA64{R: pixel.values[0], G: pixel.values[1], B: pixel.values[2], A: pixel.alpha}
 }
 
+// clampRoundU16 将浮点分量钳位至16位无符号整数区间并四舍五入
+// 入参: v 浮点分量
+// 返回: uint16 16位无符号分量
+func clampRoundU16(v float64) uint16 {
+	if !(v > 0) {
+		return 0
+	}
+	if v >= 65535 {
+		return 65535
+	}
+	return uint16(v + 0.5)
+}
+
 // pixel 读取映射后的原始分量，不通过颜色接口传递
 // 入参: x 横向坐标, y 纵向坐标
 // 返回: jpxSample 样本颜色
 func (s *jpxSampleImage) pixel(x, y int) jpxSample {
 	pixel := jpxSample{alpha: 65535, cmyk: s.cmyk}
-	for c, index := range s.channels {
-		pixel.values[c] = s.sample(index, x, y)
-	}
-	if len(s.channels) == 1 {
-		pixel.values[1], pixel.values[2] = pixel.values[0], pixel.values[0]
+	n := len(s.channels)
+	switch n {
+	case 3:
+		if s.ycc && s.yccLUT != nil {
+			yl := s.yccLUT
+			yv := float64(s.sample(s.channels[0], x, y))
+			cb := s.sampleRaw8(s.channels[1], x, y)
+			cr := s.sampleRaw8(s.channels[2], x, y)
+			pixel.values[0] = clampRoundU16(yv + yl.crR[cr])
+			pixel.values[1] = clampRoundU16(yv - yl.cbG[cb] - yl.crG[cr])
+			pixel.values[2] = clampRoundU16(yv + yl.cbB[cb])
+			if s.alpha >= 0 {
+				pixel.alpha = s.sample(s.alpha, x, y)
+			}
+			return pixel
+		}
+		pixel.values[0] = s.sample(s.channels[0], x, y)
+		pixel.values[1] = s.sample(s.channels[1], x, y)
+		pixel.values[2] = s.sample(s.channels[2], x, y)
+	case 1:
+		v := s.sample(s.channels[0], x, y)
+		pixel.values[0], pixel.values[1], pixel.values[2] = v, v, v
+	case 4:
+		pixel.values[0] = s.sample(s.channels[0], x, y)
+		pixel.values[1] = s.sample(s.channels[1], x, y)
+		pixel.values[2] = s.sample(s.channels[2], x, y)
+		pixel.values[3] = s.sample(s.channels[3], x, y)
+	default:
+		for c, index := range s.channels {
+			pixel.values[c] = s.sample(index, x, y)
+		}
 	}
 	if s.ycc {
 		cb, cr := float64(pixel.values[1])-s.chroma[0], float64(pixel.values[2])-s.chroma[1]
-		y := float64(pixel.values[0])
-		crR := 1.402 * cr
-		cbG := 0.344136 * cb
-		crG := 0.714136 * cr
-		cbB := 1.772 * cb
-		pixel.values[0] = uint16(math.Round(math.Max(0, math.Min(65535, y+crR))))
-		pixel.values[1] = uint16(math.Round(math.Max(0, math.Min(65535, y-cbG-crG))))
-		pixel.values[2] = uint16(math.Round(math.Max(0, math.Min(65535, y+cbB))))
+		yv := float64(pixel.values[0])
+		pixel.values[0] = clampRoundU16(yv + 1.402*cr)
+		pixel.values[1] = clampRoundU16(yv - 0.344136*cb - 0.714136*cr)
+		pixel.values[2] = clampRoundU16(yv + 1.772*cb)
 	}
 	if s.alpha >= 0 {
 		pixel.alpha = s.sample(s.alpha, x, y)
@@ -2298,41 +2333,79 @@ func (s *jpxSampleImage) pixel(x, y int) jpxSample {
 	return pixel
 }
 
-// sample 按采样网格读取原始样本并归一化为十六位分量
+// sampleRaw8 读取8位及以下通道经有符号偏置并钳位至[0,255]的原始查找表下标
+// 入参: index 通道索引, x 横向坐标, y 纵向坐标
+// 返回: uint8 钳位后的查找表下标
+func (s *jpxSampleImage) sampleRaw8(index, x, y int) uint8 {
+	cl := &s.chCache[index]
+	pm := &s.planeMeta[cl.comp]
+	sx := x
+	if !cl.directX {
+		sx = s.mapPlaneX(pm, x)
+	}
+	sy := y
+	if pm.yStep != 1 || sy < 0 || int64(sy) > pm.yLast {
+		sy = s.mapPlaneY(pm, y)
+	}
+	raw := s.planes[cl.comp].Sample(pm.bounds.Min.X+sx, pm.bounds.Min.Y+sy)
+	if pm.spec.Signed {
+		raw += int64(1) << (pm.spec.Precision - 1)
+	}
+	if raw <= 0 {
+		return 0
+	}
+	if raw >= 255 {
+		return 255
+	}
+	return uint8(raw)
+}
+
+// sample 按采样网格读取原始样本并复用预缓存查表归一化为十六位分量
 // 入参: index 平面索引, x 横向坐标, y 纵向坐标
 // 返回: uint16 样本值
 func (s *jpxSampleImage) sample(index, x, y int) uint16 {
 	cl := &s.chCache[index]
 	pm := &s.planeMeta[cl.comp]
-	c := s.planes[cl.comp]
-	sx := s.mapPlaneX(pm, x)
-	sy := s.mapPlaneY(pm, y)
-	raw := c.Sample(pm.bounds.Min.X+sx, pm.bounds.Min.Y+sy)
+	sx := x
+	if !cl.directX {
+		sx = s.mapPlaneX(pm, x)
+	}
+	sy := y
+	if pm.yStep != 1 || sy < 0 || int64(sy) > pm.yLast {
+		sy = s.mapPlaneY(pm, y)
+	}
+	raw := s.planes[cl.comp].Sample(pm.bounds.Min.X+sx, pm.bounds.Min.Y+sy)
 	if pm.spec.Signed {
 		raw += int64(1) << (pm.spec.Precision - 1)
 	}
-	if cl.palette != nil {
-		if raw < 0 {
-			raw = 0
+	if cl.lut16 != nil {
+		if raw <= 0 {
+			return cl.lut16[0]
 		}
-		return cl.palette[min(uint64(raw), uint64(len(cl.palette)-1))]
+		if raw >= 255 {
+			return cl.lut16[255]
+		}
+		return cl.lut16[raw]
 	}
-	maximum := uint64(1)<<pm.spec.Precision - 1
-	var value uint64
-	if raw > 0 {
-		value = min(uint64(raw), maximum)
+	if cl.palette != nil {
+		if raw <= 0 {
+			return cl.palette[0]
+		}
+		if uint64(raw) >= uint64(len(cl.palette)) {
+			return cl.palette[len(cl.palette)-1]
+		}
+		return cl.palette[raw]
 	}
-	switch pm.spec.Precision {
-	case 1:
-		return uint16(value * 65535)
-	case 2:
-		return uint16(value * 21845)
-	case 4:
-		return uint16(value * 4369)
-	case 8:
-		return uint16(value * 257)
-	case 16:
+	if raw <= 0 {
+		return 0
+	}
+	maximum := uint64(cl.maxVal)
+	value := min(uint64(raw), maximum)
+	if pm.spec.Precision == 16 {
 		return uint16(value)
+	}
+	if cl.step16 != 0 {
+		return uint16(value * uint64(cl.step16))
 	}
 	return uint16((value*65535 + maximum/2) / maximum)
 }
@@ -4392,7 +4465,176 @@ func (s *pngRowSampler) prepare(ctx context.Context, y int) error {
 	return ctx.Err()
 }
 
-// prepare 仅在源行变化时读取原始样本，取消后不继续填充缓存
+// readRGBA64SourceRow 批量将常见图像源单行提取为16位预乘color.RGBA64切片，消除逐像素虚调用
+// 入参: ctx 取消Context, dst 目标行切片, src 源图像, b 源边界, sy 源行绝对纵坐标
+// 返回: error 取消错误
+func readRGBA64SourceRow(ctx context.Context, dst []color.RGBA64, src image.Image, b image.Rectangle, sy int) error {
+	w := len(dst)
+	if w == 0 {
+		return nil
+	}
+	switch s := src.(type) {
+	case *image.NRGBA:
+		row := s.Pix[s.PixOffset(b.Min.X, sy):]
+		for x := range w {
+			off := x * 4
+			a := row[off+3]
+			if a == 255 {
+				dst[x] = color.RGBA64{R: uint16(row[off]) * 257, G: uint16(row[off+1]) * 257, B: uint16(row[off+2]) * 257, A: 65535}
+			} else if a == 0 {
+				dst[x] = color.RGBA64{}
+			} else {
+				a32 := uint32(a)
+				dst[x] = color.RGBA64{
+					R: uint16(uint32(row[off]) * 257 * a32 / 255),
+					G: uint16(uint32(row[off+1]) * 257 * a32 / 255),
+					B: uint16(uint32(row[off+2]) * 257 * a32 / 255),
+					A: uint16(a) * 257,
+				}
+			}
+		}
+		return ctx.Err()
+	case *image.RGBA:
+		row := s.Pix[s.PixOffset(b.Min.X, sy):]
+		for x := range w {
+			off := x * 4
+			dst[x] = color.RGBA64{R: uint16(row[off]) * 257, G: uint16(row[off+1]) * 257, B: uint16(row[off+2]) * 257, A: uint16(row[off+3]) * 257}
+		}
+		return ctx.Err()
+	case *packedRGB8Image:
+		row := s.data[(sy-b.Min.Y)*s.stride:]
+		for x := range w {
+			off := x * 3
+			dst[x] = color.RGBA64{R: uint16(row[off]) * 257, G: uint16(row[off+1]) * 257, B: uint16(row[off+2]) * 257, A: 65535}
+		}
+		return ctx.Err()
+	case *image.Gray:
+		row := s.Pix[s.PixOffset(b.Min.X, sy):]
+		for x := range w {
+			v := uint16(row[x]) * 257
+			dst[x] = color.RGBA64{R: v, G: v, B: v, A: 65535}
+		}
+		return ctx.Err()
+	case *image.Gray16:
+		row := s.Pix[s.PixOffset(b.Min.X, sy):]
+		for x := range w {
+			v := uint16(row[x*2])<<8 | uint16(row[x*2+1])
+			dst[x] = color.RGBA64{R: v, G: v, B: v, A: 65535}
+		}
+		return ctx.Err()
+	case *image.YCbCr:
+		yRow := s.Y[s.YOffset(b.Min.X, sy):]
+		cOff := s.COffset(b.Min.X, sy)
+		cbRow, crRow := s.Cb[cOff:], s.Cr[cOff:]
+		shiftX := uint(0)
+		switch s.SubsampleRatio {
+		case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+			shiftX = 1
+		case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+			shiftX = 2
+		}
+		cBaseX := b.Min.X >> shiftX
+		for x := range w {
+			ci := ((b.Min.X + x) >> shiftX) - cBaseX
+			yy1 := int32(yRow[x]) * 0x10101
+			cb1 := int32(cbRow[ci]) - 128
+			cr1 := int32(crRow[ci]) - 128
+			r := yy1 + 91881*cr1
+			if uint32(r)&0xff000000 == 0 {
+				r >>= 8
+			} else {
+				r = ^(r >> 31) & 0xffff
+			}
+			g := yy1 - 22554*cb1 - 46802*cr1
+			if uint32(g)&0xff000000 == 0 {
+				g >>= 8
+			} else {
+				g = ^(g >> 31) & 0xffff
+			}
+			bl := yy1 + 116130*cb1
+			if uint32(bl)&0xff000000 == 0 {
+				bl >>= 8
+			} else {
+				bl = ^(bl >> 31) & 0xffff
+			}
+			dst[x] = color.RGBA64{R: uint16(r), G: uint16(g), B: uint16(bl), A: 65535}
+		}
+		return ctx.Err()
+	case *jpxSampleImage:
+		if !s.cmyk && (len(s.channels) == 1 || len(s.channels) == 3) {
+			hasAlpha := s.alpha >= 0
+			ch := len(s.channels)
+			if hasAlpha {
+				ch++
+			}
+			tmp := make([]uint16, w*ch)
+			ok, err := s.readRowPacked16(ctx, tmp, sy, hasAlpha, nil)
+			if err != nil {
+				return err
+			}
+			if ok {
+				if len(s.channels) == 1 {
+					if hasAlpha {
+						for x := range w {
+							v := tmp[x*2]
+							a := tmp[x*2+1]
+							if a == 65535 {
+								dst[x] = color.RGBA64{R: v, G: v, B: v, A: 65535}
+							} else if a == 0 {
+								dst[x] = color.RGBA64{}
+							} else {
+								pv := uint16(uint32(v) * uint32(a) / 65535)
+								dst[x] = color.RGBA64{R: pv, G: pv, B: pv, A: a}
+							}
+						}
+					} else {
+						for x := range w {
+							v := tmp[x]
+							dst[x] = color.RGBA64{R: v, G: v, B: v, A: 65535}
+						}
+					}
+					return ctx.Err()
+				}
+				if hasAlpha {
+					for x := range w {
+						off := x * 4
+						a := tmp[off+3]
+						if a == 65535 {
+							dst[x] = color.RGBA64{R: tmp[off], G: tmp[off+1], B: tmp[off+2], A: 65535}
+						} else if a == 0 {
+							dst[x] = color.RGBA64{}
+						} else {
+							a32 := uint32(a)
+							dst[x] = color.RGBA64{
+								R: uint16(uint32(tmp[off]) * a32 / 65535),
+								G: uint16(uint32(tmp[off+1]) * a32 / 65535),
+								B: uint16(uint32(tmp[off+2]) * a32 / 65535),
+								A: a,
+							}
+						}
+					}
+				} else {
+					for x := range w {
+						off := x * 3
+						dst[x] = color.RGBA64{R: tmp[off], G: tmp[off+1], B: tmp[off+2], A: 65535}
+					}
+				}
+				return ctx.Err()
+			}
+		}
+	}
+	for x := range w {
+		if x&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		dst[x] = imageRGBA64At(src, b.Min.X+x, sy)
+	}
+	return ctx.Err()
+}
+
+// prepare 仅在源行变化时批量读取原始样本，取消后不继续填充缓存
 // 入参: ctx 取消上下文, y 输出行坐标
 // 返回: error 取消错误
 func (s *pngResampleRows) prepare(ctx context.Context, y int) error {
@@ -4411,13 +4653,8 @@ func (s *pngResampleRows) prepare(ctx context.Context, y int) error {
 			continue
 		}
 		s.valid[n] = false
-		for x := range s.rows[n] {
-			if x&4095 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			s.rows[n][x] = imageRGBA64At(s.resample.source, b.Min.X+x, row)
+		if err := readRGBA64SourceRow(ctx, s.rows[n], s.resample.source, b, row); err != nil {
+			return err
 		}
 		s.y[n], s.valid[n] = row, true
 	}

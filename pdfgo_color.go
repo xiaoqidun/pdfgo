@@ -108,7 +108,7 @@ var defaultCMYKSpace = sync.OnceValue(func() *iccColorSpace {
 	return space.profile
 })
 
-// calRGBSpace 保存校准RGB到D65白点的颜色变换参数、预乘线性sRGB矩阵与8位Gamma查找表
+// calRGBSpace 保存校准RGB到D65白点的颜色变换参数、预乘线性sRGB矩阵、8位Gamma查找表与SIMD矩阵列
 type calRGBSpace struct {
 	gamma              [3]float64
 	matrix             [9]float64
@@ -117,6 +117,7 @@ type calRGBSpace struct {
 	toLinearSRGB       [9]float64
 	toLinearSRGBOffset [3]float64
 	gamma8             [3][256]float64
+	fast               atomic.Pointer[iccRGBFastLUT]
 }
 
 // labSpace 保存Lab黑白点、分量范围及预乘XYZ到线性sRGB矩阵
@@ -563,7 +564,7 @@ func (s *labSpace) color(lightness, a, b float64) color.NRGBA64 {
 	}
 }
 
-// readCalGray 将单分量校准灰度展开为等价的三轴颜色变换
+// readCalGray 直接解析单分量校准灰度并构建等价三轴颜色变换，避免构造临时字典与重复计算幂函数
 // 入参: object CalGray颜色空间数组
 // 返回: *calRGBSpace 颜色变换参数, error 错误信息
 func (r *Reader) readCalGray(object Object) (*calRGBSpace, error) {
@@ -579,10 +580,11 @@ func (r *Reader) readCalGray(object Object) (*calRGBSpace, error) {
 	if !ok {
 		return nil, fmt.Errorf("invalid CalGray dictionary")
 	}
-	white, err := r.numberArray(dict["WhitePoint"], 3)
-	if err != nil || !finiteFloats(white) || white[0] <= 0 || white[1] != 1 || white[2] <= 0 {
+	whiteSlice, err := r.numberArray(dict["WhitePoint"], 3)
+	if err != nil || !finiteFloats(whiteSlice) || whiteSlice[0] <= 0 || whiteSlice[1] != 1 || whiteSlice[2] <= 0 {
 		return nil, fmt.Errorf("invalid CalGray white point")
 	}
+	white := [3]float64{whiteSlice[0], whiteSlice[1], whiteSlice[2]}
 	gamma := 1.0
 	value, err := r.Resolve(dict["Gamma"])
 	if err != nil {
@@ -594,27 +596,68 @@ func (r *Reader) readCalGray(object Object) (*calRGBSpace, error) {
 			return nil, fmt.Errorf("invalid CalGray gamma")
 		}
 	}
-	black, err := r.Resolve(dict["BlackPoint"])
+	var black [3]float64
+	blackObj, err := r.Resolve(dict["BlackPoint"])
 	if err != nil {
 		return nil, err
 	}
-	if black != nil {
-		values, err := r.numberArray(black, 3)
+	if blackObj != nil {
+		values, err := r.numberArray(blackObj, 3)
 		if err != nil {
 			return nil, fmt.Errorf("invalid CalGray black point")
 		}
-		for _, v := range values {
+		for n, v := range values {
 			if !finiteFloat(v) || v < 0 {
 				return nil, fmt.Errorf("invalid CalGray black point")
 			}
+			black[n] = v
 		}
 	}
-	return r.readCalRGB(Array{Name("CalRGB"), Dictionary{
-		"WhitePoint": Array{Real(white[0]), Real(white[1]), Real(white[2])},
-		"Gamma":      Array{Real(gamma), Real(gamma), Real(gamma)},
-		"Matrix":     Array{Real(white[0]), Integer(0), Integer(0), Integer(0), Real(white[1]), Integer(0), Integer(0), Integer(0), Real(white[2])},
-		"BlackPoint": black,
-	}})
+	s := &calRGBSpace{
+		gamma:  [3]float64{gamma, gamma, gamma},
+		matrix: [9]float64{white[0], 0, 0, 0, white[1], 0, 0, 0, white[2]},
+	}
+	compatibleBlack := false
+	for n, v := range black {
+		if v == white[n] && r.warning == nil {
+			return nil, fmt.Errorf("invalid CalRGB black point")
+		}
+		compatibleBlack = compatibleBlack || r.warning != nil && v >= white[n]
+	}
+	if compatibleBlack {
+		if err := s.compatibleBlackPoint(white, black); err != nil {
+			return nil, err
+		}
+		r.warning(Diagnostic{Message: "CalRGB black point recovered using finite normalized luminance compensation"})
+	}
+	for n, v := range black {
+		if compatibleBlack {
+			break
+		}
+		if v != 0 {
+			scale := white[n] / (white[n] - v)
+			if !finiteFloat(scale) {
+				return nil, fmt.Errorf("invalid CalRGB black point")
+			}
+			for column := 0; column < 3; column++ {
+				s.matrix[3*column+n] *= scale
+			}
+			s.offset[n] = -v * scale
+		}
+	}
+	source := bradford(white)
+	target := bradford([3]float64{0.95047, 1, 1.08883})
+	for n := range s.adapt {
+		if !finiteFloat(source[n]) || source[n] <= 0 {
+			return nil, fmt.Errorf("invalid CalRGB white point")
+		}
+		s.adapt[n] = target[n] / source[n]
+	}
+	if !finiteFloats(s.matrix[:]) || !finiteFloats(s.offset[:]) || !finiteFloats(s.adapt[:]) {
+		return nil, fmt.Errorf("invalid CalRGB transform")
+	}
+	s.precompute()
+	return s, nil
 }
 
 // readCalRGB 读取校准RGB参数，将漫反射黑白点映射到输出动态范围
@@ -705,7 +748,7 @@ func (r *Reader) readCalRGB(object Object) (*calRGBSpace, error) {
 	return s, nil
 }
 
-// precompute 在构造期预乘CalRGB到线性sRGB矩阵并预建8位Gamma查表
+// precompute 在构造期预乘CalRGB到线性sRGB矩阵并预建8位Gamma查表，相同Gamma通道复用查表
 func (s *calRGBSpace) precompute() {
 	adaptToSRGB := buildAdaptToLinearSRGB(s.adapt)
 	m := s.matrix
@@ -722,16 +765,49 @@ func (s *calRGBSpace) precompute() {
 	}
 	for c := range 3 {
 		g := s.gamma[c]
+		if c > 0 && g == s.gamma[0] {
+			s.gamma8[c] = s.gamma8[0]
+			continue
+		}
+		if c == 2 && g == s.gamma[1] {
+			s.gamma8[2] = s.gamma8[1]
+			continue
+		}
 		if g == 1 {
-			for i := range 256 {
-				s.gamma8[c][i] = float64(i) / 255
-			}
+			s.gamma8[c] = inv255FloatLUT
 		} else {
 			for i := range 256 {
-				s.gamma8[c][i] = math.Pow(float64(i)/255, g)
+				s.gamma8[c][i] = math.Pow(inv255FloatLUT[i], g)
 			}
 		}
 	}
+}
+
+// fastRGBLUT 懒构建CalRGB对应的3通道预乘矩阵列快速变换器以复用SIMD行内核与通道解耦快路
+// 返回: *iccRGBFastLUT 快速变换器
+func (s *calRGBSpace) fastRGBLUT() *iccRGBFastLUT {
+	if f := s.fast.Load(); f != nil {
+		return f
+	}
+	m := s.toLinearSRGB
+	o := s.toLinearSRGBOffset
+	f := &iccRGBFastLUT{
+		offset: o,
+		mat:    m,
+		enc:    srgbHighPrecTable(),
+	}
+	for i := range 256 {
+		vr, vg, vb := s.gamma8[0][i], s.gamma8[1][i], s.gamma8[2][i]
+		f.rLin[i], f.gLin[i], f.bLin[i] = vr, vg, vb
+		f.rCol[i] = [4]float64{o[0] + m[0]*vr, o[1] + m[3]*vr, o[2] + m[6]*vr, 0}
+		f.gCol[i] = [4]float64{m[1] * vg, m[4] * vg, m[7] * vg, 0}
+		f.bCol[i] = [4]float64{m[2] * vb, m[5] * vb, m[8] * vb, 0}
+	}
+	f.analyzeDecoupling()
+	if s.fast.CompareAndSwap(nil, f) {
+		return f
+	}
+	return s.fast.Load()
 }
 
 // compatibleBlackPoint 按浏览器的归一化亮度解释恢复奇异黑点，保留矩阵与仿射偏移
@@ -1192,7 +1268,7 @@ func (s *iccColorSpace) fromDeviceXYZ(xyz [3]float64, intent Name) ([4]float64, 
 			result[0] = value
 			return result, err
 		}
-		m := s.gray.matrix
+		m := &s.gray.matrix
 		scale := m.matrix[1] + m.matrix[4] + m.matrix[7]
 		if scale == 0 {
 			return result, fmt.Errorf("singular ICC gray matrix")

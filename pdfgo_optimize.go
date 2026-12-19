@@ -42,6 +42,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode/utf16"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
 // pageTreeDegree 定义平衡页面树各内部节点的最大分支度
@@ -2757,37 +2759,33 @@ func isEmbeddedFileStream(ctx context.Context, stream *Stream, resolve func(Obje
 	return true, nil
 }
 
-// optimizationCompressor 取得独占的高压缩级别编码器，每次使用后须归还
+// optimizationCompressor 从gfxgo无锁池取得独占的高压缩级别编码器，每次使用后须归还
 // 入参: writer 压缩数据输出
-// 返回: *zlib.Writer 高压缩级别编码器
-func optimizationCompressor(writer io.Writer) *zlib.Writer {
+// 返回: *gfxgo.ZlibWriter 高压缩级别编码器
+func optimizationCompressor(writer io.Writer) *gfxgo.ZlibWriter {
 	return optimizationCompressorLevel(writer, zlib.BestCompression)
 }
 
 // releaseOptimizationCompressor 解除输出引用并归还高压缩级别编码缓冲，允许错误或取消后复用
 // 入参: writer 本次独占的压缩器
-func releaseOptimizationCompressor(writer *zlib.Writer) {
-	releaseOptimizationCompressorLevel(writer, zlib.BestCompression)
+func releaseOptimizationCompressor(writer *gfxgo.ZlibWriter) {
+	gfxgo.ReleaseZlibWriter(writer)
 }
 
-// optimizationCompressorLevel 从统一分级编码器池按压缩级别取得独占zlib编码器，每次使用后须按同级别归还
+// optimizationCompressorLevel 从gfxgo无锁池按压缩级别取得独占zlib编码器，每次使用后须归还
 // 入参: writer 压缩数据输出, level zlib压缩级别
-// 返回: *zlib.Writer 对应级别的编码器
-func optimizationCompressorLevel(writer io.Writer, level int) *zlib.Writer {
+// 返回: *gfxgo.ZlibWriter 对应级别的编码器
+func optimizationCompressorLevel(writer io.Writer, level int) *gfxgo.ZlibWriter {
 	if level != zlib.DefaultCompression {
 		level = zlib.BestCompression
 	}
-	compressor, _ := acquireFlateWriter(level, writer)
-	return compressor
+	return gfxgo.AcquireZlibWriter(writer, gfxFlateLevel(level))
 }
 
-// releaseOptimizationCompressorLevel 解除输出引用并按级别归还zlib编码器至统一分级池
+// releaseOptimizationCompressorLevel 解除输出引用并归还zlib编码器至gfxgo无锁池
 // 入参: writer 本次独占的压缩器, level 获取时指定的压缩级别
-func releaseOptimizationCompressorLevel(writer *zlib.Writer, level int) {
-	if level != zlib.DefaultCompression {
-		level = zlib.BestCompression
-	}
-	releaseFlateWriter(level, writer)
+func releaseOptimizationCompressorLevel(writer *gfxgo.ZlibWriter, level int) {
+	gfxgo.ReleaseZlibWriter(writer)
 }
 
 // buildBalancedPageTree 在页面树过宽过深时重建度为64的平衡Pages树并下推可继承属性，有外部引用或未知键时保守跳过

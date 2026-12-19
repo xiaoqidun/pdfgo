@@ -65,8 +65,8 @@ const (
 
 // 流解码双层缓冲池容量阈值与切片直通输入上限，隔离常规内容流与大尺寸图像流避免池污染与压缩炸弹
 const (
-	streamBufSmallLimit = 256 << 10
-	streamBufLargeLimit = 8 << 20
+	streamBufSmallLimit = 256<<10 + 4096
+	streamBufLargeLimit = 8<<20 + 4096
 	flateDirectMaxInput = 256 << 10
 )
 
@@ -2321,7 +2321,7 @@ func readAllEstimatedPooled(input io.Reader, hint int) (*streamBuffer, []byte, e
 // 入参: ctx 取消Context, zr gfxgo流式zlib解码器, maxBytes 解压字节上限（非正数不限）, hint 预估字节容量
 // 返回: *streamBuffer 池化缓冲, []byte 已解压数据切片, error 读取、校验或取消错误
 func readZlibStreamPooled(ctx context.Context, zr *gfxgo.ZlibReader, maxBytes int64, hint int) (*streamBuffer, []byte, error) {
-	sb := acquireStreamBuffer(hint + 512)
+	sb := acquireStreamBuffer(hint + 1024)
 	buf := sb.data[:0]
 	limit := int64(0)
 	if maxBytes > 0 && maxBytes < math.MaxInt64 {
@@ -2658,7 +2658,7 @@ func (s *Stream) decodePooledChain(ctx context.Context, filters, params Array, r
 			hint := estimateFlateCapacityHint(len(encoded), maxBytes, finalHint)
 			directSafe := len(encoded) >= 6 && (maxBytes > 0 && len(encoded) <= flateDirectMaxInput && int64(len(encoded))*1032+4096 <= maxBytes || maxBytes == 0 && len(encoded) <= 64<<10)
 			if directSafe {
-				nextPooled = acquireStreamBuffer(max(hint, len(encoded)*2))
+				nextPooled = acquireStreamBuffer(max(hint, len(encoded)*2) + 1024)
 				var out []byte
 				out, err = gfxgo.DecompressZlibAppend(nextPooled.data[:0], encoded)
 				nextPooled.data = out
