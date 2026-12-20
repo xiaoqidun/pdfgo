@@ -169,9 +169,16 @@ type Font struct {
 
 // fontRuntimeCache 将字体运行时并发缓存收敛到堆对象中，避免值拷贝Font时触发锁拷贝告警
 type fontRuntimeCache struct {
-	encode      atomic.Pointer[fontEncodeCache]
-	type3Stream atomic.Pointer[type3CharProcCache]
-	decode      atomic.Pointer[fontDecodeFastTable]
+	encode         atomic.Pointer[fontEncodeCache]
+	type3Stream    atomic.Pointer[type3CharProcCache]
+	decode         atomic.Pointer[fontDecodeFastTable]
+	reverseUnicode atomic.Pointer[fontReverseUnicodeTable]
+}
+
+// fontReverseUnicodeTable 惰性缓存内嵌TrueType/OpenType字体的GID到Unicode反查映射
+type fontReverseUnicodeTable struct {
+	gidToRune map[uint16]rune
+	gidToText map[uint16]string
 }
 
 // fontDecodeFastTable 缓存字体的无分配字符码到Unicode查找表，消除逐字符string堆分配
@@ -1385,6 +1392,7 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object) (*Font, er
 		font.Recovered = true
 		r.warning(Diagnostic{Message: fmt.Sprintf("PDF font %q invalid non-stream CIDToGIDMap; default Identity mapping retained", font.Name)})
 	}
+	collectionMismatch := false
 	if font.composite && metrics["CIDSystemInfo"] != nil {
 		hasEmbeddedCID := len(font.Program) != 0 && (font.cffGlyphs != nil || font.glyphCount != 0)
 		value, err := r.Resolve(metrics["CIDSystemInfo"])
@@ -1427,6 +1435,7 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object) (*Font, er
 					} else {
 						mismatch := font.cidMap.ordering != "" && font.cidMap.ordering != "Identity" && (font.cidMap.ordering != string(ord) || font.cidMap.registry != string(reg))
 						if mismatch {
+							collectionMismatch = true
 							if r.warning == nil || !hasEmbeddedCID {
 								return nil, fmt.Errorf("CMap and font character collections differ")
 							}
@@ -1456,6 +1465,20 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object) (*Font, er
 			}
 			font.Recovered = true
 			r.warning(Diagnostic{Message: fmt.Sprintf("PDF font %q invalid CIDSystemInfo ignored; embedded CID glyph mapping retained", font.Name)})
+		}
+	}
+	if font.composite && font.cidUnicodeCompact == nil && !collectionMismatch && font.cidMap != nil && font.cidMap.registry == "Adobe" && font.cidMap.ordering != "" && font.cidMap.ordering != "Identity" {
+		index, err := cmapResourceIndex()
+		if err != nil {
+			return nil, err
+		}
+		name := Name("Adobe-" + font.cidMap.ordering + "-UCS2")
+		if _, exists := index[name]; exists {
+			font.cidUnicodeCompact, err = loadCompactUnicodeCMapContext(ctx, name)
+			if err != nil {
+				return nil, err
+			}
+			font.cidUnicodeName = name
 		}
 	}
 	if !font.composite && len(font.Program) == 0 && len(font.widths) == 0 && !font.defaultWidthDeclared && r.warning != nil {
@@ -1869,6 +1892,7 @@ func (f *Font) DecodeInto(ctx context.Context, data []byte, dst []Glyph) ([]Glyp
 			}
 		}
 		text, ok := f.lookupUnicodeFast(ft, raw, cid)
+		explicitUnicode := ok
 		name := ""
 		if !f.composite && !(f.simpleCmap != nil && f.symbolic) {
 			name = f.simpleGlyphName(code, core)
@@ -2020,6 +2044,26 @@ func (f *Font) DecodeInto(ctx context.Context, data []byte, dst []Glyph) ([]Glyp
 				glyph.Name = mapped
 			} else if !f.composite {
 				glyph.Name = name
+			}
+		}
+		if !explicitUnicode && glyph.Text == "" && (f.composite || name != ".notdef") {
+			if glyph.HasID && glyph.ID != 0 && len(f.Program) >= 12 {
+				revText, revOK, revErr := f.lookupReverseUnicodeContext(ctx, glyph.ID)
+				if revErr != nil {
+					return nil, revErr
+				}
+				if revOK {
+					glyph.Text = revText
+				}
+			}
+			if glyph.Text == "" && glyph.Name != "" && glyph.Name != ".notdef" {
+				if f.Name == "ZapfDingbats" {
+					if revText, revOK := glyphNameUnicodeDingbat(glyph.Name); revOK {
+						glyph.Text = revText
+					}
+				} else if revText, revOK := glyphNameUnicode(glyph.Name); revOK {
+					glyph.Text = revText
+				}
 			}
 		}
 		glyphs = append(glyphs, glyph)
@@ -3154,4 +3198,318 @@ func (p *fontPostMapping) lookupContext(ctx context.Context, name string) (uint1
 		p.glyphs, p.err, p.ready = glyphs, err, true
 	}
 	return p.glyphs[name], p.err
+}
+
+// lookupReverseUnicodeContext 按ISO 32000-1第9.10.2节从内嵌TrueType/OpenType字体cmap与post表惰性反查GID对应的Unicode文本
+// 入参: ctx 取消上下文, gid 非零字形编号
+// 返回: string Unicode文本, bool 是否命中, error 取消错误
+func (f *Font) lookupReverseUnicodeContext(ctx context.Context, gid uint16) (string, bool, error) {
+	if gid == 0 || len(f.Program) < 12 {
+		return "", false, nil
+	}
+	var table *fontReverseUnicodeTable
+	if f.runtime != nil {
+		table = f.runtime.reverseUnicode.Load()
+	}
+	if table == nil {
+		var err error
+		table, err = f.buildReverseUnicodeTableContext(ctx)
+		if err != nil {
+			return "", false, err
+		}
+		if f.runtime != nil {
+			if !f.runtime.reverseUnicode.CompareAndSwap(nil, table) {
+				table = f.runtime.reverseUnicode.Load()
+			}
+		}
+	}
+	if r, ok := table.gidToRune[gid]; ok {
+		return string(r), true, nil
+	}
+	if text, ok := table.gidToText[gid]; ok {
+		return text, true, nil
+	}
+	return "", false, nil
+}
+
+// reverseUnicodeRank 计算Unicode码点在多码点共享同一GID时的标准择优等级，常规码点优先于兼容区与私用区
+// 入参: r 合法Unicode码点
+// 返回: uint8 优先级等级（越小越优先）
+func reverseUnicodeRank(r rune) uint8 {
+	if r >= 0xE000 && r <= 0xF8FF || r >= 0xF0000 && r <= 0x10FFFF {
+		return 2
+	}
+	if r < 0x20 || r >= 0x7F && r <= 0x9F || r >= 0xF900 && r <= 0xFAFF || r >= 0x2F800 && r <= 0x2FA1F {
+		return 1
+	}
+	return 0
+}
+
+// recordReverseUnicode 依据标准Unicode分区优先级将合法码点记录到GID反查表
+// 入参: dst 目标GID到码点映射, gid 字形编号, glyphCount 字体总字形数（0表示未限制）, r Unicode码点
+func recordReverseUnicode(dst map[uint16]rune, gid uint16, glyphCount uint32, r rune) {
+	if gid == 0 || !utf8.ValidRune(r) || glyphCount != 0 && uint32(gid) >= glyphCount {
+		return
+	}
+	if prev, exists := dst[gid]; exists {
+		prevRank, curRank := reverseUnicodeRank(prev), reverseUnicodeRank(r)
+		if curRank > prevRank || curRank == prevRank && r >= prev {
+			return
+		}
+	}
+	dst[gid] = r
+}
+
+// buildReverseUnicodeTableContext 从内嵌SFNT字体的Unicode cmap子表与post字形名表构建GID到Unicode反查表
+// 入参: ctx 取消上下文
+// 返回: *fontReverseUnicodeTable 只读反查表, error 取消错误
+func (f *Font) buildReverseUnicodeTableContext(ctx context.Context) (*fontReverseUnicodeTable, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	res := &fontReverseUnicodeTable{}
+	if len(f.Program) < 12 {
+		return res, nil
+	}
+	tag := string(f.Program[:4])
+	if tag != "\x00\x01\x00\x00" && tag != "true" && tag != "OTTO" {
+		return res, nil
+	}
+	gidToRune := map[uint16]rune{}
+	cmap, err := fontTableContext(ctx, f.Program, "cmap")
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		cmap = nil
+	}
+	if len(cmap) >= 4 {
+		entries := int(binary.BigEndian.Uint16(cmap[2:]))
+		if entries <= (len(cmap)-4)/8 {
+			type uniSub struct {
+				priority int
+				offset   uint32
+			}
+			var subs []uniSub
+			for n := range entries {
+				if n&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				rec := cmap[4+n*8:]
+				platform, encoding := binary.BigEndian.Uint16(rec), binary.BigEndian.Uint16(rec[2:])
+				offset := binary.BigEndian.Uint32(rec[4:])
+				priority := -1
+				if platform == 3 && encoding == 10 {
+					priority = 4
+				} else if platform == 0 && encoding == 4 {
+					priority = 3
+				} else if platform == 3 && encoding == 1 {
+					priority = 2
+				} else if platform == 0 && encoding != 5 {
+					priority = 1
+				}
+				if priority > 0 && uint64(offset) >= uint64(4+entries*8) {
+					subs = append(subs, uniSub{priority: priority, offset: offset})
+				}
+			}
+			sort.SliceStable(subs, func(i, j int) bool { return subs[i].priority > subs[j].priority })
+			seen := map[uint32]bool{}
+			for _, sub := range subs {
+				if seen[sub.offset] {
+					continue
+				}
+				seen[sub.offset] = true
+				table, terr := fontCmapSubtableContext(ctx, cmap, uint64(sub.offset))
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if terr != nil {
+					continue
+				}
+				if err := populateReverseUnicodeFromCmap(ctx, table, f.glyphCount, gidToRune); err != nil {
+					return nil, err
+				}
+				if len(gidToRune) > 0 {
+					break
+				}
+			}
+		}
+	}
+	var postGlyphs map[string]uint16
+	if f.post != nil {
+		f.post.mu.RLock()
+		if f.post.ready && f.post.err == nil {
+			postGlyphs = f.post.glyphs
+		}
+		f.post.mu.RUnlock()
+	}
+	if postGlyphs == nil {
+		parsed, perr := fontPostGlyphsContext(ctx, f.Program)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if perr == nil {
+			postGlyphs = parsed
+		}
+	}
+	var gidToText map[uint16]string
+	if len(postGlyphs) > 0 {
+		dingbat := f.Name == "ZapfDingbats"
+		n := 0
+		for name, gid := range postGlyphs {
+			n++
+			if n&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			if gid == 0 || f.glyphCount != 0 && uint32(gid) >= f.glyphCount {
+				continue
+			}
+			if _, exists := gidToRune[gid]; exists {
+				continue
+			}
+			text, ok := glyphNameUnicodeLookup(name, dingbat)
+			if !ok || text == "" {
+				continue
+			}
+			if r, size := utf8.DecodeRuneInString(text); size == len(text) && r != utf8.RuneError {
+				recordReverseUnicode(gidToRune, gid, f.glyphCount, r)
+				continue
+			}
+			if gidToText == nil {
+				gidToText = map[uint16]string{}
+			}
+			if prev, exists := gidToText[gid]; !exists || text < prev {
+				gidToText[gid] = text
+			}
+		}
+	}
+	if len(gidToRune) > 0 {
+		res.gidToRune = gidToRune
+	}
+	if len(gidToText) > 0 {
+		res.gidToText = gidToText
+	}
+	return res, nil
+}
+
+// populateReverseUnicodeFromCmap 解析单个已校验Unicode cmap子表并反向填充GID到Unicode码点映射
+// 入参: ctx 取消上下文, table 已校验cmap子表, glyphCount 字体总字形数, dst 目标映射
+// 返回: error 取消错误
+func populateReverseUnicodeFromCmap(ctx context.Context, table []byte, glyphCount uint32, dst map[uint16]rune) error {
+	const maxEntries = 262144
+	u16 := func(n int) uint16 { return binary.BigEndian.Uint16(table[n:]) }
+	steps := 0
+	switch u16(0) {
+	case 0:
+		for c := range 256 {
+			recordReverseUnicode(dst, uint16(table[6+c]), glyphCount, rune(c))
+		}
+	case 4:
+		count := int(u16(6)) / 2
+		endOff := 14
+		startOff := endOff + count*2 + 2
+		deltaOff := startOff + count*2
+		rangeOff := deltaOff + count*2
+		for s := range count {
+			if s&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			endCode := uint32(u16(endOff + s*2))
+			startCode := uint32(u16(startOff + s*2))
+			if startCode == 0xFFFF && endCode == 0xFFFF {
+				continue
+			}
+			delta := int32(int16(u16(deltaOff + s*2)))
+			rOff := int(u16(rangeOff + s*2))
+			rAddr := rangeOff + s*2
+			for c := startCode; c <= endCode; c++ {
+				steps++
+				if steps > maxEntries {
+					return nil
+				}
+				if steps&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				var gid uint16
+				if rOff == 0 {
+					gid = uint16(int32(c) + delta)
+				} else {
+					pos := rAddr + rOff + int(c-startCode)*2
+					if pos+2 <= len(table) {
+						v := u16(pos)
+						if v != 0 {
+							gid = uint16(int32(v) + delta)
+						}
+					}
+				}
+				recordReverseUnicode(dst, gid, glyphCount, rune(c))
+			}
+		}
+	case 6:
+		first, count := uint32(u16(6)), uint32(u16(8))
+		for i := uint32(0); i < count && steps < maxEntries; i++ {
+			steps++
+			if steps&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			recordReverseUnicode(dst, u16(10+int(i)*2), glyphCount, rune(first+i))
+		}
+	case 10:
+		first, count := binary.BigEndian.Uint32(table[12:]), binary.BigEndian.Uint32(table[16:])
+		for i := uint32(0); i < count && steps < maxEntries; i++ {
+			steps++
+			if steps&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			recordReverseUnicode(dst, u16(20+int(i)*2), glyphCount, rune(first+i))
+		}
+	case 12:
+		count := binary.BigEndian.Uint32(table[12:])
+		for i := uint32(0); i < count; i++ {
+			if i&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			group := table[16+int(i)*12:]
+			start := binary.BigEndian.Uint32(group)
+			end := binary.BigEndian.Uint32(group[4:])
+			startGID := binary.BigEndian.Uint32(group[8:])
+			if start > utf8.MaxRune {
+				break
+			}
+			if end > utf8.MaxRune {
+				end = utf8.MaxRune
+			}
+			for c := start; c <= end; c++ {
+				steps++
+				if steps > maxEntries {
+					return nil
+				}
+				if steps&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				gid := startGID + (c - start)
+				if gid > 65535 {
+					break
+				}
+				recordReverseUnicode(dst, uint16(gid), glyphCount, rune(c))
+			}
+		}
+	}
+	return ctx.Err()
 }

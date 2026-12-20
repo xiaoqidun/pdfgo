@@ -545,8 +545,15 @@ func (s *ColorSpace) SRGBRow8(dst, src []byte, intent Name) error {
 // 入参: values 源分量, intent 渲染意图
 // 返回: [3]float64 sRGB颜色, error 变换错误
 func (s *ColorSpace) srgb(values []float64, intent Name) ([3]float64, error) {
+	return s.srgbNormalized(values, normalizeRenderingIntent(intent))
+}
+
+// srgbNormalized 转换已验证的源分量并复用已规范化的渲染意图，避免像素内循环重复归一化与校验
+// 入参: values 源分量, normIntent 已规范化的渲染意图
+// 返回: [3]float64 sRGB颜色, error 变换错误
+func (s *ColorSpace) srgbNormalized(values []float64, normIntent Name) ([3]float64, error) {
 	if s.profile != nil {
-		return s.profile.color(values, normalizeRenderingIntent(intent))
+		return s.profile.color(values, normIntent)
 	}
 	switch s.Model {
 	case "DeviceGray":

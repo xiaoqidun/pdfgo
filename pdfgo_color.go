@@ -792,6 +792,11 @@ func (s *calRGBSpace) fastRGBLUT() *iccRGBFastLUT {
 	m := s.toLinearSRGB
 	o := s.toLinearSRGBOffset
 	f := &iccRGBFastLUT{
+		curves: [3]iccToneCurve{
+			{parameters: []float64{s.gamma[0]}, lut8: &s.gamma8[0]},
+			{parameters: []float64{s.gamma[1]}, lut8: &s.gamma8[1]},
+			{parameters: []float64{s.gamma[2]}, lut8: &s.gamma8[2]},
+		},
 		offset: o,
 		mat:    m,
 		enc:    srgbHighPrecTable(),

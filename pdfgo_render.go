@@ -148,6 +148,7 @@ type type3SceneKey struct {
 // sceneCache 懒初始化并跨父子sceneBuilder共享单页内的图像、软蒙版、图案与Type3字形缓存
 type sceneCache struct {
 	images          map[imageSurfaceKey]*cachedImageSurface
+	ownedSurfs      []*gfxgo.Surface
 	softMasks       map[*SoftMask]*gfxgo.SoftMask
 	softMaskByKey   map[softMaskSceneKey]*gfxgo.SoftMask
 	tilingScenes    map[tilingSceneKey]*gfxgo.Scene
@@ -181,6 +182,20 @@ type sceneBuilder struct {
 // pdfTransferFilter 将PDF图形状态TransferFunction通过共享256项查找表适配为gfxgo.Filter
 type pdfTransferFilter struct {
 	transfer *TransferFunction
+}
+
+// release 幂等归还单页场景构建期间借用的全部池化图像表面缓冲
+func (c *sceneCache) release() {
+	if c == nil {
+		return
+	}
+	for _, s := range c.ownedSurfs {
+		if s != nil {
+			s.Release()
+		}
+	}
+	c.ownedSurfs = nil
+	c.images = nil
 }
 
 // NewRenderer 基于已打开的PDF阅读器构造可复用多页渲染器
@@ -428,16 +443,16 @@ func (r *Renderer) loadPages(ctx context.Context) error {
 
 // preparePageRender 校验页面并构造矢量场景、目标像素尺寸与gfxgo渲染选项
 // 入参: ctx 取消Context, page 页面, opts 渲染选项, fonts 字体注册表
-// 返回: context.Context 归一化Context, *gfxgo.Scene 场景, int 像素宽度, int 像素高度, gfxgo.RenderOptions 渲染选项, gfxgo.Color 背景色, error 构建错误
-func (r *Reader) preparePageRender(ctx context.Context, page *Page, opts RenderOptions, fonts *fontRegistry) (context.Context, *gfxgo.Scene, int, int, gfxgo.RenderOptions, gfxgo.Color, error) {
+// 返回: context.Context 归一化Context, *gfxgo.Scene 场景, func() 场景资源释放回调, int 像素宽度, int 像素高度, gfxgo.RenderOptions 渲染选项, gfxgo.Color 背景色, error 构建错误
+func (r *Reader) preparePageRender(ctx context.Context, page *Page, opts RenderOptions, fonts *fontRegistry) (context.Context, *gfxgo.Scene, func(), int, int, gfxgo.RenderOptions, gfxgo.Color, error) {
 	if page == nil {
-		return nil, nil, 0, 0, gfxgo.RenderOptions{}, gfxgo.Color{}, fmt.Errorf("nil page")
+		return nil, nil, nil, 0, 0, gfxgo.RenderOptions{}, gfxgo.Color{}, fmt.Errorf("nil page")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, 0, 0, gfxgo.RenderOptions{}, gfxgo.Color{}, err
+		return nil, nil, nil, 0, 0, gfxgo.RenderOptions{}, gfxgo.Color{}, err
 	}
 	box := r.resolvePageBox(page, opts.Box)
 	scale := opts.Scale
@@ -456,7 +471,7 @@ func (r *Reader) preparePageRender(ctx context.Context, page *Page, opts RenderO
 	pxW := int(math.Ceil(widthF))
 	pxH := int(math.Ceil(heightF))
 	if pxW <= 0 || pxH <= 0 {
-		return nil, nil, 0, 0, gfxgo.RenderOptions{}, gfxgo.Color{}, fmt.Errorf("empty page dimensions")
+		return nil, nil, nil, 0, 0, gfxgo.RenderOptions{}, gfxgo.Color{}, fmt.Errorf("empty page dimensions")
 	}
 	renderAnnots := true
 	if opts.Annotations != nil {
@@ -466,9 +481,9 @@ func (r *Reader) preparePageRender(ctx context.Context, page *Page, opts RenderO
 	if warn == nil {
 		warn = r.warning
 	}
-	scene, err := r.buildPageScene(ctx, page, box, scale, renderAnnots, false, fonts, opts.OptionalContent, warn)
+	scene, releaseScene, err := r.buildPageScene(ctx, page, box, scale, renderAnnots, false, fonts, opts.OptionalContent, warn)
 	if err != nil {
-		return nil, nil, 0, 0, gfxgo.RenderOptions{}, gfxgo.Color{}, err
+		return nil, nil, nil, 0, 0, gfxgo.RenderOptions{}, gfxgo.Color{}, err
 	}
 	bg := gfxgo.White
 	if opts.Background != nil {
@@ -485,17 +500,18 @@ func (r *Reader) preparePageRender(ctx context.Context, page *Page, opts RenderO
 		Workers:    opts.Workers,
 		Limits:     limits,
 	}
-	return ctx, scene, pxW, pxH, renderOpts, bg, nil
+	return ctx, scene, releaseScene, pxW, pxH, renderOpts, bg, nil
 }
 
 // renderPageImageWithFonts 复用字体注册表将页面光栅化为独立RGBA图像
 // 入参: ctx 取消上下文, page 页面, opts 渲染选项, fonts 字体注册表
 // 返回: *image.RGBA 像素图像, error 渲染错误
 func (r *Reader) renderPageImageWithFonts(ctx context.Context, page *Page, opts RenderOptions, fonts *fontRegistry) (*image.RGBA, error) {
-	ctx, scene, pxW, pxH, renderOpts, _, err := r.preparePageRender(ctx, page, opts, fonts)
+	ctx, scene, releaseScene, pxW, pxH, renderOpts, _, err := r.preparePageRender(ctx, page, opts, fonts)
 	if err != nil {
 		return nil, err
 	}
+	defer releaseScene()
 	return gfxgo.RenderImage(ctx, scene, pxW, pxH, renderOpts)
 }
 
@@ -503,10 +519,11 @@ func (r *Reader) renderPageImageWithFonts(ctx context.Context, page *Page, opts 
 // 入参: ctx 取消Context, page 页面, w 输出流, opts 渲染选项, fonts 字体注册表, enc 可复用PNG编码器
 // 返回: error 渲染或编码错误
 func (r *Reader) renderPagePNGWithFonts(ctx context.Context, page *Page, w io.Writer, opts RenderOptions, fonts *fontRegistry, enc *gfxgo.PNGEncoder) error {
-	ctx, scene, pxW, pxH, renderOpts, bg, err := r.preparePageRender(ctx, page, opts, fonts)
+	ctx, scene, releaseScene, pxW, pxH, renderOpts, bg, err := r.preparePageRender(ctx, page, opts, fonts)
 	if err != nil {
 		return err
 	}
+	defer releaseScene()
 	return gfxgo.RenderPNGContext(ctx, w, scene, pxW, pxH, renderOpts, gfxgo.PNGEncodeOptions{
 		CompressionLevel: 5,
 		Workers:          opts.Workers,
@@ -519,10 +536,11 @@ func (r *Reader) renderPagePNGWithFonts(ctx context.Context, page *Page, w io.Wr
 // 入参: ctx 取消Context, page 页面, w 输出流, quality JPEG压缩质量, opts 渲染选项, fonts 字体注册表
 // 返回: error 渲染或编码错误
 func (r *Reader) renderPageJPEGWithFonts(ctx context.Context, page *Page, w io.Writer, quality int, opts RenderOptions, fonts *fontRegistry) error {
-	ctx, scene, pxW, pxH, renderOpts, _, err := r.preparePageRender(ctx, page, opts, fonts)
+	ctx, scene, releaseScene, pxW, pxH, renderOpts, _, err := r.preparePageRender(ctx, page, opts, fonts)
 	if err != nil {
 		return err
 	}
+	defer releaseScene()
 	if quality <= 0 {
 		quality = 90
 	} else if quality > 100 {
@@ -571,10 +589,11 @@ func (r *Reader) renderPageSVGWithFonts(ctx context.Context, page *Page, w io.Wr
 		fallbackDPI = 150
 	}
 	imgScale := max(1.0, fallbackDPI/72.0) * userUnit
-	scene, err := r.buildPageScene(ctx, page, box, imgScale, renderAnnots, true, fonts, opts.OptionalContent, warn)
+	scene, releaseScene, err := r.buildPageScene(ctx, page, box, imgScale, renderAnnots, true, fonts, opts.OptionalContent, warn)
 	if err != nil {
 		return err
 	}
+	defer releaseScene()
 	bg := gfxgo.White
 	if opts.Background != nil {
 		bg = gfxgo.RGBA8(opts.Background.R, opts.Background.G, opts.Background.B, opts.Background.A)
@@ -656,8 +675,8 @@ func pageViewportTransform(box Rectangle, rotation int, scale float64) (gfxgo.Ma
 
 // buildPageScene 解释整页内容流与可见批注外观并构建不可变gfxgo.Scene
 // 入参: ctx 取消上下文, page 页面, box 页面边界框, renderScale 目标设备倍率, renderAnnots 是否绘制批注, recordTags 是否录制语义标签, fonts 字体注册表, oc 可选内容回调, warn 诊断回调
-// 返回: *gfxgo.Scene 页面场景, error 构建错误
-func (r *Reader) buildPageScene(ctx context.Context, page *Page, box Rectangle, renderScale float64, renderAnnots, recordTags bool, fonts *fontRegistry, oc func(Object) (bool, error), warn func(Diagnostic)) (*gfxgo.Scene, error) {
+// 返回: *gfxgo.Scene 页面场景, func() 场景池化表面释放回调, error 构建错误
+func (r *Reader) buildPageScene(ctx context.Context, page *Page, box Rectangle, renderScale float64, renderAnnots, recordTags bool, fonts *fontRegistry, oc func(Object) (bool, error), warn func(Diagnostic)) (*gfxgo.Scene, func(), error) {
 	rec := gfxgo.NewRecorder()
 	b := &sceneBuilder{
 		ctx:         ctx,
@@ -675,7 +694,8 @@ func (r *Reader) buildPageScene(ctx context.Context, page *Page, box Rectangle, 
 	clipPB.AddRect(rectToGFX(b.pageBox))
 	rec.PushClip(clipPB.Build(), gfxgo.FillNonZero)
 	if err := r.WalkPage(ctx, page, b.visitor()); err != nil {
-		return nil, err
+		b.rootCache.release()
+		return nil, nil, err
 	}
 	b.resetTransientLayers()
 	if renderAnnots {
@@ -683,7 +703,8 @@ func (r *Reader) buildPageScene(ctx context.Context, page *Page, box Rectangle, 
 		if err == nil {
 			for _, annot := range annots {
 				if err := ctx.Err(); err != nil {
-					return nil, err
+					b.rootCache.release()
+					return nil, nil, err
 				}
 				flags, ferr := r.ReadAnnotationFlags(annot)
 				if ferr != nil {
@@ -694,7 +715,8 @@ func (r *Reader) buildPageScene(ctx context.Context, page *Page, box Rectangle, 
 				}
 				if werr := r.WalkAnnotationAppearance(ctx, page, annot, b.visitor()); werr != nil {
 					if ctx.Err() != nil {
-						return nil, ctx.Err()
+						b.rootCache.release()
+						return nil, nil, ctx.Err()
 					}
 					if warn != nil {
 						warn(Diagnostic{Message: "annotation appearance skipped: " + werr.Error()})
@@ -705,7 +727,7 @@ func (r *Reader) buildPageScene(ctx context.Context, page *Page, box Rectangle, 
 		}
 	}
 	rec.PopClip()
-	return rec.Finish(), nil
+	return rec.Finish(), b.rootCache.release, nil
 }
 
 // visitor 返回绑定当前sceneBuilder的PDFGo图元访问器
@@ -2068,6 +2090,8 @@ func (b *sceneBuilder) decodeImageSurface(img *Image, maskStream *Stream, reqSiz
 		}
 	}
 	var decoded image.Image
+	var leasedSurf *gfxgo.Surface
+	var surfDirect bool
 	var err error
 	if img.ImageMask {
 		if reqSize.X > 0 && reqSize.Y > 0 {
@@ -2076,12 +2100,15 @@ func (b *sceneBuilder) decodeImageSurface(img *Image, maskStream *Stream, reqSiz
 			decoded, err = img.DecodeImageContext(b.ctx)
 		}
 	} else {
-		decoded, err = img.decodeImageForRender(b.ctx, reqSize)
+		decoded, leasedSurf, surfDirect, err = img.decodeImageForRenderOwned(b.ctx, reqSize)
 	}
 	if err != nil {
 		return nil, err
 	}
 	if decoded == nil || decoded.Bounds().Empty() {
+		if leasedSurf != nil {
+			leasedSurf.Release()
+		}
 		return nil, nil
 	}
 	res := &cachedImageSurface{}
@@ -2091,10 +2118,23 @@ func (b *sceneBuilder) decodeImageSurface(img *Image, maskStream *Stream, reqSiz
 			return nil, serr
 		}
 		res.mask = maskSurf
+	} else if surfDirect && leasedSurf != nil {
+		res.surf = leasedSurf
+		b.cache.ownedSurfs = append(b.cache.ownedSurfs, leasedSurf)
 	} else {
 		surf, serr := imageToSurfaceContext(b.ctx, decoded)
 		if serr != nil {
+			if leasedSurf != nil {
+				leasedSurf.Release()
+			}
 			return nil, serr
+		}
+		if leasedSurf != nil {
+			if len(surf.Data) > 0 && len(leasedSurf.Data) > 0 && &surf.Data[0] == &leasedSurf.Data[0] {
+				b.cache.ownedSurfs = append(b.cache.ownedSurfs, leasedSurf)
+			} else {
+				leasedSurf.Release()
+			}
 		}
 		res.surf = surf
 	}

@@ -2785,6 +2785,50 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 			}
 		}
 		return out, nil
+	case *packedRGB8Image:
+		outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, 3, maxBytes)
+		if err != nil {
+			return nil, err
+		}
+		xStarts := downsampleBounds(srcW, dstW)
+		out := &packedRGB8Image{data: make([]byte, outBytes), rect: rect, stride: outStride}
+		acc := make([][3]uint64, dstW)
+		for dy := 0; dy < dstH; dy++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
+			clear(acc)
+			for sy := y0; sy < y1; sy++ {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				sRow := s.data[sy*s.stride:]
+				for dx := 0; dx < dstW; dx++ {
+					x0, x1 := xStarts[dx], xStarts[dx+1]
+					var sR, sG, sB uint64
+					for sx := x0; sx < x1; sx++ {
+						pos := sx * 3
+						sR += uint64(sRow[pos])
+						sG += uint64(sRow[pos+1])
+						sB += uint64(sRow[pos+2])
+					}
+					acc[dx][0] += sR
+					acc[dx][1] += sG
+					acc[dx][2] += sB
+				}
+			}
+			rows := uint64(y1 - y0)
+			outRow := out.data[dy*out.stride:]
+			for dx := 0; dx < dstW; dx++ {
+				count := uint64(xStarts[dx+1]-xStarts[dx]) * rows
+				di := dx * 3
+				outRow[di] = uint8((acc[dx][0] + count/2) / count)
+				outRow[di+1] = uint8((acc[dx][1] + count/2) / count)
+				outRow[di+2] = uint8((acc[dx][2] + count/2) / count)
+			}
+		}
+		return out, nil
 	case *image.RGBA:
 		if _, _, err := imageCompositeBufferSize(dstW, dstH, 4, maxBytes); err != nil {
 			return nil, err
@@ -4200,8 +4244,17 @@ func OptimizeImage(ctx context.Context, data []byte, options CompressionOptions,
 		return best, nil
 	}
 	var img image.Image
+	var jpegSurf *gfxgo.Surface
+	defer func() {
+		if jpegSurf != nil {
+			jpegSurf.Release()
+		}
+	}()
 	if !cmykSource && (frame.components == 1 || (frame.components == 3 && config.ColorModel == color.YCbCrModel)) {
-		img, err = gfxgo.DecodeJPEGContext(ctx, data, gfxgo.JPEGDecodeOptions{})
+		jpegSurf, err = gfxgo.DecodeJPEGToSurfacePooledContext(ctx, data, gfxgo.JPEGDecodeOptions{})
+		if err == nil {
+			img, jpegSurf = imageFromDecodedSurface(jpegSurf)
+		}
 	} else {
 		img, err = jpeg.Decode(&contextInput{ctx: ctx, reader: bytes.NewReader(data)})
 	}

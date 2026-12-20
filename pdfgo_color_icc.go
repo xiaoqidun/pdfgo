@@ -207,8 +207,12 @@ type iccLUTFast struct {
 	channels          int
 	values            []float32
 	strides           [4]int32
+	grid              [4]int
 	inIdx             [4][256]int32
 	inFrac            [4][256]float32
+	pipeA             []iccToneCurve
+	inputCurves       [][]float64
+	inputIdentity     bool
 	outputCurves      [][]float64
 	outputIdentity    bool
 	pipeM             []iccToneCurve
@@ -1478,6 +1482,40 @@ func (s *iccColorSpace) rgbFastLUT(intent Name) (*iccRGBFastLUT, bool) {
 	return f, true
 }
 
+// withLinearDecode 结合图像自定义线性Decode数组与通道上下限派生新的3通道快速矩阵查找表
+// 入参: ranges 各通道Decode起止值, limits 各通道合法上下限
+// 返回: *iccRGBFastLUT 融合Decode后的快速查找表, bool 是否构造成功
+func (f *iccRGBFastLUT) withLinearDecode(ranges, limits []float64) (*iccRGBFastLUT, bool) {
+	if f == nil || len(ranges) < 6 || len(limits) < 6 {
+		return nil, false
+	}
+	out := &iccRGBFastLUT{
+		curves: f.curves,
+		offset: f.offset,
+		mat:    f.mat,
+		enc:    f.enc,
+	}
+	m, o := f.mat, f.offset
+	for i := range 256 {
+		x := inv255FloatLUT[i]
+		dr := max(limits[0], min(limits[1], functionValue(x, ranges[0], ranges[1])))
+		dg := max(limits[2], min(limits[3], functionValue(x, ranges[2], ranges[3])))
+		db := max(limits[4], min(limits[5], functionValue(x, ranges[4], ranges[5])))
+		vr := f.curves[0].evaluate(dr)
+		vg := f.curves[1].evaluate(dg)
+		vb := f.curves[2].evaluate(db)
+		if !finiteFloat(vr) || !finiteFloat(vg) || !finiteFloat(vb) {
+			return nil, false
+		}
+		out.rLin[i], out.gLin[i], out.bLin[i] = vr, vg, vb
+		out.rCol[i] = [4]float64{o[0] + m[0]*vr, o[1] + m[3]*vr, o[2] + m[6]*vr, 0}
+		out.gCol[i] = [4]float64{m[1] * vg, m[4] * vg, m[7] * vg, 0}
+		out.bCol[i] = [4]float64{m[2] * vb, m[5] * vb, m[8] * vb, 0}
+	}
+	out.analyzeDecoupling()
+	return out, true
+}
+
 // analyzeDecoupling 在构造期同步生成float32预乘矩阵列并以O(256)区间极值夹逼严格证明全256^3空间通道解耦与8位sRGB恒等性
 func (f *iccRGBFastLUT) analyzeDecoupling() {
 	for i := range 256 {
@@ -1673,7 +1711,7 @@ func (f *iccRGBFastLUT) convertRowRGB8XOR(dst, src []byte, w int, srcXOR byte) {
 		return
 	}
 	rCol, gCol, bCol, enc := &f.rCol, &f.gCol, &f.bCol, f.enc
-	if f.decoupled[0] || f.decoupled[1] || f.decoupled[2] {
+	if !cpuHasAVX2FMA && (f.decoupled[0] || f.decoupled[1] || f.decoupled[2]) {
 		d0, d1, d2 := f.decoupled[0], f.decoupled[1], f.decoupled[2]
 		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
 		for i := 0; i < n; i += 3 {
@@ -1753,7 +1791,7 @@ func (f *iccRGBFastLUT) convertRowNRGBA8(dst, src []byte, w int, srcXOR byte) {
 		return
 	}
 	rCol, gCol, bCol, enc := &f.rCol, &f.gCol, &f.bCol, f.enc
-	if f.decoupled[0] || f.decoupled[1] || f.decoupled[2] {
+	if !cpuHasAVX2FMA && (f.decoupled[0] || f.decoupled[1] || f.decoupled[2]) {
 		d0, d1, d2 := f.decoupled[0], f.decoupled[1], f.decoupled[2]
 		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
 		for i := 0; i < n; i += 4 {
@@ -1815,7 +1853,7 @@ func (f *iccRGBFastLUT) convertRowNRGBAToRGB8(dst, src []byte, w int, srcXOR byt
 		return
 	}
 	rCol, gCol, bCol, enc := &f.rCol, &f.gCol, &f.bCol, f.enc
-	if f.decoupled[0] || f.decoupled[1] || f.decoupled[2] {
+	if !cpuHasAVX2FMA && (f.decoupled[0] || f.decoupled[1] || f.decoupled[2]) {
 		d0, d1, d2 := f.decoupled[0], f.decoupled[1], f.decoupled[2]
 		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
 		for si, di := 0, 0; si < len(src); si, di = si+4, di+3 {
@@ -1876,7 +1914,7 @@ func (f *iccRGBFastLUT) convertRowRGBToNRGBA8(dst, src []byte, w int, srcXOR byt
 		return
 	}
 	rCol, gCol, bCol, enc := &f.rCol, &f.gCol, &f.bCol, f.enc
-	if f.decoupled[0] || f.decoupled[1] || f.decoupled[2] {
+	if !cpuHasAVX2FMA && (f.decoupled[0] || f.decoupled[1] || f.decoupled[2]) {
 		d0, d1, d2 := f.decoupled[0], f.decoupled[1], f.decoupled[2]
 		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
 		for si, di := 0, 0; si < len(src); si, di = si+3, di+4 {
@@ -2169,12 +2207,14 @@ func (s *iccColorSpace) buildLUTFast(intent Name) (*iccLUTFast, bool) {
 			return nil, false
 		}
 		f.channels = p.input
+		f.pipeA = p.a
 		f.pipeM = p.m
 		f.pipeMatrix = p.matrix
 		f.pipeB = p.b
 		f.outputIdentity = true
 		stride := int32(4)
 		for d := p.input - 1; d >= 0; d-- {
+			f.grid[d] = p.grid[d]
 			f.strides[d] = stride
 			stride *= int32(p.grid[d])
 		}
@@ -2221,10 +2261,13 @@ func (s *iccColorSpace) buildLUTFast(intent Name) (*iccLUTFast, bool) {
 		f.labScale = 65535.0 / 65280
 	}
 	f.channels = ch
+	f.inputCurves = lut.input
+	f.inputIdentity = lut.inputIdentity
 	f.outputCurves = lut.output
 	f.outputIdentity = lut.outputIdentity
 	stride := int32(4)
 	for d := ch - 1; d >= 0; d-- {
+		f.grid[d] = lut.grid
 		f.strides[d] = stride
 		stride *= int32(lut.grid)
 	}
@@ -2253,6 +2296,46 @@ func (s *iccColorSpace) buildLUTFast(intent Name) (*iccLUTFast, bool) {
 	f.simpleXYZ = f.pcsXYZ && f.outputIdentity
 	initSIMDParams()
 	return f, true
+}
+
+// withLinearDecode 共享只读CLUT网格并结合图像线性Decode数组重算8位轴索引与插值小数表
+// 入参: ranges 各通道Decode起止值, limits 各通道合法上下限
+// 返回: *iccLUTFast 融合Decode后的快速查找表
+func (f *iccLUTFast) withLinearDecode(ranges, limits []float64) *iccLUTFast {
+	if f == nil || len(ranges) < f.channels*2 || len(limits) < f.channels*2 {
+		return nil
+	}
+	out := *f
+	for d := range f.channels {
+		g := f.grid[d]
+		if g < 2 {
+			return nil
+		}
+		scale := float64(g - 1)
+		limit := g - 2
+		r0, r1 := ranges[d*2], ranges[d*2+1]
+		l0, l1 := limits[d*2], limits[d*2+1]
+		for i := range 256 {
+			v := max(l0, min(l1, functionValue(inv255FloatLUT[i], r0, r1)))
+			if len(f.pipeA) > 0 {
+				if d < len(f.pipeA) {
+					v = f.pipeA[d].evaluate(v)
+				}
+			} else if !f.inputIdentity && d < len(f.inputCurves) {
+				v = iccLookupCurve(f.inputCurves[d], v)
+			}
+			if !(v > 0) {
+				v = 0
+			} else if v > 1 {
+				v = 1
+			}
+			x := v * scale
+			gi := min(int(x), limit)
+			out.inIdx[d][i] = int32(gi) * f.strides[d]
+			out.inFrac[d][i] = float32(x - float64(gi))
+		}
+	}
+	return &out
 }
 
 // finishPCS 将插值所得3通道PCS分量转换为8位sRGB

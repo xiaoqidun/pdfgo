@@ -954,6 +954,29 @@ func (i *Image) jpegTransformContext(ctx context.Context, data []byte, params Di
 	return frame, transform, tagged, nil
 }
 
+// imageFromDecodedSurface 将gfxgo解码表面零拷贝包装为标准图像并返回需归还池的表面句柄
+// 入参: surf 解码表面
+// 返回: image.Image 标准图像视图, *gfxgo.Surface 需按生命周期归还的池化表面（未共享底层切片时为nil）
+func imageFromDecodedSurface(surf *gfxgo.Surface) (image.Image, *gfxgo.Surface) {
+	if surf == nil {
+		return nil, nil
+	}
+	switch surf.Format {
+	case gfxgo.PixelRGBA8Premul:
+		return surf.AsRGBA(), surf
+	case gfxgo.PixelGray8:
+		return &image.Gray{
+			Pix:    surf.Data[:surf.Height*surf.Stride],
+			Stride: surf.Stride,
+			Rect:   image.Rect(0, 0, surf.Width, surf.Height),
+		}, surf
+	default:
+		img := surf.ToImage()
+		surf.Release()
+		return img, nil
+	}
+}
+
 // jpegSamplesContext 按PDF的DCT颜色规则解码，在读取和逐行变换间检查取消
 // 入参: ctx 取消上下文, data JPEG数据, params DCT解码参数
 // 返回: image.Image 原始颜色样本, error 参数、解码或取消错误
@@ -965,12 +988,20 @@ func (i *Image) jpegSamplesContext(ctx context.Context, data []byte, params Dict
 // 入参: ctx 取消上下文, data JPEG数据, params DCT解码参数, size 目标尺寸限制
 // 返回: image.Image 原始或降采样后的颜色样本, error 参数、解码或取消错误
 func (i *Image) jpegSamplesSizeContext(ctx context.Context, data []byte, params Dictionary, size image.Point) (image.Image, error) {
+	img, _, err := i.jpegSamplesSizeOwnedContext(ctx, data, params, size)
+	return img, err
+}
+
+// jpegSamplesSizeOwnedContext 按PDF的DCT颜色规则解码，通过池化表面消除整图分配并将池化句柄交由调用方管理
+// 入参: ctx 取消上下文, data JPEG数据, params DCT解码参数, size 目标尺寸限制
+// 返回: image.Image 原始或降采样后的颜色样本, *gfxgo.Surface 可归还池化的表面句柄, error 参数、解码或取消错误
+func (i *Image) jpegSamplesSizeOwnedContext(ctx context.Context, data []byte, params Dictionary, size image.Point) (image.Image, *gfxgo.Surface, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	data, frame, transform, tagged, err := i.jpegReadTransformContext(ctx, data, params)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	components := frame.components
 	reader := func() io.Reader { return bytes.NewReader(data) }
@@ -982,17 +1013,17 @@ func (i *Image) jpegSamplesSizeContext(ctx context.Context, data []byte, params 
 	}
 	config, err := jpeg.DecodeConfig(&contextInput{ctx: ctx, reader: reader()})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if config.Width != i.Width || config.Height != i.Height {
 		if i.Warning == nil || !jpegDimensionRecoveryAllowed(i.Width, i.Height, config.Width, config.Height) {
-			return nil, fmt.Errorf("JPEG dimensions differ from image dictionary")
+			return nil, nil, fmt.Errorf("JPEG dimensions differ from image dictionary")
 		}
 		i.Warning(Diagnostic{Message: fmt.Sprintf("JPEG dimensions differ from image dictionary; using image data dimensions %dx%d", config.Width, config.Height)})
 	}
 	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
 	if err := frame.sampleSize(maxBytes); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dst := boundedSampleSize(config.Width, config.Height, size)
 	downscale := size.X > 0 && size.Y > 0 && (dst.X < config.Width || dst.Y < config.Height)
@@ -1006,73 +1037,88 @@ func (i *Image) jpegSamplesSizeContext(ctx context.Context, data []byte, params 
 			if workers <= 0 && i.reader != nil {
 				workers = i.reader.decodeWorkers
 			}
-			result, err := gfxgo.DecodeJPEGContext(ctx, data, gfxgo.JPEGDecodeOptions{Workers: workers})
+			surf, err := gfxgo.DecodeJPEGToSurfacePooledContext(ctx, data, gfxgo.JPEGDecodeOptions{Workers: workers})
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if downscale {
-				if ycbcr, ok := result.(*image.YCbCr); ok {
-					return downsampleYCbCr(ctx, ycbcr, dst, true, maxBytes)
+				if surf.Format == gfxgo.PixelRGBA8Premul && dst.X >= 32 && dst.Y >= 32 {
+					scaled, serr := gfxgo.ScaleSurfacePooledContext(ctx, surf, dst.X, dst.Y, gfxgo.FilterAuto)
+					surf.Release()
+					if serr != nil {
+						return nil, nil, serr
+					}
+					surf = scaled
+				} else {
+					img, ownSurf := imageFromDecodedSurface(surf)
+					scaled, derr := downsampleDecodedImage(ctx, img, dst, maxBytes)
+					if ownSurf != nil {
+						ownSurf.Release()
+					}
+					return scaled, nil, derr
 				}
-				return downsampleDecodedImage(ctx, result, dst, maxBytes)
 			}
-			return result, nil
+			img, ownSurf := imageFromDecodedSurface(surf)
+			return img, ownSurf, nil
 		}
 	}
 	if !downscale && (components == 4 || components == 3 && (config.ColorModel != color.YCbCrModel || !transform)) {
 		if _, _, err := imageCompositeBufferSize(config.Width, config.Height, 4, maxBytes); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	result, err := jpeg.Decode(&contextInput{ctx: ctx, reader: reader()})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if cmyk, ok := result.(*image.CMYK); ok {
 		out := &packedCMYKImage{data: cmyk.Pix, rect: cmyk.Rect, stride: cmyk.Stride, depth: 8}
 		if downscale {
 			scaled, err := downsampleDecodedImage(ctx, out, dst, maxBytes)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			out = scaled.(*packedCMYKImage)
 		}
 		for n := range out.data {
 			if n&4095 == 0 {
 				if err := ctx.Err(); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			}
 			out.data[n] = 255 - out.data[n]
 		}
-		return out, nil
+		return out, nil, nil
 	}
 	if components != 3 {
 		if downscale {
-			return downsampleDecodedImage(ctx, result, dst, maxBytes)
+			scaled, err := downsampleDecodedImage(ctx, result, dst, maxBytes)
+			return scaled, nil, err
 		}
-		return result, nil
+		return result, nil, nil
 	}
 	ycbcr, rawYCbCr := result.(*image.YCbCr)
 	if downscale && rawYCbCr {
-		return downsampleYCbCr(ctx, ycbcr, dst, transform, maxBytes)
+		scaled, err := downsampleYCbCr(ctx, ycbcr, dst, transform, maxBytes)
+		return scaled, nil, err
 	}
 	if transform == rawYCbCr {
 		if downscale {
-			return downsampleDecodedImage(ctx, result, dst, maxBytes)
+			scaled, err := downsampleDecodedImage(ctx, result, dst, maxBytes)
+			return scaled, nil, err
 		}
-		return result, nil
+		return result, nil, nil
 	}
 	if downscale {
 		result, err = downsampleDecodedImage(ctx, result, dst, maxBytes)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	out := image.NewRGBA(result.Bounds())
 	for y := out.Rect.Min.Y; y < out.Rect.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for x := out.Rect.Min.X; x < out.Rect.Max.X; x++ {
 			var red, green, blue uint8
@@ -1086,7 +1132,7 @@ func (i *Image) jpegSamplesSizeContext(ctx context.Context, data []byte, params 
 			out.SetRGBA(x, y, color.RGBA{R: red, G: green, B: blue, A: 255})
 		}
 	}
-	return out, nil
+	return out, nil, nil
 }
 
 // jpegReadTransformContext 仅在完整样本可严格解码时恢复结束标记及扫描外冗余数据
@@ -1147,7 +1193,11 @@ func (i *Image) jpegReadTransformContext(ctx context.Context, data []byte, param
 	}
 	validation := *i
 	validation.Width, validation.Height, validation.Warning = frame.width, frame.height, nil
-	if _, err := validation.jpegSamplesContext(ctx, candidate, params); err != nil {
+	_, valSurf, err := validation.jpegSamplesSizeOwnedContext(ctx, candidate, params, image.Point{})
+	if valSurf != nil {
+		valSurf.Release()
+	}
+	if err != nil {
 		return nil, jpegFrame{}, false, false, err
 	}
 	frame, transform, tagged, err = i.jpegTransformContext(ctx, candidate, params)
@@ -1181,7 +1231,10 @@ func (i *Image) jpegDimensionFileContext(ctx context.Context, data []byte, frame
 		}
 		validation := *i
 		validation.Width, validation.Height, validation.Warning = width, height, nil
-		_, err := validation.jpegSamplesContext(ctx, encoded, params)
+		_, valSurf, err := validation.jpegSamplesSizeOwnedContext(ctx, encoded, params, image.Point{})
+		if valSurf != nil {
+			valSurf.Release()
+		}
 		return err
 	}
 	maxH, maxV := 1, 1
@@ -2611,9 +2664,9 @@ func (s *jpxSampleImage) readRowPacked8(ctx context.Context, dst []byte, y int, 
 			for x := range width {
 				yv := float64(yLUT16[ys[x]])
 				cbIdx, crIdx := cbs[x], crs[x]
-				r16 := uint16(math.Round(math.Max(0, math.Min(65535, yv+crR[crIdx]))))
-				g16 := uint16(math.Round(math.Max(0, math.Min(65535, yv-cbG[cbIdx]-crG[crIdx]))))
-				b16 := uint16(math.Round(math.Max(0, math.Min(65535, yv+cbB[cbIdx]))))
+				r16 := clampRoundU16(yv + crR[crIdx])
+				g16 := clampRoundU16(yv - cbG[cbIdx] - crG[crIdx])
+				b16 := clampRoundU16(yv + cbB[cbIdx])
 				off := x * outCh
 				out[off], out[off+1], out[off+2] = byte(r16>>8), byte(g16>>8), byte(b16>>8)
 			}
@@ -2637,9 +2690,9 @@ func (s *jpxSampleImage) readRowPacked8(ctx context.Context, dst []byte, y int, 
 					rawCr = crRow[s.mapPlaneX(pmCr, gx)]
 				}
 				yv := float64(yLUT16[rawY])
-				r16 := uint16(math.Round(math.Max(0, math.Min(65535, yv+crR[rawCr]))))
-				g16 := uint16(math.Round(math.Max(0, math.Min(65535, yv-cbG[rawCb]-crG[rawCr]))))
-				b16 := uint16(math.Round(math.Max(0, math.Min(65535, yv+cbB[rawCb]))))
+				r16 := clampRoundU16(yv + crR[rawCr])
+				g16 := clampRoundU16(yv - cbG[rawCb] - crG[rawCr])
+				b16 := clampRoundU16(yv + cbB[rawCb])
 				off := x * outCh
 				out[off], out[off+1], out[off+2] = byte(r16>>8), byte(g16>>8), byte(b16>>8)
 			}

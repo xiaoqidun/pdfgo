@@ -1,9 +1,9 @@
 github.com/andybalholm/brotli v1.3.0 h1:IdkhjSe/+34U+fP7FSR2Q6Poj1hnHUa2GoWmzXJd6qY=
 github.com/andybalholm/brotli v1.3.0/go.mod h1:rzTDkvFWvIrjDXZHkuS16NPggd91W3kUSvPlQ1pLaKY=
-github.com/xiaoqidun/gfxgo v1.0.11 h1:rX/H4fi4YVcQfQ+fZbekBEDtodRGkTIce5NbrvqkDLE=
-github.com/xiaoqidun/gfxgo v1.0.11/go.mod h1:oj7vMyKQHCbqarq5jhrcGTTvv5UW33aAl14i+r3lfuw=
-github.com/xiaoqidun/j2kgo v1.0.15 h1:s/TyQbxi3np2i9YEly4fnakkE4aa6qpiYA+vLI4BQ3k=
-github.com/xiaoqidun/j2kgo v1.0.15/go.mod h1:DCwAfuDzCDYqUiAlZ7BDwigTjaXw7o9L1FtEma/D1aA=
+github.com/xiaoqidun/gfxgo v1.0.12 h1:z0sv/Dtaqn1bsDaQ6sBwNub3Z/Q2FxY7hy5KA0cTRuI=
+github.com/xiaoqidun/gfxgo v1.0.12/go.mod h1:oj7vMyKQHCbqarq5jhrcGTTvv5UW33aAl14i+r3lfuw=
+github.com/xiaoqidun/j2kgo v1.0.16 h1:yZoHrhJSejhxZzEMNCx3pv8ki8Z37Wn8F02xGtIBiHc=
+github.com/xiaoqidun/j2kgo v1.0.16/go.mod h1:DCwAfuDzCDYqUiAlZ7BDwigTjaXw7o9L1FtEma/D1aA=
 github.com/xiaoqidun/jbig2 v1.2.4 h1:BieLx43+7tL/VzbscNbzBfmAsFJp73grzOwlgoHP0iE=
 github.com/xiaoqidun/jbig2 v1.2.4/go.mod h1:cDM46MqObiZC+Ses5EK5JDZ4Wj1nwITmQ6xnojVcVtU=
 github.com/xiaoqidun/jxlgo v1.0.5 h1:3pnBN5vrj7b7LCHDtFeBRWOxYuhiaZKhCIc9Qym8ALM=

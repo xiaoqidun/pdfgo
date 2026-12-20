@@ -3433,9 +3433,13 @@ func (r *Reader) optimizePDFDCTImage(ctx context.Context, orig *Stream, dict, dc
 			if !pixelsWithinBudget(int64(config.Width), int64(config.Height), optimizationBufferLimit/4) {
 				return losslessResult, ctx.Err()
 			}
-			img, err := gfxgo.DecodeJPEGContext(ctx, bestData, gfxgo.JPEGDecodeOptions{Workers: r.decodeWorkers})
+			jpegSurf, err := gfxgo.DecodeJPEGToSurfacePooledContext(ctx, bestData, gfxgo.JPEGDecodeOptions{Workers: r.decodeWorkers})
 			if err != nil {
 				return losslessResult, ctx.Err()
+			}
+			img, jpegSurf := imageFromDecodedSurface(jpegSurf)
+			if jpegSurf != nil {
+				defer jpegSurf.Release()
 			}
 			img, err = ResizeImage(ctx, img, size)
 			if err != nil {
