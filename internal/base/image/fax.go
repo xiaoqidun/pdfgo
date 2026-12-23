@@ -15,23 +15,40 @@
 package image
 
 import (
+	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"math/bits"
-	"sort"
 	"strings"
 )
 
-// faxCodes 使用ITU-TT.4表2、表3的终止码、补充码和扩展补充码
-// https://www.itu.int/rec/T-REC-T.4/en
-var faxCodes = [2][]faxNode{
-	faxCodebook(`00110101 000111 0111 1000 1011 1100 1110 1111 10011 10100 00111 01000 001000 000011 110100 110101
+// 传真一维游程查表分类枚举
+const (
+	faxRunInvalid uint8 = iota
+	faxRunTerm
+	faxRunMakeUp
+	faxRunExt
+)
+
+// 传真二维特殊模式编码常量
+const (
+	faxModeHoriz   int8 = 4
+	faxModePass    int8 = 5
+	faxModeUncomp  int8 = 6
+	faxModeExt     int8 = 7
+	faxModeInvalid int8 = 8
+)
+
+// faxRunTables 保存13-bit静态白/黑游程查找表，使用ITU-T T.4表2、表3的终止码、补充码和扩展补充码
+var faxRunTables = [2][1 << 13]faxRunEntry{
+	buildFaxRunTable(`00110101 000111 0111 1000 1011 1100 1110 1111 10011 10100 00111 01000 001000 000011 110100 110101
 	101010 101011 0100111 0001100 0001000 0010111 0000011 0000100 0101000 0101011 0010011 0100100 0011000 00000010 00000011 00011010
 	00011011 00010010 00010011 00010100 00010101 00010110 00010111 00101000 00101001 00101010 00101011 00101100 00101101 00000100 00000101 00001010
 	00001011 01010010 01010011 01010100 01010101 00100100 00100101 01011000 01011001 01011010 01011011 01001010 01001011 00110010 00110011 00110100
 	11011 10010 010111 0110111 00110110 00110111 01100100 01100101 01101000 01100111 011001100 011001101 011010010 011010011 011010100 011010101
 	011010110 011010111 011011000 011011001 011011010 011011011 010011000 010011001 010011010 011000 010011011`),
-	faxCodebook(`0000110111 010 11 10 011 0011 0010 00011 000101 000100 0000100 0000101 0000111 00000100 00000111 000011000
+	buildFaxRunTable(`0000110111 010 11 10 011 0011 0010 00011 000101 000100 0000100 0000101 0000111 00000100 00000111 000011000
 	0000010111 0000011000 0000001000 00001100111 00001101000 00001101100 00000110111 00000101000 00000010111 00000011000 000011001010 000011001011 000011001100 000011001101 000001101000 000001101001
 	000001101010 000001101011 000011010010 000011010011 000011010100 000011010101 000011010110 000011010111 000001101100 000001101101 000011011010 000011011011 000001010100 000001010101 000001010110 000001010111
 	000001100100 000001100101 000001010010 000001010011 000000100100 000000110111 000000111000 000000100111 000000101000 000001011000 000001011001 000000101011 000000101100 000001011010 000001100110 000001100111
@@ -39,9 +56,14 @@ var faxCodes = [2][]faxNode{
 	0000001110101 0000001110110 0000001110111 0000001010010 0000001010011 0000001010100 0000001010101 0000001011010 0000001011011 0000001100100 0000001100101`),
 }
 
+// faxModeTable 保存7-bit二维模式快速查找表
+var faxModeTable = buildFaxModeTable()
+
 // FaxConfig 配置ITU-T T.4/T.6传真解码参数
 type FaxConfig struct {
 	Source      io.Reader
+	Data        []byte
+	Context     context.Context
 	Width       int
 	Height      int
 	K           int
@@ -53,81 +75,62 @@ type FaxConfig struct {
 	Unsupported func(feature string) error
 }
 
-// faxNode 保存传真变长码的二叉解码节点
+// faxNode 保存构建静态查表时使用的临时前缀树节点
 type faxNode struct {
 	next [2]int
 	run  int
 }
 
-// faxReader 按行读取T.4与T.6编码，保留二维参考行和精确输入边界
+// faxRunEntry 保存13-bit游程查表单项结果
+type faxRunEntry struct {
+	run  int16
+	bits uint8
+	kind uint8
+}
+
+// faxModeEntry 保存7-bit二维模式查表单项结果
+type faxModeEntry struct {
+	mode int8
+	bits uint8
+}
+
+// faxReader 按行解码T.4与T.6编码，使用uint64位缓冲、静态查表与单调参考行游标
 type faxReader struct {
 	source                         io.Reader
+	data                           []byte
+	pos                            int
+	useSlice                       bool
+	ctx                            context.Context
 	bits                           uint64
 	available                      uint
-	byte                           [1]byte
+	byteBuf                        [1]byte
 	width, height, rows, offset    int
 	mixed, eol, align, invert, eob bool
 	group4                         bool
+	directInvert                   bool
+	trackZeros                     bool
 	allowDamage, damage            int
 	previousDamaged                bool
 	resynced                       bool
 	trailingZeros                  int
 	done                           bool
-	row, previous                  []byte
+	row, previous, whiteRow        []byte
 	changes                        []int
 	pending                        []int
 	err                            error
 	unsupported                    func(string) error
 }
 
-// NewFaxReader 创建按行解码T.4与T.6编码的传真流读取器
-// 入参: cfg 解码配置
-// 返回: io.Reader 逐行字节对齐像素流
-func NewFaxReader(cfg FaxConfig) io.Reader {
-	row := make([]byte, cfg.Width/8+min(1, cfg.Width%8))
-	var previous []byte
-	if cfg.AllowDamage != 0 {
-		previous = make([]byte, len(row))
-	}
-	return &faxReader{
-		source:      cfg.Source,
-		width:       cfg.Width,
-		height:      cfg.Height,
-		row:         row,
-		previous:    previous,
-		offset:      len(row),
-		changes:     []int{cfg.Width},
-		mixed:       cfg.K > 0,
-		group4:      cfg.K < 0,
-		eol:         cfg.EndOfLine,
-		align:       cfg.Align,
-		invert:      cfg.Invert,
-		eob:         cfg.EndOfBlock,
-		allowDamage: cfg.AllowDamage,
-		unsupported: cfg.Unsupported,
-	}
-}
-
-// unsupportedErr 构造不支持传真特性的错误对象
-// 入参: feature 特性描述
-// 返回: error 错误信息
-func (r *faxReader) unsupportedErr(feature string) error {
-	if r.unsupported != nil {
-		return r.unsupported(feature)
-	}
-	return fmt.Errorf("unsupported %s", feature)
-}
-
-// faxCodebook 将标准码字按行程长度构造成前缀树
-// 入参: codes 终止码和补充码
-// 返回: []faxNode 解码节点
-func faxCodebook(codes string) []faxNode {
+// buildFaxRunTable 将ITU-T T.4一维游程码表编译为13-bit直接查表
+// 入参: codes 终止码和补充码字符串
+// 返回: [1 << 13]faxRunEntry 静态查表
+func buildFaxRunTable(codes string) [1 << 13]faxRunEntry {
 	words := strings.Fields(codes + ` 00000001000 00000001100 00000001101 000000010010 000000010011 000000010100 000000010101 000000010110 000000010111 000000011100 000000011101 000000011110 000000011111`)
 	nodes := []faxNode{{run: -1}}
 	for n, word := range words {
 		index := 0
-		for _, bit := range word {
-			b := int(bit - '0')
+		for _, ch := range word {
+			b := int(ch - '0')
 			if nodes[index].next[b] == 0 {
 				nodes[index].next[b] = len(nodes)
 				nodes = append(nodes, faxNode{run: -1})
@@ -142,172 +145,452 @@ func faxCodebook(codes string) []faxNode {
 		}
 		nodes[index].run = run
 	}
-	return nodes
+	var table [1 << 13]faxRunEntry
+	for code := 0; code < 1<<13; code++ {
+		node := 0
+		val := uint64(0)
+		var entry faxRunEntry
+		for length := 1; length <= 13; length++ {
+			bit := (code >> (13 - length)) & 1
+			val = val<<1 | uint64(bit)
+			if node != 0 || length == 1 {
+				node = nodes[node].next[bit]
+			}
+			if node == 0 {
+				if val == 0 && length < 9 {
+					continue
+				}
+				if val == 1 && length == 9 {
+					entry = faxRunEntry{run: int16((code >> 1) & 7), bits: 9, kind: faxRunExt}
+					break
+				}
+				entry = faxRunEntry{bits: uint8(length), kind: faxRunInvalid}
+				break
+			}
+			if nodes[node].run >= 0 {
+				kind := faxRunTerm
+				if nodes[node].run >= 64 {
+					kind = faxRunMakeUp
+				}
+				entry = faxRunEntry{run: int16(nodes[node].run), bits: uint8(length), kind: kind}
+				break
+			}
+		}
+		table[code] = entry
+	}
+	return table
 }
 
-// peek 逐字节取得编码位，不越过当前码字所需的输入边界
-// 入参: count 所需位数
-// 返回: uint64 未消费的编码位, error 输入错误
-func (r *faxReader) peek(count uint) (uint64, error) {
-	for r.available < count {
-		if _, err := io.ReadFull(r.source, r.byte[:]); err != nil {
-			return 0, err
+// buildFaxModeTable 将ITU-T T.4/T.6二维模式码表编译为7-bit直接查表
+// 返回: [1 << 7]faxModeEntry 静态查表
+func buildFaxModeTable() [1 << 7]faxModeEntry {
+	var table [1 << 7]faxModeEntry
+	for raw := 0; raw < 1<<7; raw++ {
+		code := uint64(0)
+		entry := faxModeEntry{mode: faxModeInvalid, bits: 7}
+		for n := 1; n <= 7; n++ {
+			bit := (raw >> (7 - n)) & 1
+			code = code<<1 | uint64(bit)
+			switch {
+			case n == 1 && code == 1:
+				entry = faxModeEntry{mode: 0, bits: 1}
+			case n == 3 && code == 1:
+				entry = faxModeEntry{mode: faxModeHoriz, bits: 3}
+			case n == 3 && code >= 2:
+				entry = faxModeEntry{mode: int8(int(code)*2 - 5), bits: 3}
+			case n == 4 && code == 1:
+				entry = faxModeEntry{mode: faxModePass, bits: 4}
+			case n == 6 && code >= 2:
+				entry = faxModeEntry{mode: int8(int(code)*4 - 10), bits: 6}
+			case n == 7 && code >= 2:
+				entry = faxModeEntry{mode: int8(int(code)*6 - 15), bits: 7}
+			case n == 7 && code == 1:
+				entry = faxModeEntry{mode: faxModeExt, bits: 7}
+			default:
+				continue
+			}
+			break
 		}
-		r.bits = r.bits<<8 | uint64(r.byte[0])
+		table[raw] = entry
+	}
+	return table
+}
+
+// NewFaxReader 创建按行解码T.4与T.6编码的传真流读取器
+// 入参: cfg 解码配置
+// 返回: io.Reader 逐行字节对齐像素流
+func NewFaxReader(cfg FaxConfig) io.Reader {
+	rowLen := (cfg.Width + 7) >> 3
+	row := make([]byte, rowLen)
+	var previous, whiteRow []byte
+	if cfg.AllowDamage != 0 {
+		previous = make([]byte, rowLen)
+	}
+	directInvert := cfg.Invert && cfg.AllowDamage == 0
+	if !directInvert {
+		whiteRow = make([]byte, rowLen)
+		for i := range whiteRow {
+			whiteRow[i] = 255
+		}
+	}
+	useSlice := cfg.Data != nil
+	changesCap := min(max(cfg.Width/4, 16), 4096)
+	changes := make([]int, 1, changesCap)
+	changes[0] = cfg.Width
+	pending := make([]int, 0, changesCap)
+	return &faxReader{
+		source:       cfg.Source,
+		data:         cfg.Data,
+		useSlice:     useSlice,
+		ctx:          cfg.Context,
+		width:        cfg.Width,
+		height:       cfg.Height,
+		row:          row,
+		previous:     previous,
+		whiteRow:     whiteRow,
+		offset:       rowLen,
+		changes:      changes,
+		pending:      pending,
+		mixed:        cfg.K > 0,
+		group4:       cfg.K < 0,
+		eol:          cfg.EndOfLine,
+		align:        cfg.Align,
+		invert:       cfg.Invert,
+		eob:          cfg.EndOfBlock,
+		directInvert: directInvert,
+		trackZeros:   cfg.AllowDamage > 0 && cfg.EndOfLine,
+		allowDamage:  cfg.AllowDamage,
+		unsupported:  cfg.Unsupported,
+	}
+}
+
+// unsupportedErr 构造不支持传真特性的错误对象
+// 入参: feature 特性描述
+// 返回: error 错误信息
+func (r *faxReader) unsupportedErr(feature string) error {
+	if r.unsupported != nil {
+		return r.unsupported(feature)
+	}
+	return fmt.Errorf("unsupported %s", feature)
+}
+
+// refillSlice 从内存切片尽可能向uint64高位左对齐缓冲装填最多56至64位
+func (r *faxReader) refillSlice() {
+	if r.available > 56 || r.pos >= len(r.data) {
+		return
+	}
+	if r.pos+8 <= len(r.data) {
+		v := binary.BigEndian.Uint64(r.data[r.pos:])
+		consumed := (64 - r.available) >> 3
+		clearBits := 64 - (consumed << 3)
+		r.bits |= (v >> clearBits) << (clearBits - r.available)
+		r.pos += int(consumed)
+		r.available += consumed << 3
+		return
+	}
+	for r.available <= 56 && r.pos < len(r.data) {
+		r.bits |= uint64(r.data[r.pos]) << (56 - r.available)
+		r.pos++
 		r.available += 8
 	}
-	return r.bits >> (r.available - count) & (1<<count - 1), nil
 }
 
-// take 消费指定数量的编码位
+// readByte 向uint64位缓冲精确补读1个字节，不越过输入边界
+// 返回: error 读取或EOF错误
+func (r *faxReader) readByte() error {
+	if r.useSlice {
+		if r.pos >= len(r.data) {
+			return io.EOF
+		}
+		r.bits |= uint64(r.data[r.pos]) << (56 - r.available)
+		r.pos++
+		r.available += 8
+		return nil
+	}
+	if _, err := io.ReadFull(r.source, r.byteBuf[:]); err != nil {
+		return err
+	}
+	r.bits |= uint64(r.byteBuf[0]) << (56 - r.available)
+	r.available += 8
+	return nil
+}
+
+// consume 消费当前高位左对齐缓冲中的指定位数并在坏行恢复模式下追踪尾随零数量
 // 入参: count 位数
-// 返回: uint64 编码值, error 输入错误
-func (r *faxReader) take(count uint) (uint64, error) {
-	v, err := r.peek(count)
-	if err == nil {
-		r.available -= count
-		r.bits &= 1<<r.available - 1
-		if count > 0 {
-			if v == 0 {
-				r.trailingZeros = min(11, r.trailingZeros+int(count))
-			} else {
-				r.trailingZeros = bits.TrailingZeros64(v)
+func (r *faxReader) consume(count uint) {
+	if count == 0 {
+		return
+	}
+	if r.trackZeros {
+		v := r.bits >> (64 - count)
+		if v == 0 {
+			r.trailingZeros = min(11, r.trailingZeros+int(count))
+		} else {
+			r.trailingZeros = bits.TrailingZeros64(v)
+		}
+	}
+	r.bits <<= count
+	r.available -= count
+}
+
+// peek 取得至少count位未消费编码位
+// 入参: count 所需位数
+// 返回: uint64 编码位, error 输入错误
+func (r *faxReader) peek(count uint) (uint64, error) {
+	if count == 0 {
+		return 0, nil
+	}
+	if r.available < count {
+		if r.useSlice {
+			r.refillSlice()
+			if r.available < count {
+				return 0, io.EOF
+			}
+		} else {
+			for r.available < count {
+				if err := r.readByte(); err != nil {
+					return 0, err
+				}
 			}
 		}
 	}
-	return v, err
+	return r.bits >> (64 - count), nil
 }
 
-// marker 读取可选或必需的EOL及其前导填充位
+// take 消费并返回指定数量的编码位
+// 入参: count 位数
+// 返回: uint64 编码值, error 输入错误
+func (r *faxReader) take(count uint) (uint64, error) {
+	if count == 0 {
+		return 0, nil
+	}
+	v, err := r.peek(count)
+	if err != nil {
+		return 0, err
+	}
+	r.consume(count)
+	return v, nil
+}
+
+// consumeFillToOne 消费连续填充零位直至消费紧随其后的单个1位
+// 返回: error 输入或取消错误
+func (r *faxReader) consumeFillToOne() error {
+	for checks := 0; ; checks++ {
+		if r.available == 0 {
+			if r.useSlice {
+				if r.ctx != nil && checks&63 == 0 {
+					if err := r.ctx.Err(); err != nil {
+						return err
+					}
+				}
+				r.refillSlice()
+				if r.available == 0 {
+					return io.EOF
+				}
+			} else {
+				if err := r.readByte(); err != nil {
+					return err
+				}
+			}
+		}
+		if r.bits == 0 {
+			r.consume(r.available)
+			continue
+		}
+		lz := uint(bits.LeadingZeros64(r.bits))
+		if lz >= r.available {
+			r.consume(r.available)
+			continue
+		}
+		r.consume(lz + 1)
+		return nil
+	}
+}
+
+// marker 使用单次peek(12)判定并消费可选或必需的EOL及其前导填充位
 // 入参: required 是否必须存在EOL
 // 返回: bool 是否读取标记, error 编码错误
 func (r *faxReader) marker(required bool) (bool, error) {
+	if r.useSlice {
+		if r.available < 12 {
+			r.refillSlice()
+		}
+		if r.available < 12 {
+			if !required {
+				return false, nil
+			}
+			return false, io.EOF
+		}
+		v := r.bits >> 52
+		if v > 1 {
+			if required {
+				return false, fmt.Errorf("missing CCITT end-of-line marker")
+			}
+			return false, nil
+		}
+		if v == 1 {
+			r.consume(12)
+			return true, nil
+		}
+		r.consume(12)
+		if err := r.consumeFillToOne(); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 	if !required {
-		for count := uint(1); count < 12; count++ {
-			v, err := r.peek(count)
+		for r.available < 12 {
+			if r.available > 0 {
+				check := min(r.available, uint(11))
+				if r.bits>>(64-check) != 0 {
+					return false, nil
+				}
+			}
+			err := r.readByte()
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
 				return false, nil
 			}
 			if err != nil {
 				return false, err
 			}
-			if v != 0 {
-				return false, nil
+		}
+	} else {
+		for r.available < 12 {
+			if err := r.readByte(); err != nil {
+				return false, err
 			}
 		}
 	}
-	v, err := r.peek(12)
-	if err != nil {
-		if !required && (err == io.EOF || err == io.ErrUnexpectedEOF) {
-			return false, nil
-		}
-		return false, err
-	}
+	v := r.bits >> 52
 	if v > 1 {
 		if required {
 			return false, fmt.Errorf("missing CCITT end-of-line marker")
 		}
 		return false, nil
 	}
-	for {
-		bit, err := r.take(1)
-		if err != nil {
-			return false, err
-		}
-		if bit != 0 {
-			return true, nil
-		}
+	if v == 1 {
+		r.consume(12)
+		return true, nil
 	}
+	r.consume(12)
+	if err := r.consumeFillToOne(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-// run 解码一个颜色行程，累加补充码直到终止码
+// run 使用13-bit静态白/黑查表解码一个颜色行程，累加组成码直至终止码
 // 入参: black 是否读取黑色行程, remaining 剩余像素数
 // 返回: int 行程长度或未压缩模式标记-1, error 编码错误
 func (r *faxReader) run(black bool, remaining int) (int, error) {
-	book := faxCodes[0]
+	table := &faxRunTables[0]
 	if black {
-		book = faxCodes[1]
+		table = &faxRunTables[1]
 	}
 	total := 0
 	for {
-		node, code, length := 0, uint64(0), 0
-		for book[node].run < 0 {
-			bit, err := r.take(1)
-			if err != nil {
-				return 0, err
+		var entry faxRunEntry
+		if r.useSlice {
+			if r.available < 13 {
+				r.refillSlice()
 			}
-			code, length = code<<1|bit, length+1
-			if node != 0 || length == 1 {
-				node = book[node].next[bit]
+			entry = table[r.bits>>51]
+			if uint(entry.bits) > r.available {
+				return 0, io.EOF
 			}
-			if node == 0 {
-				if code == 0 && length < 9 {
-					continue
-				}
-				if code == 1 && length == 9 && total == 0 {
-					extension, err := r.peek(3)
-					if err != nil {
-						return 0, err
+		} else {
+			for {
+				if r.available > 0 {
+					entry = table[r.bits>>51]
+					if uint(entry.bits) <= r.available {
+						break
 					}
-					if extension == 7 {
-						_, _ = r.take(3)
-						return -1, nil
-					}
-					return 0, r.unsupportedErr("CCITT one-dimensional extension")
 				}
+				if err := r.readByte(); err != nil {
+					return 0, err
+				}
+			}
+		}
+		switch entry.kind {
+		case faxRunTerm:
+			r.consume(uint(entry.bits))
+			n := int(entry.run)
+			if n > remaining-total {
+				return 0, fmt.Errorf("CCITT run exceeds row width")
+			}
+			return total + n, nil
+		case faxRunMakeUp:
+			r.consume(uint(entry.bits))
+			n := int(entry.run)
+			if n > remaining-total {
+				return 0, fmt.Errorf("CCITT run exceeds row width")
+			}
+			total += n
+		case faxRunExt:
+			r.consume(9)
+			if total != 0 {
 				return 0, fmt.Errorf("invalid CCITT run code")
 			}
-		}
-		n := book[node].run
-		if n > remaining-total {
-			return 0, fmt.Errorf("CCITT run exceeds row width")
-		}
-		total += n
-		if n < 64 {
-			return total, nil
-		}
-	}
-}
-
-// mode 解码传真二维模式，水平为4、跳过为5、未压缩为6，其余为垂直偏移
-// 返回: int 模式, error 编码错误
-func (r *faxReader) mode() (int, error) {
-	code := uint64(0)
-	for n := 1; n <= 7; n++ {
-		bit, err := r.take(1)
-		if err != nil {
-			return 0, err
-		}
-		code = code<<1 | bit
-		switch {
-		case n == 1 && code == 1:
-			return 0, nil
-		case n == 3 && code == 1:
-			return 4, nil
-		case n == 3 && code >= 2:
-			return int(code)*2 - 5, nil
-		case n == 4 && code == 1:
-			return 5, nil
-		case n == 6 && code >= 2:
-			return int(code)*4 - 10, nil
-		case n == 7 && code >= 2:
-			return int(code)*6 - 15, nil
-		case n == 7 && code == 1:
 			extension, err := r.peek(3)
 			if err != nil {
 				return 0, err
 			}
 			if extension == 7 {
-				_, _ = r.take(3)
-				return 6, nil
+				r.consume(3)
+				return -1, nil
 			}
-			return 0, r.unsupportedErr("CCITT two-dimensional extension")
+			return 0, r.unsupportedErr("CCITT one-dimensional extension")
+		default:
+			r.consume(uint(entry.bits))
+			return 0, fmt.Errorf("invalid CCITT run code")
 		}
 	}
-	return 0, fmt.Errorf("invalid CCITT two-dimensional code")
 }
 
-// uncompressed 读取T.4表5的图像片段和退出颜色标记
+// mode 使用7-bit静态查表解码传真二维模式，水平为4、跳过为5、未压缩为6，其余为垂直偏移
+// 返回: int 模式, error 编码错误
+func (r *faxReader) mode() (int, error) {
+	var entry faxModeEntry
+	if r.useSlice {
+		if r.available < 7 {
+			r.refillSlice()
+		}
+		entry = faxModeTable[r.bits>>57]
+		if uint(entry.bits) > r.available {
+			return 0, io.EOF
+		}
+	} else {
+		for {
+			if r.available > 0 {
+				entry = faxModeTable[r.bits>>57]
+				if uint(entry.bits) <= r.available {
+					break
+				}
+			}
+			if err := r.readByte(); err != nil {
+				return 0, err
+			}
+		}
+	}
+	r.consume(uint(entry.bits))
+	if entry.mode == faxModeExt {
+		extension, err := r.peek(3)
+		if err != nil {
+			return 0, err
+		}
+		if extension == 7 {
+			r.consume(3)
+			return int(faxModeUncomp), nil
+		}
+		return 0, r.unsupportedErr("CCITT two-dimensional extension")
+	}
+	if entry.mode == faxModeInvalid {
+		return 0, fmt.Errorf("invalid CCITT two-dimensional code")
+	}
+	return int(entry.mode), nil
+}
+
+// uncompressed 读取T.4表5的未压缩图像片段和退出颜色标记
 // 入参: x 当前像素, black 当前行程颜色, changes 已解码的变化位置
 // 返回: int 下一像素, bool 下一行程颜色, []int 变化位置, error 编码错误
 func (r *faxReader) uncompressed(x int, black bool, changes []int) (int, bool, []int, error) {
@@ -361,35 +644,61 @@ func (r *faxReader) uncompressed(x int, black bool, changes []int) (int, bool, [
 	}
 }
 
-// black 将黑色行程写入逐行字节对齐的图像样本
+// black 将黑色行程写入逐行字节对齐的图像样本，使用字节掩码与块填充避免逐位循环
 // 入参: start 起始像素, end 结束像素
 func (r *faxReader) black(start, end int) {
-	for start < end && start%8 != 0 {
-		r.row[start/8] &^= 1 << (7 - start%8)
-		start++
+	if start >= end {
+		return
 	}
-	for end-start >= 8 {
-		r.row[start/8] = 0
-		start += 8
+	sByte := start >> 3
+	eByte := end >> 3
+	sOff := uint(start & 7)
+	eOff := uint(end & 7)
+	if r.directInvert {
+		if sByte == eByte {
+			r.row[sByte] |= byte(0xFF>>sOff) &^ byte(0xFF>>eOff)
+			return
+		}
+		if sOff != 0 {
+			r.row[sByte] |= byte(0xFF >> sOff)
+			sByte++
+		}
+		for i := sByte; i < eByte; i++ {
+			r.row[i] = 0xFF
+		}
+		if eOff != 0 {
+			r.row[eByte] |= ^byte(0xFF >> eOff)
+		}
+		return
 	}
-	for start < end {
-		r.row[start/8] &^= 1 << (7 - start%8)
-		start++
+	if sByte == eByte {
+		r.row[sByte] &^= byte(0xFF>>sOff) &^ byte(0xFF>>eOff)
+		return
+	}
+	if sOff != 0 {
+		r.row[sByte] &^= byte(0xFF >> sOff)
+		sByte++
+	}
+	clear(r.row[sByte:eByte])
+	if eOff != 0 {
+		r.row[eByte] &^= ^byte(0xFF >> eOff)
 	}
 }
 
-// decodeRow 按一维行程或二维参考行生成当前行
+// decodeRow 按一维行程或二维单调参考行游标生成当前行
 // 入参: oneD 是否为一维编码
 // 返回: []int 当前行变化位置, error 编码错误
 func (r *faxReader) decodeRow(oneD bool) ([]int, error) {
 	changes := r.pending[:0]
 	x, black := 0, false
-	for steps := 0; x < r.width; steps++ {
-		if uint64(steps) > 2*uint64(r.width)+2 {
-			return nil, fmt.Errorf("CCITT row does not advance")
-		}
-		if oneD {
-			length, err := r.run(black, r.width-x)
+	width := r.width
+	maxSteps := 2*uint64(width) + 2
+	if oneD {
+		for steps := uint64(0); x < width; steps++ {
+			if steps > maxSteps {
+				return nil, fmt.Errorf("CCITT row does not advance")
+			}
+			length, err := r.run(black, width-x)
 			if err != nil {
 				return nil, err
 			}
@@ -400,46 +709,81 @@ func (r *faxReader) decodeRow(oneD bool) ([]int, error) {
 				}
 				continue
 			}
-			if black {
+			if black && length > 0 {
 				r.black(x, x+length)
 			}
 			x += length
 			changes = append(changes, x)
 			black = !black
-			continue
 		}
-		index := sort.Search(len(r.changes), func(n int) bool { return r.changes[n] > x || steps == 0 && r.changes[n] == x })
-		if (index%2 == 1) != black {
-			index++
+		if len(changes) == 0 || changes[len(changes)-1] != width {
+			changes = append(changes, width)
 		}
-		b1, b2 := r.width, r.width
-		if index < len(r.changes) {
-			b1 = r.changes[index]
+		return changes, nil
+	}
+	refChanges := r.changes
+	refLen := len(refChanges)
+	refIdx := 0
+	useSlice := r.useSlice && !r.trackZeros
+	for steps := uint64(0); x < width; steps++ {
+		if steps > maxSteps {
+			return nil, fmt.Errorf("CCITT row does not advance")
 		}
-		if index+1 < len(r.changes) {
-			b2 = r.changes[index+1]
+		if steps > 0 {
+			for refIdx < refLen && refChanges[refIdx] <= x {
+				refIdx++
+			}
+		}
+		idx := refIdx
+		if (idx&1 == 1) != black {
+			idx++
+		}
+		b1, b2 := width, width
+		if idx < refLen {
+			b1 = refChanges[idx]
+		}
+		if idx+1 < refLen {
+			b2 = refChanges[idx+1]
+		}
+		if useSlice {
+			if r.available < 7 {
+				r.refillSlice()
+			}
+			if r.available >= 1 && r.bits>>63 == 1 {
+				r.bits <<= 1
+				r.available--
+				if b1 < x || b1 > width {
+					return nil, fmt.Errorf("invalid CCITT vertical or pass position")
+				}
+				if black && b1 > x {
+					r.black(x, b1)
+				}
+				x = b1
+				changes = append(changes, x)
+				black = !black
+				continue
+			}
 		}
 		mode, err := r.mode()
 		if err != nil {
 			return nil, err
 		}
-		end := b1 + mode
 		switch mode {
-		case 6:
+		case int(faxModeUncomp):
 			x, black, changes, err = r.uncompressed(x, black, changes)
 			if err != nil {
 				return nil, err
 			}
 			continue
-		case 4:
-			first, err := r.run(black, r.width-x)
+		case int(faxModeHoriz):
+			first, err := r.run(black, width-x)
 			if err != nil {
 				return nil, err
 			}
 			if first < 0 {
 				return nil, fmt.Errorf("CCITT extension inside horizontal run")
 			}
-			second, err := r.run(!black, r.width-x-first)
+			second, err := r.run(!black, width-x-first)
 			if err != nil {
 				return nil, err
 			}
@@ -447,30 +791,39 @@ func (r *faxReader) decodeRow(oneD bool) ([]int, error) {
 				return nil, fmt.Errorf("CCITT extension inside horizontal run")
 			}
 			if black {
-				r.black(x, x+first)
-			} else {
+				if first > 0 {
+					r.black(x, x+first)
+				}
+			} else if second > 0 {
 				r.black(x+first, x+first+second)
 			}
 			x += first + second
 			changes = append(changes, x-second, x)
 			continue
-		case 5:
-			end = b2
-		}
-		if end < x || end > r.width {
-			return nil, fmt.Errorf("invalid CCITT vertical or pass position")
-		}
-		if black {
-			r.black(x, end)
-		}
-		x = end
-		if mode != 5 {
+		case int(faxModePass):
+			if b2 < x || b2 > width {
+				return nil, fmt.Errorf("invalid CCITT vertical or pass position")
+			}
+			if black && b2 > x {
+				r.black(x, b2)
+			}
+			x = b2
+			continue
+		default:
+			end := b1 + mode
+			if end < x || end > width {
+				return nil, fmt.Errorf("invalid CCITT vertical or pass position")
+			}
+			if black && end > x {
+				r.black(x, end)
+			}
+			x = end
 			changes = append(changes, x)
 			black = !black
 		}
 	}
-	if len(changes) == 0 || changes[len(changes)-1] != r.width {
-		changes = append(changes, r.width)
+	if len(changes) == 0 || changes[len(changes)-1] != width {
+		changes = append(changes, width)
 	}
 	return changes, nil
 }
@@ -480,14 +833,45 @@ func (r *faxReader) decodeRow(oneD bool) ([]int, error) {
 // 返回: bool 是否为一维编码, error 编码结束或错误
 func (r *faxReader) rowMode(resynced bool) (bool, error) {
 	if r.group4 {
-		for count := uint(1); count < 12; count++ {
-			value, err := r.peek(count)
+		if r.useSlice {
+			if r.available < 24 {
+				r.refillSlice()
+			}
+			if r.available >= 11 {
+				if r.bits>>53 != 0 {
+					return false, nil
+				}
+			} else {
+				if r.available > 0 && r.bits>>(64-r.available) != 0 {
+					return false, nil
+				}
+				return false, io.ErrUnexpectedEOF
+			}
+			if r.available < 24 {
+				return false, io.ErrUnexpectedEOF
+			}
+			value := r.bits >> 40
+			r.consume(24)
+			if value != 0x001001 {
+				return false, fmt.Errorf("invalid CCITT end-of-block marker")
+			}
+			r.done = true
+			return false, io.EOF
+		}
+		for r.available < 11 {
+			if r.available > 0 && r.bits>>(64-r.available) != 0 {
+				return false, nil
+			}
+			err := r.readByte()
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
 				return false, io.ErrUnexpectedEOF
 			}
-			if err != nil || value != 0 {
+			if err != nil {
 				return false, err
 			}
+		}
+		if r.bits>>53 != 0 {
+			return false, nil
 		}
 		value, err := r.take(24)
 		if err != nil {
@@ -508,16 +892,25 @@ func (r *faxReader) rowMode(resynced bool) (bool, error) {
 		}
 	}
 	if !marked && !r.eol {
-		for count := uint(1); count < 12; count++ {
-			value, err := r.peek(count)
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
+		if r.useSlice {
+			if r.available < 11 {
+				r.refillSlice()
+			}
+			if r.available < 11 && (r.available == 0 || r.bits>>(64-r.available) == 0) {
 				return false, io.ErrUnexpectedEOF
 			}
-			if err != nil {
-				return false, err
-			}
-			if value != 0 {
-				break
+		} else {
+			for r.available < 11 {
+				if r.available > 0 && r.bits>>(64-r.available) != 0 {
+					break
+				}
+				err := r.readByte()
+				if err == io.EOF || err == io.ErrUnexpectedEOF {
+					return false, io.ErrUnexpectedEOF
+				}
+				if err != nil {
+					return false, err
+				}
 			}
 		}
 	}
@@ -558,12 +951,22 @@ func (r *faxReader) rowMode(resynced bool) (bool, error) {
 
 // nextRow 处理行边界、结束标记和标准允许的坏行替换
 // 返回: error 编码结束或错误
-func (r *faxReader) nextRow() (result error) {
-	defer func() {
-		if result == io.EOF && !r.done {
-			result = io.ErrUnexpectedEOF
+func (r *faxReader) nextRow() error {
+	err := r.nextRowInner()
+	if err == io.EOF && !r.done {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+// nextRowInner 执行单行解码主体并在允许坏行时按EOL重同步
+// 返回: error 编码结束或错误
+func (r *faxReader) nextRowInner() error {
+	if r.useSlice && r.ctx != nil {
+		if err := r.ctx.Err(); err != nil {
+			return err
 		}
-	}()
+	}
 	if !r.eob && r.rows >= r.height {
 		r.done = true
 		return io.EOF
@@ -572,16 +975,18 @@ func (r *faxReader) nextRow() (result error) {
 	if resynced {
 		r.resynced = false
 	} else if r.align {
-		if _, err := r.take(r.available % 8); err != nil {
-			return err
+		if rem := r.available & 7; rem != 0 {
+			r.consume(rem)
 		}
 	}
 	oneD, err := r.rowMode(resynced)
 	if err != nil {
 		return err
 	}
-	for n := range r.row {
-		r.row[n] = 255
+	if r.directInvert {
+		clear(r.row)
+	} else {
+		copy(r.row, r.whiteRow)
 	}
 	r.trailingZeros = 0
 	changes, err := r.decodeRow(oneD)
@@ -609,10 +1014,9 @@ func (r *faxReader) nextRow() (result error) {
 		r.resynced = true
 		r.damage++
 		if r.previousDamaged || r.rows == 0 {
-			for n := range r.row {
-				r.row[n] = 255
-			}
-			r.changes = []int{r.width}
+			copy(r.row, r.whiteRow)
+			r.changes = r.changes[:0]
+			r.changes = append(r.changes, r.width)
 		} else {
 			copy(r.row, r.previous)
 		}
@@ -621,8 +1025,10 @@ func (r *faxReader) nextRow() (result error) {
 		r.previousDamaged = false
 		r.pending, r.changes = r.changes, changes
 	}
-	copy(r.previous, r.row)
-	if r.invert {
+	if r.allowDamage != 0 {
+		copy(r.previous, r.row)
+	}
+	if r.invert && !r.directInvert {
 		for n := range r.row {
 			r.row[n] = ^r.row[n]
 		}
@@ -632,20 +1038,33 @@ func (r *faxReader) nextRow() (result error) {
 	return nil
 }
 
-// Read 输出逐行字节对齐的传真图像样本
+// Read 输出逐行字节对齐的传真图像样本，缓冲充足时批量填入多行减少调用开销
 // 入参: p 输出缓冲区
 // 返回: int 输出字节数, error 编码结束或错误
 func (r *faxReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if r.offset == len(r.row) && r.err == nil {
-		r.err = r.nextRow()
+	written := 0
+	for written < len(p) {
+		if r.offset == len(r.row) {
+			if r.err != nil {
+				if written > 0 {
+					return written, nil
+				}
+				return 0, r.err
+			}
+			r.err = r.nextRow()
+			if r.err != nil {
+				if written > 0 {
+					return written, nil
+				}
+				return 0, r.err
+			}
+		}
+		n := copy(p[written:], r.row[r.offset:])
+		r.offset += n
+		written += n
 	}
-	if r.err != nil {
-		return 0, r.err
-	}
-	n := copy(p, r.row[r.offset:])
-	r.offset += n
-	return n, nil
+	return written, nil
 }

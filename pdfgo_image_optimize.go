@@ -1691,155 +1691,6 @@ func compactJPEGWithGray(ctx context.Context, img image.Image, best []byte, qual
 	return best, ctx.Err()
 }
 
-// Get 优先复用本次优化的编码缓冲，未命中且图像宽度符合上限时从全局池获取
-// 返回: *png.EncoderBuffer 可复用缓冲或空值
-func (p *pngOptimizationBuffers) Get() *png.EncoderBuffer {
-	if p.buffer != nil {
-		buffer := p.buffer
-		p.buffer = nil
-		return buffer
-	}
-	if p.width <= pngBufferPoolMaxWidth {
-		if v := pngEncoderBufferPool.Get(); v != nil {
-			return v.(*png.EncoderBuffer)
-		}
-	}
-	return nil
-}
-
-// Put 暂存本次优化的编码缓冲以供后续候选复用
-// 入参: buffer 编码缓冲
-func (p *pngOptimizationBuffers) Put(buffer *png.EncoderBuffer) {
-	p.buffer = buffer
-}
-
-// release 在优化结束时将未超宽度的编码缓冲归还至全局池
-func (p *pngOptimizationBuffers) release() {
-	if p.buffer == nil {
-		return
-	}
-	buf := p.buffer
-	p.buffer = nil
-	if p.width <= pngBufferPoolMaxWidth {
-		pngEncoderBufferPool.Put(buf)
-	}
-}
-
-// Write 写入受限缓冲区
-// 入参: data 编码数据
-// 返回: int 已写字节数, error 容量错误
-func (b *optimizationBuffer) Write(data []byte) (int, error) {
-	if len(data) > b.limit-b.buffer.Len() {
-		b.exceeded = true
-		return 0, io.ErrShortBuffer
-	}
-	return b.buffer.Write(data)
-}
-
-// ColorModel 返回底层图像的颜色模型
-// 返回: color.Model 颜色模型
-func (j *jpegOriginImage) ColorModel() color.Model {
-	return j.source.ColorModel()
-}
-
-// Bounds 返回平移至原点后的图像边界
-// 返回: image.Rectangle 归一化边界
-func (j *jpegOriginImage) Bounds() image.Rectangle {
-	return j.bounds
-}
-
-// At 按原始坐标偏移读取像素颜色
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.Color 像素颜色
-func (j *jpegOriginImage) At(x, y int) color.Color {
-	return j.source.At(j.origin.X+x, j.origin.Y+y)
-}
-
-// RGBA64At 按原始坐标偏移读取十六位预乘颜色
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.RGBA64 十六位预乘颜色
-func (j *jpegOriginImage) RGBA64At(x, y int) color.RGBA64 {
-	return imageRGBA64At(j.source, j.origin.X+x, j.origin.Y+y)
-}
-
-// Read 从游程流解码下一批字节并响应取消
-// 入参: p 目标缓冲区
-// 返回: int 写入字节数, error 结束、格式或取消错误
-func (r *runLengthStreamReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	if r.done {
-		return 0, io.EOF
-	}
-	written := 0
-	for written < len(p) {
-		if r.checkpoint >= 4096 {
-			r.checkpoint = 0
-			if err := r.ctx.Err(); err != nil {
-				return written, err
-			}
-		}
-		if r.literal > 0 {
-			n := min(r.literal, len(p)-written)
-			copy(p[written:written+n], r.data[r.pos:r.pos+n])
-			r.pos += n
-			r.literal -= n
-			written += n
-			r.checkpoint += n
-			continue
-		}
-		if r.repeat > 0 {
-			n := min(r.repeat, len(p)-written)
-			for i := 0; i < n; i++ {
-				p[written+i] = r.value
-			}
-			r.repeat -= n
-			written += n
-			r.checkpoint += n
-			continue
-		}
-		if r.pos >= len(r.data) {
-			r.done = true
-			if r.warning != nil {
-				r.warning(Diagnostic{Offset: int64(len(r.data)), Message: "RunLength terminator missing; encoded stream boundary retained"})
-				if written > 0 {
-					return written, nil
-				}
-				return 0, io.EOF
-			}
-			return written, fmt.Errorf("missing RunLength terminator")
-		}
-		b := int(r.data[r.pos])
-		r.pos++
-		r.checkpoint++
-		if b == 128 {
-			r.done = true
-			if written > 0 {
-				return written, nil
-			}
-			return 0, io.EOF
-		}
-		if b < 128 {
-			count := b + 1
-			if count > len(r.data)-r.pos {
-				r.done = true
-				return written, io.ErrUnexpectedEOF
-			}
-			r.literal = count
-		} else {
-			if r.pos >= len(r.data) {
-				r.done = true
-				return written, io.ErrUnexpectedEOF
-			}
-			r.repeat = 257 - b
-			r.value = r.data[r.pos]
-			r.pos++
-		}
-	}
-	return written, nil
-}
-
 // scaledImageSize 按ResizeImage的等比两轴需求计算目标缩小尺寸，无需缩小时返回原尺寸
 // 入参: width 原宽, height 原高, size 两轴像素需求
 // 返回: image.Point 目标尺寸
@@ -1965,378 +1816,8 @@ func checkStreamTrailingSamples(ctx context.Context, reader io.Reader, warning f
 	return excess, ctx.Err()
 }
 
-// downsampleRawStreamContext 对常见单层通用流执行流式逐行盒式降采样，不分配全尺寸原始样本缓冲
-// 入参: ctx 取消上下文, filters 生效过滤器, parameters 对应参数, target 目标尺寸, maxBytes 流解压字节上限
-// 返回: image.Image 降采样图像, bool 是否已由流式路径处理, error 解码、超限或取消错误
-func (i *Image) downsampleRawStreamContext(ctx context.Context, filters, parameters Array, target image.Point, maxBytes int64) (image.Image, bool, error) {
-	if target.X <= 0 || target.Y <= 0 {
-		return nil, false, nil
-	}
-	target = boundedSampleSize(i.Width, i.Height, target)
-	if target.X >= i.Width && target.Y >= i.Height {
-		return nil, false, nil
-	}
-	components, err := i.rawSampleComponents()
-	if err != nil {
-		return nil, false, err
-	}
-	stride, _, err := imageSampleSize(i.Width, i.Height, components, i.BitsPerComponent)
-	if err != nil {
-		return nil, false, err
-	}
-	filterName := Name("")
-	var filterParams Dictionary
-	if len(filters) == 1 {
-		filterName = filters[0].(Name)
-		filterParams, _ = parameters[0].(Dictionary)
-	} else if len(filters) > 1 {
-		return nil, false, nil
-	}
-	streamMax, _ := effectiveStreamLimits(i.reader, i.Stream)
-	if maxBytes <= 0 || streamMax > 0 && streamMax < maxBytes {
-		maxBytes = streamMax
-	}
-	declaredBytes := int64(stride) * int64(i.Height)
-	var reader io.Reader
-	var flateCloser *gfxZlibReader
-	var flateBytes *bytes.Reader
-	var brotliReader *brotli.Reader
-	var limited *io.LimitedReader
-	flateClosed := false
-	isFlate := false
-	isBrotli := false
-	brotliFailed := true
-	brotliLargeWindow := false
-	switch filterName {
-	case "", "Crypt":
-		if filterName == "Crypt" && filterParams["Name"] != nil && filterParams["Name"] != Name("Identity") {
-			return nil, false, &UnsupportedError{Feature: "stream crypt filter"}
-		}
-		if maxBytes > 0 && (declaredBytes > maxBytes || int64(len(i.Stream.Data)) > maxBytes) {
-			return nil, true, ErrStreamLimitExceeded
-		}
-		reader = bytes.NewReader(i.Stream.Data)
-	case "FlateDecode":
-		predictor, err := integerDefault(filterParams, "Predictor", 1)
-		if err != nil || predictor != 1 {
-			return nil, false, nil
-		}
-		if maxBytes > 0 && declaredBytes > maxBytes {
-			return nil, true, ErrStreamLimitExceeded
-		}
-		flateBytes = acquireBytesReader(i.Stream.Data)
-		flateCloser, err = acquireZlibReader(flateBytes)
-		if err != nil {
-			releaseBytesReader(flateBytes)
-			return nil, false, nil
-		}
-		defer func() {
-			if !flateClosed {
-				_ = flateCloser.Close()
-			}
-			releaseZlibReader(flateCloser)
-			releaseBytesReader(flateBytes)
-		}()
-		reader = &contextInput{ctx: ctx, reader: flateCloser}
-		isFlate = true
-	case "BrotliDecode":
-		predictor, err := integerDefault(filterParams, "Predictor", 1)
-		if err != nil || predictor != 1 {
-			return nil, false, nil
-		}
-		if maxBytes > 0 && declaredBytes > maxBytes {
-			return nil, true, ErrStreamLimitExceeded
-		}
-		brotliInput, largeWindow, err := checkBrotliLimits(ctx, i.Stream.Data, maxBytes)
-		if err != nil {
-			return nil, true, err
-		}
-		brotliLargeWindow = largeWindow
-		brotliReader = acquireBrotliReaderWith(&contextInput{ctx: ctx, reader: brotliInput}, brotliLargeWindow)
-		reader = &contextInput{ctx: ctx, reader: brotliReader}
-		isBrotli = true
-	case "RunLengthDecode":
-		if maxBytes > 0 && declaredBytes > maxBytes {
-			return nil, true, ErrStreamLimitExceeded
-		}
-		reader = &runLengthStreamReader{ctx: ctx, data: i.Stream.Data, warning: i.Warning}
-	default:
-		return nil, false, nil
-	}
-	if maxBytes > 0 && maxBytes < math.MaxInt64 {
-		limited = &io.LimitedReader{R: reader, N: maxBytes + 1}
-		reader = limited
-	}
-	if isBrotli {
-		defer func() {
-			decodedBytes := declaredBytes
-			if limited != nil {
-				decodedBytes = maxBytes + 1 - limited.N
-			}
-			releaseBrotliReaderWith(brotliReader, decodedBytes, brotliFailed, brotliLargeWindow)
-		}()
-	}
-	result, trailingErr, err := i.downsampleRawReaderContext(ctx, reader, components, stride, target, isFlate || isBrotli, maxBytes)
-	if canceled := ctx.Err(); canceled != nil {
-		return nil, true, canceled
-	}
-	if limited != nil && limited.N == 0 {
-		return nil, true, ErrStreamLimitExceeded
-	}
-	if err != nil {
-		return nil, true, err
-	}
-	var excessBytes int64
-	if trailingErr == nil {
-		excessBytes, trailingErr = checkStreamTrailingSamples(ctx, reader, i.Warning, i.Width, i.Height, limited)
-	}
-	if limited != nil && limited.N == 0 {
-		return nil, true, ErrStreamLimitExceeded
-	}
-	if isFlate {
-		closeErr := flateCloser.Close()
-		flateClosed = true
-		if trailingErr == nil {
-			trailingErr = closeErr
-		}
-		if trailingErr != nil && i.Warning != nil && ctx.Err() == nil && (errors.Is(trailingErr, zlib.ErrChecksum) || trailingErr == io.ErrUnexpectedEOF && completeFlatePayload(ctx, i.Stream.Data, declaredBytes+excessBytes)) {
-			message := "Flate checksum truncated; complete compressed data retained"
-			if errors.Is(trailingErr, zlib.ErrChecksum) {
-				message = "Flate checksum mismatch; complete compressed data retained"
-			}
-			i.Warning(Diagnostic{Message: message})
-			trailingErr = nil
-		}
-	}
-	if isBrotli && trailingErr != nil && i.Warning != nil && ctx.Err() == nil && trailingErr.Error() == "brotli: excessive input" {
-		i.Warning(Diagnostic{Message: "Brotli stream has trailing bytes; complete compressed data retained"})
-		trailingErr = nil
-	}
-	if trailingErr != nil {
-		return nil, true, trailingErr
-	}
-	brotliFailed = false
-	return result, true, ctx.Err()
-}
-
-// downsampleRawReaderContext 按目标网格逐行读取原始样本并做盒式区域平均
-// 入参: ctx 取消上下文, reader 原始样本流, components 分量数, stride 源行字节数, target 目标尺寸, allowChecksum 是否延迟处理末行校验和错误, maxBytes 流解压字节上限
-// 返回: image.Image 降采样样本图, error 末行校验和延迟错误, error 解码、内存、超限或取消错误
-func (i *Image) downsampleRawReaderContext(ctx context.Context, reader io.Reader, components, stride int, target image.Point, allowChecksum bool, maxBytes int64) (image.Image, error, error) {
-	srcW, srcH := i.Width, i.Height
-	target = boundedSampleSize(srcW, srcH, target)
-	dstW, dstH := target.X, target.Y
-	depth := i.BitsPerComponent
-	if _, _, err := imageCompositeBufferSize(dstW, components, 8, maxBytes); err != nil {
-		return nil, nil, err
-	}
-	var outGray *image.Gray
-	var outGray16 *image.Gray16
-	var outNRGBA *image.NRGBA
-	var outNRGBA64 *image.NRGBA64
-	var outCMYK *packedCMYKImage
-	var outDeviceN *packedDeviceNImage
-	rect := image.Rect(0, 0, dstW, dstH)
-	switch {
-	case components == 1 && depth <= 8:
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 1, maxBytes); err != nil {
-			return nil, nil, err
-		}
-		outGray = image.NewGray(rect)
-	case components == 1 && depth == 16:
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 2, maxBytes); err != nil {
-			return nil, nil, err
-		}
-		outGray16 = image.NewGray16(rect)
-	case components == 3 && depth == 8:
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 4, maxBytes); err != nil {
-			return nil, nil, err
-		}
-		outNRGBA = image.NewNRGBA(rect)
-	case components == 2 || components == 3:
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 8, maxBytes); err != nil {
-			return nil, nil, err
-		}
-		outNRGBA64 = image.NewNRGBA64(rect)
-	case components == 4:
-		outDepth := 16
-		pixelBytes := 8
-		if depth == 8 {
-			outDepth = 8
-			pixelBytes = 4
-		}
-		outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, pixelBytes, maxBytes)
-		if err != nil {
-			return nil, nil, err
-		}
-		outCMYK = &packedCMYKImage{data: make([]byte, outBytes), rect: rect, stride: outStride, depth: outDepth}
-	default:
-		if components <= 0 || components > int(^uint(0)>>1)/2 {
-			return nil, nil, fmt.Errorf("image sample size exceeds platform buffer range")
-		}
-		outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, components*2, maxBytes)
-		if err != nil {
-			return nil, nil, err
-		}
-		outDeviceN = &packedDeviceNImage{data: make([]byte, outBytes), rect: rect, stride: outStride, depth: 16, channels: components}
-	}
-	xStarts := downsampleBounds(srcW, dstW)
-	line := make([]byte, stride)
-	acc := make([]uint64, dstW*components)
-	maximum := uint64(1)<<depth - 1
-	scale16 := uint64(65535) / maximum
-	var trailingErr error
-	for dy := 0; dy < dstH; dy++ {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		y0 := int(int64(dy) * int64(srcH) / int64(dstH))
-		y1 := int(int64(dy+1) * int64(srcH) / int64(dstH))
-		clear(acc)
-		for sy := y0; sy < y1; sy++ {
-			if sy&63 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, nil, err
-				}
-			}
-			err := readSampleRow(reader, line, allowChecksum && sy == srcH-1)
-			if err != nil {
-				if allowChecksum && sy == srcH-1 && (errors.Is(err, zlib.ErrChecksum) || err == io.ErrUnexpectedEOF || err.Error() == "brotli: excessive input") {
-					trailingErr = err
-				} else {
-					return nil, nil, err
-				}
-			}
-			switch {
-			case components == 1 && depth == 1:
-				for dx := 0; dx < dstW; dx++ {
-					acc[dx] += countBitsRange(line, xStarts[dx], xStarts[dx+1])
-				}
-			case components == 1 && depth == 8:
-				for dx := 0; dx < dstW; dx++ {
-					var sum uint64
-					for _, v := range line[xStarts[dx]:xStarts[dx+1]] {
-						sum += uint64(v)
-					}
-					acc[dx] += sum
-				}
-			case components == 3 && depth == 8:
-				for dx := 0; dx < dstW; dx++ {
-					var r, g, b uint64
-					seg := line[xStarts[dx]*3 : xStarts[dx+1]*3]
-					for pos := 0; pos < len(seg); pos += 3 {
-						r += uint64(seg[pos])
-						g += uint64(seg[pos+1])
-						b += uint64(seg[pos+2])
-					}
-					base := dx * 3
-					acc[base] += r
-					acc[base+1] += g
-					acc[base+2] += b
-				}
-			case components == 1 && depth == 16:
-				for dx := 0; dx < dstW; dx++ {
-					var sum uint64
-					for sx := xStarts[dx]; sx < xStarts[dx+1]; sx++ {
-						sum += uint64(binary.BigEndian.Uint16(line[sx*2:]))
-					}
-					acc[dx] += sum
-				}
-			default:
-				for dx := 0; dx < dstW; dx++ {
-					base := dx * components
-					for sx := xStarts[dx]; sx < xStarts[dx+1]; sx++ {
-						offset := int64(sx) * int64(components)
-						for c := 0; c < components; c++ {
-							acc[base+c] += uint64(packedSample(line, offset+int64(c), depth))
-						}
-					}
-				}
-			}
-		}
-		rowsCount := uint64(y1 - y0)
-		switch {
-		case outGray != nil:
-			row := outGray.Pix[dy*outGray.Stride:]
-			for dx := 0; dx < dstW; dx++ {
-				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
-				if depth == 8 {
-					row[dx] = uint8((acc[dx] + count/2) / count)
-				} else {
-					denom := count * maximum
-					row[dx] = uint8((acc[dx]*255 + denom/2) / denom)
-				}
-			}
-		case outGray16 != nil:
-			row := outGray16.Pix[dy*outGray16.Stride:]
-			for dx := 0; dx < dstW; dx++ {
-				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
-				binary.BigEndian.PutUint16(row[dx*2:], uint16((acc[dx]+count/2)/count))
-			}
-		case outNRGBA != nil:
-			row := outNRGBA.Pix[dy*outNRGBA.Stride:]
-			for dx := 0; dx < dstW; dx++ {
-				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
-				base := dx * 3
-				row[dx*4] = uint8((acc[base] + count/2) / count)
-				row[dx*4+1] = uint8((acc[base+1] + count/2) / count)
-				row[dx*4+2] = uint8((acc[base+2] + count/2) / count)
-				row[dx*4+3] = 255
-			}
-		case outNRGBA64 != nil:
-			for dx := 0; dx < dstW; dx++ {
-				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
-				base := dx * components
-				var vals [3]uint16
-				for c := 0; c < components; c++ {
-					vals[c] = uint16((acc[base+c]*scale16 + count/2) / count)
-				}
-				outNRGBA64.SetNRGBA64(dx, dy, color.NRGBA64{R: vals[0], G: vals[1], B: vals[2], A: 65535})
-			}
-		case outCMYK != nil:
-			row := outCMYK.data[dy*outCMYK.stride:]
-			for dx := 0; dx < dstW; dx++ {
-				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
-				base := dx * 4
-				if outCMYK.depth == 8 {
-					for c := 0; c < 4; c++ {
-						row[dx*4+c] = uint8((acc[base+c] + count/2) / count)
-					}
-				} else {
-					for c := 0; c < 4; c++ {
-						binary.BigEndian.PutUint16(row[dx*8+c*2:], uint16((acc[base+c]*scale16+count/2)/count))
-					}
-				}
-			}
-		case outDeviceN != nil:
-			row := outDeviceN.data[dy*outDeviceN.stride:]
-			for dx := 0; dx < dstW; dx++ {
-				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
-				base := dx * components
-				for c := 0; c < components; c++ {
-					binary.BigEndian.PutUint16(row[(dx*components+c)*2:], uint16((acc[base+c]*scale16+count/2)/count))
-				}
-			}
-		}
-	}
-	switch {
-	case outGray != nil:
-		return outGray, trailingErr, nil
-	case outGray16 != nil:
-		return outGray16, trailingErr, nil
-	case outNRGBA != nil:
-		return outNRGBA, trailingErr, nil
-	case outNRGBA64 != nil:
-		return outNRGBA64, trailingErr, nil
-	case outCMYK != nil:
-		return outCMYK, trailingErr, nil
-	default:
-		return outDeviceN, trailingErr, nil
-	}
-}
-
 // downsampleYCbCr 直接在YCbCr采样平面执行盒式区域平均，并在需要时转换为RGB
-// 入参: ctx 取消上下文, src YCbCr图像, target 目标尺寸, convertRGB 是否执行YCbCr到RGB转换, maxBytes 流解压字节上限
+// 入参: ctx 取消Context, src YCbCr图像, target 目标尺寸, convertRGB 是否执行YCbCr到RGB转换, maxBytes 流解压字节上限
 // 返回: *image.NRGBA 降采样后的三通道图像, error 内存、超限或取消错误
 func downsampleYCbCr(ctx context.Context, src *image.YCbCr, target image.Point, convertRGB bool, maxBytes int64) (*image.NRGBA, error) {
 	b := src.Bounds()
@@ -2439,83 +1920,15 @@ func downsampleYCbCr(ctx context.Context, src *image.YCbCr, target image.Point, 
 	return out, ctx.Err()
 }
 
-// ColorModel 返回非预乘颜色模型
-// 返回: color.Model 颜色模型
-func (s *packedCMYKAImage) ColorModel() color.Model { return color.NRGBA64Model }
-
-// Bounds 返回带透明度的四色图像边界
-// 返回: image.Rectangle 图像边界
-func (s *packedCMYKAImage) Bounds() image.Rectangle { return s.rect }
-
-// At 读取十六位四色分量及独立透明度，边界外返回零值样本
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.Color 四色透明样本
-func (s *packedCMYKAImage) At(x, y int) color.Color {
-	if !image.Pt(x, y).In(s.rect) {
-		return jpxSample{}
-	}
-	return s.sample(x, y)
-}
-
-// sample 读取已校验边界内的四色分量及独立透明度
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: jpxSample 四色透明样本
-func (s *packedCMYKAImage) sample(x, y int) jpxSample {
-	off := (y-s.rect.Min.Y)*s.stride + (x-s.rect.Min.X)*10
-	return jpxSample{
-		values: cmykSample{
-			binary.BigEndian.Uint16(s.data[off:]),
-			binary.BigEndian.Uint16(s.data[off+2:]),
-			binary.BigEndian.Uint16(s.data[off+4:]),
-			binary.BigEndian.Uint16(s.data[off+6:]),
-		},
-		alpha: binary.BigEndian.Uint16(s.data[off+8:]),
-		cmyk:  true,
-	}
-}
-
-// ColorModel 返回非预乘颜色模型
-// 返回: color.Model 颜色模型
-func (s *packedDeviceNAImage) ColorModel() color.Model { return color.NRGBA64Model }
-
-// Bounds 返回带透明度的专色图像边界
-// 返回: image.Rectangle 图像边界
-func (s *packedDeviceNAImage) Bounds() image.Rectangle { return s.rect }
-
-// At 读取带独立透明度的专色样本，边界外返回透明色
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.Color 专色透明样本
-func (s *packedDeviceNAImage) At(x, y int) color.Color {
-	if !image.Pt(x, y).In(s.rect) {
-		return color.NRGBA64{}
-	}
-	return packedDeviceNASample{source: s, x: x, y: y}
-}
-
-// component 读取指定通道的十六位专色或透明度样本
-// 入参: channel 通道索引
-// 返回: uint16 样本值
-func (s packedDeviceNASample) component(channel int) uint16 {
-	off := (s.y-s.source.rect.Min.Y)*s.source.stride + ((s.x-s.source.rect.Min.X)*(s.source.channels+1)+channel)*2
-	return binary.BigEndian.Uint16(s.source.data[off:])
-}
-
-// RGBA 返回前三个专色分量的预乘预览及独立透明度
-// 返回: uint32 红、绿、蓝及透明度
-func (s packedDeviceNASample) RGBA() (uint32, uint32, uint32, uint32) {
-	alpha := uint32(s.component(s.source.channels))
-	return uint32(s.component(0)) * alpha / 65535, uint32(s.component(1)) * alpha / 65535, uint32(s.component(2)) * alpha / 65535, alpha
-}
-
 // downsampleDecodedImage 对已解码图像按目标尺寸执行盒式区域平均降采样，保留原始通道布局
-// 入参: ctx 取消上下文, src 源图像, target 目标尺寸, maxBytes 流解压字节上限
+// 入参: ctx 取消Context, src 源图像, target 目标尺寸, maxBytes 流解压字节上限
 // 返回: image.Image 降采样后的图像, error 缓冲、超限或取消错误
 func downsampleDecodedImage(ctx context.Context, src image.Image, target image.Point, maxBytes int64) (image.Image, error) {
 	return downsampleDecodedImageMode(ctx, src, target, false, maxBytes)
 }
 
 // downsampleDecodedImageMode 按预乘模式对已解码图像执行盒式区域平均降采样，保留原始通道布局
-// 入参: ctx 取消上下文, src 源图像, target 目标尺寸, premultiplied 内嵌透明样本是否已预乘, maxBytes 流解压字节上限
+// 入参: ctx 取消Context, src 源图像, target 目标尺寸, premultiplied 内嵌透明样本是否已预乘, maxBytes 流解压字节上限
 // 返回: image.Image 降采样后的图像, error 缓冲、超限或取消错误
 func downsampleDecodedImageMode(ctx context.Context, src image.Image, target image.Point, premultiplied bool, maxBytes int64) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
@@ -2919,17 +2332,32 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 					}
 					if s.depth == 8 {
 						row := s.data[sy*s.stride:]
-						for sx := x0; sx < x1; sx++ {
-							if (sx-x0)&255 == 255 {
-								if err := ctx.Err(); err != nil {
-									return nil, err
+						if s.inverted {
+							for sx := x0; sx < x1; sx++ {
+								if (sx-x0)&255 == 255 {
+									if err := ctx.Err(); err != nil {
+										return nil, err
+									}
 								}
+								pos := sx * 4
+								sum[0] += uint64(^row[pos])
+								sum[1] += uint64(^row[pos+1])
+								sum[2] += uint64(^row[pos+2])
+								sum[3] += uint64(^row[pos+3])
 							}
-							pos := sx * 4
-							sum[0] += uint64(row[pos])
-							sum[1] += uint64(row[pos+1])
-							sum[2] += uint64(row[pos+2])
-							sum[3] += uint64(row[pos+3])
+						} else {
+							for sx := x0; sx < x1; sx++ {
+								if (sx-x0)&255 == 255 {
+									if err := ctx.Err(); err != nil {
+										return nil, err
+									}
+								}
+								pos := sx * 4
+								sum[0] += uint64(row[pos])
+								sum[1] += uint64(row[pos+1])
+								sum[2] += uint64(row[pos+2])
+								sum[3] += uint64(row[pos+3])
+							}
 						}
 					} else {
 						for sx := x0; sx < x1; sx++ {
@@ -3318,124 +2746,8 @@ func newJPXPlaneSampler(s *jpxSampleImage, chIndex int, b image.Rectangle) *jpxP
 	return ps
 }
 
-// readRow 批量读取并归一化指定源行的16位样本切片，相邻重复采样行直接复用缓存
-// 入参: y 源行纵坐标
-// 返回: []uint16 长度为源宽度的16位归一化样本行, error 读取错误
-func (p *jpxPlaneSampler) readRow(y int) ([]uint16, error) {
-	py := y
-	if p.yStep != 1 {
-		py = int((int64(y)+p.y0)/p.yStep - p.yBase)
-	}
-	py = min(p.bounds.Dy()-1, max(0, py))
-	if py == p.lastPY {
-		return p.row16, nil
-	}
-	if p.lut16 != nil {
-		if _, err := p.plane.ReadRowUint8(p.rawBuf8, p.bounds.Min.Y+py); err != nil {
-			return nil, err
-		}
-		src := p.rawBuf8[p.firstX : p.firstX+p.span]
-		lut := p.lut16
-		if p.xMap != nil {
-			for sx, idx := range p.xMap {
-				p.row16[sx] = lut[src[idx]]
-			}
-		} else {
-			for i, v := range src {
-				p.row16[i] = lut[v]
-			}
-		}
-		p.lastPY = py
-		return p.row16, nil
-	}
-	if err := p.plane.ReadSamples(p.rawBuf, p.bounds.Min.X+p.firstX, p.bounds.Min.Y+py); err != nil {
-		return nil, err
-	}
-	dst := p.row16
-	if p.xMap != nil {
-		dst = p.valBuf
-	}
-	bias, maximum := p.bias, p.maximum
-	if p.palette != nil {
-		pal := p.palette
-		maxIdx := uint64(len(pal) - 1)
-		for i, v := range p.rawBuf {
-			raw := v + bias
-			if raw < 0 {
-				raw = 0
-			}
-			dst[i] = pal[min(uint64(raw), maxIdx)]
-		}
-	} else {
-		switch p.prec {
-		case 1:
-			for i, v := range p.rawBuf {
-				raw := v + bias
-				if raw <= 0 {
-					dst[i] = 0
-				} else {
-					dst[i] = 65535
-				}
-			}
-		case 2:
-			for i, v := range p.rawBuf {
-				raw := v + bias
-				if raw <= 0 {
-					dst[i] = 0
-				} else {
-					dst[i] = uint16(min(uint64(raw), 3) * 21845)
-				}
-			}
-		case 4:
-			for i, v := range p.rawBuf {
-				raw := v + bias
-				if raw <= 0 {
-					dst[i] = 0
-				} else {
-					dst[i] = uint16(min(uint64(raw), 15) * 4369)
-				}
-			}
-		case 8:
-			for i, v := range p.rawBuf {
-				raw := v + bias
-				if raw <= 0 {
-					dst[i] = 0
-				} else {
-					dst[i] = uint16(min(uint64(raw), 255) * 257)
-				}
-			}
-		case 16:
-			for i, v := range p.rawBuf {
-				raw := v + bias
-				if raw <= 0 {
-					dst[i] = 0
-				} else {
-					dst[i] = uint16(min(uint64(raw), 65535))
-				}
-			}
-		default:
-			half := maximum / 2
-			for i, v := range p.rawBuf {
-				raw := v + bias
-				if raw <= 0 {
-					dst[i] = 0
-				} else {
-					dst[i] = uint16((min(uint64(raw), maximum)*65535 + half) / maximum)
-				}
-			}
-		}
-	}
-	if p.xMap != nil {
-		for sx, idx := range p.xMap {
-			p.row16[sx] = dst[idx]
-		}
-	}
-	p.lastPY = py
-	return p.row16, nil
-}
-
 // downsampleJPXImage 对已解码的JPEG2000分量图像按平面批量行读取执行盒式降采样，保留原始颜色通道及预乘语义
-// 入参: ctx 取消上下文, s JPEG2000样本图, target 目标尺寸, premultiplied 内嵌透明是否已预乘, maxBytes 流解压字节上限
+// 入参: ctx 取消Context, s JPEG2000样本图, target 目标尺寸, premultiplied 内嵌透明是否已预乘, maxBytes 流解压字节上限
 // 返回: image.Image 降采样后的样本图, error 缓冲、超限或取消错误
 func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Point, premultiplied bool, maxBytes int64) (image.Image, error) {
 	if s.rows != nil {
@@ -5031,7 +4343,7 @@ func assembleLossyPNGChunks(ctx context.Context, data []byte, chunks []pngOptimi
 }
 
 // reusePNGImageData 逐块核对过滤后的扫描行，复用完全相同的已压缩图像流
-// 入参: ctx 取消上下文, original 原始PNG块, candidate 已生成的PNG候选
+// 入参: ctx 取消Context, original 原始PNG块, candidate 已生成的PNG候选
 // 返回: [][]byte 可复用的IDAT片段，不一致时为空, error 读取或取消错误
 func reusePNGImageData(ctx context.Context, original []pngOptimizationChunk, candidate []byte) ([][]byte, error) {
 	var chunks []pngOptimizationChunk
@@ -5138,6 +4450,716 @@ func writePNGChunk(w io.Writer, kind string, data ...[]byte) error {
 	return write(checksum[:])
 }
 
+// OptimizeJPEG 在不改变量化、尺寸与元数据下优化单扫描顺序霍夫曼JPEG熵编码（其余或无收益返回原数据），结果可能共享输入内存须只读，取消或损坏返回错误
+// 入参: ctx 取消Context, data JPEG原始数据
+// 返回: []byte 优化数据, error 编码错误
+func OptimizeJPEG(ctx context.Context, data []byte) ([]byte, error) {
+	return baseimage.OptimizeJPEG(ctx, data)
+}
+
+// Get 优先复用本次优化的编码缓冲，未命中且图像宽度符合上限时从全局池获取
+// 返回: *png.EncoderBuffer 可复用缓冲或空值
+func (p *pngOptimizationBuffers) Get() *png.EncoderBuffer {
+	if p.buffer != nil {
+		buffer := p.buffer
+		p.buffer = nil
+		return buffer
+	}
+	if p.width <= pngBufferPoolMaxWidth {
+		if v := pngEncoderBufferPool.Get(); v != nil {
+			return v.(*png.EncoderBuffer)
+		}
+	}
+	return nil
+}
+
+// Put 暂存本次优化的编码缓冲以供后续候选复用
+// 入参: buffer 编码缓冲
+func (p *pngOptimizationBuffers) Put(buffer *png.EncoderBuffer) {
+	p.buffer = buffer
+}
+
+// release 在优化结束时将未超宽度的编码缓冲归还至全局池
+func (p *pngOptimizationBuffers) release() {
+	if p.buffer == nil {
+		return
+	}
+	buf := p.buffer
+	p.buffer = nil
+	if p.width <= pngBufferPoolMaxWidth {
+		pngEncoderBufferPool.Put(buf)
+	}
+}
+
+// Write 写入受限缓冲区
+// 入参: data 编码数据
+// 返回: int 已写字节数, error 容量错误
+func (b *optimizationBuffer) Write(data []byte) (int, error) {
+	if len(data) > b.limit-b.buffer.Len() {
+		b.exceeded = true
+		return 0, io.ErrShortBuffer
+	}
+	return b.buffer.Write(data)
+}
+
+// ColorModel 返回底层图像的颜色模型
+// 返回: color.Model 颜色模型
+func (j *jpegOriginImage) ColorModel() color.Model {
+	return j.source.ColorModel()
+}
+
+// Bounds 返回平移至原点后的图像边界
+// 返回: image.Rectangle 归一化边界
+func (j *jpegOriginImage) Bounds() image.Rectangle {
+	return j.bounds
+}
+
+// At 按原始坐标偏移读取像素颜色
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.Color 像素颜色
+func (j *jpegOriginImage) At(x, y int) color.Color {
+	return j.source.At(j.origin.X+x, j.origin.Y+y)
+}
+
+// RGBA64At 按原始坐标偏移读取十六位预乘颜色
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.RGBA64 十六位预乘颜色
+func (j *jpegOriginImage) RGBA64At(x, y int) color.RGBA64 {
+	return imageRGBA64At(j.source, j.origin.X+x, j.origin.Y+y)
+}
+
+// Read 从游程流解码下一批字节并响应取消
+// 入参: p 目标缓冲区
+// 返回: int 写入字节数, error 结束、格式或取消错误
+func (r *runLengthStreamReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if r.done {
+		return 0, io.EOF
+	}
+	written := 0
+	for written < len(p) {
+		if r.checkpoint >= 4096 {
+			r.checkpoint = 0
+			if err := r.ctx.Err(); err != nil {
+				return written, err
+			}
+		}
+		if r.literal > 0 {
+			n := min(r.literal, len(p)-written)
+			copy(p[written:written+n], r.data[r.pos:r.pos+n])
+			r.pos += n
+			r.literal -= n
+			written += n
+			r.checkpoint += n
+			continue
+		}
+		if r.repeat > 0 {
+			n := min(r.repeat, len(p)-written)
+			for i := 0; i < n; i++ {
+				p[written+i] = r.value
+			}
+			r.repeat -= n
+			written += n
+			r.checkpoint += n
+			continue
+		}
+		if r.pos >= len(r.data) {
+			r.done = true
+			if r.warning != nil {
+				r.warning(Diagnostic{Offset: int64(len(r.data)), Message: "RunLength terminator missing; encoded stream boundary retained"})
+				if written > 0 {
+					return written, nil
+				}
+				return 0, io.EOF
+			}
+			return written, fmt.Errorf("missing RunLength terminator")
+		}
+		b := int(r.data[r.pos])
+		r.pos++
+		r.checkpoint++
+		if b == 128 {
+			r.done = true
+			if written > 0 {
+				return written, nil
+			}
+			return 0, io.EOF
+		}
+		if b < 128 {
+			count := b + 1
+			if count > len(r.data)-r.pos {
+				r.done = true
+				return written, io.ErrUnexpectedEOF
+			}
+			r.literal = count
+		} else {
+			if r.pos >= len(r.data) {
+				r.done = true
+				return written, io.ErrUnexpectedEOF
+			}
+			r.repeat = 257 - b
+			r.value = r.data[r.pos]
+			r.pos++
+		}
+	}
+	return written, nil
+}
+
+// downsampleRawStreamContext 对常见单层通用流执行流式逐行盒式降采样，不分配全尺寸原始样本缓冲
+// 入参: ctx 取消Context, filters 生效过滤器, parameters 对应参数, target 目标尺寸, maxBytes 流解压字节上限
+// 返回: image.Image 降采样图像, bool 是否已由流式路径处理, error 解码、超限或取消错误
+func (i *Image) downsampleRawStreamContext(ctx context.Context, filters, parameters Array, target image.Point, maxBytes int64) (image.Image, bool, error) {
+	if target.X <= 0 || target.Y <= 0 {
+		return nil, false, nil
+	}
+	target = boundedSampleSize(i.Width, i.Height, target)
+	if target.X >= i.Width && target.Y >= i.Height {
+		return nil, false, nil
+	}
+	components, err := i.rawSampleComponents()
+	if err != nil {
+		return nil, false, err
+	}
+	stride, _, err := imageSampleSize(i.Width, i.Height, components, i.BitsPerComponent)
+	if err != nil {
+		return nil, false, err
+	}
+	filterName := Name("")
+	var filterParams Dictionary
+	if len(filters) == 1 {
+		filterName = filters[0].(Name)
+		filterParams, _ = parameters[0].(Dictionary)
+	} else if len(filters) > 1 {
+		return nil, false, nil
+	}
+	streamMax, _ := effectiveStreamLimits(i.reader, i.Stream)
+	if maxBytes <= 0 || streamMax > 0 && streamMax < maxBytes {
+		maxBytes = streamMax
+	}
+	declaredBytes := int64(stride) * int64(i.Height)
+	var reader io.Reader
+	var flateCloser *gfxZlibReader
+	var flateBytes *bytes.Reader
+	var brotliReader *brotli.Reader
+	var limited *io.LimitedReader
+	flateClosed := false
+	isFlate := false
+	isBrotli := false
+	brotliFailed := true
+	brotliLargeWindow := false
+	switch filterName {
+	case "", "Crypt":
+		if filterName == "Crypt" && filterParams["Name"] != nil && filterParams["Name"] != Name("Identity") {
+			return nil, false, &UnsupportedError{Feature: "stream crypt filter"}
+		}
+		if maxBytes > 0 && (declaredBytes > maxBytes || int64(len(i.Stream.Data)) > maxBytes) {
+			return nil, true, ErrStreamLimitExceeded
+		}
+		reader = bytes.NewReader(i.Stream.Data)
+	case "FlateDecode":
+		predictor, err := integerDefault(filterParams, "Predictor", 1)
+		if err != nil || predictor != 1 {
+			return nil, false, nil
+		}
+		if maxBytes > 0 && declaredBytes > maxBytes {
+			return nil, true, ErrStreamLimitExceeded
+		}
+		flateBytes = acquireBytesReader(i.Stream.Data)
+		flateCloser, err = acquireZlibReader(flateBytes)
+		if err != nil {
+			releaseBytesReader(flateBytes)
+			return nil, false, nil
+		}
+		defer func() {
+			if !flateClosed {
+				_ = flateCloser.Close()
+			}
+			releaseZlibReader(flateCloser)
+			releaseBytesReader(flateBytes)
+		}()
+		reader = &contextInput{ctx: ctx, reader: flateCloser}
+		isFlate = true
+	case "BrotliDecode":
+		predictor, err := integerDefault(filterParams, "Predictor", 1)
+		if err != nil || predictor != 1 {
+			return nil, false, nil
+		}
+		if maxBytes > 0 && declaredBytes > maxBytes {
+			return nil, true, ErrStreamLimitExceeded
+		}
+		brotliInput, largeWindow, err := checkBrotliLimits(ctx, i.Stream.Data, maxBytes)
+		if err != nil {
+			return nil, true, err
+		}
+		brotliLargeWindow = largeWindow
+		brotliReader = acquireBrotliReaderWith(&contextInput{ctx: ctx, reader: brotliInput}, brotliLargeWindow)
+		reader = &contextInput{ctx: ctx, reader: brotliReader}
+		isBrotli = true
+	case "RunLengthDecode":
+		if maxBytes > 0 && declaredBytes > maxBytes {
+			return nil, true, ErrStreamLimitExceeded
+		}
+		reader = &runLengthStreamReader{ctx: ctx, data: i.Stream.Data, warning: i.Warning}
+	default:
+		return nil, false, nil
+	}
+	if maxBytes > 0 && maxBytes < math.MaxInt64 {
+		limited = &io.LimitedReader{R: reader, N: maxBytes + 1}
+		reader = limited
+	}
+	if isBrotli {
+		defer func() {
+			decodedBytes := declaredBytes
+			if limited != nil {
+				decodedBytes = maxBytes + 1 - limited.N
+			}
+			releaseBrotliReaderWith(brotliReader, decodedBytes, brotliFailed, brotliLargeWindow)
+		}()
+	}
+	result, trailingErr, err := i.downsampleRawReaderContext(ctx, reader, components, stride, target, isFlate || isBrotli, maxBytes)
+	if canceled := ctx.Err(); canceled != nil {
+		return nil, true, canceled
+	}
+	if limited != nil && limited.N == 0 {
+		return nil, true, ErrStreamLimitExceeded
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	var excessBytes int64
+	if trailingErr == nil {
+		excessBytes, trailingErr = checkStreamTrailingSamples(ctx, reader, i.Warning, i.Width, i.Height, limited)
+	}
+	if limited != nil && limited.N == 0 {
+		return nil, true, ErrStreamLimitExceeded
+	}
+	if isFlate {
+		closeErr := flateCloser.Close()
+		flateClosed = true
+		if trailingErr == nil {
+			trailingErr = closeErr
+		}
+		if trailingErr != nil && i.Warning != nil && ctx.Err() == nil && (errors.Is(trailingErr, zlib.ErrChecksum) || trailingErr == io.ErrUnexpectedEOF && completeFlatePayload(ctx, i.Stream.Data, declaredBytes+excessBytes)) {
+			message := "Flate checksum truncated; complete compressed data retained"
+			if errors.Is(trailingErr, zlib.ErrChecksum) {
+				message = "Flate checksum mismatch; complete compressed data retained"
+			}
+			i.Warning(Diagnostic{Message: message})
+			trailingErr = nil
+		}
+	}
+	if isBrotli && trailingErr != nil && i.Warning != nil && ctx.Err() == nil && trailingErr.Error() == "brotli: excessive input" {
+		i.Warning(Diagnostic{Message: "Brotli stream has trailing bytes; complete compressed data retained"})
+		trailingErr = nil
+	}
+	if trailingErr != nil {
+		return nil, true, trailingErr
+	}
+	brotliFailed = false
+	return result, true, ctx.Err()
+}
+
+// downsampleRawReaderContext 按目标网格逐行读取原始样本并做盒式区域平均
+// 入参: ctx 取消Context, reader 原始样本流, components 分量数, stride 源行字节数, target 目标尺寸, allowChecksum 是否延迟处理末行校验和错误, maxBytes 流解压字节上限
+// 返回: image.Image 降采样样本图, error 末行校验和延迟错误, error 解码、内存、超限或取消错误
+func (i *Image) downsampleRawReaderContext(ctx context.Context, reader io.Reader, components, stride int, target image.Point, allowChecksum bool, maxBytes int64) (image.Image, error, error) {
+	srcW, srcH := i.Width, i.Height
+	target = boundedSampleSize(srcW, srcH, target)
+	dstW, dstH := target.X, target.Y
+	depth := i.BitsPerComponent
+	if _, _, err := imageCompositeBufferSize(dstW, components, 8, maxBytes); err != nil {
+		return nil, nil, err
+	}
+	var outGray *image.Gray
+	var outGray16 *image.Gray16
+	var outNRGBA *image.NRGBA
+	var outNRGBA64 *image.NRGBA64
+	var outCMYK *packedCMYKImage
+	var outDeviceN *packedDeviceNImage
+	rect := image.Rect(0, 0, dstW, dstH)
+	switch {
+	case components == 1 && depth <= 8:
+		if _, _, err := imageCompositeBufferSize(dstW, dstH, 1, maxBytes); err != nil {
+			return nil, nil, err
+		}
+		outGray = image.NewGray(rect)
+	case components == 1 && depth == 16:
+		if _, _, err := imageCompositeBufferSize(dstW, dstH, 2, maxBytes); err != nil {
+			return nil, nil, err
+		}
+		outGray16 = image.NewGray16(rect)
+	case components == 3 && depth == 8:
+		if _, _, err := imageCompositeBufferSize(dstW, dstH, 4, maxBytes); err != nil {
+			return nil, nil, err
+		}
+		outNRGBA = image.NewNRGBA(rect)
+	case components == 2 || components == 3:
+		if _, _, err := imageCompositeBufferSize(dstW, dstH, 8, maxBytes); err != nil {
+			return nil, nil, err
+		}
+		outNRGBA64 = image.NewNRGBA64(rect)
+	case components == 4:
+		outDepth := 16
+		pixelBytes := 8
+		if depth == 8 {
+			outDepth = 8
+			pixelBytes = 4
+		}
+		outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, pixelBytes, maxBytes)
+		if err != nil {
+			return nil, nil, err
+		}
+		outCMYK = &packedCMYKImage{data: make([]byte, outBytes), rect: rect, stride: outStride, depth: outDepth}
+	default:
+		if components <= 0 || components > int(^uint(0)>>1)/2 {
+			return nil, nil, fmt.Errorf("image sample size exceeds platform buffer range")
+		}
+		outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, components*2, maxBytes)
+		if err != nil {
+			return nil, nil, err
+		}
+		outDeviceN = &packedDeviceNImage{data: make([]byte, outBytes), rect: rect, stride: outStride, depth: 16, channels: components}
+	}
+	xStarts := downsampleBounds(srcW, dstW)
+	line := make([]byte, stride)
+	acc := make([]uint64, dstW*components)
+	maximum := uint64(1)<<depth - 1
+	scale16 := uint64(65535) / maximum
+	var trailingErr error
+	for dy := 0; dy < dstH; dy++ {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		y0 := int(int64(dy) * int64(srcH) / int64(dstH))
+		y1 := int(int64(dy+1) * int64(srcH) / int64(dstH))
+		clear(acc)
+		for sy := y0; sy < y1; sy++ {
+			if sy&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+			}
+			err := readSampleRow(reader, line, allowChecksum && sy == srcH-1)
+			if err != nil {
+				if allowChecksum && sy == srcH-1 && (errors.Is(err, zlib.ErrChecksum) || err == io.ErrUnexpectedEOF || err.Error() == "brotli: excessive input") {
+					trailingErr = err
+				} else {
+					return nil, nil, err
+				}
+			}
+			switch {
+			case components == 1 && depth == 1:
+				for dx := 0; dx < dstW; dx++ {
+					acc[dx] += countBitsRange(line, xStarts[dx], xStarts[dx+1])
+				}
+			case components == 1 && depth == 8:
+				for dx := 0; dx < dstW; dx++ {
+					var sum uint64
+					for _, v := range line[xStarts[dx]:xStarts[dx+1]] {
+						sum += uint64(v)
+					}
+					acc[dx] += sum
+				}
+			case components == 3 && depth == 8:
+				for dx := 0; dx < dstW; dx++ {
+					var r, g, b uint64
+					seg := line[xStarts[dx]*3 : xStarts[dx+1]*3]
+					for pos := 0; pos < len(seg); pos += 3 {
+						r += uint64(seg[pos])
+						g += uint64(seg[pos+1])
+						b += uint64(seg[pos+2])
+					}
+					base := dx * 3
+					acc[base] += r
+					acc[base+1] += g
+					acc[base+2] += b
+				}
+			case components == 1 && depth == 16:
+				for dx := 0; dx < dstW; dx++ {
+					var sum uint64
+					for sx := xStarts[dx]; sx < xStarts[dx+1]; sx++ {
+						sum += uint64(binary.BigEndian.Uint16(line[sx*2:]))
+					}
+					acc[dx] += sum
+				}
+			default:
+				for dx := 0; dx < dstW; dx++ {
+					base := dx * components
+					for sx := xStarts[dx]; sx < xStarts[dx+1]; sx++ {
+						offset := int64(sx) * int64(components)
+						for c := 0; c < components; c++ {
+							acc[base+c] += uint64(packedSample(line, offset+int64(c), depth))
+						}
+					}
+				}
+			}
+		}
+		rowsCount := uint64(y1 - y0)
+		switch {
+		case outGray != nil:
+			row := outGray.Pix[dy*outGray.Stride:]
+			for dx := 0; dx < dstW; dx++ {
+				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
+				if depth == 8 {
+					row[dx] = uint8((acc[dx] + count/2) / count)
+				} else {
+					denom := count * maximum
+					row[dx] = uint8((acc[dx]*255 + denom/2) / denom)
+				}
+			}
+		case outGray16 != nil:
+			row := outGray16.Pix[dy*outGray16.Stride:]
+			for dx := 0; dx < dstW; dx++ {
+				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
+				binary.BigEndian.PutUint16(row[dx*2:], uint16((acc[dx]+count/2)/count))
+			}
+		case outNRGBA != nil:
+			row := outNRGBA.Pix[dy*outNRGBA.Stride:]
+			for dx := 0; dx < dstW; dx++ {
+				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
+				base := dx * 3
+				row[dx*4] = uint8((acc[base] + count/2) / count)
+				row[dx*4+1] = uint8((acc[base+1] + count/2) / count)
+				row[dx*4+2] = uint8((acc[base+2] + count/2) / count)
+				row[dx*4+3] = 255
+			}
+		case outNRGBA64 != nil:
+			for dx := 0; dx < dstW; dx++ {
+				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
+				base := dx * components
+				var vals [3]uint16
+				for c := 0; c < components; c++ {
+					vals[c] = uint16((acc[base+c]*scale16 + count/2) / count)
+				}
+				outNRGBA64.SetNRGBA64(dx, dy, color.NRGBA64{R: vals[0], G: vals[1], B: vals[2], A: 65535})
+			}
+		case outCMYK != nil:
+			row := outCMYK.data[dy*outCMYK.stride:]
+			for dx := 0; dx < dstW; dx++ {
+				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
+				base := dx * 4
+				if outCMYK.depth == 8 {
+					for c := 0; c < 4; c++ {
+						row[dx*4+c] = uint8((acc[base+c] + count/2) / count)
+					}
+				} else {
+					for c := 0; c < 4; c++ {
+						binary.BigEndian.PutUint16(row[dx*8+c*2:], uint16((acc[base+c]*scale16+count/2)/count))
+					}
+				}
+			}
+		case outDeviceN != nil:
+			row := outDeviceN.data[dy*outDeviceN.stride:]
+			for dx := 0; dx < dstW; dx++ {
+				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
+				base := dx * components
+				for c := 0; c < components; c++ {
+					binary.BigEndian.PutUint16(row[(dx*components+c)*2:], uint16((acc[base+c]*scale16+count/2)/count))
+				}
+			}
+		}
+	}
+	switch {
+	case outGray != nil:
+		return outGray, trailingErr, nil
+	case outGray16 != nil:
+		return outGray16, trailingErr, nil
+	case outNRGBA != nil:
+		return outNRGBA, trailingErr, nil
+	case outNRGBA64 != nil:
+		return outNRGBA64, trailingErr, nil
+	case outCMYK != nil:
+		return outCMYK, trailingErr, nil
+	default:
+		return outDeviceN, trailingErr, nil
+	}
+}
+
+// ColorModel 返回非预乘颜色模型
+// 返回: color.Model 颜色模型
+func (s *packedCMYKAImage) ColorModel() color.Model { return color.NRGBA64Model }
+
+// Bounds 返回带透明度的四色图像边界
+// 返回: image.Rectangle 图像边界
+func (s *packedCMYKAImage) Bounds() image.Rectangle { return s.rect }
+
+// At 读取十六位四色分量及独立透明度，边界外返回零值样本
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.Color 四色透明样本
+func (s *packedCMYKAImage) At(x, y int) color.Color {
+	if !image.Pt(x, y).In(s.rect) {
+		return jpxSample{}
+	}
+	return s.sample(x, y)
+}
+
+// sample 读取已校验边界内的四色分量及独立透明度
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: jpxSample 四色透明样本
+func (s *packedCMYKAImage) sample(x, y int) jpxSample {
+	off := (y-s.rect.Min.Y)*s.stride + (x-s.rect.Min.X)*10
+	return jpxSample{
+		values: cmykSample{
+			binary.BigEndian.Uint16(s.data[off:]),
+			binary.BigEndian.Uint16(s.data[off+2:]),
+			binary.BigEndian.Uint16(s.data[off+4:]),
+			binary.BigEndian.Uint16(s.data[off+6:]),
+		},
+		alpha: binary.BigEndian.Uint16(s.data[off+8:]),
+		cmyk:  true,
+	}
+}
+
+// ColorModel 返回非预乘颜色模型
+// 返回: color.Model 颜色模型
+func (s *packedDeviceNAImage) ColorModel() color.Model { return color.NRGBA64Model }
+
+// Bounds 返回带透明度的专色图像边界
+// 返回: image.Rectangle 图像边界
+func (s *packedDeviceNAImage) Bounds() image.Rectangle { return s.rect }
+
+// At 读取带独立透明度的专色样本，边界外返回透明色
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.Color 专色透明样本
+func (s *packedDeviceNAImage) At(x, y int) color.Color {
+	if !image.Pt(x, y).In(s.rect) {
+		return color.NRGBA64{}
+	}
+	return packedDeviceNASample{source: s, x: x, y: y}
+}
+
+// component 读取指定通道的十六位专色或透明度样本
+// 入参: channel 通道索引
+// 返回: uint16 样本值
+func (s packedDeviceNASample) component(channel int) uint16 {
+	off := (s.y-s.source.rect.Min.Y)*s.source.stride + ((s.x-s.source.rect.Min.X)*(s.source.channels+1)+channel)*2
+	return binary.BigEndian.Uint16(s.source.data[off:])
+}
+
+// RGBA 返回前三个专色分量的预乘预览及独立透明度
+// 返回: uint32 红、绿、蓝及透明度
+func (s packedDeviceNASample) RGBA() (uint32, uint32, uint32, uint32) {
+	alpha := uint32(s.component(s.source.channels))
+	return uint32(s.component(0)) * alpha / 65535, uint32(s.component(1)) * alpha / 65535, uint32(s.component(2)) * alpha / 65535, alpha
+}
+
+// readRow 批量读取并归一化指定源行的16位样本切片，相邻重复采样行直接复用缓存
+// 入参: y 源行纵坐标
+// 返回: []uint16 长度为源宽度的16位归一化样本行, error 读取错误
+func (p *jpxPlaneSampler) readRow(y int) ([]uint16, error) {
+	py := y
+	if p.yStep != 1 {
+		py = int((int64(y)+p.y0)/p.yStep - p.yBase)
+	}
+	py = min(p.bounds.Dy()-1, max(0, py))
+	if py == p.lastPY {
+		return p.row16, nil
+	}
+	if p.lut16 != nil {
+		if _, err := p.plane.ReadRowUint8(p.rawBuf8, p.bounds.Min.Y+py); err != nil {
+			return nil, err
+		}
+		src := p.rawBuf8[p.firstX : p.firstX+p.span]
+		lut := p.lut16
+		if p.xMap != nil {
+			for sx, idx := range p.xMap {
+				p.row16[sx] = lut[src[idx]]
+			}
+		} else {
+			for i, v := range src {
+				p.row16[i] = lut[v]
+			}
+		}
+		p.lastPY = py
+		return p.row16, nil
+	}
+	if err := p.plane.ReadSamples(p.rawBuf, p.bounds.Min.X+p.firstX, p.bounds.Min.Y+py); err != nil {
+		return nil, err
+	}
+	dst := p.row16
+	if p.xMap != nil {
+		dst = p.valBuf
+	}
+	bias, maximum := p.bias, p.maximum
+	if p.palette != nil {
+		pal := p.palette
+		maxIdx := uint64(len(pal) - 1)
+		for i, v := range p.rawBuf {
+			raw := v + bias
+			if raw < 0 {
+				raw = 0
+			}
+			dst[i] = pal[min(uint64(raw), maxIdx)]
+		}
+	} else {
+		switch p.prec {
+		case 1:
+			for i, v := range p.rawBuf {
+				raw := v + bias
+				if raw <= 0 {
+					dst[i] = 0
+				} else {
+					dst[i] = 65535
+				}
+			}
+		case 2:
+			for i, v := range p.rawBuf {
+				raw := v + bias
+				if raw <= 0 {
+					dst[i] = 0
+				} else {
+					dst[i] = uint16(min(uint64(raw), 3) * 21845)
+				}
+			}
+		case 4:
+			for i, v := range p.rawBuf {
+				raw := v + bias
+				if raw <= 0 {
+					dst[i] = 0
+				} else {
+					dst[i] = uint16(min(uint64(raw), 15) * 4369)
+				}
+			}
+		case 8:
+			for i, v := range p.rawBuf {
+				raw := v + bias
+				if raw <= 0 {
+					dst[i] = 0
+				} else {
+					dst[i] = uint16(min(uint64(raw), 255) * 257)
+				}
+			}
+		case 16:
+			for i, v := range p.rawBuf {
+				raw := v + bias
+				if raw <= 0 {
+					dst[i] = 0
+				} else {
+					dst[i] = uint16(min(uint64(raw), 65535))
+				}
+			}
+		default:
+			half := maximum / 2
+			for i, v := range p.rawBuf {
+				raw := v + bias
+				if raw <= 0 {
+					dst[i] = 0
+				} else {
+					dst[i] = uint16((min(uint64(raw), maximum)*65535 + half) / maximum)
+				}
+			}
+		}
+	}
+	if p.xMap != nil {
+		for sx, idx := range p.xMap {
+			p.row16[sx] = dst[idx]
+		}
+	}
+	p.lastPY = py
+	return p.row16, nil
+}
+
 // Read 读取下一个非空IDAT片段
 // 入参: data 读取缓冲
 // 返回: int 读取字节数, error 流结束标记
@@ -5157,11 +5179,4 @@ func (r *pngIDATReader) Read(data []byte) (int, error) {
 		return n, nil
 	}
 	return 0, io.EOF
-}
-
-// OptimizeJPEG 在不改变量化、尺寸与元数据下优化单扫描顺序霍夫曼JPEG熵编码（其余或无收益返回原数据），结果可能共享输入内存须只读，取消或损坏返回错误
-// 入参: ctx 取消上下文, data JPEG原始数据
-// 返回: []byte 优化数据, error 编码错误
-func OptimizeJPEG(ctx context.Context, data []byte) ([]byte, error) {
-	return baseimage.OptimizeJPEG(ctx, data)
 }

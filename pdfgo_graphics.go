@@ -91,6 +91,14 @@ var defaultGraphicsExtraState = graphicsExtraState{
 	hscale:     1,
 }
 
+// defaultGraphicsStyle 保存不可变的默认绘制样式快照原型
+var defaultGraphicsStyle = Style{
+	Fill:       defaultGraphicsPaintState.fill,
+	Stroke:     defaultGraphicsPaintState.stroke,
+	LineWidth:  1,
+	MiterLimit: 10,
+}
+
 // pageInterpreterPool 复用页面与子内容流解释器及其纯值切片缓冲
 var pageInterpreterPool = sync.Pool{
 	New: func() any {
@@ -242,12 +250,13 @@ type ImageMark struct {
 
 // FormMark 保存表单的引用标识、局部边界、到页面坐标的变换、外层裁剪数量及可选透明组状态
 type FormMark struct {
-	Reference  Reference
-	Stream     *Stream
-	Bounds     Rectangle
-	Matrix     Matrix
-	OuterClips int
-	Group      *GroupMark
+	Reference   Reference
+	Stream      *Stream
+	Bounds      Rectangle
+	Matrix      Matrix
+	OuterClips  int
+	Group       *GroupMark
+	inheritHash uint64
 }
 
 // GroupMark 保存透明度组的边界不透明度和隔离方式，组内绘制使用独立状态
@@ -312,19 +321,22 @@ type ReplacementText struct {
 // PostScript接收原始程序（缺省有Warning则诊断跳过，否则报错）；Warning非空时诊断无效指令、缺失资源、空Type3字形及可恢复外观，其他解析错误仍返回
 // BorrowPaths为真时Path回调中的Path.Ops与Path.Points仅在本次回调内有效，裁剪链表仍保持持久化不可变
 type Visitor struct {
-	Path            func(PathMark) error
-	Text            func(TextMark) error
-	Image           func(ImageMark) error
-	Form            func(FormMark, func(Visitor) error) error
-	Group           func(GroupMark, func(Visitor) error) error
-	MarkedContent   func(MarkedContentMark) error
-	OptionalContent func(Object) (bool, error)
-	Reference       ReferenceResolver
-	PostScript      func(PostScriptMark) error
-	ColorantDevice  *ColorantDevice
-	Halftones       map[string]*Halftone
-	Warning         func(Diagnostic)
-	BorrowPaths     bool
+	Path              func(PathMark) error
+	Text              func(TextMark) error
+	Image             func(ImageMark) error
+	Form              func(FormMark, func(Visitor) error) error
+	Group             func(GroupMark, func(Visitor) error) error
+	MarkedContent     func(MarkedContentMark) error
+	OptionalContent   func(Object) (bool, error)
+	Reference         ReferenceResolver
+	PostScript        func(PostScriptMark) error
+	ColorantDevice    *ColorantDevice
+	Halftones         map[string]*Halftone
+	Warning           func(Diagnostic)
+	BorrowPaths       bool
+	renderOnly        bool
+	skipMarkedContent bool
+	skipMCIDProps     bool
 }
 
 // graphicsPaintState 保存写时复制的填充与描边颜色空间及画刷状态
@@ -368,7 +380,7 @@ type graphicsExtraState struct {
 	rise                   float64
 }
 
-// graphicsState 采用冷热分层布局保存高频图形状态，写时复制共享低频颜色与排版状态
+// graphicsState 采用冷热分层布局保存高频图形状态，写时复制共享低频颜色、排版参数与只读样式快照
 type graphicsState struct {
 	matrix      Matrix
 	clips       *ClipNode
@@ -377,12 +389,14 @@ type graphicsState struct {
 	fontSize    float64
 	paint       *graphicsPaintState
 	extra       *graphicsExtraState
+	style       *Style
 	lineCap     uint8
 	lineJoin    uint8
 	mode        uint8
 	nonKnockout bool
 	paintOwned  bool
 	extraOwned  bool
+	styleOwned  bool
 }
 
 // markedContentState 保存标记名称、外层区段、可见性及替换文本作用域
@@ -519,11 +533,13 @@ type pageInterpreter struct {
 	glyphArena             []Glyph
 	posArena               []Point
 	textObjArena           []TextObject
+	seqArena               []ContentSequence
 	glyphScratch           []Glyph
 	posScratch             []Point
 	tjScratch              []tjItem
 	freePaint              []*graphicsPaintState
 	freeExtra              []*graphicsExtraState
+	freeStyle              []*Style
 	current, start         Point
 	hasPoint               bool
 	pendingClip            bool
@@ -603,125 +619,7 @@ type formArenaRef struct {
 	n     int
 }
 
-// Empty 判断路径是否不包含任何矢量段和文本裁剪
-// 返回: bool 是否为空路径
-func (p Path) Empty() bool {
-	return len(p.Ops) == 0 && len(p.Text) == 0
-}
-
-// Len 返回路径包含的操作段数量
-// 返回: int 操作段数量
-func (p Path) Len() int {
-	return len(p.Ops)
-}
-
-// ForEach 顺序遍历扁平路径的每个操作段及其对应坐标点切片，返回false提前终止
-// 入参: fn 遍历回调函数
-func (p Path) ForEach(fn func(op PathOp, pts []Point) bool) {
-	ptOff := 0
-	for _, op := range p.Ops {
-		switch op {
-		case PathMoveTo, PathLineTo:
-			if ptOff >= len(p.Points) {
-				return
-			}
-			if !fn(op, p.Points[ptOff:ptOff+1]) {
-				return
-			}
-			ptOff++
-		case PathCurveTo:
-			if ptOff+2 >= len(p.Points) {
-				return
-			}
-			if !fn(op, p.Points[ptOff:ptOff+3]) {
-				return
-			}
-			ptOff += 3
-		case PathClose:
-			if !fn(op, nil) {
-				return
-			}
-		}
-	}
-}
-
-// Clone 深拷贝路径切片并返回独立副本
-// 返回: Path 独立副本
-func (p Path) Clone() Path {
-	return Path{
-		Ops:     slices.Clone(p.Ops),
-		Points:  slices.Clone(p.Points),
-		EvenOdd: p.EvenOdd,
-		Text:    slices.Clone(p.Text),
-	}
-}
-
-// Len 返回从根到当前节点的裁剪路径总数
-// 返回: int 裁剪深度
-func (c *ClipNode) Len() int {
-	if c == nil {
-		return 0
-	}
-	return c.Depth
-}
-
-// Append 基于当前节点创建追加一条裁剪路径的新不可变节点
-// 入参: path 新增裁剪路径
-// 返回: *ClipNode 新链表尾节点
-func (c *ClipNode) Append(path Path) *ClipNode {
-	return &ClipNode{Path: path, Parent: c, Depth: c.Len() + 1}
-}
-
-// Slice 按从外到内顺序导出全部裁剪路径切片
-// 返回: []Path 裁剪路径列表
-func (c *ClipNode) Slice() []Path {
-	return c.SliceFrom(0)
-}
-
-// SliceFrom 跳过前skip层外层裁剪并按从外到内顺序导出剩余裁剪路径
-// 入参: skip 跳过的外层裁剪层数
-// 返回: []Path 裁剪路径列表
-func (c *ClipNode) SliceFrom(skip int) []Path {
-	n := c.Len()
-	if skip < 0 {
-		skip = 0
-	}
-	if n <= skip {
-		return nil
-	}
-	out := make([]Path, n-skip)
-	cur := c
-	for idx := n - 1; cur != nil && idx >= skip; cur, idx = cur.Parent, idx-1 {
-		out[idx-skip] = cur.Path
-	}
-	return out
-}
-
-// ForEach 按从外到内顺序遍历裁剪链表，返回false提前终止
-// 入参: fn 遍历回调函数
-func (c *ClipNode) ForEach(fn func(Path) bool) {
-	n := c.Len()
-	if n == 0 {
-		return
-	}
-	var stackBuf [32]*ClipNode
-	var nodes []*ClipNode
-	if n <= len(stackBuf) {
-		nodes = stackBuf[:n]
-	} else {
-		nodes = make([]*ClipNode, n)
-	}
-	for cur, idx := c, n-1; cur != nil && idx >= 0; cur, idx = cur.Parent, idx-1 {
-		nodes[idx] = cur
-	}
-	for _, node := range nodes {
-		if !fn(node.Path) {
-			return
-		}
-	}
-}
-
-// newDefaultGraphicsState 创建指定变换矩阵的默认图形状态，共享只读冷态原型
+// newDefaultGraphicsState 创建指定变换矩阵的默认图形状态，共享只读冷态与样式快照原型
 // 入参: m 初始变换矩阵
 // 返回: graphicsState 默认图形状态
 func newDefaultGraphicsState(m Matrix) graphicsState {
@@ -730,95 +628,7 @@ func newDefaultGraphicsState(m Matrix) graphicsState {
 		lineWidth: 1,
 		paint:     &defaultGraphicsPaintState,
 		extra:     &defaultGraphicsExtraState,
-	}
-}
-
-// readPaint 返回只读颜色状态指针，未初始化时回退到只读默认原型
-// 返回: *graphicsPaintState 只读颜色状态
-func (s *graphicsState) readPaint() *graphicsPaintState {
-	if s.paint == nil {
-		return &defaultGraphicsPaintState
-	}
-	return s.paint
-}
-
-// editPaint 按写时复制语义返回可安全修改的独占颜色状态指针
-// 返回: *graphicsPaintState 独占颜色状态
-func (s *graphicsState) editPaint() *graphicsPaintState {
-	if s.paintOwned && s.paint != nil {
-		return s.paint
-	}
-	copied := *s.readPaint()
-	s.paint = &copied
-	s.paintOwned = true
-	return s.paint
-}
-
-// readExtra 返回只读低频参数指针，未初始化时回退到只读默认原型
-// 返回: *graphicsExtraState 只读低频参数
-func (s *graphicsState) readExtra() *graphicsExtraState {
-	if s.extra == nil {
-		return &defaultGraphicsExtraState
-	}
-	return s.extra
-}
-
-// clonePtr 返回低频参数的独立堆拷贝
-// 返回: *graphicsExtraState 独立低频参数
-func (s *graphicsExtraState) clonePtr() *graphicsExtraState {
-	copied := *s
-	return &copied
-}
-
-// editExtra 按写时复制语义返回可安全修改的独占低频参数指针
-// 返回: *graphicsExtraState 独占低频参数
-func (s *graphicsState) editExtra() *graphicsExtraState {
-	if s.extraOwned && s.extra != nil {
-		return s.extra
-	}
-	s.extra = s.readExtra().clonePtr()
-	s.extraOwned = true
-	return s.extra
-}
-
-// detach 返回清除独占标记的图形状态浅拷贝，防止原状态与副本共享写入
-// 返回: graphicsState 非独占副本
-func (s *graphicsState) detach() graphicsState {
-	s.paintOwned = false
-	s.extraOwned = false
-	return *s
-}
-
-// toStyle 从分层图形状态组装对外交付的Style值快照
-// 返回: Style 绘制样式快照
-func (s *graphicsState) toStyle() Style {
-	ps := s.readPaint()
-	ex := s.readExtra()
-	return Style{
-		Fill:                   ps.fill,
-		Stroke:                 ps.stroke,
-		LineWidth:              s.lineWidth,
-		Cap:                    int(s.lineCap),
-		Join:                   int(s.lineJoin),
-		MiterLimit:             ex.miterLimit,
-		Dash:                   ex.dash,
-		DashPhase:              ex.dashPhase,
-		Clips:                  s.clips,
-		StrokeAdjust:           ex.strokeAdjust,
-		FillOverprint:          ex.fillOverprint,
-		StrokeOverprint:        ex.strokeOverprint,
-		OverprintMode:          ex.overprintMode,
-		RenderingIntent:        ex.renderingIntent,
-		BlackPointCompensation: ex.blackPointCompensation,
-		BlendMode:              ex.blendMode,
-		AlphaIsShape:           ex.alphaIsShape,
-		SoftMask:               ex.softMask,
-		Smoothness:             ex.smoothness,
-		Antialias:              ex.antialias,
-		Halftone:               ex.halftone,
-		HalftoneOrigin:         ex.halftoneOrigin,
-		Transfer:               ex.transfer,
-		ColorConversion:        ex.colorConversion,
+		style:     &defaultGraphicsStyle,
 	}
 }
 
@@ -890,6 +700,7 @@ func releasePageInterpreter(p *pageInterpreter) {
 	}
 	clear(p.freePaint)
 	clear(p.freeExtra)
+	clear(p.freeStyle)
 	*p = pageInterpreter{
 		stack:        stack,
 		marked:       marked,
@@ -901,15 +712,6 @@ func releasePageInterpreter(p *pageInterpreter) {
 		tjScratch:    tjScratch,
 	}
 	pageInterpreterPool.Put(p)
-}
-
-// ensureWalkState 返回当前遍历共享状态，未初始化时按需创建
-// 返回: *pageWalkState 遍历共享状态
-func (p *pageInterpreter) ensureWalkState() *pageWalkState {
-	if p.walk == nil {
-		p.walk = &pageWalkState{}
-	}
-	return p.walk
 }
 
 // pinWalkDict 返回资源字典底层指针并在当前遍历期间保活以防GC复用地址
@@ -991,120 +793,6 @@ func pathFinite(path Path) bool {
 		}
 	}
 	return true
-}
-
-// editPaint 按写时复制语义获取可修改的颜色状态，优先复用本解释器空闲槽
-// 返回: *graphicsPaintState 独占颜色状态
-func (p *pageInterpreter) editPaint() *graphicsPaintState {
-	if p.state.paintOwned && p.state.paint != nil {
-		return p.state.paint
-	}
-	var dst *graphicsPaintState
-	if n := len(p.freePaint); n > 0 {
-		dst = p.freePaint[n-1]
-		p.freePaint[n-1] = nil
-		p.freePaint = p.freePaint[:n-1]
-	} else {
-		dst = new(graphicsPaintState)
-	}
-	*dst = *p.state.readPaint()
-	p.state.paint = dst
-	p.state.paintOwned = true
-	return dst
-}
-
-// editExtra 按写时复制语义获取可修改的低频参数状态，优先复用本解释器空闲槽
-// 返回: *graphicsExtraState 独占低频参数
-func (p *pageInterpreter) editExtra() *graphicsExtraState {
-	if p.state.extraOwned && p.state.extra != nil {
-		return p.state.extra
-	}
-	var dst *graphicsExtraState
-	if n := len(p.freeExtra); n > 0 {
-		dst = p.freeExtra[n-1]
-		p.freeExtra[n-1] = nil
-		p.freeExtra = p.freeExtra[:n-1]
-	} else {
-		dst = new(graphicsExtraState)
-	}
-	*dst = *p.state.readExtra()
-	p.state.extra = dst
-	p.state.extraOwned = true
-	return dst
-}
-
-// releaseOwnedState 在Q恢复栈帧前回收当前帧独占的冷态对象以供复用
-func (p *pageInterpreter) releaseOwnedState() {
-	if p.state.paintOwned && p.state.paint != nil && len(p.freePaint) < 32 {
-		*p.state.paint = graphicsPaintState{}
-		p.freePaint = append(p.freePaint, p.state.paint)
-	}
-	if p.state.extraOwned && p.state.extra != nil && len(p.freeExtra) < 32 {
-		*p.state.extra = graphicsExtraState{}
-		p.freeExtra = append(p.freeExtra, p.state.extra)
-	}
-}
-
-// allocTextObject 从页级noscan块切片分配独立的TextObject指针
-// 入参: knockout 是否开启整段挖空
-// 返回: *TextObject 独立文字对象指针
-func (p *pageInterpreter) allocTextObject(knockout bool) *TextObject {
-	if len(p.textObjArena) == 0 {
-		p.textObjArena = make([]TextObject, 64)
-	}
-	obj := &p.textObjArena[0]
-	p.textObjArena = p.textObjArena[1:]
-	obj.Knockout = knockout
-	return obj
-}
-
-// appendClip 追加单条裁剪路径并限制单个图形状态的裁剪路径总数
-// 入参: clip 待追加的裁剪路径
-// 返回: error 超出裁剪路径上限时返回包装ErrStreamLimitExceeded的错误
-func (p *pageInterpreter) appendClip(clip Path) error {
-	if p.state.clips.Len() >= maxClipPaths {
-		return fmt.Errorf("%w: clip path limit exceeded", ErrStreamLimitExceeded)
-	}
-	p.state.clips = p.state.clips.Append(clip)
-	return nil
-}
-
-// resetTransient 清理拷贝自外层解释器的瞬时解析状态，不改变图形状态与递归链路
-func (p *pageInterpreter) resetTransient() {
-	p.stack = nil
-	p.marked = nil
-	p.sequence = nil
-	p.replacement = nil
-	p.hidden = false
-	p.textClips = nil
-	p.textMatrix, p.lineMatrix = Identity(), Identity()
-	p.inText, p.implicitText = false, false
-	p.textObject = nil
-	p.pathBuildOps = nil
-	p.pathBuildPts = nil
-	p.pathOpArena = nil
-	p.pathPointArena = nil
-	p.glyphArena = nil
-	p.posArena = nil
-	p.textObjArena = nil
-	p.glyphScratch = nil
-	p.posScratch = nil
-	p.tjScratch = nil
-	p.freePaint = nil
-	p.freeExtra = nil
-	p.current, p.start = Point{}, Point{}
-	p.hasPoint = false
-	p.pendingClip, p.clipEvenOdd = false, false
-	p.compatibility = 0
-	p.opaqueGroup = false
-	p.uncoloredPattern = false
-	p.type3, p.uncoloredType3, p.type3Metrics = false, false, false
-	p.patternState = nil
-	p.tilings = nil
-	p.shadingPatterns = nil
-	p.forms, p.content = nil, nil
-	p.walk = nil
-	p.extStates = nil
 }
 
 // matrixProductDifference 补偿乘积相减的舍入残差，检查溢出、下溢及严重相消
@@ -1229,540 +917,530 @@ func graphicsOperandCount(operator string) int {
 	}
 }
 
-// Mul 按当前矩阵乘以右侧矩阵进行坐标组合
-// 入参: n 右侧矩阵
-// 返回: Matrix 组合矩阵
-func (m Matrix) Mul(n Matrix) Matrix {
-	return Matrix{
-		m[0]*n[0] + m[2]*n[1], m[1]*n[0] + m[3]*n[1],
-		m[0]*n[2] + m[2]*n[3], m[1]*n[2] + m[3]*n[3],
-		m[0]*n[4] + m[2]*n[5] + m[4], m[1]*n[4] + m[3]*n[5] + m[5],
+// formStateHash 计算表单继承图形状态的确定性64位指纹，含复杂画刷或遮罩时返回0禁用跨页表单缓存
+// 入参: s 图形状态, blending 混合颜色空间
+// 返回: uint64 状态指纹，0表示不可缓存
+func formStateHash(s *graphicsState, blending *ColorSpace) uint64 {
+	ps := s.readPaint()
+	ex := s.readExtra()
+	if ex.softMask != nil || ex.transfer != nil || ex.halftone != nil || len(ex.dash) != 0 {
+		return 0
+	}
+	if ps.fill.Axial != nil || ps.fill.Radial != nil || ps.fill.Function != nil || ps.fill.Mesh != nil || ps.fill.Tiling != nil || ps.fill.Shading != nil {
+		return 0
+	}
+	if ps.stroke.Axial != nil || ps.stroke.Radial != nil || ps.stroke.Function != nil || ps.stroke.Mesh != nil || ps.stroke.Tiling != nil || ps.stroke.Shading != nil {
+		return 0
+	}
+	var h uint64 = 14695981039346656037
+	mix := func(v uint64) {
+		h ^= v
+		h *= 1099511628211
+	}
+	mix(math.Float64bits(ps.fill.RGB[0]))
+	mix(math.Float64bits(ps.fill.RGB[1]))
+	mix(math.Float64bits(ps.fill.RGB[2]))
+	mix(math.Float64bits(ps.fill.Alpha))
+	if ps.fill.None {
+		mix(1)
+	}
+	mix(math.Float64bits(ps.stroke.RGB[0]))
+	mix(math.Float64bits(ps.stroke.RGB[1]))
+	mix(math.Float64bits(ps.stroke.RGB[2]))
+	mix(math.Float64bits(ps.stroke.Alpha))
+	if ps.stroke.None {
+		mix(2)
+	}
+	mix(math.Float64bits(s.lineWidth))
+	mix(uint64(s.lineCap)<<8 | uint64(s.lineJoin))
+	mix(math.Float64bits(ex.miterLimit))
+	if ex.alphaIsShape {
+		mix(3)
+	}
+	if ex.fillOverprint {
+		mix(4)
+	}
+	if ex.strokeOverprint {
+		mix(5)
+	}
+	for i := 0; i < len(ex.blendMode); i++ {
+		mix(uint64(ex.blendMode[i]))
+	}
+	for i := 0; i < len(ex.renderingIntent); i++ {
+		mix(uint64(ex.renderingIntent[i]))
+	}
+	if blending != nil {
+		for i := 0; i < len(blending.Model); i++ {
+			mix(uint64(blending.Model[i]))
+		}
+	}
+	if h == 0 {
+		return 1
+	}
+	return h
+}
+
+// formArgOpSize 估算值类型操作及操作数占用，可变语义对象不参与重放
+// 入参: opName 操作符名称, args 值类型操作数切片
+// 返回: int 估算字节数, bool 是否可复用
+func formArgOpSize(opName string, args []contentArg) (int, bool) {
+	size := 64 + len(opName)
+	for _, arg := range args {
+		var cost int
+		var ok bool
+		switch arg.kind {
+		case contentArgInt, contentArgReal, contentArgBool, contentArgNull, contentArgMCID:
+			cost, ok = 48, true
+		case contentArgName:
+			cost, ok = 48+len(arg.name), true
+		case contentArgBytes:
+			cost, ok = 48+len(arg.raw), true
+		case contentArgTJ:
+			cost, ok = 48+len(arg.items)*32, true
+			for _, item := range arg.items {
+				if !item.isNum {
+					if len(item.raw) > formCacheLimit-cost {
+						return 0, false
+					}
+					cost += len(item.raw)
+				}
+			}
+		default:
+			cost, ok = formOperandSize(arg.obj)
+		}
+		if !ok || cost > formCacheLimit-size {
+			return 0, false
+		}
+		size += cost
+	}
+	return size, true
+}
+
+// formOperandSize 估算标量及数组占用，不复用字典、引用或数据流
+// 入参: operand 操作数
+// 返回: int 估算字节数, bool 是否可复用
+func formOperandSize(operand Object) (int, bool) {
+	size := 64
+	switch value := operand.(type) {
+	case nil, Boolean, Integer, Real:
+	case Name:
+		size += len(value)
+	case String:
+		size += 2 * len(value)
+	case Array:
+		for _, item := range value {
+			cost, ok := formOperandSize(item)
+			if !ok || cost > formCacheLimit-size {
+				return 0, false
+			}
+			size += cost
+		}
+	default:
+		return 0, false
+	}
+	return size, size <= formCacheLimit
+}
+
+// Empty 判断路径是否不包含任何矢量段和文本裁剪
+// 返回: bool 是否为空路径
+func (p Path) Empty() bool {
+	return len(p.Ops) == 0 && len(p.Text) == 0
+}
+
+// Len 返回路径包含的操作段数量
+// 返回: int 操作段数量
+func (p Path) Len() int {
+	return len(p.Ops)
+}
+
+// ForEach 顺序遍历扁平路径的每个操作段及其对应坐标点切片，返回false提前终止
+// 入参: fn 遍历回调函数
+func (p Path) ForEach(fn func(op PathOp, pts []Point) bool) {
+	ptOff := 0
+	for _, op := range p.Ops {
+		switch op {
+		case PathMoveTo, PathLineTo:
+			if ptOff >= len(p.Points) {
+				return
+			}
+			if !fn(op, p.Points[ptOff:ptOff+1]) {
+				return
+			}
+			ptOff++
+		case PathCurveTo:
+			if ptOff+2 >= len(p.Points) {
+				return
+			}
+			if !fn(op, p.Points[ptOff:ptOff+3]) {
+				return
+			}
+			ptOff += 3
+		case PathClose:
+			if !fn(op, nil) {
+				return
+			}
+		}
 	}
 }
 
-// Apply 将点变换到目标坐标空间
-// 入参: p 原始坐标点
-// 返回: Point 变换后的坐标点
-func (m Matrix) Apply(p Point) Point {
-	return Point{m[0]*p.X + m[2]*p.Y + m[4], m[1]*p.X + m[3]*p.Y + m[5]}
+// Clone 深拷贝路径切片并返回独立副本
+// 返回: Path 独立副本
+func (p Path) Clone() Path {
+	return Path{
+		Ops:     slices.Clone(p.Ops),
+		Points:  slices.Clone(p.Points),
+		EvenOdd: p.EvenOdd,
+		Text:    slices.Clone(p.Text),
+	}
 }
 
-// Inverse 返回可逆仿射矩阵的逆变换
-// 返回: Matrix 逆矩阵, bool 是否存在有限逆矩阵
-func (m Matrix) Inverse() (Matrix, bool) {
-	for _, value := range m {
-		if math.IsNaN(value) || math.IsInf(value, 0) {
-			return Matrix{}, false
-		}
+// Len 返回从根到当前节点的裁剪路径总数
+// 返回: int 裁剪深度
+func (c *ClipNode) Len() int {
+	if c == nil {
+		return 0
 	}
-	d, ds := matrixProductDifference(m[0], m[3], m[1], m[2])
-	x, xs := matrixProductDifference(m[2], m[5], m[3], m[4])
-	y, ys := matrixProductDifference(m[1], m[4], m[0], m[5])
-	if d != 0 && ds && xs && ys {
-		n := Matrix{m[3] / d, -m[1] / d, -m[2] / d, m[0] / d, x / d, y / d}
-		valid := true
-		for _, value := range n {
-			valid = valid && !math.IsNaN(value) && !math.IsInf(value, 0)
-		}
-		if valid {
-			return n, true
-		}
-	}
-	determinant, exponent := matrixProductSum(m[0], m[3], -m[1], m[2])
-	if determinant == 0 {
-		return Matrix{}, false
-	}
-	divide := func(value float64, power int) float64 {
-		mantissa, shift := math.Frexp(value)
-		return math.Ldexp(mantissa/determinant, power+shift-exponent)
-	}
-	x, xe := matrixProductSum(m[2], m[5], -m[3], m[4])
-	y, ye := matrixProductSum(m[1], m[4], -m[0], m[5])
-	n := Matrix{divide(m[3], 0), divide(-m[1], 0), divide(-m[2], 0), divide(m[0], 0), divide(x, xe), divide(y, ye)}
-	for _, v := range n {
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return Matrix{}, false
-		}
-	}
-	return n, true
+	return c.Depth
 }
 
-// MaxScale 返回线性部分的最大伸长率，包含剪切且不受平移影响
-// 返回: float64 最大奇异值，非有限变换返回非有限值
-func (m Matrix) MaxScale() float64 {
-	scale := math.Max(math.Max(math.Abs(m[0]), math.Abs(m[1])), math.Max(math.Abs(m[2]), math.Abs(m[3])))
-	if scale == 0 || math.IsInf(scale, 0) || math.IsNaN(scale) {
-		return scale
-	}
-	a, b, c, d := m[0]/scale, m[1]/scale, m[2]/scale, m[3]/scale
-	return scale * ((math.Hypot(a+d, b-c) + math.Hypot(a-d, b+c)) / 2)
+// Append 基于当前节点创建追加一条裁剪路径的新不可变节点
+// 入参: path 新增裁剪路径
+// 返回: *ClipNode 新链表尾节点
+func (c *ClipNode) Append(path Path) *ClipNode {
+	return &ClipNode{Path: path, Parent: c, Depth: c.Len() + 1}
 }
 
-// Fork 创建共享只读底层数据与并发安全缓存的独立工作视图，供多页并发读取使用
-// 视图固定内部图像解码并发度为1，避免外层并行调度过度订阅
-// 入参: options 工作视图选项
-// 返回: *Reader 独立工作视图
-func (r *Reader) Fork(options ForkOptions) *Reader {
-	if r == nil {
-		return &Reader{closed: true}
+// Slice 按从外到内顺序导出全部裁剪路径切片
+// 返回: []Path 裁剪路径列表
+func (c *ClipNode) Slice() []Path {
+	return c.SliceFrom(0)
+}
+
+// SliceFrom 跳过前skip层外层裁剪并按从外到内顺序导出剩余裁剪路径
+// 入参: skip 跳过的外层裁剪层数
+// 返回: []Path 裁剪路径列表
+func (c *ClipNode) SliceFrom(skip int) []Path {
+	n := c.Len()
+	if skip < 0 {
+		skip = 0
 	}
-	cache := r.cache
-	if cache != nil {
-		cache.lifeMu.Lock()
-		defer cache.lifeMu.Unlock()
+	if n <= skip {
+		return nil
 	}
-	if r.isClosed() {
-		return &Reader{closed: true}
+	out := make([]Path, n-skip)
+	cur := c
+	for idx := n - 1; cur != nil && idx >= skip; cur, idx = cur.Parent, idx-1 {
+		out[idx-skip] = cur.Path
 	}
-	source := options.Source
-	originalSource := r.originalSource
-	if source == nil {
-		source = r.source
+	return out
+}
+
+// ForEach 按从外到内顺序遍历裁剪链表，返回false提前终止
+// 入参: fn 遍历回调函数
+func (c *ClipNode) ForEach(fn func(Path) bool) {
+	n := c.Len()
+	if n == 0 {
+		return
+	}
+	var stackBuf [32]*ClipNode
+	var nodes []*ClipNode
+	if n <= len(stackBuf) {
+		nodes = stackBuf[:n]
 	} else {
-		originalSource = source
-		header := r.originalSize - r.size
-		source = io.NewSectionReader(source, header, r.size)
+		nodes = make([]*ClipNode, n)
 	}
-	var security *standardSecurity
-	if r.security != nil {
-		copied := *r.security
-		copied.key = bytes.Clone(r.security.key)
-		security = &copied
+	for cur, idx := c, n-1; cur != nil && idx >= 0; cur, idx = cur.Parent, idx-1 {
+		nodes[idx] = cur
 	}
-	owner := r.owner
-	if owner == nil {
-		owner = r
-	}
-	if cache != nil {
-		cache.shared.Store(true)
-	}
-	return &Reader{
-		Version:         r.Version,
-		Trailer:         r.Trailer,
-		source:          source,
-		size:            r.size,
-		originalSource:  originalSource,
-		originalSize:    r.originalSize,
-		xref:            r.xrefTableView(),
-		xrefData:        r.xrefData,
-		shared:          r.shared,
-		cache:           cache,
-		loading:         make(map[Reference]bool),
-		deviceProfile:   r.deviceProfile,
-		security:        security,
-		warning:         options.Warning,
-		textShaper:      options.ShapeText,
-		decodeWorkers:   1,
-		maxStreamBytes:  r.maxStreamBytes,
-		maxFilterChain:  r.maxFilterChain,
-		jbig2Globals:    r.jbig2Globals,
-		owner:           owner,
-		ownerHasWarning: r.rootHasWarning(),
+	for _, node := range nodes {
+		if !fn(node.Path) {
+			return
+		}
 	}
 }
 
-// BindPage 将来源同一文档的页面浅拷贝绑定到当前工作视图，不修改原页面对象
-// 阅读器为空或已关闭，或页面不属于同源文档时返回nil
-// 入参: page 原阅读器页面
-// 返回: *Page 绑定到当前视图的页面副本
-func (r *Reader) BindPage(page *Page) *Page {
-	if r == nil || r.isClosed() || page == nil {
-		return nil
-	}
-	if page.reader != nil && !r.ownsObject(page.reader, page.cache) {
-		return nil
-	}
-	bound := *page
-	bound.reader = r
-	bound.cache = r.cache
-	return &bound
+// invalidateStyle 清除当前图形状态缓存的只读样式快照指针
+func (s *graphicsState) invalidateStyle() {
+	s.style = nil
+	s.styleOwned = false
 }
 
-// WalkPage 解释页面内容并按绘制顺序访问可准确表达的图元，注解由Page.Annotations读取
-// 入参: ctx 取消上下文, page 页面, visitor 图元访问器
-// 返回: error 错误信息
-func (r *Reader) WalkPage(ctx context.Context, page *Page, visitor Visitor) error {
-	if r == nil || ctx == nil {
-		return fmt.Errorf("invalid page context")
+// readPaint 返回只读颜色状态指针，未初始化时回退到只读默认原型
+// 返回: *graphicsPaintState 只读颜色状态
+func (s *graphicsState) readPaint() *graphicsPaintState {
+	if s.paint == nil {
+		return &defaultGraphicsPaintState
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if r.isClosed() {
-		return os.ErrClosed
-	}
-	if page == nil || page.reader != r {
-		return fmt.Errorf("page belongs to another reader")
-	}
-	var groupSpace *ColorSpace
-	var knockout bool
-	value, err := r.Resolve(page.Dictionary["Group"])
-	if err != nil {
-		return err
-	}
-	if value != nil {
-		group, ok := value.(Dictionary)
-		if !ok {
-			return fmt.Errorf("invalid page group")
-		}
-		kind, err := r.Resolve(group["S"])
-		if err != nil {
-			return err
-		}
-		if kind != Name("Transparency") {
-			return &UnsupportedError{Feature: "page group subtype"}
-		}
-		for key, value := range group {
-			value, err = r.Resolve(value)
-			if err != nil {
-				return err
-			}
-			if value == nil {
-				continue
-			}
-			switch key {
-			case "Type":
-				if value != Name("Group") {
-					return &UnsupportedError{Feature: "page group type"}
-				}
-			case "S":
-			case "CS":
-				groupSpace, err = r.resourceBlendingSpaceContext(ctx, value, page.Resources)
-				if err != nil {
-					return err
-				}
-				if visitor.Group == nil && !groupSpace.SRGBEquivalent() {
-					return &UnsupportedError{Feature: "page blending space visitor missing"}
-				}
-			case "I":
-				if _, ok := value.(Boolean); !ok {
-					return fmt.Errorf("invalid page isolation flag")
-				}
-			case "K":
-				flag, ok := value.(Boolean)
-				if !ok {
-					return fmt.Errorf("invalid page knockout flag")
-				}
-				knockout = bool(flag)
-			default:
-				if visitor.Warning == nil {
-					return &UnsupportedError{Feature: fmt.Sprintf("page group field %q", key)}
-				}
-				visitor.Warning(Diagnostic{Message: fmt.Sprintf("unsupported page group field %q ignored", key)})
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	if value, err := r.Resolve(page.Dictionary["Trans"]); err != nil {
-		if visitor.Warning == nil || isFatalReaderError(err) {
-			return err
-		}
-		visitor.Warning(Diagnostic{Message: fmt.Sprintf("invalid page transition ignored: %v", err)})
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	} else if value != nil {
-		transition, ok := value.(Dictionary)
-		if !ok {
-			if visitor.Warning == nil {
-				return fmt.Errorf("invalid page transition")
-			}
-			visitor.Warning(Diagnostic{Message: "invalid page transition ignored"})
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		} else {
-			style, err := r.Resolve(transition["S"])
-			if err != nil {
-				if visitor.Warning == nil || isFatalReaderError(err) {
-					return err
-				}
-				visitor.Warning(Diagnostic{Message: fmt.Sprintf("invalid page transition ignored: %v", err)})
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			} else if style != nil && style != Name("R") {
-				if visitor.Warning == nil {
-					return &UnsupportedError{Feature: "page transition " + fmt.Sprint(style)}
-				}
-				visitor.Warning(Diagnostic{Message: "unsupported page transition " + fmt.Sprint(style) + " ignored"})
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	pooled, data, err := page.readContentPooled(ctx)
-	if err != nil {
-		return err
-	}
-	defer releaseStreamBuffer(pooled)
-	interpreter := acquirePageInterpreter()
-	defer releasePageInterpreter(interpreter)
-	interpreter.reader = r
-	interpreter.page = page
-	interpreter.resources = page.Resources
-	interpreter.pageResources = page.Resources
-	interpreter.visitor = visitor
-	interpreter.ctx = ctx
-	interpreter.bounds = page.CropBox
-	interpreter.ensureWalkState()
-	interpreter.blendingSpace = groupSpace
-	interpreter.patternMatrix = Identity()
-	interpreter.state = newDefaultGraphicsState(Identity())
-	var zeroArg [1]contentArg
-	zeroArg[0] = contentArg{kind: contentArgInt, iv: 0}
-	if err := interpreter.operationArgs("g", zeroArg[:], 0); err != nil {
-		return err
-	}
-	if err := interpreter.operationArgs("G", zeroArg[:], 0); err != nil {
-		return err
-	}
-	if knockout && visitor.Group == nil {
-		return &UnsupportedError{Feature: "page knockout visitor missing"}
-	}
-	if (groupSpace != nil || knockout) && visitor.Group != nil {
-		return visitor.Group(GroupMark{Page: true, Alpha: 1, Isolated: true, Knockout: knockout, ColorSpace: groupSpace}, func(v Visitor) error {
-			child := acquirePageInterpreter()
-			defer releasePageInterpreter(child)
-			child.reader = interpreter.reader
-			child.page = interpreter.page
-			child.resources = interpreter.resources
-			child.pageResources = interpreter.pageResources
-			child.ctx = interpreter.ctx
-			child.bounds = interpreter.bounds
-			child.walk = interpreter.walk
-			child.blendingSpace = interpreter.blendingSpace
-			child.patternMatrix = interpreter.patternMatrix
-			child.state = interpreter.state.detach()
-			if v.MarkedContent == nil {
-				v.MarkedContent = visitor.MarkedContent
-			}
-			if v.OptionalContent == nil {
-				v.OptionalContent = visitor.OptionalContent
-			}
-			if v.Reference == nil {
-				v.Reference = visitor.Reference
-			}
-			if v.ColorantDevice == nil {
-				v.ColorantDevice = visitor.ColorantDevice
-			}
-			if v.Halftones == nil {
-				v.Halftones = visitor.Halftones
-			}
-			if v.PostScript == nil {
-				v.PostScript = visitor.PostScript
-			}
-			if v.Warning == nil {
-				v.Warning = visitor.Warning
-			}
-			child.visitor = v
-			return child.run(data)
-		})
-	}
-	return interpreter.run(data)
+	return s.paint
 }
 
-// WalkType3Glyph 按文字位置解释Type3字形内容流并访问其中的图元
-// 入参: ctx 取消上下文, mark 文字绘制信息, index 字形下标, visitor 图元访问器
-// 返回: error 解析或访问错误
-func (r *Reader) WalkType3Glyph(ctx context.Context, mark TextMark, index int, visitor Visitor) error {
-	if ctx == nil {
-		return fmt.Errorf("invalid Type3 glyph context")
+// editPaint 按写时复制语义返回可安全修改的独占颜色状态指针并失效样式快照
+// 返回: *graphicsPaintState 独占颜色状态
+func (s *graphicsState) editPaint() *graphicsPaintState {
+	s.invalidateStyle()
+	if s.paintOwned && s.paint != nil {
+		return s.paint
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	copied := *s.readPaint()
+	s.paint = &copied
+	s.paintOwned = true
+	return s.paint
+}
+
+// readExtra 返回只读低频参数指针，未初始化时回退到只读默认原型
+// 返回: *graphicsExtraState 只读低频参数
+func (s *graphicsState) readExtra() *graphicsExtraState {
+	if s.extra == nil {
+		return &defaultGraphicsExtraState
 	}
-	if r == nil {
-		return fmt.Errorf("invalid Type3 glyph reader")
+	return s.extra
+}
+
+// editExtra 按写时复制语义返回可安全修改的独占低频参数指针并失效样式快照
+// 返回: *graphicsExtraState 独占低频参数
+func (s *graphicsState) editExtra() *graphicsExtraState {
+	s.invalidateStyle()
+	if s.extraOwned && s.extra != nil {
+		return s.extra
 	}
-	if r.isClosed() {
-		return os.ErrClosed
+	s.extra = s.readExtra().clonePtr()
+	s.extraOwned = true
+	return s.extra
+}
+
+// detach 返回清除独占标记的图形状态浅拷贝，只读共享冷态与样式快照防止交叉污染
+// 返回: graphicsState 非独占副本
+func (s *graphicsState) detach() graphicsState {
+	s.paintOwned = false
+	s.extraOwned = false
+	s.styleOwned = false
+	return *s
+}
+
+// fillStyle 将分层图形状态组装写入目标Style快照
+// 入参: dst 目标绘制样式指针
+func (s *graphicsState) fillStyle(dst *Style) {
+	ps := s.readPaint()
+	ex := s.readExtra()
+	*dst = Style{
+		Fill:                   ps.fill,
+		Stroke:                 ps.stroke,
+		LineWidth:              s.lineWidth,
+		Cap:                    int(s.lineCap),
+		Join:                   int(s.lineJoin),
+		MiterLimit:             ex.miterLimit,
+		Dash:                   ex.dash,
+		DashPhase:              ex.dashPhase,
+		Clips:                  s.clips,
+		StrokeAdjust:           ex.strokeAdjust,
+		FillOverprint:          ex.fillOverprint,
+		StrokeOverprint:        ex.strokeOverprint,
+		OverprintMode:          ex.overprintMode,
+		RenderingIntent:        ex.renderingIntent,
+		BlackPointCompensation: ex.blackPointCompensation,
+		BlendMode:              ex.blendMode,
+		AlphaIsShape:           ex.alphaIsShape,
+		SoftMask:               ex.softMask,
+		Smoothness:             ex.smoothness,
+		Antialias:              ex.antialias,
+		Halftone:               ex.halftone,
+		HalftoneOrigin:         ex.halftoneOrigin,
+		Transfer:               ex.transfer,
+		ColorConversion:        ex.colorConversion,
 	}
-	if visitor.Halftones == nil {
-		visitor.Halftones = mark.halftones
+}
+
+// toStyle 返回分层图形状态对应的绘制样式快照，优先命中只读共享快照快路径
+// 返回: Style 绘制样式快照
+func (s *graphicsState) toStyle() Style {
+	if s.style != nil {
+		return *s.style
 	}
-	font := mark.Font
-	if font == nil || font.Subtype != Name("Type3") || index < 0 || index >= len(mark.Glyphs) || index >= len(mark.Positions) {
-		return fmt.Errorf("invalid Type3 glyph")
+	var dst Style
+	s.fillStyle(&dst)
+	return dst
+}
+
+// clonePtr 返回低频参数的独立堆拷贝
+// 返回: *graphicsExtraState 独立低频参数
+func (s *graphicsExtraState) clonePtr() *graphicsExtraState {
+	copied := *s
+	return &copied
+}
+
+// ensureWalkState 返回当前遍历共享状态，未初始化时按需创建
+// 返回: *pageWalkState 遍历共享状态
+func (p *pageInterpreter) ensureWalkState() *pageWalkState {
+	if p.walk == nil {
+		p.walk = &pageWalkState{}
 	}
-	if !r.ownsObject(font.reader, font.cache) {
-		r = font.reader
+	return p.walk
+}
+
+// invalidateStyle 失效当前帧缓存的只读样式快照并将独占槽回收至空闲池
+func (p *pageInterpreter) invalidateStyle() {
+	if p.state.styleOwned && p.state.style != nil && len(p.freeStyle) < 32 {
+		*p.state.style = Style{}
+		p.freeStyle = append(p.freeStyle, p.state.style)
 	}
-	if r == nil {
-		return fmt.Errorf("invalid Type3 glyph reader")
+	p.state.style = nil
+	p.state.styleOwned = false
+}
+
+// currentStyle 返回当前帧绘制样式快照，未命中时从空闲槽物化只读共享快照供同状态及q/Q复用
+// 返回: Style 绘制样式快照
+func (p *pageInterpreter) currentStyle() Style {
+	if p.state.style != nil {
+		return *p.state.style
 	}
-	if r.isClosed() {
-		return os.ErrClosed
-	}
-	if mark.Mode == 3 {
-		return nil
-	}
-	glyphName := Name(mark.Glyphs[index].Name)
-	procedure, present := font.type3Procs[glyphName]
-	if !present {
-		return nil
-	}
-	object, err := r.Resolve(procedure)
-	if err != nil {
-		return err
-	}
-	if object == nil {
-		return nil
-	}
-	stream, ok := object.(*Stream)
-	if !ok {
-		return fmt.Errorf("missing Type3 character procedure")
-	}
-	for _, active := range mark.glyphStreams {
-		if active == stream {
-			message := fmt.Sprintf("recursive Type3 character procedure %q", mark.Glyphs[index].Name)
-			if visitor.Warning == nil {
-				return fmt.Errorf("%s", message)
-			}
-			visitor.Warning(Diagnostic{Message: message})
-			return ctx.Err()
-		}
-	}
-	if len(mark.glyphStreams) >= 64 || mark.depth >= 1024 {
-		return fmt.Errorf("Type3 character procedure depth exceeded")
-	}
-	if len(stream.Data) == 0 {
-		message := fmt.Sprintf("empty Type3 character procedure %q", mark.Glyphs[index].Name)
-		if visitor.Warning == nil {
-			return fmt.Errorf("%s", message)
-		}
-		visitor.Warning(Diagnostic{Message: message})
-		return nil
-	}
-	data, _, err := font.decodeType3CharProc(ctx, r, glyphName, stream)
-	if err != nil {
-		return err
-	}
-	position := mark.Positions[index]
-	text := Matrix{mark.Size * mark.HorizontalScale, 0, 0, mark.Size, position.X, position.Y}
-	matrix := mark.Matrix.Mul(text).Mul(font.type3Matrix)
-	if !matrixFinite(matrix) {
-		return fmt.Errorf("nonfinite Type3 glyph matrix")
-	}
-	resources := font.type3Resources
-	if resources == nil {
-		resources = mark.Resources
-	}
-	interpreter := acquirePageInterpreter()
-	defer releasePageInterpreter(interpreter)
-	interpreter.reader = r
-	interpreter.page = mark.page
-	interpreter.stream = stream
-	interpreter.resources = resources
-	interpreter.pageResources = mark.Resources
-	interpreter.visitor = visitor
-	interpreter.ctx = ctx
-	interpreter.depth = mark.depth + 1
-	interpreter.type3 = true
-	interpreter.replacement = mark.Replacement
-	interpreter.sequence = mark.Sequence
-	interpreter.glyphStreams = append(append([]*Stream(nil), mark.glyphStreams...), stream)
-	interpreter.formStreams = mark.formStreams
-	interpreter.patternStreams = mark.patternStreams
-	interpreter.maskGroup = mark.maskGroup
-	interpreter.blendingSpace = mark.blendingSpace
-	interpreter.opaqueGroup = mark.opaqueGroup
-	interpreter.uncoloredPattern = mark.uncoloredPattern
-	interpreter.uncoloredType3 = mark.uncoloredType3
-	interpreter.walk = mark.walk
-	interpreter.ensureWalkState()
-	interpreter.patternMatrix = mark.patternMatrix
-	if interpreter.patternMatrix == (Matrix{}) {
-		interpreter.patternMatrix = Identity()
-	}
-	interpreter.bounds = mark.bounds
-	if mark.state != nil {
-		interpreter.state = mark.state.detach()
-		interpreter.state.matrix = matrix
-		interpreter.state.clips = mark.Style.Clips
-		interpreter.state.lineWidth = mark.Style.LineWidth
-		interpreter.state.lineCap = uint8(mark.Style.Cap)
-		interpreter.state.lineJoin = uint8(mark.Style.Join)
-		ex := interpreter.state.editExtra()
-		intentChanged := ex.renderingIntent != mark.Style.RenderingIntent
-		ex.miterLimit = mark.Style.MiterLimit
-		ex.dash = mark.Style.Dash
-		ex.dashPhase = mark.Style.DashPhase
-		ex.strokeAdjust = mark.Style.StrokeAdjust
-		ex.fillOverprint = mark.Style.FillOverprint
-		ex.strokeOverprint = mark.Style.StrokeOverprint
-		ex.overprintMode = mark.Style.OverprintMode
-		ex.renderingIntent = mark.Style.RenderingIntent
-		ex.blackPointCompensation = mark.Style.BlackPointCompensation
-		ex.blendMode = mark.Style.BlendMode
-		ex.alphaIsShape = mark.Style.AlphaIsShape
-		ex.softMask = mark.Style.SoftMask
-		ex.smoothness = mark.Style.Smoothness
-		ex.antialias = mark.Style.Antialias
-		ex.halftone = mark.Style.Halftone
-		ex.halftoneOrigin = mark.Style.HalftoneOrigin
-		ex.transfer = mark.Style.Transfer
-		ex.colorConversion = mark.Style.ColorConversion
-		ex.hscale = 1
-		ps := interpreter.state.editPaint()
-		ps.fill = mark.Style.Fill
-		ps.stroke = mark.Style.Stroke
-		if intentChanged {
-			ps.fillICCValid = false
-			ps.strokeICCValid = false
-		}
+	var dst *Style
+	if n := len(p.freeStyle); n > 0 {
+		dst = p.freeStyle[n-1]
+		p.freeStyle[n-1] = nil
+		p.freeStyle = p.freeStyle[:n-1]
 	} else {
-		fillSpace, strokeSpace := Name("DeviceGray"), Name("DeviceGray")
-		if mark.Style.Fill.SourceSpace == "Pattern" {
-			fillSpace = "Pattern"
-		}
-		if mark.Style.Stroke.SourceSpace == "Pattern" {
-			strokeSpace = "Pattern"
-		}
-		interpreter.state = newDefaultGraphicsState(matrix)
-		interpreter.state.clips = mark.Style.Clips
-		interpreter.state.lineWidth = mark.Style.LineWidth
-		interpreter.state.lineCap = uint8(mark.Style.Cap)
-		interpreter.state.lineJoin = uint8(mark.Style.Join)
-		ps := interpreter.state.editPaint()
-		ps.fill = mark.Style.Fill
-		ps.stroke = mark.Style.Stroke
-		ps.fillSpace = fillSpace
-		ps.strokeSpace = strokeSpace
-		ex := interpreter.state.editExtra()
-		ex.miterLimit = mark.Style.MiterLimit
-		ex.dash = mark.Style.Dash
-		ex.dashPhase = mark.Style.DashPhase
-		ex.strokeAdjust = mark.Style.StrokeAdjust
-		ex.fillOverprint = mark.Style.FillOverprint
-		ex.strokeOverprint = mark.Style.StrokeOverprint
-		ex.overprintMode = mark.Style.OverprintMode
-		ex.renderingIntent = mark.Style.RenderingIntent
-		ex.blackPointCompensation = mark.Style.BlackPointCompensation
-		ex.blendMode = mark.Style.BlendMode
-		ex.alphaIsShape = mark.Style.AlphaIsShape
-		ex.softMask = mark.Style.SoftMask
-		ex.smoothness = mark.Style.Smoothness
-		ex.antialias = mark.Style.Antialias
-		ex.halftone = mark.Style.Halftone
-		ex.halftoneOrigin = mark.Style.HalftoneOrigin
-		ex.transfer = mark.Style.Transfer
-		ex.colorConversion = mark.Style.ColorConversion
+		dst = new(Style)
 	}
-	interpreter.state.nonKnockout = mark.Object != nil && !mark.Object.Knockout
-	if font.type3Bounds != nil {
-		bounds := transformedBounds(*font.type3Bounds, interpreter.state.matrix)
-		if !rectFinite(bounds) {
-			return fmt.Errorf("nonfinite Type3 glyph bounds")
-		}
-		if bounds.XMax > bounds.XMin && bounds.YMax > bounds.YMin {
-			interpreter.bounds = bounds
-		}
+	p.state.fillStyle(dst)
+	p.state.style = dst
+	p.state.styleOwned = true
+	return *dst
+}
+
+// allocContentSequence 从页级块切片分配独立ContentSequence节点，降低高频BDC区段堆分配开销
+// 入参: tag 标记名称, props 属性字典, parent 外层区段
+// 返回: *ContentSequence 新区段指针
+func (p *pageInterpreter) allocContentSequence(tag Name, props Dictionary, parent *ContentSequence) *ContentSequence {
+	if len(p.seqArena) == 0 {
+		p.seqArena = make([]ContentSequence, 32)
 	}
-	return interpreter.run(data)
+	seq := &p.seqArena[0]
+	p.seqArena = p.seqArena[1:]
+	*seq = ContentSequence{Reader: p.reader, Page: p.page, Stream: p.stream, Tag: tag, Properties: props, Parent: parent}
+	return seq
+}
+
+// editPaint 按写时复制语义获取可修改的颜色状态，优先复用本解释器空闲槽并失效样式快照
+// 返回: *graphicsPaintState 独占颜色状态
+func (p *pageInterpreter) editPaint() *graphicsPaintState {
+	p.invalidateStyle()
+	if p.state.paintOwned && p.state.paint != nil {
+		return p.state.paint
+	}
+	var dst *graphicsPaintState
+	if n := len(p.freePaint); n > 0 {
+		dst = p.freePaint[n-1]
+		p.freePaint[n-1] = nil
+		p.freePaint = p.freePaint[:n-1]
+	} else {
+		dst = new(graphicsPaintState)
+	}
+	*dst = *p.state.readPaint()
+	p.state.paint = dst
+	p.state.paintOwned = true
+	return dst
+}
+
+// editExtra 按写时复制语义获取可修改的低频参数状态，优先复用本解释器空闲槽并失效样式快照
+// 返回: *graphicsExtraState 独占低频参数
+func (p *pageInterpreter) editExtra() *graphicsExtraState {
+	p.invalidateStyle()
+	if p.state.extraOwned && p.state.extra != nil {
+		return p.state.extra
+	}
+	var dst *graphicsExtraState
+	if n := len(p.freeExtra); n > 0 {
+		dst = p.freeExtra[n-1]
+		p.freeExtra[n-1] = nil
+		p.freeExtra = p.freeExtra[:n-1]
+	} else {
+		dst = new(graphicsExtraState)
+	}
+	*dst = *p.state.readExtra()
+	p.state.extra = dst
+	p.state.extraOwned = true
+	return dst
+}
+
+// releaseOwnedState 在Q恢复栈帧前回收当前帧独占的冷态与样式对象以供复用
+func (p *pageInterpreter) releaseOwnedState() {
+	if p.state.paintOwned && p.state.paint != nil && len(p.freePaint) < 32 {
+		*p.state.paint = graphicsPaintState{}
+		p.freePaint = append(p.freePaint, p.state.paint)
+	}
+	if p.state.extraOwned && p.state.extra != nil && len(p.freeExtra) < 32 {
+		*p.state.extra = graphicsExtraState{}
+		p.freeExtra = append(p.freeExtra, p.state.extra)
+	}
+	if p.state.styleOwned && p.state.style != nil && len(p.freeStyle) < 32 {
+		*p.state.style = Style{}
+		p.freeStyle = append(p.freeStyle, p.state.style)
+	}
+}
+
+// allocTextObject 从页级noscan块切片分配独立的TextObject指针
+// 入参: knockout 是否开启整段挖空
+// 返回: *TextObject 独立文字对象指针
+func (p *pageInterpreter) allocTextObject(knockout bool) *TextObject {
+	if len(p.textObjArena) == 0 {
+		p.textObjArena = make([]TextObject, 64)
+	}
+	obj := &p.textObjArena[0]
+	p.textObjArena = p.textObjArena[1:]
+	obj.Knockout = knockout
+	return obj
+}
+
+// appendClip 追加单条裁剪路径并限制单个图形状态的裁剪路径总数
+// 入参: clip 待追加的裁剪路径
+// 返回: error 超出裁剪路径上限时返回包装ErrStreamLimitExceeded的错误
+func (p *pageInterpreter) appendClip(clip Path) error {
+	if p.state.clips.Len() >= maxClipPaths {
+		return fmt.Errorf("%w: clip path limit exceeded", ErrStreamLimitExceeded)
+	}
+	p.invalidateStyle()
+	p.state.clips = p.state.clips.Append(clip)
+	return nil
+}
+
+// resetTransient 清理拷贝自外层解释器的瞬时解析状态，不改变图形状态与递归链路
+func (p *pageInterpreter) resetTransient() {
+	p.stack = nil
+	p.marked = nil
+	p.sequence = nil
+	p.replacement = nil
+	p.hidden = false
+	p.textClips = nil
+	p.textMatrix, p.lineMatrix = Identity(), Identity()
+	p.inText, p.implicitText = false, false
+	p.textObject = nil
+	p.pathBuildOps = nil
+	p.pathBuildPts = nil
+	p.pathOpArena = nil
+	p.pathPointArena = nil
+	p.glyphArena = nil
+	p.posArena = nil
+	p.textObjArena = nil
+	p.seqArena = nil
+	p.glyphScratch = nil
+	p.posScratch = nil
+	p.tjScratch = nil
+	p.freePaint = nil
+	p.freeExtra = nil
+	p.freeStyle = nil
+	p.current, p.start = Point{}, Point{}
+	p.hasPoint = false
+	p.pendingClip, p.clipEvenOdd = false, false
+	p.compatibility = 0
+	p.opaqueGroup = false
+	p.uncoloredPattern = false
+	p.type3, p.uncoloredType3, p.type3Metrics = false, false, false
+	p.patternState = nil
+	p.tilings = nil
+	p.shadingPatterns = nil
+	p.forms, p.content = nil, nil
+	p.walk = nil
+	p.extStates = nil
 }
 
 // run 解释单个页面或表单的完整内容
@@ -1851,116 +1529,173 @@ func (p *pageInterpreter) markedContent(op Operation) error {
 	return p.markedContentArgs(op.Operator, args, op.Offset)
 }
 
-// markedContentArgs 使用值类型操作数更新可选区段可见性并交付内容标记
+// markedContentArgs 使用值类型操作数更新可选区段可见性并交付内容标记，MCID渲染快路径零堆分配
 // 入参: op 操作符名称, operands 值类型操作数, offset 流偏移
 // 返回: error 错误信息
 func (p *pageInterpreter) markedContentArgs(op string, operands []contentArg, offset int64) error {
-	mark := MarkedContentMark{Reader: p.reader, Page: p.page, Stream: p.stream, Operator: op, Offset: offset, Hidden: p.hidden}
-	optional := false
 	if op == "EMC" {
 		if len(operands) != 0 || len(p.marked) == 0 {
 			return p.operationWarningOp(offset, "unmatched marked content end")
 		}
-		state := p.marked[len(p.marked)-1]
-		mark.Tag, p.hidden = state.tag, state.hidden
-		mark.Replacement, p.replacement = state.replacement, state.previous
-		mark.Sequence, p.sequence = p.sequence, state.sequence
-		p.marked = p.marked[:len(p.marked)-1]
-	} else {
-		hidden := p.hidden
-		count := 1
-		if op == "BDC" || op == "DP" {
-			count = 2
+		n := len(p.marked) - 1
+		state := p.marked[n]
+		p.marked[n] = markedContentState{}
+		p.marked = p.marked[:n]
+		prevSeq := p.sequence
+		p.hidden = state.hidden
+		p.replacement = state.previous
+		p.sequence = state.sequence
+		if p.visitor.skipMarkedContent {
+			return nil
 		}
-		if len(operands) != count {
-			return fmt.Errorf("invalid marked content operands")
-		}
-		var ok bool
-		mark.Tag, ok = operands[0].asName()
-		if !ok {
-			if err := p.operationWarningOp(offset, "invalid marked content tag; enclosed drawing retained"); err != nil {
-				return err
-			}
-			if op == "BMC" || op == "BDC" {
-				if len(p.marked) >= maxMarkedContentDepth {
-					return fmt.Errorf("%w: marked content depth limit exceeded", ErrStreamLimitExceeded)
-				}
-				p.marked = append(p.marked, markedContentState{hidden: p.hidden, previous: p.replacement, sequence: p.sequence})
-			}
+		if state.tag == "" {
 			return p.ctx.Err()
 		}
-		if count == 2 {
-			var object Object
-			if name, isName := operands[1].asName(); isName {
-				value, err := p.reader.Resolve(p.resources["Properties"])
-				if err != nil {
-					return err
-				}
-				properties, ok := value.(Dictionary)
-				if !ok || properties[name] == nil {
-					if err := p.operationWarningOp(offset, "missing Properties resource "+string(name)+"; enclosed drawing retained"); err != nil {
-						return err
-					}
-					object = Dictionary{}
-				} else {
-					object = properties[name]
-				}
-			} else {
-				object = operands[1].toObject()
-			}
-			value, err := p.reader.Resolve(object)
-			if err != nil {
-				return err
-			}
-			mark.Properties, ok = value.(Dictionary)
-			if !ok {
-				return fmt.Errorf("invalid marked content properties")
-			}
-			if mark.Tag == "OC" {
-				kind, err := p.reader.Resolve(mark.Properties["Type"])
-				if err != nil {
-					return err
-				}
-				optional = kind == Name("OCG") || kind == Name("OCMD")
-				if optional && op == "BDC" {
-					visible, err := p.optionalVisible(object)
-					if err != nil {
-						return err
-					}
-					p.hidden = hidden || !visible
-				}
-			}
+		if p.visitor.MarkedContent != nil {
+			return p.visitor.MarkedContent(MarkedContentMark{
+				Reader:      p.reader,
+				Page:        p.page,
+				Stream:      p.stream,
+				Sequence:    prevSeq,
+				Tag:         state.tag,
+				Operator:    op,
+				Offset:      offset,
+				Replacement: state.replacement,
+				Hidden:      p.hidden,
+			})
+		}
+		return nil
+	}
+	hidden := p.hidden
+	count := 1
+	if op == "BDC" || op == "DP" {
+		count = 2
+	}
+	if len(operands) != count {
+		return fmt.Errorf("invalid marked content operands")
+	}
+	tag, ok := operands[0].asName()
+	if !ok {
+		if err := p.operationWarningOp(offset, "invalid marked content tag; enclosed drawing retained"); err != nil {
+			return err
 		}
 		if op == "BMC" || op == "BDC" {
 			if len(p.marked) >= maxMarkedContentDepth {
 				return fmt.Errorf("%w: marked content depth limit exceeded", ErrStreamLimitExceeded)
 			}
-			if op == "BDC" && mark.Tag == "Span" {
-				var err error
-				mark.Replacement, err = p.replacementText(mark.Properties)
-				if err != nil {
-					if p.visitor.Warning == nil || isFatalReaderError(err) {
-						return err
-					}
-					p.visitor.Warning(Diagnostic{Offset: offset, Message: "invalid PDF ActualText ignored: " + err.Error()})
-				}
+			p.marked = append(p.marked, markedContentState{hidden: p.hidden, previous: p.replacement, sequence: p.sequence})
+		}
+		return p.ctx.Err()
+	}
+	if count == 1 && p.visitor.skipMarkedContent {
+		if op == "BMC" {
+			if len(p.marked) >= maxMarkedContentDepth {
+				return fmt.Errorf("%w: marked content depth limit exceeded", ErrStreamLimitExceeded)
 			}
-			p.marked = append(p.marked, markedContentState{tag: mark.Tag, hidden: hidden, previous: p.replacement, replacement: mark.Replacement, sequence: p.sequence})
-			p.sequence = &ContentSequence{Reader: p.reader, Page: p.page, Stream: p.stream, Tag: mark.Tag, Properties: mark.Properties, Parent: p.sequence}
+			p.marked = append(p.marked, markedContentState{tag: tag, hidden: hidden, previous: p.replacement, sequence: p.sequence})
+		}
+		return nil
+	}
+	if count == 2 && operands[1].kind == contentArgMCID && (p.visitor.skipMarkedContent || p.visitor.skipMCIDProps) {
+		if op == "BDC" {
+			if len(p.marked) >= maxMarkedContentDepth {
+				return fmt.Errorf("%w: marked content depth limit exceeded", ErrStreamLimitExceeded)
+			}
+			p.marked = append(p.marked, markedContentState{tag: tag, hidden: hidden, previous: p.replacement, sequence: p.sequence})
+		}
+		if p.visitor.skipMarkedContent {
+			return nil
+		}
+		if tag == "" {
+			return p.ctx.Err()
+		}
+		if p.visitor.MarkedContent != nil {
+			return p.visitor.MarkedContent(MarkedContentMark{Reader: p.reader, Page: p.page, Stream: p.stream, Tag: tag, Operator: op, Offset: offset, Hidden: p.hidden})
+		}
+		if p.visitor.Warning == nil {
+			return &UnsupportedError{Feature: "marked content requiring semantic preservation"}
+		}
+		p.visitor.Warning(Diagnostic{Offset: offset, Message: fmt.Sprintf("marked content %s not preserved", tag)})
+		return nil
+	}
+	mark := MarkedContentMark{Reader: p.reader, Page: p.page, Stream: p.stream, Tag: tag, Operator: op, Offset: offset, Hidden: hidden}
+	optional := false
+	if count == 2 {
+		var object Object
+		if name, isName := operands[1].asName(); isName {
+			value, err := p.reader.Resolve(p.resources["Properties"])
+			if err != nil {
+				return err
+			}
+			properties, ok := value.(Dictionary)
+			if !ok || properties[name] == nil {
+				if err := p.operationWarningOp(offset, "missing Properties resource "+string(name)+"; enclosed drawing retained"); err != nil {
+					return err
+				}
+				object = Dictionary{}
+			} else {
+				object = properties[name]
+			}
+		} else {
+			object = operands[1].toObject()
+		}
+		value, err := p.reader.Resolve(object)
+		if err != nil {
+			return err
+		}
+		mark.Properties, ok = value.(Dictionary)
+		if !ok {
+			return fmt.Errorf("invalid marked content properties")
+		}
+		if mark.Tag == "OC" {
+			kind, err := p.reader.Resolve(mark.Properties["Type"])
+			if err != nil {
+				return err
+			}
+			optional = kind == Name("OCG") || kind == Name("OCMD")
+			if optional && op == "BDC" {
+				visible, err := p.optionalVisible(object)
+				if err != nil {
+					return err
+				}
+				p.hidden = hidden || !visible
+			}
+		}
+	}
+	if op == "BMC" || op == "BDC" {
+		if len(p.marked) >= maxMarkedContentDepth {
+			return fmt.Errorf("%w: marked content depth limit exceeded", ErrStreamLimitExceeded)
+		}
+		if op == "BDC" && mark.Tag == "Span" && !p.visitor.skipMarkedContent {
+			var err error
+			mark.Replacement, err = p.replacementText(mark.Properties)
+			if err != nil {
+				if p.visitor.Warning == nil || isFatalReaderError(err) {
+					return err
+				}
+				p.visitor.Warning(Diagnostic{Offset: offset, Message: "invalid PDF ActualText ignored: " + err.Error()})
+			}
+		}
+		p.marked = append(p.marked, markedContentState{tag: mark.Tag, hidden: hidden, previous: p.replacement, replacement: mark.Replacement, sequence: p.sequence})
+		if !p.visitor.skipMarkedContent {
+			p.sequence = p.allocContentSequence(mark.Tag, mark.Properties, p.sequence)
 			mark.Sequence = p.sequence
 			if mark.Replacement != nil {
 				p.replacement = mark.Replacement
 			}
 		}
-		mark.Hidden = p.hidden
 	}
+	if p.visitor.skipMarkedContent {
+		return nil
+	}
+	mark.Hidden = p.hidden
 	if mark.Tag == "" {
 		return p.ctx.Err()
 	}
 	if p.visitor.MarkedContent != nil {
 		return p.visitor.MarkedContent(mark)
 	}
-	if op != "EMC" && !optional {
+	if !optional {
 		if p.visitor.Warning == nil {
 			return &UnsupportedError{Feature: "marked content requiring semantic preservation"}
 		}
@@ -2594,7 +2329,10 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 			}
 			v0 = 0
 		}
-		p.state.lineWidth = v0
+		if p.state.lineWidth != v0 {
+			p.invalidateStyle()
+			p.state.lineWidth = v0
+		}
 	case "J", "j":
 		v0, ok, err := p.numArg1(opName, a, offset)
 		if !ok {
@@ -2604,8 +2342,12 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 			return p.operationWarningOp(offset, "invalid line style ignored")
 		}
 		if opName == "J" {
-			p.state.lineCap = uint8(v0)
-		} else {
+			if p.state.lineCap != uint8(v0) {
+				p.invalidateStyle()
+				p.state.lineCap = uint8(v0)
+			}
+		} else if p.state.lineJoin != uint8(v0) {
+			p.invalidateStyle()
 			p.state.lineJoin = uint8(v0)
 		}
 	case "M":
@@ -2719,7 +2461,12 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		if err != nil {
 			return err
 		}
-		font, err := p.reader.ReadFontContext(p.ctx, object)
+		var font *Font
+		if p.visitor.renderOnly {
+			font, err = p.reader.readFontForRender(p.ctx, object)
+		} else {
+			font, err = p.reader.ReadFontContext(p.ctx, object)
+		}
 		if err != nil {
 			return err
 		}
@@ -2776,7 +2523,8 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		if !ok {
 			return err
 		}
-		next := p.lineMatrix.Mul(Matrix{1, 0, 0, 1, tx, ty})
+		lm := p.lineMatrix
+		next := Matrix{lm[0], lm[1], lm[2], lm[3], lm[0]*tx + lm[2]*ty + lm[4], lm[1]*tx + lm[3]*ty + lm[5]}
 		if !matrixFinite(next) {
 			return p.operationWarningOp(offset, "nonfinite text matrix")
 		}
@@ -2789,7 +2537,9 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		if ok, err := p.checkNoArgs(opName, a, offset); !ok {
 			return err
 		}
-		next := p.lineMatrix.Mul(Matrix{1, 0, 0, 1, 0, -p.state.readExtra().leading})
+		ty := -p.state.readExtra().leading
+		lm := p.lineMatrix
+		next := Matrix{lm[0], lm[1], lm[2], lm[3], lm[2]*ty + lm[4], lm[3]*ty + lm[5]}
 		if !matrixFinite(next) {
 			return p.operationWarningOp(offset, "nonfinite text matrix")
 		}
@@ -3069,7 +2819,7 @@ func (p *pageInterpreter) opPaintPath(opName string, offset int64) error {
 		if err := p.validatePaint(fill, stroke); err != nil {
 			return err
 		}
-		style := p.state.toStyle()
+		style := p.currentStyle()
 		var strokeMatrix Matrix
 		if stroke {
 			m := p.state.matrix
@@ -3676,7 +3426,7 @@ func (p *pageInterpreter) deliverTextMark(glyphs []Glyph, positions []Point, bas
 		StrokeMatrix:    p.state.matrix,
 		Size:            p.state.fontSize,
 		HorizontalScale: ex.hscale,
-		Style:           p.state.toStyle(),
+		Style:           p.currentStyle(),
 		Mode:            mode,
 		depth:           p.depth,
 		glyphStreams:    p.glyphStreams,
@@ -3705,7 +3455,7 @@ func (p *pageInterpreter) deliverTextMark(glyphs []Glyph, positions []Point, bas
 	return p.visitor.Text(mark)
 }
 
-// showText 保留逐字定位并更新文字矩阵
+// showText 保留逐字定位并更新文字矩阵，提取循环不变量并用2次乘加替代矩阵乘
 // 入参: data 编码后的文字字节
 // 返回: error 错误信息
 func (p *pageInterpreter) showText(data []byte) error {
@@ -3716,7 +3466,12 @@ func (p *pageInterpreter) showText(data []byte) error {
 	if err != nil {
 		return err
 	}
-	glyphs, err := p.state.font.DecodeInto(p.ctx, data, p.glyphScratch[:0])
+	var glyphs []Glyph
+	if p.visitor.renderOnly {
+		glyphs, err = p.state.font.decodeIntoRender(p.ctx, data, p.glyphScratch[:0])
+	} else {
+		glyphs, err = p.state.font.DecodeInto(p.ctx, data, p.glyphScratch[:0])
+	}
 	p.glyphScratch = glyphs
 	if err != nil {
 		return err
@@ -3732,31 +3487,49 @@ func (p *pageInterpreter) showText(data []byte) error {
 	}
 	p.posScratch = positions
 	advance := Point{}
-	for n, glyph := range glyphs {
-		if n&255 == 0 {
-			if err := p.ctx.Err(); err != nil {
-				return err
+	if vertical {
+		scaleY := fontSize / 1000
+		scaleX := scaleY * hscale
+		for n, glyph := range glyphs {
+			if n&255 == 0 {
+				if err := p.ctx.Err(); err != nil {
+					return err
+				}
+			}
+			sp := spacing
+			if glyph.WordSpace {
+				sp += wordSpacing
+			}
+			positions[n] = Point{-glyph.Vertical.Origin.X * scaleX, advance.Y - glyph.Vertical.Origin.Y*scaleY + rise}
+			advance.Y += glyph.Vertical.Advance*scaleY + sp
+			if !pointFinite(positions[n]) || !pointFinite(advance) {
+				return p.operationWarning(Operation{Operator: "Tj"}, "nonfinite text position")
 			}
 		}
-		sp := spacing
-		if glyph.WordSpace {
-			sp += wordSpacing
-		}
-		if vertical {
-			positions[n] = Point{-glyph.Vertical.Origin.X / 1000 * fontSize * hscale, advance.Y - glyph.Vertical.Origin.Y/1000*fontSize + rise}
-			advance.Y += glyph.Vertical.Advance/1000*fontSize + sp
-		} else {
+	} else {
+		sizeDiv1000 := fontSize / 1000
+		for n, glyph := range glyphs {
+			if n&255 == 0 {
+				if err := p.ctx.Err(); err != nil {
+					return err
+				}
+			}
+			sp := spacing
+			if glyph.WordSpace {
+				sp += wordSpacing
+			}
 			positions[n] = Point{advance.X, rise}
-			advance.X += (glyph.Width/1000*fontSize + sp) * hscale
-		}
-		if !pointFinite(positions[n]) || !pointFinite(advance) {
-			return p.operationWarning(Operation{Operator: "Tj"}, "nonfinite text position")
+			advance.X += (glyph.Width*sizeDiv1000 + sp) * hscale
+			if !pointFinite(positions[n]) || !pointFinite(advance) {
+				return p.operationWarning(Operation{Operator: "Tj"}, "nonfinite text position")
+			}
 		}
 	}
 	if err := p.deliverTextMark(glyphs, positions, p.textMatrix, mode, 0); err != nil {
 		return err
 	}
-	next := p.textMatrix.Mul(Matrix{1, 0, 0, 1, advance.X, advance.Y})
+	tm := p.textMatrix
+	next := Matrix{tm[0], tm[1], tm[2], tm[3], tm[0]*advance.X + tm[2]*advance.Y + tm[4], tm[1]*advance.X + tm[3]*advance.Y + tm[5]}
 	if !matrixFinite(next) {
 		return p.operationWarning(Operation{Operator: "Tj"}, "nonfinite text matrix")
 	}
@@ -3764,7 +3537,7 @@ func (p *pageInterpreter) showText(data []byte) error {
 	return nil
 }
 
-// showTextArray 单次合并解释整条TJ数组，精确累计每个字形位置与字距偏移后交付单次TextMark
+// showTextArray 单次合并解释整条TJ数组，提取循环不变量并用2次乘加替代逐段kerning完整矩阵乘
 // 入参: items 扁平TJ元素列表, offset 流偏移
 // 返回: error 错误信息
 func (p *pageInterpreter) showTextArray(items []tjItem, offset int64) error {
@@ -3772,10 +3545,14 @@ func (p *pageInterpreter) showTextArray(items []tjItem, offset int64) error {
 		return nil
 	}
 	baseMatrix := p.textMatrix
+	b0, b1, b2, b3, b4, b5 := baseMatrix[0], baseMatrix[1], baseMatrix[2], baseMatrix[3], baseMatrix[4], baseMatrix[5]
+	base4Finite := !math.IsNaN(b0) && !math.IsInf(b0, 0) && !math.IsNaN(b1) && !math.IsInf(b1, 0) && !math.IsNaN(b2) && !math.IsInf(b2, 0) && !math.IsNaN(b3) && !math.IsInf(b3, 0)
 	glyphs := p.glyphScratch[:0]
 	positions := p.posScratch[:0]
 	ex := p.state.readExtra()
 	fontSize, hscale, spacing, wordSpacing, rise := p.state.fontSize, ex.hscale, ex.spacing, ex.wordSpacing, ex.rise
+	sizeDiv1000 := fontSize / 1000
+	scaleX := sizeDiv1000 * hscale
 	advance := Point{}
 	stateChecked := false
 	modeReady := false
@@ -3798,12 +3575,17 @@ func (p *pageInterpreter) showTextArray(items []tjItem, offset int64) error {
 				stateChecked = true
 				vertical = p.state.font.Vertical
 			}
+			var tx, ty float64
 			if vertical {
-				advance.Y += -item.num / 1000 * fontSize
+				advance.Y += -item.num * sizeDiv1000
+				tx = b2*advance.Y + b4
+				ty = b3*advance.Y + b5
 			} else {
-				advance.X += -item.num / 1000 * fontSize * hscale
+				advance.X += -item.num * scaleX
+				tx = b0*advance.X + b4
+				ty = b1*advance.X + b5
 			}
-			if !pointFinite(advance) || !matrixFinite(baseMatrix.Mul(Matrix{1, 0, 0, 1, advance.X, advance.Y})) {
+			if !base4Finite || !pointFinite(advance) || math.IsNaN(tx) || math.IsInf(tx, 0) || math.IsNaN(ty) || math.IsInf(ty, 0) {
 				return p.operationWarningOp(offset, "nonfinite text matrix")
 			}
 			continue
@@ -3825,34 +3607,53 @@ func (p *pageInterpreter) showTextArray(items []tjItem, offset int64) error {
 		}
 		start := len(glyphs)
 		var err error
-		glyphs, err = p.state.font.DecodeInto(p.ctx, item.raw, glyphs)
+		if p.visitor.renderOnly {
+			glyphs, err = p.state.font.decodeIntoRender(p.ctx, item.raw, glyphs)
+		} else {
+			glyphs, err = p.state.font.DecodeInto(p.ctx, item.raw, glyphs)
+		}
 		p.glyphScratch = glyphs
 		if err != nil {
 			return err
 		}
-		for n := start; n < len(glyphs); n++ {
-			if n&255 == 0 {
-				if err := p.ctx.Err(); err != nil {
-					return err
+		if vertical {
+			for n := start; n < len(glyphs); n++ {
+				if n&255 == 0 {
+					if err := p.ctx.Err(); err != nil {
+						return err
+					}
 				}
+				glyph := glyphs[n]
+				sp := spacing
+				if glyph.WordSpace {
+					sp += wordSpacing
+				}
+				pos := Point{-glyph.Vertical.Origin.X * scaleX, advance.Y - glyph.Vertical.Origin.Y*sizeDiv1000 + rise}
+				advance.Y += glyph.Vertical.Advance*sizeDiv1000 + sp
+				if !pointFinite(pos) || !pointFinite(advance) {
+					return p.operationWarningOp(offset, "nonfinite text position")
+				}
+				positions = append(positions, pos)
 			}
-			glyph := glyphs[n]
-			sp := spacing
-			if glyph.WordSpace {
-				sp += wordSpacing
+		} else {
+			for n := start; n < len(glyphs); n++ {
+				if n&255 == 0 {
+					if err := p.ctx.Err(); err != nil {
+						return err
+					}
+				}
+				glyph := glyphs[n]
+				sp := spacing
+				if glyph.WordSpace {
+					sp += wordSpacing
+				}
+				pos := Point{advance.X, rise}
+				advance.X += (glyph.Width*sizeDiv1000 + sp) * hscale
+				if !pointFinite(pos) || !pointFinite(advance) {
+					return p.operationWarningOp(offset, "nonfinite text position")
+				}
+				positions = append(positions, pos)
 			}
-			var pos Point
-			if vertical {
-				pos = Point{-glyph.Vertical.Origin.X / 1000 * fontSize * hscale, advance.Y - glyph.Vertical.Origin.Y/1000*fontSize + rise}
-				advance.Y += glyph.Vertical.Advance/1000*fontSize + sp
-			} else {
-				pos = Point{advance.X, rise}
-				advance.X += (glyph.Width/1000*fontSize + sp) * hscale
-			}
-			if !pointFinite(pos) || !pointFinite(advance) {
-				return p.operationWarningOp(offset, "nonfinite text position")
-			}
-			positions = append(positions, pos)
 		}
 		p.posScratch = positions
 	}
@@ -3862,8 +3663,8 @@ func (p *pageInterpreter) showTextArray(items []tjItem, offset int64) error {
 		}
 	}
 	if stateChecked {
-		next := baseMatrix.Mul(Matrix{1, 0, 0, 1, advance.X, advance.Y})
-		if !matrixFinite(next) {
+		next := Matrix{b0, b1, b2, b3, b0*advance.X + b2*advance.Y + b4, b1*advance.X + b3*advance.Y + b5}
+		if !base4Finite || math.IsNaN(next[4]) || math.IsInf(next[4], 0) || math.IsNaN(next[5]) || math.IsInf(next[5], 0) {
 			return p.operationWarningOp(offset, "nonfinite text matrix")
 		}
 		p.textMatrix = next
@@ -4019,7 +3820,7 @@ func (p *pageInterpreter) image(stream *Stream) error {
 	if p.visitor.Image == nil {
 		return fmt.Errorf("image visitor missing")
 	}
-	style := p.state.toStyle()
+	style := p.currentStyle()
 	if style.SoftMask != nil {
 		soft, err := image.HasSoftMaskContext(p.ctx)
 		if err != nil {
@@ -4411,6 +4212,8 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 		sub.walk = child.walk
 		if visitor.MarkedContent == nil {
 			visitor.MarkedContent = child.visitor.MarkedContent
+			visitor.skipMarkedContent = visitor.skipMarkedContent || child.visitor.skipMarkedContent
+			visitor.skipMCIDProps = visitor.skipMCIDProps || child.visitor.skipMCIDProps
 		}
 		if visitor.OptionalContent == nil {
 			visitor.OptionalContent = child.visitor.OptionalContent
@@ -4430,6 +4233,7 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 		if visitor.PostScript == nil {
 			visitor.PostScript = child.visitor.PostScript
 		}
+		visitor.renderOnly = visitor.renderOnly || child.visitor.renderOnly
 		sub.visitor = visitor
 		return walk(sub)
 	}
@@ -4449,6 +4253,9 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 		if target == nil {
 			mark.Reference = formRef
 			mark.Stream = source
+			if source != nil && source.Dictionary["Resources"] != nil && !child.uncoloredPattern && !child.uncoloredType3 && child.maskGroup == nil {
+				mark.inheritHash = formStateHash(&child.state, child.blendingSpace)
+			}
 		}
 		return p.visitor.Form(mark, cloneChild)
 	}
@@ -4468,13 +4275,16 @@ func (p *pageInterpreter) applyExtStateSnapshot(s *extStateSnapshot) {
 			ps.stroke.Alpha = s.strokeAlpha
 		}
 	}
-	if m&extMaskLineWidth != 0 {
+	if m&extMaskLineWidth != 0 && p.state.lineWidth != s.lineWidth {
+		p.invalidateStyle()
 		p.state.lineWidth = s.lineWidth
 	}
-	if m&extMaskCap != 0 {
+	if m&extMaskCap != 0 && p.state.lineCap != uint8(s.cap) {
+		p.invalidateStyle()
 		p.state.lineCap = uint8(s.cap)
 	}
-	if m&extMaskJoin != 0 {
+	if m&extMaskJoin != 0 && p.state.lineJoin != uint8(s.join) {
+		p.invalidateStyle()
 		p.state.lineJoin = uint8(s.join)
 	}
 	if m&extMaskTK != 0 {
@@ -4787,7 +4597,12 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 			if math.IsNaN(size) || math.IsInf(size, 0) {
 				return false, fmt.Errorf("invalid font size")
 			}
-			font, err := p.reader.ReadFontContext(p.ctx, array[0])
+			var font *Font
+			if p.visitor.renderOnly {
+				font, err = p.reader.readFontForRender(p.ctx, array[0])
+			} else {
+				font, err = p.reader.ReadFontContext(p.ctx, array[0])
+			}
 			if err != nil {
 				return false, err
 			}
@@ -4847,7 +4662,10 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 				switch key {
 				case "LW":
 					if num >= 0 {
-						p.state.lineWidth = num
+						if p.state.lineWidth != num {
+							p.invalidateStyle()
+							p.state.lineWidth = num
+						}
 						if cacheable {
 							snap.mask |= extMaskLineWidth
 							snap.lineWidth = num
@@ -4856,7 +4674,10 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 					}
 				case "LC":
 					if num >= 0 && num <= 2 && num == math.Trunc(num) {
-						p.state.lineCap = uint8(num)
+						if p.state.lineCap != uint8(num) {
+							p.invalidateStyle()
+							p.state.lineCap = uint8(num)
+						}
 						if cacheable {
 							snap.mask |= extMaskCap
 							snap.cap = int(num)
@@ -4865,7 +4686,10 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 					}
 				case "LJ":
 					if num >= 0 && num <= 2 && num == math.Trunc(num) {
-						p.state.lineJoin = uint8(num)
+						if p.state.lineJoin != uint8(num) {
+							p.invalidateStyle()
+							p.state.lineJoin = uint8(num)
+						}
 						if cacheable {
 							snap.mask |= extMaskJoin
 							snap.join = int(num)
@@ -5053,97 +4877,6 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 	return cacheable, nil
 }
 
-// readBlendMode 读取标准混合模式，数组按优先顺序选择支持的名称并周期性检查取消
-// 入参: ctx 取消上下文, value 名称或名称数组
-// 返回: Name 标准模式, error 无效类型或取消错误
-func (r *Reader) readBlendMode(ctx context.Context, value Object) (Name, error) {
-	values, array := value.(Array)
-	if !array {
-		values = Array{value}
-	}
-	for i, item := range values {
-		if i&255 == 0 && ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return "", err
-			}
-		}
-		item, err := r.Resolve(item)
-		if err != nil {
-			return "", err
-		}
-		mode, ok := item.(Name)
-		if !ok {
-			return "", fmt.Errorf("invalid blend mode")
-		}
-		switch mode {
-		case "Normal", "Compatible", "Multiply", "Screen", "Overlay", "Darken", "Lighten", "ColorDodge", "ColorBurn", "HardLight", "SoftLight", "Difference", "Exclusion", "Hue", "Saturation", "Color", "Luminosity":
-			return mode, nil
-		}
-	}
-	return "Normal", nil
-}
-
-// formArgOpSize 估算值类型操作及操作数占用，可变语义对象不参与重放
-// 入参: opName 操作符名称, args 值类型操作数切片
-// 返回: int 估算字节数, bool 是否可复用
-func formArgOpSize(opName string, args []contentArg) (int, bool) {
-	size := 64 + len(opName)
-	for _, arg := range args {
-		var cost int
-		var ok bool
-		switch arg.kind {
-		case contentArgInt, contentArgReal, contentArgBool, contentArgNull:
-			cost, ok = 48, true
-		case contentArgName:
-			cost, ok = 48+len(arg.name), true
-		case contentArgBytes:
-			cost, ok = 48+len(arg.raw), true
-		case contentArgTJ:
-			cost, ok = 48+len(arg.items)*32, true
-			for _, item := range arg.items {
-				if !item.isNum {
-					if len(item.raw) > formCacheLimit-cost {
-						return 0, false
-					}
-					cost += len(item.raw)
-				}
-			}
-		default:
-			cost, ok = formOperandSize(arg.obj)
-		}
-		if !ok || cost > formCacheLimit-size {
-			return 0, false
-		}
-		size += cost
-	}
-	return size, true
-}
-
-// formOperandSize 估算标量及数组占用，不复用字典、引用或数据流
-// 入参: operand 操作数
-// 返回: int 估算字节数, bool 是否可复用
-func formOperandSize(operand Object) (int, bool) {
-	size := 64
-	switch value := operand.(type) {
-	case nil, Boolean, Integer, Real:
-	case Name:
-		size += len(value)
-	case String:
-		size += 2 * len(value)
-	case Array:
-		for _, item := range value {
-			cost, ok := formOperandSize(item)
-			if !ok || cost > formCacheLimit-size {
-				return 0, false
-			}
-			size += cost
-		}
-	default:
-		return 0, false
-	}
-	return size, size <= formCacheLimit
-}
-
 // formData 解码表单并有界保留内容，记录命中次数以在二次命中后延迟构建重放Arena
 // 入参: stream 表单数据流
 // 返回: []byte 解码内容, *formContent 可复用内容, error 解码或取消错误
@@ -5321,7 +5054,7 @@ func (p *pageInterpreter) postscript(stream *Stream) error {
 	if err != nil {
 		return err
 	}
-	style := p.state.toStyle()
+	style := p.currentStyle()
 	style.Dash = slices.Clone(style.Dash)
 	if style.Smoothness != nil {
 		v := *style.Smoothness
@@ -5427,4 +5160,573 @@ func (p *pageInterpreter) replacementText(properties Dictionary) (*ReplacementTe
 		return nil, err
 	}
 	return &ReplacementText{Text: text, Parent: p.replacement}, nil
+}
+
+// Mul 按当前矩阵乘以右侧矩阵进行坐标组合
+// 入参: n 右侧矩阵
+// 返回: Matrix 组合矩阵
+func (m Matrix) Mul(n Matrix) Matrix {
+	return Matrix{
+		m[0]*n[0] + m[2]*n[1], m[1]*n[0] + m[3]*n[1],
+		m[0]*n[2] + m[2]*n[3], m[1]*n[2] + m[3]*n[3],
+		m[0]*n[4] + m[2]*n[5] + m[4], m[1]*n[4] + m[3]*n[5] + m[5],
+	}
+}
+
+// Apply 将点变换到目标坐标空间
+// 入参: p 原始坐标点
+// 返回: Point 变换后的坐标点
+func (m Matrix) Apply(p Point) Point {
+	return Point{m[0]*p.X + m[2]*p.Y + m[4], m[1]*p.X + m[3]*p.Y + m[5]}
+}
+
+// Inverse 返回可逆仿射矩阵的逆变换
+// 返回: Matrix 逆矩阵, bool 是否存在有限逆矩阵
+func (m Matrix) Inverse() (Matrix, bool) {
+	for _, value := range m {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return Matrix{}, false
+		}
+	}
+	d, ds := matrixProductDifference(m[0], m[3], m[1], m[2])
+	x, xs := matrixProductDifference(m[2], m[5], m[3], m[4])
+	y, ys := matrixProductDifference(m[1], m[4], m[0], m[5])
+	if d != 0 && ds && xs && ys {
+		n := Matrix{m[3] / d, -m[1] / d, -m[2] / d, m[0] / d, x / d, y / d}
+		valid := true
+		for _, value := range n {
+			valid = valid && !math.IsNaN(value) && !math.IsInf(value, 0)
+		}
+		if valid {
+			return n, true
+		}
+	}
+	determinant, exponent := matrixProductSum(m[0], m[3], -m[1], m[2])
+	if determinant == 0 {
+		return Matrix{}, false
+	}
+	divide := func(value float64, power int) float64 {
+		mantissa, shift := math.Frexp(value)
+		return math.Ldexp(mantissa/determinant, power+shift-exponent)
+	}
+	x, xe := matrixProductSum(m[2], m[5], -m[3], m[4])
+	y, ye := matrixProductSum(m[1], m[4], -m[0], m[5])
+	n := Matrix{divide(m[3], 0), divide(-m[1], 0), divide(-m[2], 0), divide(m[0], 0), divide(x, xe), divide(y, ye)}
+	for _, v := range n {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return Matrix{}, false
+		}
+	}
+	return n, true
+}
+
+// MaxScale 返回线性部分的最大伸长率，包含剪切且不受平移影响
+// 返回: float64 最大奇异值，非有限变换返回非有限值
+func (m Matrix) MaxScale() float64 {
+	scale := math.Max(math.Max(math.Abs(m[0]), math.Abs(m[1])), math.Max(math.Abs(m[2]), math.Abs(m[3])))
+	if scale == 0 || math.IsInf(scale, 0) || math.IsNaN(scale) {
+		return scale
+	}
+	a, b, c, d := m[0]/scale, m[1]/scale, m[2]/scale, m[3]/scale
+	return scale * ((math.Hypot(a+d, b-c) + math.Hypot(a-d, b+c)) / 2)
+}
+
+// Fork 创建共享只读底层数据与并发安全缓存的独立工作视图，供多页并发读取使用
+// 视图固定内部图像解码并发度为1，避免外层并行调度过度订阅
+// 入参: options 工作视图选项
+// 返回: *Reader 独立工作视图
+func (r *Reader) Fork(options ForkOptions) *Reader {
+	if r == nil {
+		return &Reader{closed: true}
+	}
+	cache := r.cache
+	if cache != nil {
+		cache.lifeMu.Lock()
+		defer cache.lifeMu.Unlock()
+	}
+	if r.isClosed() {
+		return &Reader{closed: true}
+	}
+	source := options.Source
+	originalSource := r.originalSource
+	if source == nil {
+		source = r.source
+	} else {
+		originalSource = source
+		header := r.originalSize - r.size
+		source = io.NewSectionReader(source, header, r.size)
+	}
+	var security *standardSecurity
+	if r.security != nil {
+		copied := *r.security
+		copied.key = bytes.Clone(r.security.key)
+		security = &copied
+	}
+	owner := r.owner
+	if owner == nil {
+		owner = r
+	}
+	if cache != nil {
+		cache.shared.Store(true)
+	}
+	return &Reader{
+		Version:         r.Version,
+		Trailer:         r.Trailer,
+		source:          source,
+		size:            r.size,
+		originalSource:  originalSource,
+		originalSize:    r.originalSize,
+		xref:            r.xrefTableView(),
+		xrefData:        r.xrefData,
+		shared:          r.shared,
+		cache:           cache,
+		loading:         make(map[Reference]bool),
+		deviceProfile:   r.deviceProfile,
+		security:        security,
+		warning:         options.Warning,
+		textShaper:      options.ShapeText,
+		decodeWorkers:   1,
+		maxStreamBytes:  r.maxStreamBytes,
+		maxFilterChain:  r.maxFilterChain,
+		jbig2Globals:    r.jbig2Globals,
+		owner:           owner,
+		ownerHasWarning: r.rootHasWarning(),
+	}
+}
+
+// BindPage 将来源同一文档的页面浅拷贝绑定到当前工作视图，不修改原页面对象
+// 阅读器为空或已关闭，或页面不属于同源文档时返回nil
+// 入参: page 原阅读器页面
+// 返回: *Page 绑定到当前视图的页面副本
+func (r *Reader) BindPage(page *Page) *Page {
+	if r == nil || r.isClosed() || page == nil {
+		return nil
+	}
+	if page.reader != nil && !r.ownsObject(page.reader, page.cache) {
+		return nil
+	}
+	bound := *page
+	bound.reader = r
+	bound.cache = r.cache
+	return &bound
+}
+
+// WalkPage 解释页面内容并按绘制顺序访问可准确表达的图元，注解由Page.Annotations读取
+// 入参: ctx 取消Context, page 页面, visitor 图元访问器
+// 返回: error 错误信息
+func (r *Reader) WalkPage(ctx context.Context, page *Page, visitor Visitor) error {
+	if r == nil || ctx == nil {
+		return fmt.Errorf("invalid page context")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r.isClosed() {
+		return os.ErrClosed
+	}
+	if page == nil || page.reader != r {
+		return fmt.Errorf("page belongs to another reader")
+	}
+	var groupSpace *ColorSpace
+	var knockout bool
+	value, err := r.Resolve(page.Dictionary["Group"])
+	if err != nil {
+		return err
+	}
+	if value != nil {
+		group, ok := value.(Dictionary)
+		if !ok {
+			return fmt.Errorf("invalid page group")
+		}
+		kind, err := r.Resolve(group["S"])
+		if err != nil {
+			return err
+		}
+		if kind != Name("Transparency") {
+			return &UnsupportedError{Feature: "page group subtype"}
+		}
+		for key, value := range group {
+			value, err = r.Resolve(value)
+			if err != nil {
+				return err
+			}
+			if value == nil {
+				continue
+			}
+			switch key {
+			case "Type":
+				if value != Name("Group") {
+					return &UnsupportedError{Feature: "page group type"}
+				}
+			case "S":
+			case "CS":
+				groupSpace, err = r.resourceBlendingSpaceContext(ctx, value, page.Resources)
+				if err != nil {
+					return err
+				}
+				if visitor.Group == nil && !groupSpace.SRGBEquivalent() {
+					return &UnsupportedError{Feature: "page blending space visitor missing"}
+				}
+			case "I":
+				if _, ok := value.(Boolean); !ok {
+					return fmt.Errorf("invalid page isolation flag")
+				}
+			case "K":
+				flag, ok := value.(Boolean)
+				if !ok {
+					return fmt.Errorf("invalid page knockout flag")
+				}
+				knockout = bool(flag)
+			default:
+				if visitor.Warning == nil {
+					return &UnsupportedError{Feature: fmt.Sprintf("page group field %q", key)}
+				}
+				visitor.Warning(Diagnostic{Message: fmt.Sprintf("unsupported page group field %q ignored", key)})
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if value, err := r.Resolve(page.Dictionary["Trans"]); err != nil {
+		if visitor.Warning == nil || isFatalReaderError(err) {
+			return err
+		}
+		visitor.Warning(Diagnostic{Message: fmt.Sprintf("invalid page transition ignored: %v", err)})
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	} else if value != nil {
+		transition, ok := value.(Dictionary)
+		if !ok {
+			if visitor.Warning == nil {
+				return fmt.Errorf("invalid page transition")
+			}
+			visitor.Warning(Diagnostic{Message: "invalid page transition ignored"})
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		} else {
+			style, err := r.Resolve(transition["S"])
+			if err != nil {
+				if visitor.Warning == nil || isFatalReaderError(err) {
+					return err
+				}
+				visitor.Warning(Diagnostic{Message: fmt.Sprintf("invalid page transition ignored: %v", err)})
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			} else if style != nil && style != Name("R") {
+				if visitor.Warning == nil {
+					return &UnsupportedError{Feature: "page transition " + fmt.Sprint(style)}
+				}
+				visitor.Warning(Diagnostic{Message: "unsupported page transition " + fmt.Sprint(style) + " ignored"})
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	pooled, data, err := page.readContentPooled(ctx)
+	if err != nil {
+		return err
+	}
+	defer releaseStreamBuffer(pooled)
+	interpreter := acquirePageInterpreter()
+	defer releasePageInterpreter(interpreter)
+	interpreter.reader = r
+	interpreter.page = page
+	interpreter.resources = page.Resources
+	interpreter.pageResources = page.Resources
+	interpreter.visitor = visitor
+	interpreter.ctx = ctx
+	interpreter.bounds = page.CropBox
+	interpreter.ensureWalkState()
+	interpreter.blendingSpace = groupSpace
+	interpreter.patternMatrix = Identity()
+	interpreter.state = newDefaultGraphicsState(Identity())
+	var zeroArg [1]contentArg
+	zeroArg[0] = contentArg{kind: contentArgInt, iv: 0}
+	if err := interpreter.operationArgs("g", zeroArg[:], 0); err != nil {
+		return err
+	}
+	if err := interpreter.operationArgs("G", zeroArg[:], 0); err != nil {
+		return err
+	}
+	if knockout && visitor.Group == nil {
+		return &UnsupportedError{Feature: "page knockout visitor missing"}
+	}
+	if (groupSpace != nil || knockout) && visitor.Group != nil {
+		return visitor.Group(GroupMark{Page: true, Alpha: 1, Isolated: true, Knockout: knockout, ColorSpace: groupSpace}, func(v Visitor) error {
+			child := acquirePageInterpreter()
+			defer releasePageInterpreter(child)
+			child.reader = interpreter.reader
+			child.page = interpreter.page
+			child.resources = interpreter.resources
+			child.pageResources = interpreter.pageResources
+			child.ctx = interpreter.ctx
+			child.bounds = interpreter.bounds
+			child.walk = interpreter.walk
+			child.blendingSpace = interpreter.blendingSpace
+			child.patternMatrix = interpreter.patternMatrix
+			child.state = interpreter.state.detach()
+			if v.MarkedContent == nil {
+				v.MarkedContent = visitor.MarkedContent
+				v.skipMarkedContent = v.skipMarkedContent || visitor.skipMarkedContent
+				v.skipMCIDProps = v.skipMCIDProps || visitor.skipMCIDProps
+			}
+			if v.OptionalContent == nil {
+				v.OptionalContent = visitor.OptionalContent
+			}
+			if v.Reference == nil {
+				v.Reference = visitor.Reference
+			}
+			if v.ColorantDevice == nil {
+				v.ColorantDevice = visitor.ColorantDevice
+			}
+			if v.Halftones == nil {
+				v.Halftones = visitor.Halftones
+			}
+			if v.PostScript == nil {
+				v.PostScript = visitor.PostScript
+			}
+			if v.Warning == nil {
+				v.Warning = visitor.Warning
+			}
+			v.renderOnly = v.renderOnly || visitor.renderOnly
+			child.visitor = v
+			return child.run(data)
+		})
+	}
+	return interpreter.run(data)
+}
+
+// WalkType3Glyph 按文字位置解释Type3字形内容流并访问其中的图元
+// 入参: ctx 取消Context, mark 文字绘制信息, index 字形下标, visitor 图元访问器
+// 返回: error 解析或访问错误
+func (r *Reader) WalkType3Glyph(ctx context.Context, mark TextMark, index int, visitor Visitor) error {
+	if ctx == nil {
+		return fmt.Errorf("invalid Type3 glyph context")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r == nil {
+		return fmt.Errorf("invalid Type3 glyph reader")
+	}
+	if r.isClosed() {
+		return os.ErrClosed
+	}
+	if visitor.Halftones == nil {
+		visitor.Halftones = mark.halftones
+	}
+	font := mark.Font
+	if font == nil || font.Subtype != Name("Type3") || index < 0 || index >= len(mark.Glyphs) || index >= len(mark.Positions) {
+		return fmt.Errorf("invalid Type3 glyph")
+	}
+	if !r.ownsObject(font.reader, font.cache) {
+		r = font.reader
+	}
+	if r == nil {
+		return fmt.Errorf("invalid Type3 glyph reader")
+	}
+	if r.isClosed() {
+		return os.ErrClosed
+	}
+	if mark.Mode == 3 {
+		return nil
+	}
+	glyphName := Name(mark.Glyphs[index].Name)
+	procedure, present := font.type3Procs[glyphName]
+	if !present {
+		return nil
+	}
+	object, err := r.Resolve(procedure)
+	if err != nil {
+		return err
+	}
+	if object == nil {
+		return nil
+	}
+	stream, ok := object.(*Stream)
+	if !ok {
+		return fmt.Errorf("missing Type3 character procedure")
+	}
+	for _, active := range mark.glyphStreams {
+		if active == stream {
+			message := fmt.Sprintf("recursive Type3 character procedure %q", mark.Glyphs[index].Name)
+			if visitor.Warning == nil {
+				return fmt.Errorf("%s", message)
+			}
+			visitor.Warning(Diagnostic{Message: message})
+			return ctx.Err()
+		}
+	}
+	if len(mark.glyphStreams) >= 64 || mark.depth >= 1024 {
+		return fmt.Errorf("Type3 character procedure depth exceeded")
+	}
+	if len(stream.Data) == 0 {
+		message := fmt.Sprintf("empty Type3 character procedure %q", mark.Glyphs[index].Name)
+		if visitor.Warning == nil {
+			return fmt.Errorf("%s", message)
+		}
+		visitor.Warning(Diagnostic{Message: message})
+		return nil
+	}
+	data, _, err := font.decodeType3CharProc(ctx, r, glyphName, stream)
+	if err != nil {
+		return err
+	}
+	position := mark.Positions[index]
+	text := Matrix{mark.Size * mark.HorizontalScale, 0, 0, mark.Size, position.X, position.Y}
+	matrix := mark.Matrix.Mul(text).Mul(font.type3Matrix)
+	if !matrixFinite(matrix) {
+		return fmt.Errorf("nonfinite Type3 glyph matrix")
+	}
+	resources := font.type3Resources
+	if resources == nil {
+		resources = mark.Resources
+	}
+	interpreter := acquirePageInterpreter()
+	defer releasePageInterpreter(interpreter)
+	interpreter.reader = r
+	interpreter.page = mark.page
+	interpreter.stream = stream
+	interpreter.resources = resources
+	interpreter.pageResources = mark.Resources
+	interpreter.visitor = visitor
+	interpreter.ctx = ctx
+	interpreter.depth = mark.depth + 1
+	interpreter.type3 = true
+	interpreter.replacement = mark.Replacement
+	interpreter.sequence = mark.Sequence
+	interpreter.glyphStreams = append(append([]*Stream(nil), mark.glyphStreams...), stream)
+	interpreter.formStreams = mark.formStreams
+	interpreter.patternStreams = mark.patternStreams
+	interpreter.maskGroup = mark.maskGroup
+	interpreter.blendingSpace = mark.blendingSpace
+	interpreter.opaqueGroup = mark.opaqueGroup
+	interpreter.uncoloredPattern = mark.uncoloredPattern
+	interpreter.uncoloredType3 = mark.uncoloredType3
+	interpreter.walk = mark.walk
+	interpreter.ensureWalkState()
+	interpreter.patternMatrix = mark.patternMatrix
+	if interpreter.patternMatrix == (Matrix{}) {
+		interpreter.patternMatrix = Identity()
+	}
+	interpreter.bounds = mark.bounds
+	if mark.state != nil {
+		interpreter.state = mark.state.detach()
+		interpreter.state.matrix = matrix
+		interpreter.state.clips = mark.Style.Clips
+		interpreter.state.lineWidth = mark.Style.LineWidth
+		interpreter.state.lineCap = uint8(mark.Style.Cap)
+		interpreter.state.lineJoin = uint8(mark.Style.Join)
+		ex := interpreter.state.editExtra()
+		intentChanged := ex.renderingIntent != mark.Style.RenderingIntent
+		ex.miterLimit = mark.Style.MiterLimit
+		ex.dash = mark.Style.Dash
+		ex.dashPhase = mark.Style.DashPhase
+		ex.strokeAdjust = mark.Style.StrokeAdjust
+		ex.fillOverprint = mark.Style.FillOverprint
+		ex.strokeOverprint = mark.Style.StrokeOverprint
+		ex.overprintMode = mark.Style.OverprintMode
+		ex.renderingIntent = mark.Style.RenderingIntent
+		ex.blackPointCompensation = mark.Style.BlackPointCompensation
+		ex.blendMode = mark.Style.BlendMode
+		ex.alphaIsShape = mark.Style.AlphaIsShape
+		ex.softMask = mark.Style.SoftMask
+		ex.smoothness = mark.Style.Smoothness
+		ex.antialias = mark.Style.Antialias
+		ex.halftone = mark.Style.Halftone
+		ex.halftoneOrigin = mark.Style.HalftoneOrigin
+		ex.transfer = mark.Style.Transfer
+		ex.colorConversion = mark.Style.ColorConversion
+		ex.hscale = 1
+		ps := interpreter.state.editPaint()
+		ps.fill = mark.Style.Fill
+		ps.stroke = mark.Style.Stroke
+		if intentChanged {
+			ps.fillICCValid = false
+			ps.strokeICCValid = false
+		}
+	} else {
+		fillSpace, strokeSpace := Name("DeviceGray"), Name("DeviceGray")
+		if mark.Style.Fill.SourceSpace == "Pattern" {
+			fillSpace = "Pattern"
+		}
+		if mark.Style.Stroke.SourceSpace == "Pattern" {
+			strokeSpace = "Pattern"
+		}
+		interpreter.state = newDefaultGraphicsState(matrix)
+		interpreter.state.clips = mark.Style.Clips
+		interpreter.state.lineWidth = mark.Style.LineWidth
+		interpreter.state.lineCap = uint8(mark.Style.Cap)
+		interpreter.state.lineJoin = uint8(mark.Style.Join)
+		ps := interpreter.state.editPaint()
+		ps.fill = mark.Style.Fill
+		ps.stroke = mark.Style.Stroke
+		ps.fillSpace = fillSpace
+		ps.strokeSpace = strokeSpace
+		ex := interpreter.state.editExtra()
+		ex.miterLimit = mark.Style.MiterLimit
+		ex.dash = mark.Style.Dash
+		ex.dashPhase = mark.Style.DashPhase
+		ex.strokeAdjust = mark.Style.StrokeAdjust
+		ex.fillOverprint = mark.Style.FillOverprint
+		ex.strokeOverprint = mark.Style.StrokeOverprint
+		ex.overprintMode = mark.Style.OverprintMode
+		ex.renderingIntent = mark.Style.RenderingIntent
+		ex.blackPointCompensation = mark.Style.BlackPointCompensation
+		ex.blendMode = mark.Style.BlendMode
+		ex.alphaIsShape = mark.Style.AlphaIsShape
+		ex.softMask = mark.Style.SoftMask
+		ex.smoothness = mark.Style.Smoothness
+		ex.antialias = mark.Style.Antialias
+		ex.halftone = mark.Style.Halftone
+		ex.halftoneOrigin = mark.Style.HalftoneOrigin
+		ex.transfer = mark.Style.Transfer
+		ex.colorConversion = mark.Style.ColorConversion
+	}
+	interpreter.state.nonKnockout = mark.Object != nil && !mark.Object.Knockout
+	if font.type3Bounds != nil {
+		bounds := transformedBounds(*font.type3Bounds, interpreter.state.matrix)
+		if !rectFinite(bounds) {
+			return fmt.Errorf("nonfinite Type3 glyph bounds")
+		}
+		if bounds.XMax > bounds.XMin && bounds.YMax > bounds.YMin {
+			interpreter.bounds = bounds
+		}
+	}
+	return interpreter.run(data)
+}
+
+// readBlendMode 读取标准混合模式，数组按优先顺序选择支持的名称并周期性检查取消
+// 入参: ctx 取消Context, value 名称或名称数组
+// 返回: Name 标准模式, error 无效类型或取消错误
+func (r *Reader) readBlendMode(ctx context.Context, value Object) (Name, error) {
+	values, array := value.(Array)
+	if !array {
+		values = Array{value}
+	}
+	for i, item := range values {
+		if i&255 == 0 && ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+		}
+		item, err := r.Resolve(item)
+		if err != nil {
+			return "", err
+		}
+		mode, ok := item.(Name)
+		if !ok {
+			return "", fmt.Errorf("invalid blend mode")
+		}
+		switch mode {
+		case "Normal", "Compatible", "Multiply", "Screen", "Overlay", "Darken", "Lighten", "ColorDodge", "ColorBurn", "HardLight", "SoftLight", "Difference", "Exclusion", "Hue", "Saturation", "Color", "Luminosity":
+			return mode, nil
+		}
+	}
+	return "Normal", nil
 }

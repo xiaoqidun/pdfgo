@@ -26,11 +26,21 @@ import (
 	"sync"
 )
 
+// 进程级系统只读字体面缓存容量上限
+const (
+	maxSharedSystemFaces      = 64
+	maxSharedSystemFaceBytes  = 256 << 20
+	maxResolverQueryCacheSize = 256
+)
+
 // nameReplacer 移除字体名称匹配时忽略的分隔符与括号
 var nameReplacer = strings.NewReplacer(" ", "", "-", "", "_", "", ",", "", "(", "", ")", "", "（", "", "）", "", ".", "")
 
 // indexedPathCache 缓存已按需解析的单个本地字体文件元数据，避免重复打开文件
 var indexedPathCache sync.Map
+
+// sharedSystemFaces 为跨文档共享的本地只读字体面提供进程级有界LRU与singleflight加载
+var sharedSystemFaces = newSystemFaceCache()
 
 // getSystemEntries 按需惰性构建全局只读系统字体元数据索引
 var getSystemEntries = sync.OnceValue(func() []candidateEntry {
@@ -139,6 +149,39 @@ type systemFontRef struct {
 	baseNames []string
 }
 
+// systemFaceKey 唯一标识磁盘字体文件版本与集合面序号
+type systemFaceKey struct {
+	path      string
+	faceIndex int
+	size      int64
+	modNano   int64
+}
+
+// systemFaceNode 保存进程级只读字体面LRU链表节点
+type systemFaceNode struct {
+	key  systemFaceKey
+	face *Face
+	cost int64
+	prev *systemFaceNode
+	next *systemFaceNode
+}
+
+// systemFaceFlight 合并并发加载同一系统字体文件的singleflight等待槽
+type systemFaceFlight struct {
+	done chan struct{}
+	face *Face
+}
+
+// systemFaceCache 维护跨文档共享的系统只读字体面有界LRU与singleflight加载表
+type systemFaceCache struct {
+	mu       sync.Mutex
+	entries  map[systemFaceKey]*systemFaceNode
+	inflight map[systemFaceKey]*systemFaceFlight
+	head     *systemFaceNode
+	tail     *systemFaceNode
+	bytes    int64
+}
+
 // Query 描述字体查找条件
 type Query struct {
 	Name   string
@@ -186,6 +229,59 @@ type Resolver struct {
 	queryCache map[Query]*Face
 	fallback   *Face
 	fbChecked  bool
+}
+
+// newSystemFaceCache 创建进程级系统只读字体面共享缓存
+// 返回: *systemFaceCache 共享缓存实例
+func newSystemFaceCache() *systemFaceCache {
+	return &systemFaceCache{
+		entries:  make(map[systemFaceKey]*systemFaceNode),
+		inflight: make(map[systemFaceKey]*systemFaceFlight),
+	}
+}
+
+// NewResolver 构造字体解析器
+// 入参: opts 查找选项
+// 返回: *Resolver 字体解析器
+func NewResolver(opts Options) *Resolver {
+	return &Resolver{
+		opts:       opts,
+		faceCache:  make(map[string]*Face),
+		queryCache: make(map[Query]*Face),
+	}
+}
+
+// StripSubsetPrefix 剥离PDF标准6位大写子集前缀（如ABCDEF+SimSun）
+// 入参: name PDF字体名
+// 返回: string 去除子集前缀后的字体名
+func StripSubsetPrefix(name string) string {
+	if len(name) > 7 && name[6] == '+' {
+		valid := true
+		for i := 0; i < 6; i++ {
+			if name[i] < 'A' || name[i] > 'Z' {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return name[7:]
+		}
+	}
+	return name
+}
+
+// ParseStyleFromName 从PDF字体名中推断粗体与斜体标志
+// 入参: name 字体名称
+// 返回: bold 是否粗体, italic 是否斜体
+func ParseStyleFromName(name string) (bold, italic bool) {
+	lower := strings.ToLower(StripSubsetPrefix(name))
+	if strings.Contains(lower, "bold") || strings.Contains(lower, "black") || strings.Contains(lower, "heavy") || strings.Contains(lower, "semibold") || strings.Contains(lower, "demibold") {
+		bold = true
+	}
+	if strings.Contains(lower, "italic") || strings.Contains(lower, "oblique") || strings.Contains(lower, "slanted") {
+		italic = true
+	}
+	return bold, italic
 }
 
 // indexFilePathCached 返回缓存的单个字体文件元数据列表，首次访问时按需解析
@@ -244,190 +340,6 @@ func resolveSystemOnDemand(q Query) (candidateEntry, bool) {
 		return candidateEntry{}, false
 	}
 	return matchBestCandidate(matched, q)
-}
-
-// NewResolver 构造字体解析器
-// 入参: opts 查找选项
-// 返回: *Resolver 字体解析器
-func NewResolver(opts Options) *Resolver {
-	return &Resolver{
-		opts:       opts,
-		faceCache:  make(map[string]*Face),
-		queryCache: make(map[Query]*Face),
-	}
-}
-
-// StripSubsetPrefix 剥离PDF标准6位大写子集前缀（如ABCDEF+SimSun）
-// 入参: name PDF字体名
-// 返回: string 去除子集前缀后的字体名
-func StripSubsetPrefix(name string) string {
-	if len(name) > 7 && name[6] == '+' {
-		valid := true
-		for i := 0; i < 6; i++ {
-			if name[i] < 'A' || name[i] > 'Z' {
-				valid = false
-				break
-			}
-		}
-		if valid {
-			return name[7:]
-		}
-	}
-	return name
-}
-
-// ParseStyleFromName 从PDF字体名中推断粗体与斜体标志
-// 入参: name 字体名称
-// 返回: bold 是否粗体, italic 是否斜体
-func ParseStyleFromName(name string) (bold, italic bool) {
-	lower := strings.ToLower(StripSubsetPrefix(name))
-	if strings.Contains(lower, "bold") || strings.Contains(lower, "black") || strings.Contains(lower, "heavy") || strings.Contains(lower, "semibold") || strings.Contains(lower, "demibold") {
-		bold = true
-	}
-	if strings.Contains(lower, "italic") || strings.Contains(lower, "oblique") || strings.Contains(lower, "slanted") {
-		italic = true
-	}
-	return bold, italic
-}
-
-// Resolve 按外部回调 -> 外部目录/fs.FS -> 系统字体顺序解析字体面
-// 入参: q 字体查询条件
-// 返回: *Face 匹配到的字体面，未找到返回nil
-func (r *Resolver) Resolve(q Query) *Face {
-	q.Name = StripSubsetPrefix(strings.TrimSpace(q.Name))
-	inferredBold, inferredItalic := ParseStyleFromName(q.Name)
-	q.Bold = q.Bold || inferredBold
-	q.Italic = q.Italic || inferredItalic
-	r.mu.RLock()
-	if face, ok := r.queryCache[q]; ok {
-		r.mu.RUnlock()
-		return face
-	}
-	r.mu.RUnlock()
-	var face *Face
-	if r.opts.Lookup != nil {
-		if data, idx, err := r.opts.Lookup(q); err == nil && len(data) > 0 {
-			if parsed, perr := Parse(data, idx); perr == nil {
-				face = parsed
-			}
-		}
-	}
-	if face == nil {
-		r.extOnce.Do(r.buildExternalIndex)
-		if entry, ok := matchBestCandidate(r.extEntries, q); ok {
-			face = r.loadCandidate(entry)
-		}
-	}
-	if face == nil && !r.opts.DisableSystem && CanLoadSystemFonts() {
-		if entry, ok := resolveSystemOnDemand(q); ok {
-			face = r.loadCandidate(entry)
-		} else if entry, ok := matchBestCandidate(getSystemEntries(), q); ok {
-			face = r.loadCandidate(entry)
-		}
-	}
-	r.mu.Lock()
-	r.queryCache[q] = face
-	r.mu.Unlock()
-	return face
-}
-
-// Fallback 返回当前可用来源中的通用兜底字体面（优先外部再系统）
-// 返回: *Face 兜底字体面，无可用字体时返回nil
-func (r *Resolver) Fallback() *Face {
-	r.mu.RLock()
-	if r.fbChecked {
-		f := r.fallback
-		r.mu.RUnlock()
-		return f
-	}
-	r.mu.RUnlock()
-	var picked *Face
-	for _, name := range []string{"SimSun", "Microsoft YaHei", "Noto Sans CJK SC", "PingFang SC", "Arial", "Helvetica", "DejaVu Sans", "Liberation Sans"} {
-		if f := r.Resolve(Query{Name: name}); f != nil {
-			picked = f
-			break
-		}
-	}
-	if picked == nil {
-		r.extOnce.Do(r.buildExternalIndex)
-		if len(r.extEntries) > 0 {
-			picked = r.loadCandidate(r.extEntries[0])
-		}
-	}
-	if picked == nil && !r.opts.DisableSystem && CanLoadSystemFonts() {
-		if entries := getSystemEntries(); len(entries) > 0 {
-			picked = r.loadCandidate(entries[0])
-		}
-	}
-	r.mu.Lock()
-	r.fallback = picked
-	r.fbChecked = true
-	r.mu.Unlock()
-	return picked
-}
-
-// buildExternalIndex 扫描用户配置的外部字体目录与fs.FS建立轻量元数据索引
-func (r *Resolver) buildExternalIndex() {
-	seen := make(map[string]bool)
-	for _, dir := range r.opts.Dirs {
-		if dir == "" {
-			continue
-		}
-		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !isFontFileName(p) || seen[p] {
-				return nil
-			}
-			seen[p] = true
-			r.extEntries = append(r.extEntries, indexFilePath(p)...)
-			return nil
-		})
-	}
-	for idx, fsys := range r.opts.FS {
-		if fsys == nil {
-			continue
-		}
-		_ = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !isFontFileName(p) {
-				return nil
-			}
-			r.extEntries = append(r.extEntries, indexFSFile(fsys, idx, p)...)
-			return nil
-		})
-	}
-}
-
-// loadCandidate 加载并缓存命中候选对应的完整字体面
-// 入参: entry 候选条目
-// 返回: *Face 字体面
-func (r *Resolver) loadCandidate(entry candidateEntry) *Face {
-	cacheKey := entry.path + "#" + strconv.Itoa(entry.faceIndex)
-	if entry.fsys != nil {
-		cacheKey = "fs:" + strconv.Itoa(entry.fsIndex) + ":" + cacheKey
-	}
-	r.mu.RLock()
-	if face, ok := r.faceCache[cacheKey]; ok {
-		r.mu.RUnlock()
-		return face
-	}
-	r.mu.RUnlock()
-	var data []byte
-	var err error
-	if entry.fsys != nil {
-		data, err = fs.ReadFile(entry.fsys, entry.path)
-	} else {
-		data, err = os.ReadFile(entry.path)
-	}
-	if err != nil {
-		return nil
-	}
-	face, err := Parse(data, entry.faceIndex)
-	if err != nil {
-		return nil
-	}
-	r.mu.Lock()
-	r.faceCache[cacheKey] = face
-	r.mu.Unlock()
-	return face
 }
 
 // systemFontDirs 返回当前操作系统的标准系统字体目录列表
@@ -753,4 +665,251 @@ func expandAliases(norm, baseNorm string) (map[string]bool, []string) {
 		files = append(files, rule.files...)
 	}
 	return names, files
+}
+
+// load 按路径、面索引与文件元信息从进程级缓存加载或解析只读字体面
+// 入参: path 本地字体文件路径, faceIndex 字体集合面索引
+// 返回: *Face 共享只读字体面，失败返回nil
+func (c *systemFaceCache) load(path string, faceIndex int) *Face {
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() || st.Size() < 4 {
+		return nil
+	}
+	key := systemFaceKey{
+		path:      path,
+		faceIndex: faceIndex,
+		size:      st.Size(),
+		modNano:   st.ModTime().UnixNano(),
+	}
+	c.mu.Lock()
+	if node, ok := c.entries[key]; ok {
+		c.moveToFrontLocked(node)
+		face := node.face
+		c.mu.Unlock()
+		return face
+	}
+	if flight, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		<-flight.done
+		return flight.face
+	}
+	flight := &systemFaceFlight{done: make(chan struct{})}
+	c.inflight[key] = flight
+	c.mu.Unlock()
+	var face *Face
+	completed := false
+	defer func() {
+		flight.face = face
+		c.mu.Lock()
+		delete(c.inflight, key)
+		if completed && face != nil {
+			cost := int64(len(face.Data)) + 4096
+			if cost <= maxSharedSystemFaceBytes {
+				if existing, ok := c.entries[key]; ok {
+					c.bytes -= existing.cost
+					existing.face = face
+					existing.cost = cost
+					c.bytes += cost
+					c.moveToFrontLocked(existing)
+				} else {
+					node := &systemFaceNode{key: key, face: face, cost: cost}
+					c.entries[key] = node
+					c.pushFrontLocked(node)
+					c.bytes += cost
+				}
+				for (len(c.entries) > maxSharedSystemFaces || c.bytes > maxSharedSystemFaceBytes) && c.tail != nil && c.tail.key != key {
+					victim := c.tail
+					c.removeLocked(victim)
+					delete(c.entries, victim.key)
+					c.bytes -= victim.cost
+				}
+			}
+		}
+		c.mu.Unlock()
+		close(flight.done)
+	}()
+	if data, rerr := os.ReadFile(path); rerr == nil {
+		if parsed, perr := Parse(data, faceIndex); perr == nil {
+			face = parsed
+		}
+	}
+	completed = true
+	return face
+}
+
+// pushFrontLocked 将新节点插入LRU表头，调用方须持有mu锁
+// 入参: node 目标节点
+func (c *systemFaceCache) pushFrontLocked(node *systemFaceNode) {
+	node.prev = nil
+	node.next = c.head
+	if c.head != nil {
+		c.head.prev = node
+	} else {
+		c.tail = node
+	}
+	c.head = node
+}
+
+// removeLocked 从LRU链表摘除节点，调用方须持有mu锁
+// 入参: node 目标节点
+func (c *systemFaceCache) removeLocked(node *systemFaceNode) {
+	if node.prev != nil {
+		node.prev.next = node.next
+	} else {
+		c.head = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else {
+		c.tail = node.prev
+	}
+	node.prev = nil
+	node.next = nil
+}
+
+// moveToFrontLocked 将已存在节点移至LRU表头，调用方须持有mu锁
+// 入参: node 目标节点
+func (c *systemFaceCache) moveToFrontLocked(node *systemFaceNode) {
+	if node == c.head {
+		return
+	}
+	c.removeLocked(node)
+	c.pushFrontLocked(node)
+}
+
+// Resolve 按外部回调 -> 外部目录/fs.FS -> 系统字体顺序解析字体面
+// 入参: q 字体查询条件
+// 返回: *Face 匹配到的字体面，未找到返回nil
+func (r *Resolver) Resolve(q Query) *Face {
+	q.Name = StripSubsetPrefix(strings.TrimSpace(q.Name))
+	inferredBold, inferredItalic := ParseStyleFromName(q.Name)
+	q.Bold = q.Bold || inferredBold
+	q.Italic = q.Italic || inferredItalic
+	r.mu.RLock()
+	if face, ok := r.queryCache[q]; ok {
+		r.mu.RUnlock()
+		return face
+	}
+	r.mu.RUnlock()
+	var face *Face
+	if r.opts.Lookup != nil {
+		if data, idx, err := r.opts.Lookup(q); err == nil && len(data) > 0 {
+			if parsed, perr := Parse(data, idx); perr == nil {
+				face = parsed
+			}
+		}
+	}
+	if face == nil {
+		r.extOnce.Do(r.buildExternalIndex)
+		if entry, ok := matchBestCandidate(r.extEntries, q); ok {
+			face = r.loadCandidate(entry)
+		}
+	}
+	if face == nil && !r.opts.DisableSystem && CanLoadSystemFonts() {
+		if entry, ok := resolveSystemOnDemand(q); ok {
+			face = r.loadCandidate(entry)
+		} else if entry, ok := matchBestCandidate(getSystemEntries(), q); ok {
+			face = r.loadCandidate(entry)
+		}
+	}
+	r.mu.Lock()
+	if len(r.queryCache) >= maxResolverQueryCacheSize {
+		clear(r.queryCache)
+	}
+	r.queryCache[q] = face
+	r.mu.Unlock()
+	return face
+}
+
+// Fallback 返回当前可用来源中的通用兜底字体面（优先外部再系统）
+// 返回: *Face 兜底字体面，无可用字体时返回nil
+func (r *Resolver) Fallback() *Face {
+	r.mu.RLock()
+	if r.fbChecked {
+		f := r.fallback
+		r.mu.RUnlock()
+		return f
+	}
+	r.mu.RUnlock()
+	var picked *Face
+	for _, name := range []string{"SimSun", "Microsoft YaHei", "Noto Sans CJK SC", "PingFang SC", "Arial", "Helvetica", "DejaVu Sans", "Liberation Sans"} {
+		if f := r.Resolve(Query{Name: name}); f != nil {
+			picked = f
+			break
+		}
+	}
+	if picked == nil {
+		r.extOnce.Do(r.buildExternalIndex)
+		if len(r.extEntries) > 0 {
+			picked = r.loadCandidate(r.extEntries[0])
+		}
+	}
+	if picked == nil && !r.opts.DisableSystem && CanLoadSystemFonts() {
+		if entries := getSystemEntries(); len(entries) > 0 {
+			picked = r.loadCandidate(entries[0])
+		}
+	}
+	r.mu.Lock()
+	r.fallback = picked
+	r.fbChecked = true
+	r.mu.Unlock()
+	return picked
+}
+
+// buildExternalIndex 扫描用户配置的外部字体目录与fs.FS建立轻量元数据索引
+func (r *Resolver) buildExternalIndex() {
+	seen := make(map[string]bool)
+	for _, dir := range r.opts.Dirs {
+		if dir == "" {
+			continue
+		}
+		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !isFontFileName(p) || seen[p] {
+				return nil
+			}
+			seen[p] = true
+			r.extEntries = append(r.extEntries, indexFilePath(p)...)
+			return nil
+		})
+	}
+	for idx, fsys := range r.opts.FS {
+		if fsys == nil {
+			continue
+		}
+		_ = fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !isFontFileName(p) {
+				return nil
+			}
+			r.extEntries = append(r.extEntries, indexFSFile(fsys, idx, p)...)
+			return nil
+		})
+	}
+}
+
+// loadCandidate 加载并缓存命中候选对应的完整字体面，本地文件走进程级安全共享缓存
+// 入参: entry 候选条目
+// 返回: *Face 字体面
+func (r *Resolver) loadCandidate(entry candidateEntry) *Face {
+	if entry.fsys == nil && entry.path != "" {
+		return sharedSystemFaces.load(entry.path, entry.faceIndex)
+	}
+	cacheKey := "fs:" + strconv.Itoa(entry.fsIndex) + ":" + entry.path + "#" + strconv.Itoa(entry.faceIndex)
+	r.mu.RLock()
+	if face, ok := r.faceCache[cacheKey]; ok {
+		r.mu.RUnlock()
+		return face
+	}
+	r.mu.RUnlock()
+	data, err := fs.ReadFile(entry.fsys, entry.path)
+	if err != nil {
+		return nil
+	}
+	face, err := Parse(data, entry.faceIndex)
+	if err != nil {
+		return nil
+	}
+	r.mu.Lock()
+	r.faceCache[cacheKey] = face
+	r.mu.Unlock()
+	return face
 }

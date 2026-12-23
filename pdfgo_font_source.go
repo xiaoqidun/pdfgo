@@ -23,6 +23,19 @@ import (
 	basefont "github.com/xiaoqidun/pdfgo/internal/base/font"
 )
 
+// 字体面注册表有界LRU容量上限
+const (
+	maxFontRegistryEntries = 128
+	maxFontRegistryBytes   = 128 << 20
+)
+
+// 字体面缓存键类别枚举
+const (
+	fontFaceKeyRef uint8 = iota + 1
+	fontFaceKeyDigest
+	fontFaceKeyExternal
+)
+
 // FontQuery 描述外部字体解析回调的查询条件
 type FontQuery struct {
 	Name   string
@@ -42,11 +55,40 @@ type FontOptions struct {
 	DisableSystem bool
 }
 
-// fontRegistry 缓存单个渲染器生命周期内的字体解析与字形轮廓查询
+// fontFaceKey 按对象引用、内容指纹或外部字体名唯一标识可复用的矢量字体面
+type fontFaceKey struct {
+	kind   uint8
+	ref    Reference
+	digest [32]byte
+	name   string
+	bold   bool
+	italic bool
+}
+
+// fontRegistryNode 保存字体面注册表LRU双向链表节点
+type fontRegistryNode struct {
+	key  fontFaceKey
+	res  *resolvedFontFace
+	cost int64
+	prev *fontRegistryNode
+	next *fontRegistryNode
+}
+
+// fontRegistryFlight 合并并发解析同一字体的singleflight等待槽
+type fontRegistryFlight struct {
+	done chan struct{}
+	res  *resolvedFontFace
+}
+
+// fontRegistry 使用有界LRU与singleflight加载缓存渲染器生命周期内的字体解析结果
 type fontRegistry struct {
 	resolver *basefont.Resolver
-	mu       sync.RWMutex
-	faces    map[*Font]*resolvedFontFace
+	mu       sync.Mutex
+	entries  map[fontFaceKey]*fontRegistryNode
+	inflight map[fontFaceKey]*fontRegistryFlight
+	head     *fontRegistryNode
+	tail     *fontRegistryNode
+	bytes    int64
 }
 
 // resolvedFontFace 记录PDF字体对应的矢量字体面及是否为内嵌程序
@@ -55,7 +97,7 @@ type resolvedFontFace struct {
 	embedded bool
 }
 
-// newFontRegistry 按字体选项构造缓存注册表
+// newFontRegistry 按字体选项构造有界LRU字体注册表
 // 入参: opts 字体查找选项
 // 返回: *fontRegistry 字体注册表
 func newFontRegistry(opts FontOptions) *fontRegistry {
@@ -72,24 +114,87 @@ func newFontRegistry(opts FontOptions) *fontRegistry {
 	}
 	return &fontRegistry{
 		resolver: basefont.NewResolver(iopts),
-		faces:    make(map[*Font]*resolvedFontFace),
+		entries:  make(map[fontFaceKey]*fontRegistryNode),
+		inflight: make(map[fontFaceKey]*fontRegistryFlight),
 	}
 }
 
-// resolve 为PDF字体解析可用矢量字体面，依次尝试内嵌、外部与系统来源
+// fontRegistryKey 为PDF字体生成基于引用、内容指纹或外部样式的缓存键
+// 入参: f PDF字体
+// 返回: fontFaceKey 缓存键
+func fontRegistryKey(f *Font) fontFaceKey {
+	if len(f.Program) > 0 {
+		if f.programRef.Number != 0 {
+			return fontFaceKey{kind: fontFaceKeyRef, ref: f.programRef}
+		}
+		return fontFaceKey{kind: fontFaceKeyDigest, digest: f.programFingerprint()}
+	}
+	bold, italic := basefont.ParseStyleFromName(f.Name)
+	return fontFaceKey{
+		kind:   fontFaceKeyExternal,
+		name:   basefont.StripSubsetPrefix(f.Name),
+		bold:   bold,
+		italic: italic,
+	}
+}
+
+// resolve 为PDF字体解析可用矢量字体面，基于有界LRU与singleflight机制消除重复解析
 // 入参: f PDF字体
 // 返回: *resolvedFontFace 解析结果，无可用字体时返回nil
 func (reg *fontRegistry) resolve(f *Font) *resolvedFontFace {
-	reg.mu.RLock()
-	if res, ok := reg.faces[f]; ok {
-		reg.mu.RUnlock()
+	if f == nil {
+		return nil
+	}
+	key := fontRegistryKey(f)
+	reg.mu.Lock()
+	if node, ok := reg.entries[key]; ok {
+		reg.moveToFrontLocked(node)
+		res := node.res
+		reg.mu.Unlock()
 		return res
 	}
-	reg.mu.RUnlock()
+	if flight, ok := reg.inflight[key]; ok {
+		reg.mu.Unlock()
+		<-flight.done
+		return flight.res
+	}
+	flight := &fontRegistryFlight{done: make(chan struct{})}
+	reg.inflight[key] = flight
+	reg.mu.Unlock()
 	var res *resolvedFontFace
+	var cost int64 = 1024
+	completed := false
+	defer func() {
+		flight.res = res
+		reg.mu.Lock()
+		delete(reg.inflight, key)
+		if completed && cost <= maxFontRegistryBytes {
+			if existing, ok := reg.entries[key]; ok {
+				reg.bytes -= existing.cost
+				existing.res = res
+				existing.cost = cost
+				reg.bytes += cost
+				reg.moveToFrontLocked(existing)
+			} else {
+				node := &fontRegistryNode{key: key, res: res, cost: cost}
+				reg.entries[key] = node
+				reg.pushFrontLocked(node)
+				reg.bytes += cost
+			}
+			for (len(reg.entries) > maxFontRegistryEntries || reg.bytes > maxFontRegistryBytes) && reg.tail != nil && reg.tail.key != key {
+				victim := reg.tail
+				reg.removeLocked(victim)
+				delete(reg.entries, victim.key)
+				reg.bytes -= victim.cost
+			}
+		}
+		reg.mu.Unlock()
+		close(flight.done)
+	}()
 	if len(f.Program) > 0 {
 		if face, err := basefont.Parse(f.Program, 0); err == nil {
 			res = &resolvedFontFace{face: face, embedded: true}
+			cost = int64(len(f.Program)) + 4096
 		}
 	}
 	if res == nil {
@@ -103,10 +208,48 @@ func (reg *fontRegistry) resolve(f *Font) *resolvedFontFace {
 			res = &resolvedFontFace{face: fb, embedded: false}
 		}
 	}
-	reg.mu.Lock()
-	reg.faces[f] = res
-	reg.mu.Unlock()
+	completed = true
 	return res
+}
+
+// pushFrontLocked 将新节点插入字体注册表LRU表头，调用方须持有mu锁
+// 入参: node 目标节点
+func (reg *fontRegistry) pushFrontLocked(node *fontRegistryNode) {
+	node.prev = nil
+	node.next = reg.head
+	if reg.head != nil {
+		reg.head.prev = node
+	} else {
+		reg.tail = node
+	}
+	reg.head = node
+}
+
+// removeLocked 从字体注册表LRU链表摘除节点，调用方须持有mu锁
+// 入参: node 目标节点
+func (reg *fontRegistry) removeLocked(node *fontRegistryNode) {
+	if node.prev != nil {
+		node.prev.next = node.next
+	} else {
+		reg.head = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else {
+		reg.tail = node.prev
+	}
+	node.prev = nil
+	node.next = nil
+}
+
+// moveToFrontLocked 将已存在节点移至字体注册表LRU表头，调用方须持有mu锁
+// 入参: node 目标节点
+func (reg *fontRegistry) moveToFrontLocked(node *fontRegistryNode) {
+	if node == reg.head {
+		return
+	}
+	reg.removeLocked(node)
+	reg.pushFrontLocked(node)
 }
 
 // outline 提取单字形在1-EM空间（Y轴向上）的矢量轮廓路径

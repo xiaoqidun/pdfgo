@@ -117,11 +117,12 @@ type imageResample struct {
 // cmykSample 保存未经过色彩管理的十六位四色分量
 type cmykSample [4]uint16
 
-// packedCMYKImage 保留逐行对齐的四色样本，按需无损展开分量
+// packedCMYKImage 保留逐行对齐的四色样本，按需无损展开分量并支持融合反相读取
 type packedCMYKImage struct {
 	data          []byte
 	rect          image.Rectangle
 	stride, depth int
+	inverted      bool
 }
 
 // packedRGB8Image 零拷贝保留逐行紧凑8位3通道RGB样本，供色彩转换行快路直接消费而免除3到4字节预展开
@@ -166,19 +167,6 @@ type maskOpaqueProbe struct {
 	inverted bool
 	known    bool
 	opaque   bool
-}
-
-// release 幂等归还解码期间借用的流缓冲与像素表面句柄
-func (l *sampleLease) release() {
-	if l.buf != nil {
-		releaseStreamBuffer(l.buf)
-		l.buf = nil
-	}
-	if l.surf != nil {
-		l.surf.Release()
-		l.surf = nil
-	}
-	l.opaque = false
 }
 
 // acquireFastColor8Scratch 从对象池获取8位色彩解码临时行工作区
@@ -240,126 +228,6 @@ func newJBIG2GlobalsCacheWithBudget(budget int64) *jbig2GlobalsCache {
 		budget = jbig2GlobalsCacheBudget
 	}
 	return &jbig2GlobalsCache{entries: make(map[Reference]*jbig2GlobalsEntry), budget: budget}
-}
-
-// moveToFront 将已存在缓存项移到LRU链头，调用方须持有互斥锁
-// 入参: entry 缓存项
-func (c *jbig2GlobalsCache) moveToFront(entry *jbig2GlobalsEntry) {
-	if c.head == entry {
-		return
-	}
-	if entry.prev != nil {
-		entry.prev.next = entry.next
-	}
-	if entry.next != nil {
-		entry.next.prev = entry.prev
-	}
-	if c.tail == entry {
-		c.tail = entry.prev
-	}
-	entry.prev = nil
-	entry.next = c.head
-	if c.head != nil {
-		c.head.prev = entry
-	}
-	c.head = entry
-	if c.tail == nil {
-		c.tail = entry
-	}
-}
-
-// evictOverBudget 淘汰最久未使用的JBIG2全局字典直至满足字节预算，调用方须持有互斥锁
-func (c *jbig2GlobalsCache) evictOverBudget() {
-	for c.used > c.budget && c.tail != nil {
-		victim := c.tail
-		c.tail = victim.prev
-		if c.tail != nil {
-			c.tail.next = nil
-		} else {
-			c.head = nil
-		}
-		victim.prev, victim.next = nil, nil
-		delete(c.entries, victim.ref)
-		c.used -= victim.size
-	}
-}
-
-// getRaw 查询已缓存的JBIG2全局字典原文并刷新LRU顺序
-// 入参: ref 全局字典对象引用
-// 返回: []byte 原文字节, bool 是否命中
-func (c *jbig2GlobalsCache) getRaw(ref Reference) ([]byte, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.entries[ref]
-	if !ok || entry.raw == nil {
-		return nil, false
-	}
-	c.moveToFront(entry)
-	return entry.raw, true
-}
-
-// setRaw 写入JBIG2全局字典原文并按字节预算执行LRU淘汰
-// 入参: ref 全局字典对象引用, data 原文字节
-func (c *jbig2GlobalsCache) setRaw(ref Reference, data []byte) {
-	cost := max(int64(len(data)), 1)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if cost > c.budget {
-		return
-	}
-	if entry, ok := c.entries[ref]; ok {
-		c.used -= entry.size
-		entry.raw = data
-		entry.size = cost
-		c.used += entry.size
-		c.moveToFront(entry)
-		c.evictOverBudget()
-		return
-	}
-	entry := &jbig2GlobalsEntry{ref: ref, raw: data, size: cost}
-	c.entries[ref] = entry
-	c.used += entry.size
-	c.moveToFront(entry)
-	c.evictOverBudget()
-}
-
-// getParsed 查询已缓存的JBIG2全局符号字典并刷新LRU顺序
-// 入参: ref 全局字典对象引用
-// 返回: *jbig2.Globals 已解析字典, bool 是否命中
-func (c *jbig2GlobalsCache) getParsed(ref Reference) (*jbig2.Globals, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.entries[ref]
-	if !ok || entry.parsed == nil {
-		return nil, false
-	}
-	c.moveToFront(entry)
-	return entry.parsed, true
-}
-
-// setParsed 写入已解析的JBIG2全局符号字典并按字节预算执行LRU淘汰
-// 入参: ref 全局字典对象引用, parsed 已解析字典, rawLen 原始字节长度
-func (c *jbig2GlobalsCache) setParsed(ref Reference, parsed *jbig2.Globals, rawLen int) {
-	cost := max(int64(rawLen)*2, 4096)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if cost > c.budget {
-		return
-	}
-	if entry, ok := c.entries[ref]; ok {
-		c.used -= entry.size
-		entry.parsed = parsed
-		entry.size = max(entry.size, cost)
-		c.used += entry.size
-		c.moveToFront(entry)
-		c.evictOverBudget()
-		return
-	}
-	entry := &jbig2GlobalsEntry{ref: ref, parsed: parsed, size: cost}
-	c.entries[ref] = entry
-	c.used += entry.size
-	c.moveToFront(entry)
-	c.evictOverBudget()
 }
 
 // jbig2SinglePageContext 仅解析段头验证完整单页边界，不为后续页面分配像素
@@ -693,9 +561,16 @@ func imageByteExact(source image.Image) bool {
 }
 
 // ccittImageReader 按图像尺寸和过滤器参数建立CCITT解码器
-// 入参: source 编码数据, width 图像宽度, height 图像高度, params 解码参数
+// 入参: source 编码数据流, width 图像宽度, height 图像高度, params 解码参数
 // 返回: io.Reader 样本读取器, bool 是否需要块结束标记, error 参数错误
 func ccittImageReader(source io.Reader, width, height int, params Dictionary) (io.Reader, bool, error) {
+	return ccittImageReaderWithData(nil, source, nil, width, height, params)
+}
+
+// ccittImageReaderWithData 按内存切片或流建立CCITT解码器，内存切片路径启用uint64零拷贝位流缓冲
+// 入参: ctx 取消Context, source 编码数据流, data 可选编码字节切片, width 图像宽度, height 图像高度, params 解码参数
+// 返回: io.Reader 样本读取器, bool 是否需要块结束标记, error 参数错误
+func ccittImageReaderWithData(ctx context.Context, source io.Reader, data []byte, width, height int, params Dictionary) (io.Reader, bool, error) {
 	k, err := integerDefault(params, "K", 0)
 	if err != nil {
 		return nil, false, err
@@ -742,6 +617,8 @@ func ccittImageReader(source io.Reader, width, height int, params Dictionary) (i
 	}
 	return baseimage.NewFaxReader(baseimage.FaxConfig{
 		Source:      source,
+		Data:        data,
+		Context:     ctx,
 		Width:       width,
 		Height:      height,
 		K:           int(k),
@@ -849,123 +726,6 @@ func imageCMYKAt(source image.Image, x, y int) (cmykSample, bool) {
 	}
 }
 
-// HasMask 判断模板、显式、色键及JPEG2000/JXL内嵌遮罩，空引用不构成遮罩
-// 不解码像素，也不判断遮罩是否全不透明
-// 返回: bool 是否具有生效遮罩, error 引用或遮罩参数错误
-func (i *Image) HasMask() (bool, error) {
-	if i == nil {
-		return false, fmt.Errorf("missing image")
-	}
-	if i.reader != nil && i.reader.isClosed() {
-		return false, os.ErrClosed
-	}
-	if i.ImageMask {
-		return true, nil
-	}
-	if i.Stream == nil {
-		return false, fmt.Errorf("missing image stream")
-	}
-	mode, err := i.embeddedMaskMode(context.Background())
-	if err != nil || mode != 0 {
-		return mode != 0, err
-	}
-	object, _, err := i.maskObject()
-	return object != nil, err
-}
-
-// HasSoftMask 判断显式及JPEG2000/JXL内嵌软遮罩，不将硬遮罩当作软遮罩
-// 返回: bool 是否具有软遮罩, error 引用或遮罩参数错误
-func (i *Image) HasSoftMask() (bool, error) {
-	return i.HasSoftMaskContext(context.Background())
-}
-
-// HasSoftMaskContext 在取消上下文内判断显式及JPEG2000/JXL内嵌软遮罩，不将硬遮罩当作软遮罩
-// 入参: ctx 取消上下文
-// 返回: bool 是否具有软遮罩, error 引用、遮罩参数或取消错误
-func (i *Image) HasSoftMaskContext(ctx context.Context) (bool, error) {
-	if ctx == nil {
-		return false, fmt.Errorf("invalid image context")
-	}
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	if i == nil {
-		return false, fmt.Errorf("missing image")
-	}
-	if i.reader != nil && i.reader.isClosed() {
-		return false, os.ErrClosed
-	}
-	if i.Stream == nil {
-		return false, fmt.Errorf("missing image stream")
-	}
-	mode, err := i.embeddedMaskMode(ctx)
-	if err != nil || mode != 0 {
-		return mode != 0, err
-	}
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	if i.SoftMask == nil {
-		return false, nil
-	}
-	value, err := i.reader.resolveOptional(i.SoftMask)
-	if err != nil {
-		return false, err
-	}
-	return value != nil && value != Name("None"), ctx.Err()
-}
-
-// ColorModel 返回透明图像的非预乘颜色模型
-// 返回: color.Model 颜色模型
-func (s *emptySampleImage) ColorModel() color.Model { return color.NRGBA64Model }
-
-// Bounds 返回声明的图像边界
-// 返回: image.Rectangle 图像边界
-func (s *emptySampleImage) Bounds() image.Rectangle { return s.rect }
-
-// At 返回None色料的零覆盖率
-// 入参: x 横坐标, y 纵坐标
-// 返回: color.Color 透明颜色
-func (s *emptySampleImage) At(x, y int) color.Color { return color.NRGBA64{} }
-
-// NRGBA64At 返回None色料的零覆盖率十六位颜色
-// 入参: x 横坐标, y 纵坐标
-// 返回: color.NRGBA64 透明颜色
-func (s *emptySampleImage) NRGBA64At(x, y int) color.NRGBA64 { return color.NRGBA64{} }
-
-// RGBA64At 返回None色料的零覆盖率预乘颜色，避免接口装箱
-// 入参: x 横坐标, y 纵坐标
-// 返回: color.RGBA64 透明颜色
-func (s *emptySampleImage) RGBA64At(x, y int) color.RGBA64 { return color.RGBA64{} }
-
-// Opaque 返回图像没有不透明像素
-// 返回: bool 是否完全不透明
-func (s *emptySampleImage) Opaque() bool { return false }
-
-// JBIG2File 无损封装可直接复用的单页JBIG2图像及全局段
-// 不适合直接复用的图像返回nil，调用DecodeImage可得到已应用颜色与遮罩的像素
-// 返回: []byte 完整JBIG2文件, error 解码参数或资源错误
-func (i *Image) JBIG2File() ([]byte, error) {
-	return i.JBIG2FileContext(context.Background())
-}
-
-// validateJBIG2FileHeader 校验PDF内JBIG2流是否含完整文件头，统一处理全局段冲突及严格模式拒收
-// 入参: data JBIG2编码数据, hasGlobals 是否配置JBIG2Globals
-// 返回: bool 是否含完整文件头, error 冲突或严格模式错误
-func (i *Image) validateJBIG2FileHeader(data []byte, hasGlobals bool) (bool, error) {
-	if !bytes.HasPrefix(data, jbig2FileHeader[:8]) {
-		return false, nil
-	}
-	if hasGlobals {
-		return false, fmt.Errorf("JBIG2 stream with file header cannot use JBIG2Globals")
-	}
-	if i.Warning == nil {
-		return false, fmt.Errorf("JBIG2 stream cannot contain file header")
-	}
-	i.Warning(Diagnostic{Message: "JBIG2 image contains a complete file header; retaining original file"})
-	return true, nil
-}
-
 // normalizeDeviceColorSpace 将单元素设备颜色空间数组规约为对应名称
 // 入参: space 颜色空间对象
 // 返回: Object 规约后的颜色空间
@@ -978,1043 +738,6 @@ func normalizeDeviceColorSpace(space Object) Object {
 	return space
 }
 
-// optionalNumberArray 解析可选定长有限数值数组，兼容未绑定阅读器的直构图像
-// 入参: object 数组或引用, count 期望长度
-// 返回: []float64 数值数组, bool 是否存在非空定义, error 解析、长度或非有限值错误
-func (i *Image) optionalNumberArray(object Object, count int) ([]float64, bool, error) {
-	value, err := i.reader.resolveOptional(object)
-	if err != nil || value == nil {
-		return nil, false, err
-	}
-	array, ok := value.(Array)
-	if !ok || len(array) != count {
-		return nil, false, fmt.Errorf("expected %d numbers", count)
-	}
-	values := make([]float64, count)
-	for n, item := range array {
-		resolved, err := i.reader.resolveOptional(item)
-		if err != nil {
-			return nil, false, err
-		}
-		switch num := resolved.(type) {
-		case Integer:
-			values[n] = float64(num)
-		case Real:
-			values[n] = float64(num)
-		default:
-			return nil, false, fmt.Errorf("expected number")
-		}
-		if math.IsNaN(values[n]) || math.IsInf(values[n], 0) {
-			return nil, false, fmt.Errorf("invalid numeric value")
-		}
-	}
-	return values, true, nil
-}
-
-// JBIG2FileContext 无损封装单页JBIG2，前置过滤器与全局段解码期间检查取消
-// 入参: ctx 取消上下文
-// 返回: []byte 完整JBIG2文件或空值, error 参数、编码或取消错误
-func (i *Image) JBIG2FileContext(ctx context.Context) ([]byte, error) {
-	if ctx == nil || i == nil || i.Stream == nil {
-		return nil, fmt.Errorf("invalid image context")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if i.reader != nil && i.reader.isClosed() {
-		return nil, os.ErrClosed
-	}
-	if i.ImageMask || i.BitsPerComponent != 1 || normalizeDeviceColorSpace(i.ColorSpace) != Name("DeviceGray") || len(i.Decode) != 0 || i.Stream.Dictionary["Matte"] != nil {
-		return nil, nil
-	}
-	masked, err := i.HasMask()
-	if err != nil || masked {
-		return nil, err
-	}
-	encoded, params, err := i.encodedFileContext(ctx, "JBIG2Decode")
-	if err != nil {
-		return nil, err
-	}
-	if encoded == nil {
-		return nil, nil
-	}
-	globalsObj := params["JBIG2Globals"]
-	if globalsObj != nil {
-		resolved, err := i.reader.resolveOptional(globalsObj)
-		if err != nil {
-			return nil, err
-		}
-		if resolved == nil {
-			globalsObj = nil
-		}
-	}
-	hasHeader, err := i.validateJBIG2FileHeader(encoded, globalsObj != nil)
-	if err != nil {
-		return nil, err
-	}
-	var globals []byte
-	if globalsObj != nil {
-		globals, err = i.jbig2GlobalsRaw(ctx, globalsObj)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	data := encoded
-	if !hasHeader {
-		data = make([]byte, 0, len(jbig2FileHeader)+len(globals)+len(encoded))
-		data = append(data, jbig2FileHeader...)
-		data = append(data, globals...)
-		data = append(data, encoded...)
-	}
-	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
-	config, err := jbig2.DecodeConfigBytesWithOptions(data, i.jbig2DecodeOptions(ctx, maxBytes))
-	if err != nil {
-		return nil, wrapJBIG2Error(err)
-	}
-	if config.Width != i.Width || config.Height != i.Height {
-		return nil, fmt.Errorf("JBIG2 dimensions differ from image dictionary")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return data, nil
-}
-
-// encodedFileContext 解析图像过滤器链，仅解码末级图像编码之前的通用过滤器
-// 入参: ctx 取消上下文, terminal 末级图像过滤器
-// 返回: []byte 图像编码或空值, Dictionary 末级参数, error 编码或取消错误
-func (i *Image) encodedFileContext(ctx context.Context, terminal Name) ([]byte, Dictionary, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	filters, params, err := i.Stream.filterChain(i.reader)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(filters) == 0 || filters[len(filters)-1] != terminal {
-		return nil, nil, nil
-	}
-	data := i.Stream.Data
-	if len(filters) > 1 {
-		warning := i.Warning
-		if warning == nil && i.reader != nil {
-			warning = i.reader.warning
-		}
-		prefix := Stream{Dictionary: Dictionary{"Filter": filters[:len(filters)-1], "DecodeParms": params[:len(params)-1]}, Data: data}
-		data, err = prefix.decodeWith(ctx, i.reader, warning, 0)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	if data == nil {
-		data = []byte{}
-	}
-	dict, _ := params[len(params)-1].(Dictionary)
-	return data, dict, nil
-}
-
-// ReadImage 读取图像XObject描述，按标准选择生效属性，不隐式转换颜色
-// 入参: object 图像对象或引用
-// 返回: *Image 图像描述, error 错误信息
-func (r *Reader) ReadImage(object Object) (*Image, error) {
-	return r.readImage(context.Background(), object, nil)
-}
-
-// ReadImageWithResources 读取图像并按当前资源解析颜色空间及默认设备色
-// 入参: object 图像对象或引用, resources 当前资源字典
-// 返回: *Image 图像描述, error 图像或颜色空间错误
-func (r *Reader) ReadImageWithResources(object Object, resources Dictionary) (*Image, error) {
-	return r.ReadImageWithResourcesContext(context.Background(), object, resources)
-}
-
-// ReadImageWithResourcesContext 在取消上下文内读取图像并按当前资源解析颜色空间及默认设备色
-// 入参: ctx 取消上下文, object 图像对象或引用, resources 当前资源字典
-// 返回: *Image 图像描述, error 图像、颜色空间或取消错误
-func (r *Reader) ReadImageWithResourcesContext(ctx context.Context, object Object, resources Dictionary) (*Image, error) {
-	if ctx == nil {
-		return nil, fmt.Errorf("invalid image context")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if resources == nil {
-		resources = Dictionary{}
-	}
-	return r.readImage(ctx, object, resources)
-}
-
-// readImage 在取消上下文内读取图像XObject描述，并在给定资源时先解析颜色空间再推导JPX默认位深
-// 入参: ctx 取消上下文, object 图像对象或引用, resources 可选当前资源字典
-// 返回: *Image 图像描述, error 图像、颜色空间或取消错误
-func (r *Reader) readImage(ctx context.Context, object Object, resources Dictionary) (*Image, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	resolved, err := r.Resolve(object)
-	if err != nil {
-		return nil, err
-	}
-	stream, ok := resolved.(*Stream)
-	if !ok || stream == nil {
-		return nil, fmt.Errorf("expected image XObject")
-	}
-	kind, err := r.Resolve(stream.Dictionary["Subtype"])
-	if err != nil {
-		return nil, err
-	}
-	if kind != Name("Image") {
-		return nil, fmt.Errorf("expected image XObject")
-	}
-	dict := stream.Dictionary
-	readInteger := func(key Name) (int64, error) {
-		value, err := r.Resolve(dict[key])
-		if err != nil {
-			return 0, err
-		}
-		n, ok := value.(Integer)
-		if !ok {
-			return 0, fmt.Errorf("invalid image %s", key)
-		}
-		return int64(n), nil
-	}
-	w, widthErr := readInteger("Width")
-	h, heightErr := readInteger("Height")
-	if widthErr != nil || heightErr != nil || w <= 0 || h <= 0 || uint64(w) > uint64(^uint(0)>>1) || uint64(h) > uint64(^uint(0)>>1) {
-		width, height := 0, 0
-		var encodedErr error
-		if r.warning != nil {
-			width, height, encodedErr = r.encodedImageDimensions(ctx, stream)
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		if r.warning != nil && encodedErr == nil && width > 0 && height > 0 {
-			w, h = int64(width), int64(height)
-			r.warning(Diagnostic{Message: fmt.Sprintf("invalid image dictionary dimensions; using encoded image dimensions %dx%d", width, height)})
-		} else if widthErr != nil {
-			return nil, widthErr
-		} else if heightErr != nil {
-			return nil, heightErr
-		} else {
-			return nil, fmt.Errorf("invalid image dimensions or platform integer overflow")
-		}
-	}
-	maskObject, err := r.Resolve(dict["ImageMask"])
-	if err != nil {
-		return nil, err
-	}
-	mask := false
-	if maskObject != nil {
-		b, ok := maskObject.(Boolean)
-		if !ok {
-			return nil, fmt.Errorf("invalid image mask flag")
-		}
-		mask = bool(b)
-	}
-	var space Object
-	effectiveColorSpace := false
-	imageMask := dict["Mask"]
-	if mask {
-		imageMask = nil
-	} else {
-		space, err = r.resolveColorSpace(dict["ColorSpace"])
-		if err != nil {
-			return nil, err
-		}
-		space = normalizeDeviceColorSpace(space)
-		if resources != nil && space != nil {
-			space, err = r.resourceColorSpaceContext(ctx, space, resources)
-			if err != nil {
-				return nil, err
-			}
-			space = normalizeDeviceColorSpace(space)
-			effectiveColorSpace = true
-		}
-	}
-	bits := int64(1)
-	var embeddedSpace Object
-	var jpxDepth int
-	var jxlDepth int
-	var jxlSlot *jxlDecoderSlot
-	if !mask {
-		jpxDepth, embeddedSpace, err = r.jpxDefaults(ctx, stream, space)
-		if err != nil {
-			return nil, err
-		}
-		if jpxDepth != 0 {
-			bits = int64(jpxDepth)
-		} else {
-			jxlDepth, embeddedSpace, jxlSlot, err = r.jxlDefaults(ctx, stream, space)
-			if err != nil {
-				return nil, err
-			}
-			if jxlDepth != 0 {
-				bits = int64(jxlDepth)
-			}
-		}
-		if space == nil {
-			space = embeddedSpace
-			if resources != nil {
-				space, err = r.resourceColorSpaceContext(ctx, space, resources)
-				if err != nil {
-					return nil, err
-				}
-				space = normalizeDeviceColorSpace(space)
-				effectiveColorSpace = true
-			}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if jpxDepth == 0 && (dict["BitsPerComponent"] != nil || !mask && jxlDepth == 0) {
-		bits, err = readInteger("BitsPerComponent")
-		if err != nil {
-			return nil, err
-		}
-	}
-	if jpxDepth == 0 && jxlDepth == 0 {
-		if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 {
-			return nil, fmt.Errorf("invalid image component depth")
-		}
-	} else if bits < 1 || bits > 16 {
-		return nil, fmt.Errorf("invalid image component depth")
-	}
-	if mask && bits != 1 {
-		return nil, fmt.Errorf("invalid stencil component depth")
-	}
-	var decodeObject Object
-	if jpxDepth == 0 {
-		decodeObject, err = r.Resolve(dict["Decode"])
-		if err != nil {
-			return nil, err
-		}
-	}
-	decode, ok := decodeObject.(Array)
-	if decodeObject != nil && !ok {
-		return nil, fmt.Errorf("invalid image decode array")
-	}
-	interpolate, err := r.Resolve(dict["Interpolate"])
-	if err != nil {
-		return nil, err
-	}
-	if interpolate != nil && interpolate != Boolean(true) && interpolate != Boolean(false) {
-		return nil, fmt.Errorf("invalid image interpolation flag")
-	}
-	var intent Name
-	value, err := r.Resolve(dict["Intent"])
-	if err != nil {
-		return nil, err
-	}
-	if value != nil {
-		var ok bool
-		intent, ok = value.(Name)
-		if !ok {
-			return nil, fmt.Errorf("invalid image rendering intent")
-		}
-		intent = normalizeRenderingIntent(intent)
-	}
-	var jpxSlot *jpxDecoderSlot
-	if jpxDepth != 0 {
-		jpxSlot = &jpxDecoderSlot{}
-	}
-	return &Image{Width: int(w), Height: int(h), BitsPerComponent: int(bits), ColorSpace: space, Intent: intent, Decode: decode, ImageMask: mask, Interpolate: interpolate == Boolean(true), Mask: imageMask, SoftMask: dict["SMask"], Stream: stream, reader: r, effectiveColorSpace: effectiveColorSpace, jpxSlot: jpxSlot, jxlSlot: jxlSlot}, nil
-}
-
-// renderingIntent 取得图像有效渲染意图，支持直接构造的图像及间接字典值
-// 返回: Name 渲染意图, error 解析或类型错误
-func (i *Image) renderingIntent() (Name, error) {
-	if i.Intent != "" {
-		return normalizeRenderingIntent(i.Intent), nil
-	}
-	value, err := i.reader.resolveOptional(i.Stream.Dictionary["Intent"])
-	if err != nil {
-		return "", err
-	}
-	if value == nil {
-		return "RelativeColorimetric", nil
-	}
-	intent, ok := value.(Name)
-	if !ok {
-		return "", fmt.Errorf("invalid image rendering intent")
-	}
-	return normalizeRenderingIntent(intent), nil
-}
-
-// DecodeImage 应用Decode映射及颜色空间变换，合成遮罩后返回非预乘透明图像
-// 模板图像返回映射后的灰度样本，当前填充色由页面使用方应用
-// 异尺寸遮罩按单位方形对齐，输出尺寸取各轴较大的采样数以保留边缘精度
-// 返回: image.Image 解码图像, error 错误信息
-func (i *Image) DecodeImage() (image.Image, error) {
-	return i.DecodeImageContext(context.Background())
-}
-
-// DecodeImageContext 解码图像及遮罩，在读取和逐行映射之间检查取消
-// 返回图像的后续延迟采样由调用方管理，不持有取消上下文
-// 入参: ctx 取消上下文
-// 返回: image.Image 解码图像, error 解码或取消错误
-func (i *Image) DecodeImageContext(ctx context.Context) (image.Image, error) {
-	if ctx == nil {
-		return nil, fmt.Errorf("invalid image context")
-	}
-	result, err := i.decodeImage(ctx, nil, false)
-	if canceled := ctx.Err(); canceled != nil {
-		return nil, canceled
-	}
-	return result, err
-}
-
-// DecodeImage16Context 解码图像及遮罩并保留色彩管理与混合后的16位精度
-// 入参: ctx 取消Context
-// 返回: image.Image 解码图像, error 解码或取消错误
-func (i *Image) DecodeImage16Context(ctx context.Context) (image.Image, error) {
-	if ctx == nil {
-		return nil, fmt.Errorf("invalid image context")
-	}
-	result, err := i.decodeImageRows(ctx, nil, false, image.Point{}, nil, nil, nil, true)
-	if canceled := ctx.Err(); canceled != nil {
-		return nil, canceled
-	}
-	return result, err
-}
-
-// ColorModel 返回可无损表达原始采样精度的非预乘颜色模型
-// 返回: color.Model 颜色模型
-func (s *deviceSampleImage) ColorModel() color.Model {
-	if s.byteExact {
-		return color.NRGBAModel
-	}
-	return color.NRGBA64Model
-}
-
-// Bounds 返回对齐后的图像边界
-// 返回: image.Rectangle 图像边界
-func (s *deviceSampleImage) Bounds() image.Rectangle { return s.source.Bounds() }
-
-// Opaque 对无透明度来源的图像直接返回结果，其余图像按覆盖率检查
-// 返回: bool 是否完全不透明
-func (s *deviceSampleImage) Opaque() bool {
-	if s.mask == nil {
-		opaque := !s.embedded
-		if s.embedded {
-			if source, ok := s.source.(interface{ Opaque() bool }); ok {
-				opaque = source.Opaque()
-			}
-		}
-		if opaque && s.palette != nil {
-			for _, pixel := range s.palette.colors {
-				if pixel.A != 65535 {
-					opaque = false
-					break
-				}
-			}
-		}
-		if opaque {
-			return true
-		}
-	}
-	bounds := s.Bounds()
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			if s.NRGBA64At(x, y).A != 65535 {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// At 按原始采样精度返回非预乘颜色，边界外透明
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.Color 像素颜色
-func (s *deviceSampleImage) At(x, y int) color.Color {
-	pixel := s.NRGBA64At(x, y)
-	if s.byteExact {
-		return color.NRGBA{R: uint8(pixel.R >> 8), G: uint8(pixel.G >> 8), B: uint8(pixel.B >> 8), A: uint8(pixel.A >> 8)}
-	}
-	return pixel
-}
-
-// NRGBA64At 直接读取非预乘颜色，避免逐像素接口分配
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.NRGBA64 像素颜色
-func (s *deviceSampleImage) NRGBA64At(x, y int) color.NRGBA64 {
-	if !image.Pt(x, y).In(s.Bounds()) {
-		return color.NRGBA64{}
-	}
-	pixel := imageNRGBA64At(s.source, x, y)
-	return s.combine(pixel, x, y)
-}
-
-// RGBA64At 直接返回预乘十六位颜色以实现image.RGBA64Image，彻底消除At接口装箱
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.RGBA64 预乘像素颜色
-func (s *deviceSampleImage) RGBA64At(x, y int) color.RGBA64 {
-	p := s.NRGBA64At(x, y)
-	a := uint32(p.A)
-	return color.RGBA64{
-		R: uint16(uint32(p.R) * a / 65535),
-		G: uint16(uint32(p.G) * a / 65535),
-		B: uint16(uint32(p.B) * a / 65535),
-		A: p.A,
-	}
-}
-
-// canWriteRowRGBA8 零分配预检当前deviceSampleImage是否支持writeRowRGBA8逐行合成快路
-// 返回: bool 是否支持逐行合成快路
-func (s *deviceSampleImage) canWriteRowRGBA8() bool {
-	if s == nil || !s.byteExact || s.embedded || s.source == nil {
-		return false
-	}
-	b := s.source.Bounds()
-	if b.Empty() {
-		return false
-	}
-	if s.mask != nil && s.mask.source == nil {
-		return false
-	}
-	if s.palette != nil {
-		if len(s.palette.colors) == 0 {
-			return false
-		}
-		switch src := s.source.(type) {
-		case *image.Gray:
-			return s.maximum == 255
-		case *packedGrayImage:
-			return src.depth > 0 && src.depth <= 8 && s.maximum == float64((uint(1)<<uint(src.depth))-1)
-		default:
-			return false
-		}
-	}
-	switch src := s.source.(type) {
-	case *image.NRGBA, *image.RGBA, *image.Gray, *image.YCbCr, *packedRGB8Image:
-		return true
-	case *packedGrayImage:
-		return src.depth == 1 || src.depth == 2 || src.depth == 4 || src.depth == 8
-	case *jpxSampleImage:
-		return !src.cmyk && !src.ycc && (len(src.channels) == 1 || len(src.channels) == 3) && src.channelsMax8(false)
-	default:
-		return false
-	}
-}
-
-// writeRowRGBA8 为8位精确常见RGB/Gray/YCbCr/Indexed图像及同尺寸SMask/1位遮罩提供零虚调用行级合成快路
-// 入参: dst 目标4字节RGBA行缓冲, y 源行纵坐标, premul 是否输出预乘RGBA
-// 返回: bool 是否命中快路
-func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
-	if !s.byteExact || s.embedded {
-		return false
-	}
-	b := s.source.Bounds()
-	w := b.Dx()
-	if y < b.Min.Y || y >= b.Max.Y || len(dst) < w*4 {
-		return false
-	}
-	var maskGray *image.Gray
-	var maskPacked *packedGrayImage
-	var alphaRow []byte
-	var alphaStack [2048]byte
-	var bitA0, bitA1 uint8
-	hasMask := s.mask != nil
-	if hasMask {
-		if s.mask.source.Bounds() == b {
-			switch ms := s.mask.source.(type) {
-			case *image.Gray:
-				maskGray = ms
-			case *packedGrayImage:
-				if ms.depth == 1 {
-					maskPacked = ms
-					bitA0, bitA1 = 0, 255
-				}
-			case *mappedGrayImage:
-				if ms.byteExact && ms.source != nil && ms.source.depth == 1 {
-					maskPacked = ms.source
-					bitA0, bitA1 = uint8(ms.lookup[0]>>8), uint8(ms.lookup[1]>>8)
-				}
-			}
-			if maskPacked != nil && s.inverted {
-				bitA0, bitA1 = 255-bitA0, 255-bitA1
-			}
-		}
-		if maskGray == nil && maskPacked == nil {
-			if w <= len(alphaStack) {
-				alphaRow = alphaStack[:w]
-			} else {
-				alphaRow = make([]byte, w)
-			}
-			s.mask.WriteAlphaRow8(alphaRow, y, s.inverted)
-		}
-	}
-	var mRow []byte
-	if maskGray != nil {
-		mRow = maskGray.Pix[maskGray.PixOffset(b.Min.X, y):]
-	} else if maskPacked != nil {
-		mRow = maskPacked.data[(y-b.Min.Y)*maskPacked.stride:]
-	}
-	inv := s.inverted
-	readMaskAlpha := func(x int) uint8 {
-		if alphaRow != nil {
-			return alphaRow[x]
-		}
-		if maskGray != nil {
-			a := mRow[x]
-			if inv {
-				a = 255 - a
-			}
-			return a
-		}
-		if (mRow[x>>3]>>uint(7-(x&7)))&1 == 0 {
-			return bitA0
-		}
-		return bitA1
-	}
-	writePixel := func(off int, r, g, bl, a uint8) {
-		if premul && a != 255 {
-			if a == 0 {
-				dst[off], dst[off+1], dst[off+2], dst[off+3] = 0, 0, 0, 0
-				return
-			}
-			a32 := uint32(a)
-			tR := uint32(r)*a32 + 128
-			tG := uint32(g)*a32 + 128
-			tB := uint32(bl)*a32 + 128
-			dst[off] = uint8((tR + (tR >> 8)) >> 8)
-			dst[off+1] = uint8((tG + (tG >> 8)) >> 8)
-			dst[off+2] = uint8((tB + (tB >> 8)) >> 8)
-			dst[off+3] = a
-			return
-		}
-		dst[off], dst[off+1], dst[off+2], dst[off+3] = r, g, bl, a
-	}
-	if s.palette != nil {
-		palColors := s.palette.colors
-		maxIdx := len(palColors) - 1
-		if maxIdx < 0 {
-			return false
-		}
-		switch src := s.source.(type) {
-		case *image.Gray:
-			if s.maximum != 255 {
-				return false
-			}
-			sRow := src.Pix[src.PixOffset(b.Min.X, y):]
-			for x := 0; x < w; x++ {
-				idx := min(int(sRow[x]), maxIdx)
-				c := palColors[idx]
-				ca := uint8(c.A >> 8)
-				if hasMask {
-					ma := readMaskAlpha(x)
-					if ca == 255 {
-						ca = ma
-					} else if ma != 255 {
-						ca = uint8((uint32(ca) * 257 * uint32(ma) * 257 / 65535) >> 8)
-					}
-				}
-				writePixel(x*4, uint8(c.R>>8), uint8(c.G>>8), uint8(c.B>>8), ca)
-			}
-			return true
-		case *packedGrayImage:
-			if src.depth <= 0 || src.depth > 8 || s.maximum != float64((uint(1)<<uint(src.depth))-1) {
-				return false
-			}
-			sRow := src.data[(y-b.Min.Y)*src.stride:]
-			for x := 0; x < w; x++ {
-				idx := min(int(packedSample(sRow, int64(x), src.depth)), maxIdx)
-				c := palColors[idx]
-				ca := uint8(c.A >> 8)
-				if hasMask {
-					ma := readMaskAlpha(x)
-					if ca == 255 {
-						ca = ma
-					} else if ma != 255 {
-						ca = uint8((uint32(ca) * 257 * uint32(ma) * 257 / 65535) >> 8)
-					}
-				}
-				writePixel(x*4, uint8(c.R>>8), uint8(c.G>>8), uint8(c.B>>8), ca)
-			}
-			return true
-		}
-		return false
-	}
-	switch src := s.source.(type) {
-	case *image.NRGBA:
-		sRow := src.Pix[src.PixOffset(b.Min.X, y):]
-		if !hasMask {
-			for x := 0; x < w; x++ {
-				off := x * 4
-				dst[off], dst[off+1], dst[off+2], dst[off+3] = sRow[off], sRow[off+1], sRow[off+2], 255
-			}
-			return true
-		}
-		if maskGray != nil {
-			for x := 0; x < w; x++ {
-				a := mRow[x]
-				if inv {
-					a = 255 - a
-				}
-				off := x * 4
-				writePixel(off, sRow[off], sRow[off+1], sRow[off+2], a)
-			}
-			return true
-		}
-		if alphaRow != nil {
-			for x := 0; x < w; x++ {
-				off := x * 4
-				writePixel(off, sRow[off], sRow[off+1], sRow[off+2], alphaRow[x])
-			}
-			return true
-		}
-		for x := 0; x < w; x++ {
-			a := bitA0
-			if (mRow[x>>3]>>uint(7-(x&7)))&1 != 0 {
-				a = bitA1
-			}
-			off := x * 4
-			writePixel(off, sRow[off], sRow[off+1], sRow[off+2], a)
-		}
-		return true
-	case *image.RGBA:
-		sRow := src.Pix[src.PixOffset(b.Min.X, y):]
-		if !hasMask {
-			for x := 0; x < w; x++ {
-				off := x * 4
-				if sRow[off+3] == 255 {
-					dst[off], dst[off+1], dst[off+2], dst[off+3] = sRow[off], sRow[off+1], sRow[off+2], 255
-				} else {
-					p := imageNRGBA64At(src, b.Min.X+x, y)
-					dst[off], dst[off+1], dst[off+2], dst[off+3] = uint8(p.R>>8), uint8(p.G>>8), uint8(p.B>>8), 255
-				}
-			}
-			return true
-		}
-		for x := 0; x < w; x++ {
-			a := readMaskAlpha(x)
-			off := x * 4
-			var r, g, bl uint8
-			if sRow[off+3] == 255 {
-				r, g, bl = sRow[off], sRow[off+1], sRow[off+2]
-			} else {
-				p := imageNRGBA64At(src, b.Min.X+x, y)
-				r, g, bl = uint8(p.R>>8), uint8(p.G>>8), uint8(p.B>>8)
-			}
-			writePixel(off, r, g, bl, a)
-		}
-		return true
-	case *image.Gray:
-		sRow := src.Pix[src.PixOffset(b.Min.X, y):]
-		if !hasMask {
-			for x := 0; x < w; x++ {
-				v := sRow[x]
-				off := x * 4
-				dst[off], dst[off+1], dst[off+2], dst[off+3] = v, v, v, 255
-			}
-			return true
-		}
-		if maskGray != nil {
-			for x := 0; x < w; x++ {
-				a := mRow[x]
-				if inv {
-					a = 255 - a
-				}
-				v := sRow[x]
-				writePixel(x*4, v, v, v, a)
-			}
-			return true
-		}
-		for x := 0; x < w; x++ {
-			v := sRow[x]
-			writePixel(x*4, v, v, v, readMaskAlpha(x))
-		}
-		return true
-	case *packedGrayImage:
-		if src.depth != 1 && src.depth != 2 && src.depth != 4 && src.depth != 8 {
-			return false
-		}
-		sRow := src.data[(y-b.Min.Y)*src.stride:]
-		scale := uint8(255 / ((1 << src.depth) - 1))
-		for x := 0; x < w; x++ {
-			v := uint8(packedSample(sRow, int64(x), src.depth)) * scale
-			if !hasMask {
-				off := x * 4
-				dst[off], dst[off+1], dst[off+2], dst[off+3] = v, v, v, 255
-				continue
-			}
-			writePixel(x*4, v, v, v, readMaskAlpha(x))
-		}
-		return true
-	case *packedRGB8Image:
-		sRow := src.data[(y-b.Min.Y)*src.stride:]
-		if !hasMask {
-			for x := 0; x < w; x++ {
-				si, di := x*3, x*4
-				dst[di], dst[di+1], dst[di+2], dst[di+3] = sRow[si], sRow[si+1], sRow[si+2], 255
-			}
-			return true
-		}
-		for x := 0; x < w; x++ {
-			si, di := x*3, x*4
-			writePixel(di, sRow[si], sRow[si+1], sRow[si+2], readMaskAlpha(x))
-		}
-		return true
-	case *jpxSampleImage:
-		ch := len(src.channels)
-		if src.cmyk || src.ycc || (ch != 1 && ch != 3) || !src.channelsMax8(false) {
-			return false
-		}
-		var jpxStack [6144]byte
-		var jpxBuf []byte
-		if w*ch <= len(jpxStack) {
-			jpxBuf = jpxStack[:w*ch]
-		} else {
-			jpxBuf = make([]byte, w*ch)
-		}
-		ok, err := src.readRowPacked8(context.Background(), jpxBuf, y, false, nil)
-		if err != nil || !ok {
-			return false
-		}
-		if ch == 1 {
-			if !hasMask {
-				for x := 0; x < w; x++ {
-					v := jpxBuf[x]
-					di := x * 4
-					dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
-				}
-				return true
-			}
-			for x := 0; x < w; x++ {
-				v := jpxBuf[x]
-				writePixel(x*4, v, v, v, readMaskAlpha(x))
-			}
-			return true
-		}
-		if !hasMask {
-			for x := 0; x < w; x++ {
-				si, di := x*3, x*4
-				dst[di], dst[di+1], dst[di+2], dst[di+3] = jpxBuf[si], jpxBuf[si+1], jpxBuf[si+2], 255
-			}
-			return true
-		}
-		for x := 0; x < w; x++ {
-			si, di := x*3, x*4
-			writePixel(di, jpxBuf[si], jpxBuf[si+1], jpxBuf[si+2], readMaskAlpha(x))
-		}
-		return true
-	case *image.YCbCr:
-		yOff := src.YOffset(b.Min.X, y)
-		cOff := src.COffset(b.Min.X, y)
-		yRow := src.Y[yOff:]
-		cbRow := src.Cb[cOff:]
-		crRow := src.Cr[cOff:]
-		shiftX := uint(0)
-		switch src.SubsampleRatio {
-		case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
-			shiftX = 1
-		case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
-			shiftX = 2
-		}
-		cBaseX := b.Min.X >> shiftX
-		if !hasMask {
-			for x := 0; x < w; x++ {
-				ci := ((b.Min.X + x) >> shiftX) - cBaseX
-				r, g, bl := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
-				off := x * 4
-				dst[off], dst[off+1], dst[off+2], dst[off+3] = r, g, bl, 255
-			}
-			return true
-		}
-		if maskGray != nil {
-			for x := 0; x < w; x++ {
-				a := mRow[x]
-				if inv {
-					a = 255 - a
-				}
-				off := x * 4
-				if premul && a == 0 {
-					dst[off], dst[off+1], dst[off+2], dst[off+3] = 0, 0, 0, 0
-					continue
-				}
-				ci := ((b.Min.X + x) >> shiftX) - cBaseX
-				r, g, bl := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
-				writePixel(off, r, g, bl, a)
-			}
-			return true
-		}
-		for x := 0; x < w; x++ {
-			a := readMaskAlpha(x)
-			off := x * 4
-			if premul && a == 0 {
-				dst[off], dst[off+1], dst[off+2], dst[off+3] = 0, 0, 0, 0
-				continue
-			}
-			ci := ((b.Min.X + x) >> shiftX) - cBaseX
-			r, g, bl := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
-			writePixel(off, r, g, bl, a)
-		}
-		return true
-	}
-	return false
-}
-
-// combine 将已采样颜色与索引色、内嵌透明度和显式遮罩合成
-// 入参: pixel 非预乘颜色, x 横向坐标, y 纵向坐标
-// 返回: color.NRGBA64 合成颜色
-func (s *deviceSampleImage) combine(pixel color.NRGBA64, x, y int) color.NRGBA64 {
-	alpha := uint32(65535)
-	if s.mask != nil {
-		gray := imageRGBA64At(s.mask, x, y)
-		alpha = uint32(gray.R)
-		if s.inverted {
-			alpha = 65535 - alpha
-		}
-	}
-	return s.combineAlpha(pixel, alpha)
-}
-
-// combineAlpha 将已采样颜色和遮罩覆盖率合成，保持索引色及精度规则
-// 入参: pixel 非预乘颜色, alpha 遮罩覆盖率
-// 返回: color.NRGBA64 合成颜色
-func (s *deviceSampleImage) combineAlpha(pixel color.NRGBA64, alpha uint32) color.NRGBA64 {
-	if !s.embedded {
-		pixel.A = 65535
-	}
-	if s.palette != nil {
-		index := int(math.Max(0, math.Min(float64(len(s.palette.colors)-1), math.Round(float64(pixel.R)/65535*s.maximum))))
-		alpha := pixel.A
-		pixel = s.palette.colors[index]
-		if s.embedded {
-			pixel.A = uint16(uint32(pixel.A) * uint32(alpha) / 65535)
-		}
-	}
-	pixel.A = uint16(uint32(pixel.A) * alpha / 65535)
-	if s.byteExact {
-		pixel = color.NRGBA64{R: pixel.R >> 8 * 257, G: pixel.G >> 8 * 257, B: pixel.B >> 8 * 257, A: pixel.A >> 8 * 257}
-	}
-	return pixel
-}
-
-// ColorModel 返回原始图像的颜色模型
-// 返回: color.Model 颜色模型
-func (s *imageResample) ColorModel() color.Model { return s.source.ColorModel() }
-
-// Bounds 返回合成图像的采样边界
-// 返回: image.Rectangle 采样边界
-func (s *imageResample) Bounds() image.Rectangle { return s.bounds }
-
-// At 按像素中心执行最近邻或双线性采样，保留原始设备色和专色分量
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.Color 采样颜色
-func (s *imageResample) At(x, y int) color.Color {
-	b := s.source.Bounds()
-	if b == s.bounds {
-		if source, ok := s.source.(*image.CMYK); ok {
-			pixel, _ := imageCMYKSample(source.CMYKAt(x, y))
-			return pixel
-		}
-		return s.source.At(x, y)
-	}
-	sx := (float64(x-s.bounds.Min.X)+.5)*float64(b.Dx())/float64(s.bounds.Dx()) - .5
-	sy := (float64(y-s.bounds.Min.Y)+.5)*float64(b.Dy())/float64(s.bounds.Dy()) - .5
-	if !s.interpolate {
-		pixel := s.source.At(b.Min.X+min(b.Dx()-1, max(0, int(math.Floor(sx+.5)))), b.Min.Y+min(b.Dy()-1, max(0, int(math.Floor(sy+.5)))))
-		if _, ok := pixel.(color.CMYK); ok {
-			sample, _ := imageCMYKSample(pixel)
-			return sample
-		}
-		return pixel
-	}
-	x0, y0 := int(math.Floor(sx)), int(math.Floor(sy))
-	fx, fy := sx-float64(x0), sy-float64(y0)
-	if _, ok := s.source.At(b.Min.X, b.Min.Y).(imageComponentSample); ok {
-		var sample resampledDeviceNSample
-		for dy := 0; dy < 2; dy++ {
-			for dx := 0; dx < 2; dx++ {
-				weightX, weightY := 1-fx, 1-fy
-				if dx == 1 {
-					weightX = fx
-				}
-				if dy == 1 {
-					weightY = fy
-				}
-				index := 2*dy + dx
-				sample.samples[index] = s.source.At(b.Min.X+min(b.Dx()-1, max(0, x0+dx)), b.Min.Y+min(b.Dy()-1, max(0, y0+dy))).(imageComponentSample)
-				sample.weights[index] = weightX * weightY
-			}
-		}
-		return sample
-	}
-	var values [4]float64
-	var alpha float64
-	first := s.source.At(b.Min.X, b.Min.Y)
-	_, cmyk := imageCMYKSample(first)
-	cmykAlpha := false
-	if sample, ok := first.(jpxSample); ok && sample.cmyk {
-		cmykAlpha = true
-	}
-	for dy := 0; dy < 2; dy++ {
-		for dx := 0; dx < 2; dx++ {
-			weightX, weightY := 1-fx, 1-fy
-			if dx == 1 {
-				weightX = fx
-			}
-			if dy == 1 {
-				weightY = fy
-			}
-			weight := weightX * weightY
-			pixel := s.source.At(b.Min.X+min(b.Dx()-1, max(0, x0+dx)), b.Min.Y+min(b.Dy()-1, max(0, y0+dy)))
-			if cmyk {
-				c, _ := imageCMYKSample(pixel)
-				for i, v := range c {
-					values[i] += float64(v) * weight
-				}
-				if cmykAlpha {
-					alpha += float64(pixel.(jpxSample).alpha) * weight
-				}
-				continue
-			}
-			r, g, b, a := pixel.RGBA()
-			for i, v := range [4]uint32{r, g, b, a} {
-				values[i] += float64(v) * weight
-			}
-		}
-	}
-	if cmyk {
-		sample := cmykSample{uint16(math.Round(values[0])), uint16(math.Round(values[1])), uint16(math.Round(values[2])), uint16(math.Round(values[3]))}
-		if cmykAlpha {
-			return jpxSample{values: sample, alpha: uint16(math.Round(alpha)), cmyk: true}
-		}
-		return sample
-	}
-	return color.RGBA64{R: uint16(math.Round(values[0])), G: uint16(math.Round(values[1])), B: uint16(math.Round(values[2])), A: uint16(math.Round(values[3]))}
-}
-
-// effectiveBitsPerComponent 校验并归一化图像分量位深，模板缺省按一位处理，JPEG2000与JXL按码流精度放行
-// 入参: flexibleDepth 末级过滤器是否为JPXDecode或JXLDecode
-// 返回: int 生效分量位深, error 非法位深错误
-func (i *Image) effectiveBitsPerComponent(flexibleDepth bool) (int, error) {
-	if i.ImageMask {
-		if i.BitsPerComponent == 0 || i.BitsPerComponent == 1 {
-			return 1, nil
-		}
-		return 0, fmt.Errorf("invalid stencil component depth")
-	}
-	if flexibleDepth {
-		if i.BitsPerComponent < 0 || i.BitsPerComponent > 38 {
-			return 0, fmt.Errorf("invalid image component depth")
-		}
-		return i.BitsPerComponent, nil
-	}
-	if i.BitsPerComponent != 1 && i.BitsPerComponent != 2 && i.BitsPerComponent != 4 && i.BitsPerComponent != 8 && i.BitsPerComponent != 16 {
-		return 0, fmt.Errorf("invalid image component depth")
-	}
-	return i.BitsPerComponent, nil
-}
-
 // imageSampleMaximum 返回给定分量位深的最大离散样本值，避免移位溢出
 // 入参: bits 分量位深
 // 返回: float64 最大样本值
@@ -2023,344 +746,6 @@ func imageSampleMaximum(bits int) float64 {
 		return 0
 	}
 	return float64((uint64(1) << uint(bits)) - 1)
-}
-
-// jpxChannelDepths 从JPEG2000容器与码流头推导各颜色通道真实位深，供索引与色键范围计算
-// 入参: ctx 取消上下文, components 期望颜色通道数, indexed 是否索引色图像
-// 返回: []int 各颜色通道真实位深, error 编码、精度或取消错误
-func (i *Image) jpxChannelDepths(ctx context.Context, components int, indexed bool) ([]int, error) {
-	data, _, err := i.encodedFileContext(ctx, "JPXDecode")
-	if err != nil {
-		return nil, err
-	}
-	code, err := jpxCodestream(data)
-	if err != nil {
-		return nil, err
-	}
-	_, _, count, err := jpxSize(code)
-	if err != nil {
-		return nil, err
-	}
-	mode, err := i.jpxMaskMode(ctx)
-	if err != nil {
-		return nil, err
-	}
-	compBits, err := jpxCodestreamDepth(code, count)
-	if err != nil {
-		return nil, err
-	}
-	return jpxChannelPrecisions(data, compBits, components, i.Stream.Dictionary["ColorSpace"] != nil, indexed, mode != 0)
-}
-
-// DecodeSamples 解码原始图像样本，不应用Decode数组、遮罩或色彩管理
-// 返回的灰度值用于样本解释，不代表图像已完成页面合成
-// CMYK图像还原DCT分量，取消通用JPEG解码器的Adobe反相处理
-// 返回: image.Image 样本图像, error 错误信息
-func (i *Image) DecodeSamples() (image.Image, error) {
-	return i.DecodeSamplesContext(context.Background())
-}
-
-// DecodeSamplesContext 解码原始样本，在流读取及样本处理之间检查取消
-// JPEG2000解码过程中可取消，JBIG2内部运算完成后检查取消
-// 入参: ctx 取消上下文
-// 返回: image.Image 独立原始样本, error 解码或取消错误
-func (i *Image) DecodeSamplesContext(ctx context.Context) (image.Image, error) {
-	return i.decodeSamplesRowsContext(ctx, image.Point{}, nil, 0)
-}
-
-// decodeSamplesRowsContext 解码原始样本，行输出时为JPEG2000保留有界解码窗口并执行流预算校验
-// 入参: ctx 取消上下文, size 像素需求, rows 可选行解码资源, maxBytes 流解压字节上限
-// 返回: image.Image 原始样本, error 解码、超限或取消错误
-func (i *Image) decodeSamplesRowsContext(ctx context.Context, size image.Point, rows *imageRowContext, maxBytes int64) (image.Image, error) {
-	samples, lease, err := i.decodeSamplesRowsOwnedContext(ctx, size, rows, maxBytes, false)
-	if err != nil {
-		return nil, err
-	}
-	detachSampleLease(samples, &lease)
-	lease.release()
-	return samples, nil
-}
-
-// decodeSamplesRowsOwnedContext 解码原始样本并将可复用池缓冲与表面句柄所有权交由调用方管理，避免色彩转换中间样本产生垃圾堆分配
-// 入参: ctx 取消上下文, size 像素需求, rows 可选行解码资源, maxBytes 流解压字节上限, allowRGBPacked 是否允许8位3通道以紧凑packedRGB8Image返回
-// 返回: image.Image 原始样本, sampleLease 关联池化资源句柄, error 解码、超限或取消错误
-func (i *Image) decodeSamplesRowsOwnedContext(ctx context.Context, size image.Point, rows *imageRowContext, maxBytes int64, allowRGBPacked bool) (image.Image, sampleLease, error) {
-	if ctx == nil || i == nil || i.Stream == nil {
-		return nil, sampleLease{}, fmt.Errorf("invalid image context")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, sampleLease{}, err
-	}
-	if i.reader != nil && i.reader.isClosed() {
-		return nil, sampleLease{}, os.ErrClosed
-	}
-	if i.Width <= 0 || i.Height <= 0 {
-		return nil, sampleLease{}, fmt.Errorf("invalid image dimensions")
-	}
-	streamMax, _ := effectiveStreamLimits(i.reader, i.Stream)
-	if maxBytes <= 0 || streamMax > 0 && streamMax < maxBytes {
-		maxBytes = streamMax
-	}
-	var stackFilters [1]Object
-	var stackParams [1]Object
-	var filters, parameters Array
-	var err error
-	if singleName, singleDict, fast := i.Stream.fastSingleFilter(i.reader); fast {
-		if singleName != "" {
-			stackFilters[0] = singleName
-			if singleDict != nil {
-				stackParams[0] = singleDict
-			}
-			filters = stackFilters[:]
-			parameters = stackParams[:]
-		}
-	} else {
-		filters, parameters, err = i.Stream.filterChain(i.reader)
-		if err != nil {
-			return nil, sampleLease{}, err
-		}
-	}
-	terminal := Name("")
-	var terminalParams Dictionary
-	if len(filters) > 0 {
-		last := filters[len(filters)-1]
-		if last == Name("DCTDecode") || last == Name("JBIG2Decode") || last == Name("JPXDecode") || last == Name("JXLDecode") || last == Name("CCITTFaxDecode") {
-			terminal = last.(Name)
-			if parameters[len(filters)-1] != nil {
-				var ok bool
-				terminalParams, ok = parameters[len(filters)-1].(Dictionary)
-				if !ok {
-					return nil, sampleLease{}, fmt.Errorf("invalid image decode parameters")
-				}
-			}
-			filters = filters[:len(filters)-1]
-			parameters = parameters[:len(parameters)-1]
-		}
-	}
-	bits, err := i.effectiveBitsPerComponent(terminal == "JPXDecode" || terminal == "JXLDecode")
-	if err != nil {
-		return nil, sampleLease{}, err
-	}
-	if bits != i.BitsPerComponent {
-		normalized := *i
-		normalized.BitsPerComponent = bits
-		i = &normalized
-	}
-	target := image.Point{}
-	if size.X > 0 && size.Y > 0 {
-		bounded := boundedSampleSize(i.Width, i.Height, size)
-		if bounded.X < i.Width || bounded.Y < i.Height {
-			target = bounded
-		}
-	}
-	if terminal == "" && target != (image.Point{}) {
-		result, handled, err := i.downsampleRawStreamContext(ctx, filters, parameters, target, maxBytes)
-		if handled {
-			return result, sampleLease{}, err
-		}
-		if err != nil {
-			return nil, sampleLease{}, err
-		}
-	}
-	data := i.Stream.Data
-	var pooled *streamBuffer
-	var surf *gfxgo.Surface
-	sharedSrc := true
-	keepPooled := false
-	keepSurf := false
-	defer func() {
-		if !keepPooled {
-			releaseStreamBuffer(pooled)
-		}
-		if !keepSurf && surf != nil {
-			surf.Release()
-		}
-	}()
-	if terminal == "" || len(filters) != 0 {
-		var expectedHint int64
-		if terminal == "" {
-			if comps, cerr := i.rawSampleComponents(); cerr == nil {
-				if _, exp, serr := imageSampleSize(i.Width, i.Height, comps, i.BitsPerComponent); serr == nil {
-					expectedHint = int64(exp)
-					if len(parameters) > 0 {
-						if lastDict, ok := parameters[len(parameters)-1].(Dictionary); ok {
-							if pred, perr := integerDefault(lastDict, "Predictor", 1); perr == nil && pred >= 10 {
-								expectedHint += int64(i.Height)
-							}
-						}
-					}
-				}
-			}
-		}
-		pooled, data, err = i.Stream.decodePooledChain(ctx, filters, parameters, i.reader, i.Warning, 0, 0, expectedHint)
-		if err != nil {
-			if errors.Is(err, ErrStreamLimitExceeded) {
-				return nil, sampleLease{}, err
-			}
-			if terminal == "" {
-				recovered, recErr := i.recoverArrayPredictorSamplesContext(ctx, filters, parameters, err)
-				if recErr != nil || target == (image.Point{}) {
-					return recovered, sampleLease{}, recErr
-				}
-				ds, derr := downsampleDecodedImage(ctx, recovered, target, maxBytes)
-				return ds, sampleLease{}, derr
-			}
-			return nil, sampleLease{}, err
-		}
-		sharedSrc = len(filters) == 0 || (len(filters) == 1 && filters[0] == Name("Crypt"))
-	}
-	var result image.Image
-	dimensionsRecovered := false
-	downsampled := false
-	switch terminal {
-	case "CCITTFaxDecode":
-		result, err = i.ccittSamplesContext(ctx, data, terminalParams)
-	case "DCTDecode":
-		result, surf, err = i.jpegSamplesSizeOwnedContext(ctx, data, terminalParams, target)
-		if err != nil {
-			return nil, sampleLease{}, err
-		}
-		keepSurf = surf != nil
-		downsampled = target != (image.Point{})
-	case "JBIG2Decode":
-		if i.BitsPerComponent != 1 {
-			return nil, sampleLease{}, fmt.Errorf("invalid JBIG2 component depth")
-		}
-		if _, _, err := imageCompositeBufferSize(i.Width, i.Height, 1, maxBytes); err != nil {
-			return nil, sampleLease{}, err
-		}
-		globalsObj := terminalParams["JBIG2Globals"]
-		if globalsObj != nil {
-			resolved, err := i.reader.resolveOptional(globalsObj)
-			if err != nil {
-				return nil, sampleLease{}, err
-			}
-			if resolved == nil {
-				globalsObj = nil
-			}
-		}
-		if _, err := i.validateJBIG2FileHeader(data, globalsObj != nil); err != nil {
-			return nil, sampleLease{}, err
-		}
-		opts := i.jbig2DecodeOptions(ctx, maxBytes)
-		var parsedGlobals *jbig2.Globals
-		if globalsObj != nil {
-			parsedGlobals, err = i.jbig2GlobalsParsed(ctx, globalsObj, opts)
-			if err != nil {
-				return nil, sampleLease{}, wrapJBIG2Error(err)
-			}
-		}
-		decoder, err := jbig2.NewDecoderBytesWithParsedGlobalsAndOptions(data, parsedGlobals, opts)
-		if err != nil {
-			return nil, sampleLease{}, wrapJBIG2Error(err)
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, sampleLease{}, err
-		}
-		bm, packErr := decoder.DecodePacked()
-		if packErr == nil {
-			pix := bm.Pix
-			if bm.Inverted {
-				buf := make([]byte, len(pix))
-				idx := 0
-				for ; idx+8 <= len(pix); idx += 8 {
-					binary.LittleEndian.PutUint64(buf[idx:], ^binary.LittleEndian.Uint64(pix[idx:]))
-				}
-				for ; idx < len(pix); idx++ {
-					buf[idx] = ^pix[idx]
-				}
-				pix = buf
-			}
-			result = &packedGrayImage{
-				data:   pix,
-				rect:   image.Rect(0, 0, bm.Width, bm.Height),
-				stride: bm.Stride,
-				depth:  1,
-			}
-		} else if errors.Is(packErr, jbig2.ErrColorPage) {
-			decoder, err = jbig2.NewDecoderBytesWithParsedGlobalsAndOptions(data, parsedGlobals, opts)
-			if err != nil {
-				return nil, sampleLease{}, wrapJBIG2Error(err)
-			}
-			result, err = decoder.DecodeNative()
-			if err != nil {
-				return nil, sampleLease{}, wrapJBIG2Error(err)
-			}
-		} else {
-			return nil, sampleLease{}, wrapJBIG2Error(packErr)
-		}
-		bounds := result.Bounds()
-		if i.Warning != nil && (bounds.Dx() != i.Width || bounds.Dy() != i.Height) {
-			info, ok := decoder.GetDocument().GetPageInfo(0)
-			if !ok || uint64(info.Width) != uint64(bounds.Dx()) || (info.Height != 0xFFFFFFFF && uint64(info.Height) != uint64(bounds.Dy())) {
-				return nil, sampleLease{}, fmt.Errorf("JBIG2 decoded dimensions differ from coded page information")
-			}
-			if bounds.Dx() <= 0 || bounds.Dy() <= 0 || bounds.Dx() > jpegRecoveryPixelLimit/bounds.Dy() {
-				return nil, sampleLease{}, fmt.Errorf("JBIG2 dimension recovery exceeds sample budget")
-			}
-			if err := jbig2SinglePageContext(ctx, data); err != nil {
-				return nil, sampleLease{}, err
-			}
-			i.Warning(Diagnostic{Message: fmt.Sprintf("JBIG2 dimensions differ from image dictionary %dx%d; retaining complete coded image dimensions %dx%d", i.Width, i.Height, bounds.Dx(), bounds.Dy())})
-			dimensionsRecovered = true
-		}
-	case "JPXDecode":
-		if pooled != nil && rows != nil {
-			owned := make([]byte, len(data))
-			copy(owned, data)
-			releaseStreamBuffer(pooled)
-			pooled = nil
-			data = owned
-		}
-		cmyk := normalizeDeviceColorSpace(i.ColorSpace) == Name("DeviceCMYK")
-		result, err = i.jpxSamplesRowsContext(ctx, data, cmyk, size, rows, maxBytes)
-		downsampled = size.X > 0 && size.Y > 0
-	case "JXLDecode":
-		result, err = i.jxlSamplesContext(ctx, data, target, maxBytes)
-		downsampled = target != (image.Point{})
-	default:
-		var borrowed bool
-		result, borrowed, err = i.rawSamplesSizeBorrowed(ctx, data, target, maxBytes, pooled, sharedSrc, allowRGBPacked)
-		keepPooled = borrowed && err == nil
-		downsampled = target != (image.Point{})
-	}
-	if canceled := ctx.Err(); canceled != nil {
-		keepPooled = false
-		keepSurf = false
-		return nil, sampleLease{}, canceled
-	}
-	if err != nil {
-		keepPooled = false
-		keepSurf = false
-		return nil, sampleLease{}, err
-	}
-	if !dimensionsRecovered && !downsampled && (result.Bounds().Dx() != i.Width || result.Bounds().Dy() != i.Height) && (i.Warning == nil || terminal != "DCTDecode" && terminal != "JPXDecode" && terminal != "JXLDecode") {
-		keepPooled = false
-		keepSurf = false
-		return nil, sampleLease{}, fmt.Errorf("decoded image dimensions differ from dictionary")
-	}
-	if !downsampled && target != (image.Point{}) {
-		dst := boundedSampleSize(result.Bounds().Dx(), result.Bounds().Dy(), target)
-		if dst.X < result.Bounds().Dx() || dst.Y < result.Bounds().Dy() {
-			result, err = downsampleDecodedImage(ctx, result, dst, maxBytes)
-			if err != nil {
-				keepPooled = false
-				keepSurf = false
-				return nil, sampleLease{}, err
-			}
-			keepPooled = false
-			keepSurf = false
-		}
-	}
-	var lease sampleLease
-	if keepPooled {
-		lease.buf = pooled
-	}
-	if keepSurf && surf != nil {
-		lease.surf = surf
-		lease.opaque = surf.Opaque
-	}
-	return result, lease, nil
 }
 
 // detachSampleLease 在样本图像逃逸出解码函数前解除对池化解码缓冲与表面句柄的归还依赖
@@ -2420,253 +805,6 @@ func detachSampleBuffer(img image.Image, sb **streamBuffer) {
 	}
 }
 
-// recoverArrayPredictorSamplesContext 仅在无效参数数组的PNG预测失败且原始样本完整时恢复单层Flate图像
-// 入参: ctx 取消上下文, filters 生效过滤器, parameters 已解析参数, originalErr 原解码错误
-// 返回: image.Image 精确尺寸的原始样本, error 原错误、校验或取消错误
-func (i *Image) recoverArrayPredictorSamplesContext(ctx context.Context, filters, parameters Array, originalErr error) (image.Image, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if i.Warning == nil || i.reader == nil || len(filters) != 1 || filters[0] != Name("FlateDecode") || len(parameters) != 1 {
-		return nil, originalErr
-	}
-	filter, err := i.reader.Resolve(i.Stream.Dictionary["Filter"])
-	if err != nil {
-		return nil, err
-	}
-	if _, ok := filter.(Name); !ok {
-		return nil, originalErr
-	}
-	value, err := i.reader.Resolve(i.Stream.Dictionary["DecodeParms"])
-	if err != nil {
-		return nil, err
-	}
-	array, ok := value.(Array)
-	if !ok || len(array) != 1 {
-		return nil, originalErr
-	}
-	params, ok := parameters[0].(Dictionary)
-	if !ok {
-		return nil, originalErr
-	}
-	predictor, err := integerDefault(params, "Predictor", 1)
-	if err != nil || predictor < 10 || predictor > 15 {
-		return nil, originalErr
-	}
-	components, err := i.ColorSpaceComponents()
-	if err != nil {
-		return nil, err
-	}
-	for key, expected := range map[Name]int{"Columns": i.Width, "Colors": components, "BitsPerComponent": i.BitsPerComponent} {
-		fallback := int64(1)
-		if key == "BitsPerComponent" {
-			fallback = 8
-		}
-		actual, err := integerDefault(params, key, fallback)
-		if err != nil || actual != int64(expected) {
-			return nil, originalErr
-		}
-	}
-	stride, expected, err := imageSampleSize(i.Width, i.Height, components, i.BitsPerComponent)
-	if err != nil {
-		return nil, originalErr
-	}
-	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
-	if maxBytes > 0 && int64(expected) > maxBytes {
-		return nil, fmt.Errorf("Flate %w", ErrStreamLimitExceeded)
-	}
-	if expected >= imageBufferLimit() {
-		return nil, originalErr
-	}
-	br := acquireBytesReader(i.Stream.Data)
-	decoder, err := acquireZlibReader(br)
-	if err != nil {
-		releaseBytesReader(br)
-		return nil, err
-	}
-	raw, err := readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: decoder}, int64(expected)+1), expected)
-	closeErr := decoder.Close()
-	releaseZlibReader(decoder)
-	releaseBytesReader(br)
-	if canceled := ctx.Err(); canceled != nil {
-		return nil, canceled
-	}
-	if err != nil {
-		return nil, err
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	if len(raw) != expected {
-		return nil, originalErr
-	}
-	invalidFilter := false
-	for position := 0; position < len(raw); {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if raw[position] > 4 {
-			invalidFilter = true
-			break
-		}
-		if len(raw)-position <= stride+1 {
-			break
-		}
-		position += stride + 1
-	}
-	if !invalidFilter {
-		return nil, originalErr
-	}
-	validation := *i
-	validation.Warning = nil
-	samples, err := validation.rawSamples(ctx, raw)
-	if err != nil {
-		return nil, err
-	}
-	i.Warning(Diagnostic{Message: fmt.Sprintf("image Filter is a Name but DecodeParms is an array; PNG predictor failed, retaining complete unpredicted samples %dx%d with %d components at %d bits", i.Width, i.Height, components, i.BitsPerComponent)})
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return samples, nil
-}
-
-// jbig2GlobalsRaw 读取并按对象引用缓存JBIG2全局字典流字节
-// 入参: ctx 取消上下文, obj JBIG2Globals对象
-// 返回: []byte 全局字典字节, error 解析或解码错误
-func (i *Image) jbig2GlobalsRaw(ctx context.Context, obj Object) ([]byte, error) {
-	ref, isRef := obj.(Reference)
-	var cache *jbig2GlobalsCache
-	if i.reader != nil {
-		cache = i.reader.jbig2Globals
-	}
-	if isRef && cache != nil {
-		if cached, ok := cache.getRaw(ref); ok {
-			return cached, nil
-		}
-	}
-	value := obj
-	var err error
-	if i.reader != nil {
-		value, err = i.reader.Resolve(obj)
-		if err != nil {
-			return nil, err
-		}
-	} else if isRef {
-		return nil, fmt.Errorf("missing reader for JBIG2 globals")
-	}
-	stream, ok := value.(*Stream)
-	if !ok || stream == nil {
-		return nil, fmt.Errorf("invalid JBIG2 globals")
-	}
-	var data []byte
-	if i.reader != nil {
-		data, err = i.reader.DecodeStreamContext(ctx, stream)
-	} else {
-		data, err = stream.decodeWith(ctx, nil, i.Warning, 0)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if isRef && cache != nil {
-		cache.setRaw(ref, data)
-	}
-	return data, nil
-}
-
-// jbig2GlobalsParsed 解析并按对象引用缓存可复用的JBIG2全局符号字典
-// 入参: ctx 取消上下文, obj JBIG2Globals对象, opts 解码选项
-// 返回: *jbig2.Globals 已解析全局字典, error 解析错误
-func (i *Image) jbig2GlobalsParsed(ctx context.Context, obj Object, opts *jbig2.DecodeOptions) (*jbig2.Globals, error) {
-	ref, isRef := obj.(Reference)
-	var cache *jbig2GlobalsCache
-	if i.reader != nil {
-		cache = i.reader.jbig2Globals
-	}
-	if isRef && cache != nil {
-		if cached, ok := cache.getParsed(ref); ok {
-			return cached, nil
-		}
-	}
-	raw, err := i.jbig2GlobalsRaw(ctx, obj)
-	if err != nil {
-		return nil, err
-	}
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	parsed, err := jbig2.ParseGlobalsWithOptions(raw, opts)
-	if err != nil {
-		return nil, err
-	}
-	if isRef && cache != nil {
-		cache.setParsed(ref, parsed, len(raw))
-	}
-	return parsed, nil
-}
-
-// jbig2DecodeOptions 构造带上下文取消与流像素内存上限的JBIG2解码选项
-// 入参: ctx 取消上下文, maxBytes 流解压字节上限
-// 返回: *jbig2.DecodeOptions 解码选项
-func (i *Image) jbig2DecodeOptions(ctx context.Context, maxBytes int64) *jbig2.DecodeOptions {
-	streamMax, _ := effectiveStreamLimits(i.reader, i.Stream)
-	if maxBytes <= 0 || streamMax > 0 && streamMax < maxBytes {
-		maxBytes = streamMax
-	}
-	platformLimit := uint64(imageBufferLimit())
-	var declared uint64
-	if i.Width > 0 && i.Height > 0 {
-		if uint64(i.Width) <= platformLimit/uint64(i.Height) {
-			declared = uint64(i.Width) * uint64(i.Height)
-		} else {
-			declared = platformLimit
-		}
-	}
-	const strictPixelFloor uint64 = 1 << 20
-	if budget := imageCompositeBudget(maxBytes); budget > 0 {
-		limit := min(platformLimit, uint64(budget))
-		var maxPixels uint64
-		var maxMemory uint64
-		if i.Warning == nil {
-			maxPixels = min(limit, max(declared, strictPixelFloor))
-			maxMemory = min(limit, max(maxPixels*2, uint64(8<<20)))
-		} else {
-			maxPixels = min(limit, max(declared, uint64(jpegRecoveryPixelLimit)))
-			maxMemory = limit
-		}
-		return &jbig2.DecodeOptions{
-			Context: ctx,
-			Limits: jbig2.Limits{
-				MaxInputBytes:        limit,
-				MaxDecompressedBytes: limit,
-				MaxSegmentBytes:      limit,
-				MaxPixels:            maxPixels,
-				MaxMemoryBytes:       maxMemory,
-			},
-		}
-	}
-	maxPixels := max(declared, uint64(jpegRecoveryPixelLimit))
-	if i.Warning == nil {
-		maxPixels = max(declared, strictPixelFloor)
-	}
-	maxPixels = min(maxPixels, min(platformLimit, uint64(1<<30)))
-	maxMemoryFloor := uint64(256 << 20)
-	if i.Warning == nil {
-		maxMemoryFloor = uint64(16 << 20)
-	}
-	maxMemory := min(platformLimit, max(maxPixels*2, maxMemoryFloor))
-	maxMemory = min(maxMemory, uint64(512<<20))
-	return &jbig2.DecodeOptions{
-		Context: ctx,
-		Limits: jbig2.Limits{
-			MaxInputBytes:        min(platformLimit, uint64(256<<20)),
-			MaxDecompressedBytes: min(platformLimit, uint64(256<<20)),
-			MaxSegmentBytes:      min(platformLimit, uint64(256<<20)),
-			MaxPixels:            maxPixels,
-			MaxMemoryBytes:       maxMemory,
-		},
-	}
-}
-
 // wrapJBIG2Error 将jbig2资源上限错误统一映射为包装ErrStreamLimitExceeded的错误
 // 入参: err 原始错误
 // 返回: error 映射后的错误
@@ -2675,1548 +813,6 @@ func wrapJBIG2Error(err error) error {
 		return fmt.Errorf("JBIG2 %w: %w", ErrStreamLimitExceeded, err)
 	}
 	return err
-}
-
-// RGBA 返回不透明的设备色预览，原始分量由图像解码流程解释
-// 返回: uint32 红、绿、蓝及透明度
-func (c cmykSample) RGBA() (uint32, uint32, uint32, uint32) {
-	values := [4]float64{float64(c[0]) / 65535, float64(c[1]) / 65535, float64(c[2]) / 65535, float64(c[3]) / 65535}
-	rgb := deviceCMYKRGB(values[:])
-	return uint32(math.Round(rgb[0] * 65535)), uint32(math.Round(rgb[1] * 65535)), uint32(math.Round(rgb[2] * 65535)), 65535
-}
-
-// ColorModel 返回八位非预乘颜色模型
-// 返回: color.Model 颜色模型
-func (s *packedRGB8Image) ColorModel() color.Model { return color.NRGBAModel }
-
-// Bounds 返回紧凑RGB样本边界
-// 返回: image.Rectangle 图像边界
-func (s *packedRGB8Image) Bounds() image.Rectangle { return s.rect }
-
-// At 按8位RGB返回非预乘颜色
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.Color 像素颜色
-func (s *packedRGB8Image) At(x, y int) color.Color {
-	if x < s.rect.Min.X || x >= s.rect.Max.X || y < s.rect.Min.Y || y >= s.rect.Max.Y {
-		return color.NRGBA{}
-	}
-	off := (y-s.rect.Min.Y)*s.stride + (x-s.rect.Min.X)*3
-	return color.NRGBA{R: s.data[off], G: s.data[off+1], B: s.data[off+2], A: 255}
-}
-
-// NRGBA64At 直接读取十六位非预乘不透明颜色
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.NRGBA64 像素颜色
-func (s *packedRGB8Image) NRGBA64At(x, y int) color.NRGBA64 {
-	if x < s.rect.Min.X || x >= s.rect.Max.X || y < s.rect.Min.Y || y >= s.rect.Max.Y {
-		return color.NRGBA64{}
-	}
-	off := (y-s.rect.Min.Y)*s.stride + (x-s.rect.Min.X)*3
-	return color.NRGBA64{R: uint16(s.data[off]) * 257, G: uint16(s.data[off+1]) * 257, B: uint16(s.data[off+2]) * 257, A: 65535}
-}
-
-// RGBA64At 直接读取十六位不透明预乘颜色
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.RGBA64 像素颜色
-func (s *packedRGB8Image) RGBA64At(x, y int) color.RGBA64 {
-	if x < s.rect.Min.X || x >= s.rect.Max.X || y < s.rect.Min.Y || y >= s.rect.Max.Y {
-		return color.RGBA64{}
-	}
-	off := (y-s.rect.Min.Y)*s.stride + (x-s.rect.Min.X)*3
-	return color.RGBA64{R: uint16(s.data[off]) * 257, G: uint16(s.data[off+1]) * 257, B: uint16(s.data[off+2]) * 257, A: 65535}
-}
-
-// ColorModel 返回保留十六位四色样本的颜色模型
-// 返回: color.Model 颜色模型
-func (s *packedCMYKImage) ColorModel() color.Model {
-	return color.ModelFunc(func(c color.Color) color.Color {
-		if sample, ok := imageCMYKSample(c); ok {
-			return sample
-		}
-		r, g, b, _ := c.RGBA()
-		white := max(r, g, b)
-		if white == 0 {
-			return cmykSample{0, 0, 0, 65535}
-		}
-		return cmykSample{uint16(white - r), uint16(white - g), uint16(white - b), uint16(65535 - white)}
-	})
-}
-
-// Bounds 返回原始样本边界
-// 返回: image.Rectangle 图像边界
-func (s *packedCMYKImage) Bounds() image.Rectangle { return s.rect }
-
-// At 读取逐行打包的四色分量，边界外返回零透明度
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.Color 样本颜色
-func (s *packedCMYKImage) At(x, y int) color.Color {
-	if !image.Pt(x, y).In(s.rect) {
-		return color.RGBA64{}
-	}
-	return s.sample(x, y)
-}
-
-// RGBA64At 直接返回转换后的十六位不透明RGB颜色，避免At接口装箱
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.RGBA64 像素颜色
-func (s *packedCMYKImage) RGBA64At(x, y int) color.RGBA64 {
-	if !image.Pt(x, y).In(s.rect) {
-		return color.RGBA64{}
-	}
-	r, g, b, a := s.sample(x, y).RGBA()
-	return color.RGBA64{R: uint16(r), G: uint16(g), B: uint16(b), A: uint16(a)}
-}
-
-// sample 读取已校验边界内的打包四色，供解码循环复用而不创建颜色接口
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: cmykSample 原始四色分量
-func (s *packedCMYKImage) sample(x, y int) cmykSample {
-	line := s.data[(y-s.rect.Min.Y)*s.stride:]
-	var sample cmykSample
-	for c := range sample {
-		value := uint32(packedSample(line, int64(x-s.rect.Min.X)*4+int64(c), s.depth))
-		sample[c] = uint16(value * 65535 / ((uint32(1) << s.depth) - 1))
-	}
-	return sample
-}
-
-// ColorModel 返回十六位灰度模型
-// 返回: color.Model 颜色模型
-func (s *packedGrayImage) ColorModel() color.Model { return color.Gray16Model }
-
-// Bounds 返回原始采样边界
-// 返回: image.Rectangle 图像边界
-func (s *packedGrayImage) Bounds() image.Rectangle { return s.rect }
-
-// At 将单个紧凑样本无损展开为十六位灰度，边界外返回零值
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.Color 灰度样本
-func (s *packedGrayImage) At(x, y int) color.Color {
-	if !image.Pt(x, y).In(s.rect) {
-		return color.Gray16{}
-	}
-	line := s.data[(y-s.rect.Min.Y)*s.stride:]
-	value := uint32(packedSample(line, int64(x-s.rect.Min.X), s.depth))
-	return color.Gray16{Y: uint16(value * 65535 / ((uint32(1) << s.depth) - 1))}
-}
-
-// RGBA64At 直接返回十六位灰度预乘颜色，避免At接口装箱
-// 入参: x 横向坐标, y 纵向坐标
-// 返回: color.RGBA64 灰度样本
-func (s *packedGrayImage) RGBA64At(x, y int) color.RGBA64 {
-	if !image.Pt(x, y).In(s.rect) {
-		return color.RGBA64{}
-	}
-	line := s.data[(y-s.rect.Min.Y)*s.stride:]
-	value := uint16(uint32(packedSample(line, int64(x-s.rect.Min.X), s.depth)) * 65535 / ((uint32(1) << s.depth) - 1))
-	return color.RGBA64{R: value, G: value, B: value, A: 65535}
-}
-
-// decodeImage 共用解码、遮罩和预混合恢复流程，按需保留颜色分量
-// 入参: ctx 取消上下文, target 可选分量输出, sampled 是否按需访问设备色分量
-// 返回: image.Image 显示图像，分量模式下为空, error 解码错误
-func (i *Image) decodeImage(ctx context.Context, target *ImageComponents, sampled bool) (image.Image, error) {
-	return i.decodeImageSize(ctx, target, sampled, image.Point{})
-}
-
-// decodeImageSize 共用颜色和遮罩解释，按显式像素需求对主图、遮罩及索引色分级降采样
-// 入参: ctx 取消上下文, target 可选分量输出, sampled 延迟分量采样, size 显式像素需求
-// 返回: image.Image 显示图像，分量模式下为空, error 解码错误
-func (i *Image) decodeImageSize(ctx context.Context, target *ImageComponents, sampled bool, size image.Point) (image.Image, error) {
-	return i.decodeImageOutput(ctx, target, sampled, size, nil)
-}
-
-// decodeImageForRender 面向8位页面光栅化路径解码图像，避免8位常规与色彩管理图像升格16位NRGBA64
-// 入参: ctx 取消Context, size 可选目标像素尺寸
-// 返回: image.Image 适配渲染的像素图像, error 解码错误
-func (i *Image) decodeImageForRender(ctx context.Context, size image.Point) (image.Image, error) {
-	if ctx == nil {
-		return nil, fmt.Errorf("invalid image context")
-	}
-	return i.decodeImageRows(ctx, nil, false, size, nil, nil, nil, false)
-}
-
-// decodeImageForRenderOwned 面向8位页面光栅化路径解码图像并移交可池化表面句柄，供整页渲染结束后统一归还
-// 入参: ctx 取消Context, size 可选目标像素尺寸
-// 返回: image.Image 适配渲染的像素图像, *gfxgo.Surface 关联池化表面句柄, bool 表面是否可直接作为渲染源, error 解码错误
-func (i *Image) decodeImageForRenderOwned(ctx context.Context, size image.Point) (image.Image, *gfxgo.Surface, bool, error) {
-	if ctx == nil {
-		return nil, nil, false, fmt.Errorf("invalid image context")
-	}
-	var ownedSurf *gfxgo.Surface
-	var direct bool
-	img, err := i.decodeImageRowsOwned(ctx, nil, false, size, nil, nil, nil, false, &ownedSurf, &direct)
-	if err != nil {
-		if ownedSurf != nil {
-			ownedSurf.Release()
-		}
-		return nil, nil, false, err
-	}
-	return img, ownedSurf, direct, nil
-}
-
-// decodeImageOutput 共用颜色、遮罩及分量解释，可按行写出校准色图像
-// 入参: ctx 取消Context, target 可选分量输出, sampled 延迟分量采样, size 显式像素需求, writer 可选PNG输出流
-// 返回: image.Image 显示图像，分量或行输出模式下为空, error 解码或写入错误
-func (i *Image) decodeImageOutput(ctx context.Context, target *ImageComponents, sampled bool, size image.Point, writer io.Writer) (image.Image, error) {
-	var rows *imageRowContext
-	if writer != nil {
-		rows = &imageRowContext{}
-		defer rows.close()
-	}
-	result, err := i.decodeImageRows(ctx, target, sampled, size, writer, rows, nil, false)
-	if err != nil || result == nil || writer == nil {
-		return result, err
-	}
-	return nil, EncodePNG(ctx, writer, result)
-}
-
-// decodeImageRows 共用颜色和遮罩处理，行输出及其遮罩共享解码资源
-// 入参: ctx 取消Context, target 可选分量输出, sampled 延迟分量采样, size 像素需求, writer 可选PNG输出流, rows 可选行解码资源, probe 可选遮罩不透明单遍探测, force16 是否强制保留16位输出精度
-// 返回: image.Image 显示图像，直接输出时为空, error 解码或写入错误
-func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sampled bool, size image.Point, writer io.Writer, rows *imageRowContext, probe *maskOpaqueProbe, force16 bool) (image.Image, error) {
-	return i.decodeImageRowsOwned(ctx, target, sampled, size, writer, rows, probe, force16, nil, nil)
-}
-
-// decodeImageRowsOwned 共用颜色和遮罩处理并在调用方接管时零拷贝移交底层池化gfxgo.Surface所有权
-// 入参: ctx 取消Context, target 可选分量输出, sampled 延迟分量采样, size 像素需求, writer 可选PNG输出流, rows 可选行解码资源, probe 可选遮罩不透明单遍探测, force16 是否强制保留16位输出精度, outSurf 可选接收池化表面指针, outSurfDirect 可选直通渲染表面标记
-// 返回: image.Image 显示图像，直接输出时为空, error 解码或写入错误
-func (i *Image) decodeImageRowsOwned(ctx context.Context, target *ImageComponents, sampled bool, size image.Point, writer io.Writer, rows *imageRowContext, probe *maskOpaqueProbe, force16 bool, outSurf **gfxgo.Surface, outSurfDirect *bool) (image.Image, error) {
-	if i == nil || i.Stream == nil {
-		return nil, fmt.Errorf("missing image source")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if i.reader != nil && i.reader.isClosed() {
-		return nil, os.ErrClosed
-	}
-	if i.Width <= 0 || i.Height <= 0 {
-		return nil, fmt.Errorf("invalid image dimensions")
-	}
-	filters, _, err := i.Stream.filterChain(i.reader)
-	if err != nil {
-		return nil, err
-	}
-	isJPX := len(filters) != 0 && filters[len(filters)-1] == Name("JPXDecode")
-	isJXL := len(filters) != 0 && filters[len(filters)-1] == Name("JXLDecode")
-	bits, err := i.effectiveBitsPerComponent(isJPX || isJXL)
-	if err != nil {
-		return nil, err
-	}
-	if isJXL && bits == 0 {
-		data, _, jerr := i.encodedFileContext(ctx, "JXLDecode")
-		if jerr != nil {
-			return nil, jerr
-		}
-		maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
-		info, jerr := i.jxlInfoContext(ctx, data, maxBytes)
-		if jerr != nil {
-			return nil, jerr
-		}
-		bits = jxlBitDepth(info.BitDepth)
-	}
-	normalizedSpace := normalizeDeviceColorSpace(i.ColorSpace)
-	_, wasArray := i.ColorSpace.(Array)
-	_, isName := normalizedSpace.(Name)
-	if bits != i.BitsPerComponent || wasArray && isName {
-		normalized := *i
-		normalized.BitsPerComponent = bits
-		normalized.ColorSpace = normalizedSpace
-		i = &normalized
-	}
-	if target == nil && !i.ImageMask && i.reader != nil {
-		none, err := i.reader.colorSpaceNoneContext(ctx, i.ColorSpace, i.effectiveColorSpace)
-		if err != nil {
-			return nil, err
-		}
-		if none {
-			maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
-			if _, _, err := imageCompositeBufferSize(i.Width, i.Height, 8, maxBytes); err != nil {
-				return nil, err
-			}
-			return &emptySampleImage{rect: image.Rect(0, 0, i.Width, i.Height)}, nil
-		}
-	}
-	palette, err := i.paletteContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	components := 0
-	var calibrated *calRGBSpace
-	var lab *labSpace
-	var profile *iccColorSpace
-	var separation *separationSpace
-	var deviceN *deviceNSpace
-	switch i.ColorSpace {
-	case Name("DeviceGray"):
-		components = 1
-	case Name("DeviceRGB"):
-		components = 3
-	case Name("DeviceCMYK"):
-		components = 4
-	}
-	if space, ok := i.ColorSpace.(Array); ok && len(space) == 2 && space[0] == Name("CalRGB") {
-		calibrated, err = i.reader.readCalRGB(space)
-		if err != nil {
-			return nil, err
-		}
-		components = 3
-	}
-	if space, ok := i.ColorSpace.(Array); ok && len(space) == 2 && space[0] == Name("Lab") {
-		lab, err = i.reader.readLab(space)
-		if err != nil {
-			return nil, err
-		}
-		components = 3
-	}
-	if space, ok := i.ColorSpace.(Array); ok && len(space) == 2 && space[0] == Name("CalGray") {
-		calibrated, err = i.reader.readCalGray(space)
-		if err != nil {
-			return nil, err
-		}
-		components = 1
-	}
-	if space, ok := i.ColorSpace.(Array); ok && len(space) == 2 && space[0] == Name("ICCBased") {
-		profile, err = i.reader.readICCSourceSpaceContext(ctx, space, i.effectiveColorSpace)
-		if err != nil {
-			return nil, err
-		}
-		components = profile.components()
-	}
-	if space, ok := i.ColorSpace.(Array); ok && len(space) == 4 && space[0] == Name("Separation") {
-		separation, err = i.reader.readSeparationSpaceContext(ctx, space, i.effectiveColorSpace, 0)
-		if err != nil {
-			return nil, err
-		}
-		components = 1
-	}
-	if i.ImageMask {
-		components = 1
-	}
-	if space, ok := i.ColorSpace.(Array); ok && len(space) > 0 && space[0] == Name("DeviceN") {
-		deviceN, err = i.reader.readDeviceNSpaceContext(ctx, space, i.effectiveColorSpace, 0)
-		if err != nil {
-			return nil, err
-		}
-		components = deviceN.components
-	}
-	if palette != nil {
-		components = 1
-	}
-	if components == 0 {
-		return nil, &UnsupportedError{Feature: "image color space"}
-	}
-	var displaySpace *ColorSpace
-	ensureDisplaySpace := func() (*ColorSpace, error) {
-		if displaySpace != nil {
-			return displaySpace, nil
-		}
-		if palette != nil || deviceN != nil || separation != nil || lab != nil {
-			return nil, nil
-		}
-		if calibrated != nil {
-			var cerr error
-			displaySpace, cerr = calibratedSpaceFrom(calibrated, components == 1)
-			if cerr != nil {
-				return nil, cerr
-			}
-			return displaySpace, nil
-		}
-		displaySpace = &ColorSpace{Model: map[int]Name{1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK"}[components], profile: profile}
-		return displaySpace, nil
-	}
-	embeddedMask, err := i.embeddedMaskMode(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if embeddedMask == 2 && palette != nil {
-		return nil, fmt.Errorf("invalid Matte for Indexed image")
-	}
-	intent, err := i.renderingIntent()
-	if err != nil {
-		return nil, err
-	}
-	ranges := make([]float64, components*2)
-	for c := 0; c < components; c++ {
-		ranges[c*2+1] = 1
-	}
-	if lab != nil {
-		copy(ranges, []float64{0, 100, lab.rangeAB[0], lab.rangeAB[1], lab.rangeAB[2], lab.rangeAB[3]})
-	}
-	if profile != nil {
-		bounds := profile.sourceRanges()
-		copy(ranges, bounds[:components*2])
-	}
-	var channelDepths []int
-	var channelMaxima []float64
-	if isJPX {
-		needDepth := palette != nil
-		if !needDepth && embeddedMask == 0 && i.Mask != nil {
-			maskObj, err := i.reader.resolveOptional(i.Mask)
-			if err != nil {
-				return nil, err
-			}
-			_, needDepth = maskObj.(Array)
-		}
-		if needDepth {
-			channelDepths, err = i.jpxChannelDepths(ctx, components, palette != nil)
-			if err != nil {
-				return nil, err
-			}
-			maxBits := 0
-			channelMaxima = make([]float64, len(channelDepths))
-			for c, depth := range channelDepths {
-				maxBits = max(maxBits, depth)
-				channelMaxima[c] = imageSampleMaximum(depth)
-			}
-			if maxBits != 0 {
-				bits = maxBits
-				if bits != i.BitsPerComponent {
-					normalized := *i
-					normalized.BitsPerComponent = bits
-					i = &normalized
-				}
-			}
-		}
-	}
-	limits := append([]float64(nil), ranges...)
-	if palette != nil {
-		ranges[1] = imageSampleMaximum(bits)
-	}
-	defaultDecode := true
-	decode := i.Decode
-	if len(decode) != 0 && !i.ImageMask && isJPX {
-		decode = nil
-	}
-	if len(decode) != 0 {
-		if len(decode) != len(ranges) {
-			if i.Warning == nil {
-				return nil, fmt.Errorf("invalid image Decode array")
-			}
-			if len(decode) < len(ranges) {
-				i.Warning(Diagnostic{Message: "image Decode array too short; using default component ranges"})
-				decode = nil
-			} else {
-				i.Warning(Diagnostic{Message: "image Decode array too long; retaining declared color component ranges"})
-				decode = decode[:len(ranges)]
-			}
-		}
-		for n, value := range decode {
-			resolved, err := i.reader.resolveOptional(value)
-			if err != nil {
-				return nil, fmt.Errorf("invalid image Decode value")
-			}
-			var v float64
-			switch num := resolved.(type) {
-			case Integer:
-				v = float64(num)
-			case Real:
-				v = float64(num)
-			default:
-				return nil, fmt.Errorf("invalid image Decode value")
-			}
-			if math.IsNaN(v) || math.IsInf(v, 0) {
-				return nil, fmt.Errorf("invalid image Decode value")
-			}
-			defaultDecode = defaultDecode && v == ranges[n]
-			ranges[n] = v
-		}
-	}
-	if target != nil || writer != nil {
-		size = image.Point{}
-	}
-	var maskImage *Image
-	var keys, matte []float64
-	var inverted bool
-	if embeddedMask == 0 {
-		var soft bool
-		maskImage, keys, soft, matte, err = i.prepareMask(ctx, components, channelDepths, palette != nil)
-		if err != nil {
-			return nil, err
-		}
-		inverted = !soft
-	}
-	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
-	if maskImage != nil {
-		if maskMax, _ := effectiveStreamLimits(maskImage.reader, maskImage.Stream); maskMax > 0 && (maxBytes == 0 || maskMax < maxBytes) {
-			maxBytes = maskMax
-		}
-	}
-	fullW, fullH := i.Width, i.Height
-	if maskImage != nil {
-		fullW, fullH = max(fullW, maskImage.Width), max(fullH, maskImage.Height)
-	}
-	outSize := image.Point{}
-	if size.X > 0 && size.Y > 0 {
-		candidate := scaledImageSize(fullW, fullH, size)
-		if candidate.X < fullW || candidate.Y < fullH {
-			outSize = candidate
-		}
-	}
-	var mask *imageResample
-	if maskImage != nil {
-		maskSize := image.Point{}
-		if outSize != (image.Point{}) && len(matte) != 0 {
-			maskSize = boundedSampleSize(maskImage.Width, maskImage.Height, outSize)
-		}
-		maskProbe := maskOpaqueProbe{inverted: inverted}
-		decoded, err := maskImage.decodeImageRows(ctx, nil, false, maskSize, nil, rows, &maskProbe, false)
-		if err != nil {
-			return nil, err
-		}
-		var opaque bool
-		if maskProbe.known {
-			opaque = maskProbe.opaque
-		} else {
-			opaque, err = imageMaskOpaque(ctx, decoded, inverted)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if opaque {
-			matte = nil
-			if size.X > 0 && size.Y > 0 {
-				candidate := scaledImageSize(i.Width, i.Height, size)
-				if candidate.X < i.Width || candidate.Y < i.Height {
-					outSize = candidate
-				} else {
-					outSize = image.Point{}
-				}
-			}
-		} else {
-			mask = &imageResample{source: decoded, bounds: decoded.Bounds(), interpolate: maskImage.Interpolate}
-		}
-	}
-	deferScale := outSize != (image.Point{}) && (mask != nil && len(matte) == 0 || len(keys) != 0 || embeddedMask == 1)
-	sampleSize := outSize
-	if deferScale || palette != nil {
-		sampleSize = image.Point{}
-	}
-	allowRGBPacked := target == nil && components == 3 && bits == 8 && (calibrated != nil || lab != nil || !defaultDecode || len(keys) != 0 || len(matte) != 0 || (profile != nil && !(intent != "AbsoluteColorimetric" && profile.exactSRGB8())))
-	samples, lease, err := i.decodeSamplesRowsOwnedContext(ctx, sampleSize, rows, maxBytes, allowRGBPacked)
-	if err != nil {
-		return nil, err
-	}
-	defer lease.release()
-	if embeddedMask == 2 {
-		if parsed, ok, err := i.optionalNumberArray(i.Stream.Dictionary["Matte"], components); err != nil {
-			if isJXL {
-				return nil, fmt.Errorf("invalid JXL Matte: %w", err)
-			}
-			return nil, fmt.Errorf("invalid JPEG2000 Matte: %w", err)
-		} else if ok {
-			matte = parsed
-		} else {
-			matte = make([]float64, components)
-		}
-	}
-	sampleHasAlpha := false
-	if outSize != (image.Point{}) && !deferScale && palette != nil && len(keys) == 0 && embeddedMask == 0 && len(matte) == 0 {
-		sb := samples.Bounds()
-		if sb.Dx() > outSize.X || sb.Dy() > outSize.Y {
-			dst := boundedSampleSize(sb.Dx(), sb.Dy(), outSize)
-			var expanded image.Image
-			expanded, sampleHasAlpha, err = downsampleIndexedImage(ctx, samples, palette, ranges[0], ranges[1], dst, maxBytes)
-			if err != nil {
-				return nil, err
-			}
-			samples = expanded
-			lease.release()
-			palette = nil
-			components = 3
-			defaultDecode = true
-			calibrated, lab, profile, separation, deviceN = nil, nil, nil, nil, nil
-			ranges = []float64{0, 1, 0, 1, 0, 1}
-			limits = []float64{0, 1, 0, 1, 0, 1}
-			displaySpace = &ColorSpace{Model: "DeviceRGB"}
-		}
-	}
-	bounds := samples.Bounds()
-	var scaleTarget image.Point
-	if outSize != (image.Point{}) && !deferScale {
-		if mask == nil {
-			targetSize := boundedSampleSize(bounds.Dx(), bounds.Dy(), outSize)
-			bounds = image.Rect(0, 0, targetSize.X, targetSize.Y)
-		} else {
-			bounds = image.Rect(0, 0, outSize.X, outSize.Y)
-		}
-		if palette == nil && len(keys) == 0 && (samples.Bounds().Dx() > bounds.Dx() || samples.Bounds().Dy() > bounds.Dy()) {
-			dst := boundedSampleSize(samples.Bounds().Dx(), samples.Bounds().Dy(), bounds.Size())
-			samples, err = downsampleDecodedImageMode(ctx, samples, dst, embeddedMask == 2, maxBytes)
-			if err != nil {
-				return nil, err
-			}
-			lease.release()
-		}
-		if mask != nil && (mask.source.Bounds().Dx() > bounds.Dx() || mask.source.Bounds().Dy() > bounds.Dy()) {
-			dst := boundedSampleSize(mask.source.Bounds().Dx(), mask.source.Bounds().Dy(), bounds.Size())
-			scaledMask, err := downsampleDecodedImage(ctx, mask.source, dst, maxBytes)
-			if err != nil {
-				return nil, err
-			}
-			mask.source = scaledMask
-			mask.bounds = scaledMask.Bounds()
-		}
-	} else {
-		if mask != nil {
-			bounds = image.Rect(0, 0, max(bounds.Dx(), mask.Bounds().Dx()), max(bounds.Dy(), mask.Bounds().Dy()))
-		}
-		if deferScale {
-			candidate := scaledImageSize(bounds.Dx(), bounds.Dy(), size)
-			if candidate.X < bounds.Dx() || candidate.Y < bounds.Dy() {
-				scaleTarget = candidate
-			}
-		}
-	}
-	if target == nil && (i.ColorSpace == Name("DeviceGray") && !i.ImageMask || rows != nil && i.ImageMask) && embeddedMask == 0 && mask == nil && len(keys) == 0 && len(matte) == 0 {
-		gray, opaqueKnown, opaque, err := decodeGrayImageOpaqueContext(ctx, samples, ranges[0], ranges[1], maxBytes, probe != nil, probe != nil && probe.inverted)
-		if err != nil {
-			return nil, err
-		}
-		if gray != nil {
-			if mg, ok := gray.(*mappedGrayImage); ok {
-				detachSampleLease(mg.source, &lease)
-			} else if gray == samples {
-				if outSurf != nil && lease.surf != nil && !i.ImageMask {
-					*outSurf = lease.surf
-					if outSurfDirect != nil {
-						*outSurfDirect = true
-					}
-					lease.surf = nil
-					detachSampleLease(samples, &lease)
-				} else {
-					detachSampleLease(samples, &lease)
-				}
-			}
-			if probe != nil && opaqueKnown {
-				probe.known = true
-				probe.opaque = opaque
-			}
-			return gray, nil
-		}
-	}
-	if samples.Bounds() != bounds {
-		switch samples.(type) {
-		case *image.NRGBA, *image.NRGBA64:
-			samples = &deviceSampleImage{source: samples, byteExact: imageByteExact(samples), embedded: sampleHasAlpha}
-		}
-		samples = &imageResample{source: samples, bounds: bounds, interpolate: i.Interpolate && palette == nil && len(keys) == 0}
-	}
-	if mask != nil {
-		mask.bounds = bounds
-	}
-	if target == nil && calibrated == nil && lab == nil && (profile == nil || (components == 3 && intent != "AbsoluteColorimetric" && profile.exactSRGB8())) && separation == nil && deviceN == nil && components != 4 && len(keys) == 0 && len(matte) == 0 && defaultDecode {
-		byteExact := imageByteExact(samples)
-		if mask != nil {
-			byteExact = byteExact && imageByteExact(mask)
-		}
-		if palette != nil {
-			for _, c := range palette.colors {
-				if c.R%257 != 0 || c.G%257 != 0 || c.B%257 != 0 || c.A%257 != 0 {
-					byteExact = false
-					break
-				}
-			}
-		}
-		if palette != nil && !byteExact && !force16 && bits <= 8 && imageSource8Bit(samples) && (mask == nil || imageSource8Bit(mask)) {
-		} else {
-			pixelBytes := 4
-			if !byteExact {
-				pixelBytes = 8
-			}
-			if palette == nil && mask == nil && embeddedMask == 0 && !sampleHasAlpha && scaleTarget == (image.Point{}) && !i.ImageMask && bounds.Min == (image.Point{}) {
-				switch samples.(type) {
-				case *image.NRGBA, *image.RGBA, *image.Gray:
-					if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
-						return nil, err
-					}
-					if outSurf != nil && lease.surf != nil {
-						*outSurf = lease.surf
-						if outSurfDirect != nil {
-							*outSurfDirect = true
-						}
-						lease.surf = nil
-						detachSampleLease(samples, &lease)
-					} else {
-						detachSampleLease(samples, &lease)
-					}
-					return samples, nil
-				}
-			}
-			composed := &deviceSampleImage{source: samples, mask: mask, inverted: inverted, palette: palette, maximum: imageSampleMaximum(bits), byteExact: byteExact, embedded: embeddedMask != 0 || sampleHasAlpha}
-			if scaleTarget != (image.Point{}) {
-				if mask != nil {
-					if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
-						return nil, err
-					}
-				}
-				return downsamplePremultipliedImage(ctx, composed, scaleTarget, maxBytes)
-			}
-			if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
-				return nil, err
-			}
-			detachSampleLease(samples, &lease)
-			return composed, nil
-		}
-	}
-	var out *image.NRGBA64
-	var out8 *image.NRGBA
-	var out8FromSurf bool
-	var out8Opaque bool
-	var streamEnc *gfxgo.PNGStreamEncoder
-	var streamRow []byte
-	streamDepth, streamChannels := 0, 0
-	var xStarts []int
-	var scaleAcc [][4]uint64
-	scaleDY, scaleY0, scaleY1 := 0, 0, 0
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	rgbaOpaque := false
-	if rgba, ok := samples.(*image.RGBA); ok {
-		rgbaOpaque = lease.opaque || rgba.Opaque()
-	}
-	useOut8 := false
-	if target == nil {
-		if !force16 && bits <= 8 && imageSource8Bit(samples) && (mask == nil || imageSource8Bit(mask)) {
-			useOut8 = true
-		}
-		if writer != nil {
-			channels, kind := 4, 6
-			if mask == nil && embeddedMask == 0 && len(keys) == 0 && palette == nil && (deviceN == nil || !deviceN.none) && (separation == nil || separation.name != "None" && !separation.none) && (profile == nil || profile.alternate == nil || !profile.alternate.invisible) {
-				channels, kind = 3, 2
-			}
-			depth := 16
-			pixelBytes := channels * 2
-			if useOut8 {
-				depth = 8
-				pixelBytes = channels
-			}
-			if mask != nil {
-				if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
-					return nil, err
-				}
-			}
-			streamEnc, err = newGFXPNGStreamEncoder(ctx, writer, bounds, depth, kind, nil, nil, false)
-			if err != nil {
-				return nil, err
-			}
-			defer func() {
-				if streamEnc != nil {
-					_ = streamEnc.Close()
-				}
-			}()
-			streamDepth, streamChannels = depth, channels
-			streamRow = make([]byte, streamEnc.RowBytes())
-			if depth == 16 {
-				if channels == 4 {
-					out = &image.NRGBA64{Pix: streamRow, Stride: len(streamRow), Rect: image.Rect(0, 0, bounds.Dx(), 1)}
-				} else {
-					stride, _, err := imageBufferSize(bounds.Dx(), 1, 8)
-					if err != nil {
-						return nil, err
-					}
-					out = &image.NRGBA64{Pix: make([]byte, stride), Stride: stride, Rect: image.Rect(0, 0, bounds.Dx(), 1)}
-				}
-			}
-		} else if scaleTarget != (image.Point{}) {
-			pixelBytes, accRows := 8, 4
-			if useOut8 {
-				pixelBytes, accRows = 4, 8
-			}
-			if mask != nil {
-				if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
-					return nil, err
-				}
-			}
-			if _, _, err := imageCompositeBufferSize(scaleTarget.X, scaleTarget.Y+accRows, pixelBytes, maxBytes); err != nil {
-				return nil, err
-			}
-			if useOut8 {
-				out8 = image.NewNRGBA(image.Rect(0, 0, scaleTarget.X, scaleTarget.Y))
-			} else {
-				out = image.NewNRGBA64(image.Rect(0, 0, scaleTarget.X, scaleTarget.Y))
-			}
-			xStarts = downsampleBounds(bounds.Dx(), scaleTarget.X)
-			scaleAcc = make([][4]uint64, scaleTarget.X)
-			scaleY1 = int(int64(bounds.Dy()) / int64(scaleTarget.Y))
-		} else if useOut8 {
-			if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), 4, maxBytes); err != nil {
-				return nil, err
-			}
-			if nrgba, ok := samples.(*image.NRGBA); ok && nrgba.Rect == bounds && len(matte) == 0 {
-				out8 = nrgba
-			} else if rgba, ok := samples.(*image.RGBA); ok && rgba.Rect == bounds && rgbaOpaque && len(matte) == 0 {
-				out8 = &image.NRGBA{Pix: rgba.Pix, Stride: rgba.Stride, Rect: rgba.Rect}
-				out8FromSurf = lease.surf != nil
-				out8Opaque = mask == nil && embeddedMask == 0 && len(keys) == 0 && (profile == nil || profile.alternate == nil || !profile.alternate.invisible)
-			} else {
-				out8 = image.NewNRGBA(bounds)
-			}
-		} else {
-			if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), 8, maxBytes); err != nil {
-				return nil, err
-			}
-			out = image.NewNRGBA64(bounds)
-		}
-	} else {
-		if palette != nil {
-			target.Space = palette.space
-			target.Process = palette.process
-			target.ColorantSpace = palette.colorants
-		} else if deviceN != nil {
-			target.Space = deviceN.alternate
-			target.Process = deviceN.process
-			target.ColorantSpace = deviceN.colorants
-		} else if separation != nil {
-			target.Space = separation.space
-			target.ColorantSpace = separation.colorants
-		} else if profile != nil {
-			target.Space = &ColorSpace{Model: map[int]Name{1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK"}[components], profile: profile}
-			if profile.alternate != nil {
-				paint, err := profile.paint(make([]float64, components), intent)
-				if err != nil {
-					return nil, err
-				}
-				target.Space = paint.Space
-				if target.Space == nil {
-					target.Space = &ColorSpace{Model: "DeviceRGB", mapped: true}
-				}
-			}
-		} else if calibrated != nil {
-			target.Space, err = calibratedSpaceFrom(calibrated, components == 1)
-			if err != nil {
-				return nil, err
-			}
-		} else if lab != nil {
-			target.Space = &ColorSpace{Model: "DeviceRGB", mapped: true}
-		} else {
-			target.Space = &ColorSpace{Model: map[int]Name{1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK"}[components]}
-		}
-		if target.Space == nil {
-			return nil, &UnsupportedError{Feature: "image source color components"}
-		}
-		target.Rect = bounds
-		target.Colorants, err = i.Colorants()
-		if err != nil {
-			return nil, err
-		}
-		if sampled && palette == nil && deviceN == nil && separation == nil && profile == nil && calibrated == nil && lab == nil {
-			if mask != nil {
-				if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), (components+1)*2, maxBytes); err != nil {
-					return nil, err
-				}
-			}
-			if components == 4 {
-				if _, ok := imageCMYKAt(samples, bounds.Min.X, bounds.Min.Y); !ok {
-					return nil, fmt.Errorf("invalid CMYK image samples")
-				}
-			}
-			detachSampleLease(samples, &lease)
-			view := &imageComponentView{source: samples, mask: mask, channels: components, ranges: ranges, keys: keys, matte: matte, inverted: inverted, embedded: embeddedMask != 0, maximum: imageSampleMaximum(bits), maxima: channelMaxima}
-			view.initFastPath()
-			target.view = view
-			return nil, nil
-		}
-		alphaRequired := false
-		if len(target.Colorants) > 0 {
-			alphaRequired = palette != nil && palette.colors[0].A == 0 || deviceN != nil && deviceN.none || separation != nil && separation.none
-			if target.processOnly {
-				alphaRequired = mask != nil || embeddedMask != 0 || len(keys) != 0
-			}
-		}
-		totalComponents := 0
-		if !target.processOnly {
-			totalComponents += target.Space.Components() + 1
-		}
-		if len(target.Colorants) > 0 {
-			if len(target.Colorants) > int(^uint(0)>>1)/2-totalComponents-1 {
-				return nil, fmt.Errorf("image sample size exceeds platform buffer range")
-			}
-			totalComponents += len(target.Colorants)
-			if alphaRequired {
-				totalComponents++
-			}
-		}
-		if totalComponents > 0 {
-			if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), totalComponents*2, maxBytes); err != nil {
-				return nil, err
-			}
-		} else if mask != nil {
-			if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), 2, maxBytes); err != nil {
-				return nil, err
-			}
-		}
-		size := 0
-		if !target.processOnly {
-			_, size, err = imageSampleSize(bounds.Dx(), bounds.Dy(), target.Space.Components()+1, 16)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if len(target.Colorants) > 0 {
-			_, tintSize, err := imageSampleSize(bounds.Dx(), bounds.Dy(), len(target.Colorants), 16)
-			if err != nil {
-				return nil, err
-			}
-			target.Tints = make([]uint16, tintSize/2)
-			if alphaRequired {
-				_, alphaSize, err := imageBufferSize(bounds.Dx(), bounds.Dy(), 2)
-				if err != nil {
-					return nil, err
-				}
-				target.ColorantAlpha = make([]uint16, alphaSize/2)
-			}
-		}
-		if !target.processOnly {
-			target.Pix = make([]uint16, size/2)
-		}
-	}
-	maximum := imageSampleMaximum(bits)
-	var componentBuffer [4]float64
-	inputs := componentBuffer[:min(components, len(componentBuffer))]
-	if components > len(componentBuffer) {
-		inputs = make([]float64, components)
-	}
-	var fastICC *iccRGBFastLUT
-	var fastICC16 *iccRGBFastLUT
-	var fastLUT8 *iccLUTFast
-	invertSrc := false
-	simpleDecode := defaultDecode
-	if !defaultDecode && palette == nil && lab == nil && (profile == nil || profile.ranges == nil) && components > 0 && len(ranges) == components*2 {
-		allInv := true
-		for c := range components {
-			if ranges[c*2] != 1 || ranges[c*2+1] != 0 {
-				allInv = false
-				break
-			}
-		}
-		if allInv {
-			simpleDecode = true
-			invertSrc = true
-		}
-	}
-	finalizeOut8 := func() (image.Image, error) {
-		if out8FromSurf && lease.surf != nil {
-			if outSurf != nil {
-				*outSurf = lease.surf
-				if outSurfDirect != nil {
-					*outSurfDirect = out8Opaque
-				}
-			}
-			lease.surf = nil
-		}
-		return out8, nil
-	}
-	nrgbaSrc, _ := samples.(*image.NRGBA)
-	rgbaSrc, _ := samples.(*image.RGBA)
-	stream8 := streamEnc != nil && streamDepth == 8
-	streamOpaque := streamEnc != nil && streamChannels == 3
-	if (out8 != nil || stream8) && components == 1 && len(matte) == 0 && bounds.Min == (image.Point{}) && (palette != nil || calibrated != nil || (profile != nil && !profile.lab && profile.ranges == nil) || separation != nil) {
-		if handled, ferr := decodeImageRowsFastLUT1D8(ctx, out8, streamEnc, streamOpaque, samples, mask, bounds, inverted, embeddedMask != 0, bits, maximum, ranges, limits, keys, palette, calibrated, profile, separation, intent, scaleTarget, xStarts, scaleAcc); ferr != nil {
-			return nil, ferr
-		} else if handled {
-			if streamEnc != nil {
-				cerr := streamEnc.Close()
-				streamEnc = nil
-				return nil, cerr
-			}
-			return finalizeOut8()
-		}
-	}
-	if target == nil && palette == nil && deviceN == nil && separation == nil && lab == nil && len(keys) == 0 && len(matte) == 0 {
-		if simpleDecode {
-			if components == 3 && profile != nil && !profile.lab {
-				if lut, ok := profile.cachedRGBFastLUT(intent); ok {
-					if defaultDecode {
-						fastICC16 = lut
-					}
-					if bounds.Min == (image.Point{}) {
-						if out8 != nil || stream8 {
-							if imageSource8Bit(samples) {
-								fastICC = lut
-							}
-						} else if defaultDecode && imageSource8Bit(samples) && imageByteExact(samples) {
-							if _, isYCbCr := samples.(*image.YCbCr); !isYCbCr {
-								fastICC = lut
-							}
-						}
-					}
-				}
-			}
-			if (out8 != nil || stream8) && bounds.Min == (image.Point{}) && fastICC == nil {
-				if profile != nil && (components == 3 || components == 4) {
-					if lut, ok := profile.cachedLUTFast(intent); ok && lut.channels == components {
-						fastLUT8 = lut
-					}
-				} else if profile == nil && components == 4 && i.ColorSpace == Name("DeviceCMYK") {
-					if prof := defaultCMYKSpace(); prof != nil {
-						if lut, ok := prof.cachedLUTFast("Perceptual"); ok && lut.channels == 4 {
-							fastLUT8 = lut
-						}
-					}
-				} else if calibrated != nil && components == 3 {
-					fastICC = calibrated.fastRGBLUT()
-				}
-			}
-		} else if (out8 != nil || stream8) && bounds.Min == (image.Point{}) && (profile == nil || (!profile.lab && profile.ranges == nil && profile.alternate == nil)) {
-			if components == 3 && profile != nil {
-				if lut, ok := profile.cachedRGBFastLUT(intent); ok {
-					if fused, fok := lut.withLinearDecode(ranges, limits); fok {
-						fastICC = fused
-					}
-				}
-			} else if components == 3 && calibrated != nil {
-				if fused, fok := calibrated.fastRGBLUT().withLinearDecode(ranges, limits); fok {
-					fastICC = fused
-				}
-			}
-			if fastICC == nil {
-				if profile != nil && (components == 3 || components == 4) {
-					if lut, ok := profile.cachedLUTFast(intent); ok && lut.channels == components {
-						fastLUT8 = lut.withLinearDecode(ranges, limits)
-					}
-				} else if profile == nil && components == 4 && i.ColorSpace == Name("DeviceCMYK") {
-					if prof := defaultCMYKSpace(); prof != nil {
-						if lut, ok := prof.cachedLUTFast("Perceptual"); ok && lut.channels == 4 {
-							fastLUT8 = lut.withLinearDecode(ranges, limits)
-						}
-					}
-				}
-			}
-		}
-	}
-	if (out8 != nil || stream8) && (fastICC != nil || fastLUT8 != nil) {
-		if handled, ferr := decodeImageRowsFastColor8(ctx, out8, streamEnc, streamOpaque, samples, mask, bounds, inverted, embeddedMask != 0, invertSrc, rgbaOpaque, components, fastICC, fastLUT8, scaleTarget, xStarts, scaleAcc); ferr != nil {
-			return nil, ferr
-		} else if handled {
-			if streamEnc != nil {
-				cerr := streamEnc.Close()
-				streamEnc = nil
-				return nil, cerr
-			}
-			return finalizeOut8()
-		}
-	}
-	if (out8 != nil || stream8) && target == nil && palette == nil && deviceN == nil && separation == nil && lab == nil && bounds.Min == (image.Point{}) && (profile == nil || (!profile.lab && profile.ranges == nil && profile.alternate == nil)) {
-		ds, derr := ensureDisplaySpace()
-		if derr != nil {
-			return nil, derr
-		}
-		if ds != nil {
-			if handled, ferr := decodeImageRowsSRGBRow8(ctx, out8, streamEnc, streamOpaque, samples, mask, bounds, inverted, embeddedMask != 0, simpleDecode, invertSrc, rgbaOpaque, components, ranges, limits, matte, keys, maximum, channelMaxima, ds, intent, scaleTarget, xStarts, scaleAcc); ferr != nil {
-				return nil, ferr
-			} else if handled {
-				if streamEnc != nil {
-					cerr := streamEnc.Close()
-					streamEnc = nil
-					return nil, cerr
-				}
-				return finalizeOut8()
-			}
-		}
-	}
-	if target == nil && palette == nil && deviceN == nil && separation == nil && lab == nil {
-		if _, derr := ensureDisplaySpace(); derr != nil {
-			return nil, derr
-		}
-	}
-	normIntent := normalizeRenderingIntent(intent)
-	if displaySpace != nil && displaySpace.Components() != components {
-		return nil, fmt.Errorf("invalid color component count")
-	}
-	var colors *imageColorCache
-	if target == nil && palette == nil && deviceN == nil && separation == nil && (profile != nil || calibrated != nil || lab != nil || i.ColorSpace == Name("DeviceCMYK")) && int64(bounds.Dx())*int64(bounds.Dy()) >= 4096 {
-		colors = acquireImageColorCache()
-		defer releaseImageColorCache(colors)
-	}
-	unitDirect := defaultDecode && len(keys) == 0 && len(matte) == 0 && palette == nil && lab == nil && (profile == nil || (!profile.lab && profile.ranges == nil))
-	var jpxRowBuf []byte
-	var jpxScratch jpxRowScratch
-	jpxSrc, _ := samples.(*jpxSampleImage)
-	if jpxSrc != nil && (jpxSrc.bounds != bounds || jpxSrc.cmyk || len(jpxSrc.channels) != 3) {
-		jpxSrc = nil
-	}
-	for y := 0; y < bounds.Dy(); y++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if err := prepareImageRows(ctx, samples, y, y+1); err != nil {
-			return nil, err
-		}
-		if mask != nil {
-			if err := prepareImageRows(ctx, mask, y, y+1); err != nil {
-				return nil, err
-			}
-		}
-		if fastICC != nil && out != nil {
-			dx := bounds.Dx()
-			scaleDX := 0
-			var nrgbaRow, rgbaRow, jpxRow []byte
-			if nrgbaSrc != nil {
-				nrgbaRow = nrgbaSrc.Pix[nrgbaSrc.PixOffset(bounds.Min.X, bounds.Min.Y+y):]
-			} else if rgbaSrc != nil {
-				rgbaRow = rgbaSrc.Pix[rgbaSrc.PixOffset(bounds.Min.X, bounds.Min.Y+y):]
-			} else if jpxSrc != nil {
-				stride := 3
-				if embeddedMask != 0 {
-					stride = 4
-				}
-				if cap(jpxRowBuf) < dx*stride {
-					jpxRowBuf = make([]byte, dx*stride)
-				}
-				if ok, jerr := jpxSrc.readRowPacked8(ctx, jpxRowBuf[:dx*stride], bounds.Min.Y+y, embeddedMask != 0, &jpxScratch); jerr != nil {
-					return nil, jerr
-				} else if ok {
-					jpxRow = jpxRowBuf[:dx*stride]
-				}
-			}
-			var outRow []byte
-			if scaleAcc == nil {
-				if streamEnc != nil {
-					outRow = out.Pix
-				} else {
-					outRow = out.Pix[out.PixOffset(bounds.Min.X, bounds.Min.Y+y):]
-				}
-			}
-			for x := 0; x < dx; x++ {
-				if scaleAcc != nil && x == xStarts[scaleDX+1] {
-					scaleDX++
-				}
-				if x&4095 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				var sr, sg, sb uint8
-				alpha := uint16(65535)
-				if mask != nil {
-					alpha = imageRGBA64At(mask, x, y).R
-					if inverted {
-						alpha = 65535 - alpha
-					}
-				}
-				switch {
-				case nrgbaRow != nil:
-					off := x * 4
-					sr, sg, sb = nrgbaRow[off], nrgbaRow[off+1], nrgbaRow[off+2]
-					if embeddedMask != 0 {
-						alpha = uint16(nrgbaRow[off+3]) * 257
-					}
-				case rgbaRow != nil:
-					off := x * 4
-					ra := rgbaRow[off+3]
-					if ra == 255 {
-						sr, sg, sb = rgbaRow[off], rgbaRow[off+1], rgbaRow[off+2]
-					} else {
-						sp := imageNRGBA64At(samples, x, y)
-						sr, sg, sb = uint8(sp.R>>8), uint8(sp.G>>8), uint8(sp.B>>8)
-						if embeddedMask != 0 {
-							alpha = sp.A
-						}
-					}
-				case jpxRow != nil:
-					if embeddedMask != 0 {
-						off := x * 4
-						sr, sg, sb = jpxRow[off], jpxRow[off+1], jpxRow[off+2]
-						alpha = uint16(jpxRow[off+3]) * 257
-					} else {
-						off := x * 3
-						sr, sg, sb = jpxRow[off], jpxRow[off+1], jpxRow[off+2]
-					}
-				default:
-					sp := imageNRGBA64At(samples, x, y)
-					sr, sg, sb = uint8(sp.R>>8), uint8(sp.G>>8), uint8(sp.B>>8)
-					if embeddedMask != 0 {
-						alpha = sp.A
-					}
-				}
-				pr, pg, pb := fastICC.evalRGB8(sr, sg, sb)
-				if scaleAcc != nil {
-					a := uint64(alpha)
-					scaleAcc[scaleDX][0] += uint64(pr) * a
-					scaleAcc[scaleDX][1] += uint64(pg) * a
-					scaleAcc[scaleDX][2] += uint64(pb) * a
-					scaleAcc[scaleDX][3] += a
-				} else {
-					off := x * 8
-					outRow[off] = uint8(pr >> 8)
-					outRow[off+1] = uint8(pr)
-					outRow[off+2] = uint8(pg >> 8)
-					outRow[off+3] = uint8(pg)
-					outRow[off+4] = uint8(pb >> 8)
-					outRow[off+5] = uint8(pb)
-					outRow[off+6] = uint8(alpha >> 8)
-					outRow[off+7] = uint8(alpha)
-				}
-			}
-			if scaleAcc != nil && y+1 == scaleY1 {
-				rowsCount := uint64(scaleY1 - scaleY0)
-				for sx := 0; sx < scaleTarget.X; sx++ {
-					sumA := scaleAcc[sx][3]
-					if sumA == 0 {
-						continue
-					}
-					count := uint64(xStarts[sx+1]-xStarts[sx]) * rowsCount
-					out.SetNRGBA64(sx, scaleDY, color.NRGBA64{
-						R: uint16((scaleAcc[sx][0] + sumA/2) / sumA),
-						G: uint16((scaleAcc[sx][1] + sumA/2) / sumA),
-						B: uint16((scaleAcc[sx][2] + sumA/2) / sumA),
-						A: uint16((sumA + count/2) / count),
-					})
-				}
-				scaleDY++
-				if scaleDY < scaleTarget.Y {
-					clear(scaleAcc)
-					scaleY0 = scaleY1
-					scaleY1 = int(int64(scaleDY+1) * int64(bounds.Dy()) / int64(scaleTarget.Y))
-				}
-			}
-			if streamEnc != nil {
-				if streamChannels == 3 {
-					for start := 0; start < dx; start += 4096 {
-						if err := ctx.Err(); err != nil {
-							return nil, err
-						}
-						for x := start; x < min(start+4096, dx); x++ {
-							copy(streamRow[x*6:x*6+6], out.Pix[x*8:x*8+6])
-						}
-					}
-				}
-				if err := streamEnc.WritePackedRow(streamRow); err != nil {
-					return nil, err
-				}
-			}
-			continue
-		}
-		scaleDX := 0
-		for x := 0; x < bounds.Dx(); x++ {
-			if scaleAcc != nil && x == xStarts[scaleDX+1] {
-				scaleDX++
-			}
-			if x&4095 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			alpha := uint16(65535)
-			if mask != nil {
-				alpha = imageRGBA64At(mask, x, y).R
-				if inverted {
-					alpha = 65535 - alpha
-				}
-			}
-			var sampleColor color.Color
-			var samplePixel color.NRGBA64
-			if components > 4 || components == 4 && embeddedMask != 0 {
-				sampleColor = samples.At(x, y)
-			} else if components != 4 {
-				samplePixel = imageNRGBA64At(samples, x, y)
-			}
-			if embeddedMask != 0 {
-				if sampleColor != nil {
-					_, _, _, value := sampleColor.RGBA()
-					alpha = uint16(value)
-				} else {
-					alpha = samplePixel.A
-				}
-			}
-			var raw [4]uint16
-			if components > 4 {
-				sample, ok := sampleColor.(imageComponentSample)
-				if !ok {
-					return nil, fmt.Errorf("invalid DeviceN image samples")
-				}
-				for c := range inputs {
-					inputs[c] = float64(sample.component(c)) / 65535
-				}
-			} else if components == 4 {
-				var cmyk cmykSample
-				var ok bool
-				if embeddedMask == 0 {
-					cmyk, ok = imageCMYKAt(samples, x, y)
-				} else {
-					cmyk, ok = imageCMYKSample(sampleColor)
-				}
-				if !ok {
-					return nil, fmt.Errorf("invalid CMYK image samples")
-				}
-				raw = [4]uint16(cmyk)
-			} else {
-				raw = [4]uint16{samplePixel.R, samplePixel.G, samplePixel.B}
-			}
-			var matteAlpha uint16
-			if len(matte) != 0 {
-				matteAlpha = alpha
-			}
-			entry, colorKey := colors.entry(raw, matteAlpha)
-			if entry != nil && entry.gen == colors.gen && entry.key == colorKey {
-				pixel := entry.pixel
-				if mask != nil || embeddedMask != 0 {
-					pixel.A = uint16(uint32(pixel.A) * uint32(alpha) / 65535)
-				}
-				if scaleAcc != nil {
-					a := uint64(pixel.A)
-					scaleAcc[scaleDX][0] += uint64(pixel.R) * a
-					scaleAcc[scaleDX][1] += uint64(pixel.G) * a
-					scaleAcc[scaleDX][2] += uint64(pixel.B) * a
-					scaleAcc[scaleDX][3] += a
-				} else if streamEnc != nil {
-					if streamDepth == 8 {
-						off := x * streamChannels
-						streamRow[off] = uint8((uint32(pixel.R) + 128) / 257)
-						streamRow[off+1] = uint8((uint32(pixel.G) + 128) / 257)
-						streamRow[off+2] = uint8((uint32(pixel.B) + 128) / 257)
-						if streamChannels == 4 {
-							streamRow[off+3] = uint8((uint32(pixel.A) + 128) / 257)
-						}
-					} else {
-						out.SetNRGBA64(x, 0, pixel)
-					}
-				} else if out8 != nil {
-					off := out8.PixOffset(bounds.Min.X+x, bounds.Min.Y+y)
-					out8.Pix[off] = uint8((uint32(pixel.R) + 128) / 257)
-					out8.Pix[off+1] = uint8((uint32(pixel.G) + 128) / 257)
-					out8.Pix[off+2] = uint8((uint32(pixel.B) + 128) / 257)
-					out8.Pix[off+3] = uint8((uint32(pixel.A) + 128) / 257)
-				} else {
-					out.SetNRGBA64(x, y, pixel)
-				}
-				continue
-			}
-			values := [4]float64{float64(raw[0]) / 65535, float64(raw[1]) / 65535, float64(raw[2]) / 65535, float64(raw[3]) / 65535}
-			if components <= 4 {
-				copy(inputs, values[:components])
-			}
-			transparent := false
-			if !unitDirect {
-				transparent = len(keys) != 0
-				for c := 0; c < components; c++ {
-					if transparent {
-						maxSample := maximum
-						if c < len(channelMaxima) {
-							maxSample = channelMaxima[c]
-						}
-						sample := math.Round(inputs[c] * maxSample)
-						transparent = sample >= keys[c*2] && sample <= keys[c*2+1]
-					}
-					inputs[c] = functionValue(inputs[c], ranges[c*2], ranges[c*2+1])
-					if palette == nil {
-						inputs[c] = max(limits[c*2], min(limits[c*2+1], inputs[c]))
-						if len(matte) != 0 {
-							if alpha == 0 {
-								inputs[c] = max(limits[c*2], min(limits[c*2+1], matte[c]))
-							} else {
-								inputs[c] = max(limits[c*2], min(limits[c*2+1], matte[c]+(inputs[c]-matte[c])*65535/float64(alpha)))
-							}
-						}
-					}
-				}
-				copy(values[:], inputs)
-			}
-			if profile != nil && (!unitDirect || profile.ranges != nil) {
-				values = profile.normalize(values[:components])
-			}
-			if target != nil && len(target.Colorants) > 0 {
-				tints := inputs
-				if palette != nil {
-					index := int(math.Max(0, math.Min(float64(len(palette.tints)-1), math.Round(values[0]))))
-					tints = palette.tints[index]
-				}
-				offset := (y*bounds.Dx() + x) * len(target.Colorants)
-				for c := range target.Colorants {
-					target.Tints[offset+c] = uint16(math.Round(math.Max(0, math.Min(1, tints[c])) * 65535))
-				}
-				if target.ColorantAlpha != nil {
-					coverage := alpha
-					if transparent {
-						coverage = 0
-					}
-					target.ColorantAlpha[y*bounds.Dx()+x] = coverage
-				}
-				if target.processOnly {
-					continue
-				}
-			}
-			if deviceN != nil {
-				values, err = deviceN.values(inputs...)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if target != nil {
-				if profile != nil && profile.alternate != nil {
-					paint, err := profile.paint(inputs, intent)
-					if err != nil {
-						return nil, err
-					}
-					values = paint.Values
-					if paint.Space == nil {
-						copy(values[:], paint.RGB[:])
-					}
-					if paint.None {
-						alpha = 0
-					}
-				}
-				if palette != nil {
-					index := int(math.Max(0, math.Min(float64(len(palette.values)-1), math.Round(values[0]))))
-					values = palette.values[index]
-					alpha = uint16(uint32(alpha) * uint32(palette.colors[index].A) / 65535)
-				} else if lab != nil {
-					pixel := lab.color(values[0], values[1], values[2])
-					values = [4]float64{float64(pixel.R) / 65535, float64(pixel.G) / 65535, float64(pixel.B) / 65535}
-				} else if separation != nil {
-					values, err = separation.values(values[0])
-					if err != nil {
-						return nil, err
-					}
-					if separation.name == "None" || separation.none {
-						alpha = 0
-					}
-				}
-				channels := target.Space.Components()
-				offset := (y*bounds.Dx() + x) * (channels + 1)
-				for c := 0; c < channels; c++ {
-					target.Pix[offset+c] = uint16(math.Round(values[c] * 65535))
-				}
-				if transparent || deviceN != nil && deviceN.none {
-					alpha = 0
-				}
-				target.Pix[offset+channels] = alpha
-				continue
-			}
-			var pixel color.NRGBA64
-			if palette != nil {
-				index := int(math.Max(0, math.Min(float64(len(palette.colors)-1), math.Round(values[0]))))
-				pixel = palette.colors[index]
-			} else if deviceN != nil {
-				rgb, err := deviceN.alternate.SRGB(values[:deviceN.alternate.Components()], normIntent)
-				if err != nil {
-					return nil, err
-				}
-				pixel = color.NRGBA64{R: uint16(math.Round(rgb[0] * 65535)), G: uint16(math.Round(rgb[1] * 65535)), B: uint16(math.Round(rgb[2] * 65535)), A: 65535}
-				if deviceN.none {
-					pixel.A = 0
-				}
-			} else if separation != nil {
-				paint, err := separation.alternatePaint(values[0], normIntent)
-				if err != nil {
-					return nil, err
-				}
-				pixel = color.NRGBA64{R: uint16(math.Round(paint.RGB[0] * 65535)), G: uint16(math.Round(paint.RGB[1] * 65535)), B: uint16(math.Round(paint.RGB[2] * 65535)), A: 65535}
-				if separation.name == "None" || separation.none {
-					pixel.A = 0
-				}
-			} else if lab != nil {
-				pixel = lab.color(values[0], values[1], values[2])
-			} else if fastICC16 != nil {
-				pr, pg, pb := fastICC16.evalRGB16(raw[0], raw[1], raw[2])
-				pixel = color.NRGBA64{R: pr, G: pg, B: pb, A: 65535}
-			} else {
-				converted, err := displaySpace.srgbNormalized(values[:components], normIntent)
-				if err != nil {
-					return nil, err
-				}
-				pixel = color.NRGBA64{R: uint16(math.Round(converted[0] * 65535)), G: uint16(math.Round(converted[1] * 65535)), B: uint16(math.Round(converted[2] * 65535)), A: 65535}
-				if profile != nil && profile.alternate != nil && profile.alternate.invisible {
-					pixel.A = 0
-				}
-			}
-			if transparent {
-				pixel.A = 0
-			}
-			if entry != nil {
-				entry.key, entry.pixel, entry.gen = colorKey, pixel, colors.gen
-			}
-			if mask != nil || embeddedMask != 0 {
-				pixel.A = uint16(uint32(pixel.A) * uint32(alpha) / 65535)
-			}
-			if scaleAcc != nil {
-				a := uint64(pixel.A)
-				scaleAcc[scaleDX][0] += uint64(pixel.R) * a
-				scaleAcc[scaleDX][1] += uint64(pixel.G) * a
-				scaleAcc[scaleDX][2] += uint64(pixel.B) * a
-				scaleAcc[scaleDX][3] += a
-			} else if streamEnc != nil {
-				if streamDepth == 8 {
-					off := x * streamChannels
-					streamRow[off] = uint8((uint32(pixel.R) + 128) / 257)
-					streamRow[off+1] = uint8((uint32(pixel.G) + 128) / 257)
-					streamRow[off+2] = uint8((uint32(pixel.B) + 128) / 257)
-					if streamChannels == 4 {
-						streamRow[off+3] = uint8((uint32(pixel.A) + 128) / 257)
-					}
-				} else {
-					out.SetNRGBA64(x, 0, pixel)
-				}
-			} else if out8 != nil {
-				off := out8.PixOffset(bounds.Min.X+x, bounds.Min.Y+y)
-				out8.Pix[off] = uint8((uint32(pixel.R) + 128) / 257)
-				out8.Pix[off+1] = uint8((uint32(pixel.G) + 128) / 257)
-				out8.Pix[off+2] = uint8((uint32(pixel.B) + 128) / 257)
-				out8.Pix[off+3] = uint8((uint32(pixel.A) + 128) / 257)
-			} else {
-				out.SetNRGBA64(x, y, pixel)
-			}
-		}
-		if scaleAcc != nil && y+1 == scaleY1 {
-			rowsCount := uint64(scaleY1 - scaleY0)
-			for dx := 0; dx < scaleTarget.X; dx++ {
-				sumA := scaleAcc[dx][3]
-				if sumA == 0 {
-					continue
-				}
-				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
-				r16 := uint16((scaleAcc[dx][0] + sumA/2) / sumA)
-				g16 := uint16((scaleAcc[dx][1] + sumA/2) / sumA)
-				b16 := uint16((scaleAcc[dx][2] + sumA/2) / sumA)
-				a16 := uint16((sumA + count/2) / count)
-				if out8 != nil {
-					off := out8.PixOffset(dx, scaleDY)
-					out8.Pix[off] = uint8((uint32(r16) + 128) / 257)
-					out8.Pix[off+1] = uint8((uint32(g16) + 128) / 257)
-					out8.Pix[off+2] = uint8((uint32(b16) + 128) / 257)
-					out8.Pix[off+3] = uint8((uint32(a16) + 128) / 257)
-				} else {
-					out.SetNRGBA64(dx, scaleDY, color.NRGBA64{R: r16, G: g16, B: b16, A: a16})
-				}
-			}
-			scaleDY++
-			if scaleDY < scaleTarget.Y {
-				clear(scaleAcc)
-				scaleY0 = scaleY1
-				scaleY1 = int(int64(scaleDY+1) * int64(bounds.Dy()) / int64(scaleTarget.Y))
-			}
-		}
-		if streamEnc != nil {
-			if streamDepth == 16 && streamChannels == 3 {
-				for start := 0; start < bounds.Dx(); start += 4096 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					for x := start; x < min(start+4096, bounds.Dx()); x++ {
-						copy(streamRow[x*6:x*6+6], out.Pix[x*8:x*8+6])
-					}
-				}
-			}
-			if err := streamEnc.WritePackedRow(streamRow); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if streamEnc != nil {
-		cerr := streamEnc.Close()
-		streamEnc = nil
-		return nil, cerr
-	}
-	if out8 != nil {
-		return finalizeOut8()
-	}
-	if out == nil {
-		return nil, nil
-	}
-	return out, nil
 }
 
 // accumulateScaledRow8 将一行8位NRGBA像素按水平桶累加并在垂直桶结束时写出缩放行
@@ -4267,7 +863,7 @@ func accumulateScaledRow8(out8 *image.NRGBA, rowBuf []byte, xStarts []int, scale
 }
 
 // emitStreamRow8 将单行4字节NRGBA缓冲按目标透明布局写入流式PNG编码器
-// 入参: ctx 取消上下文, streamEnc 流式PNG编码器, streamOpaque 是否3通道不透明, rowBuf 4字节NRGBA行, rgbBuf 可选3字节RGB复用行, w 像素宽度
+// 入参: ctx 取消Context, streamEnc 流式PNG编码器, streamOpaque 是否3通道不透明, rowBuf 4字节NRGBA行, rgbBuf 可选3字节RGB复用行, w 像素宽度
 // 返回: error 编码或写入错误
 func emitStreamRow8(ctx context.Context, streamEnc *gfxgo.PNGStreamEncoder, streamOpaque bool, rowBuf, rgbBuf []byte, w int) error {
 	if !streamOpaque {
@@ -4598,6 +1194,10 @@ func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, streamEnc
 		if cmykImg == nil && packedCMYK == nil && jpxCMYK == nil && resampleCMYK == nil {
 			return false, nil
 		}
+		cmykXOR := srcXOR
+		if packedCMYK != nil && packedCMYK.inverted {
+			cmykXOR ^= 0xFF
+		}
 		for y := 0; y < h; y++ {
 			if err := ctx.Err(); err != nil {
 				return false, err
@@ -4636,7 +1236,7 @@ func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, streamEnc
 				srcRow = jpxBuf
 			}
 			if streamEnc != nil && streamOpaque && mask == nil {
-				fastLUT8.convertRowCMYKToRGB8(rgbBuf, srcRow, w, srcXOR)
+				fastLUT8.convertRowCMYKToRGB8(rgbBuf, srcRow, w, cmykXOR)
 				if err := streamEnc.WriteRGBRows(ctx, rgbBuf, w*3, 1); err != nil {
 					return false, err
 				}
@@ -4648,7 +1248,7 @@ func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, streamEnc
 			} else {
 				outRow = out8.Pix[y*out8.Stride : y*out8.Stride+w*4]
 			}
-			fastLUT8.convertRowCMYKToNRGBA8(outRow, srcRow, w, srcXOR)
+			fastLUT8.convertRowCMYKToNRGBA8(outRow, srcRow, w, cmykXOR)
 			if mask != nil {
 				for x := range w {
 					outRow[x*4+3] = alphaBuf[x]
@@ -5315,7 +1915,14 @@ func decodeImageRowsSRGBRow8(ctx context.Context, out8 *image.NRGBA, streamEnc *
 				case *image.CMYK:
 					copy(srcRow, s.Pix[s.PixOffset(0, y):s.PixOffset(0, y)+w*4])
 				case *packedCMYKImage:
-					copy(srcRow, s.data[y*s.stride:y*s.stride+w*4])
+					rawRow := s.data[y*s.stride : y*s.stride+w*4]
+					if s.inverted {
+						for idx := range srcRow[:w*4] {
+							srcRow[idx] = ^rawRow[idx]
+						}
+					} else {
+						copy(srcRow, rawRow)
+					}
 				default:
 					extracted := false
 					if jpxSrc != nil {
@@ -5532,8 +2139,124 @@ func decodeImageRowsSRGBRow8(ctx context.Context, out8 *image.NRGBA, streamEnc *
 	return true, nil
 }
 
+// premulNRGBAInPlace 使用与gfxgo一致的精确div255公式将非预乘NRGBA像素缓冲区原地预乘为PixelRGBA8Premul
+// 入参: pix 像素缓冲区, stride 行字节跨度, w 宽度, h 高度
+func premulNRGBAInPlace(pix []byte, stride, w, h int) {
+	for y := 0; y < h; y++ {
+		row := pix[y*stride : y*stride+w*4]
+		for off := 0; off < w*4; off += 4 {
+			a := row[off+3]
+			if a == 255 {
+				continue
+			}
+			if a == 0 {
+				row[off], row[off+1], row[off+2] = 0, 0, 0
+				continue
+			}
+			ua := uint32(a)
+			r := uint32(row[off]) * ua
+			g := uint32(row[off+1]) * ua
+			b := uint32(row[off+2]) * ua
+			row[off] = uint8((r + 1 + (r >> 8)) >> 8)
+			row[off+1] = uint8((g + 1 + (g >> 8)) >> 8)
+			row[off+2] = uint8((b + 1 + (b >> 8)) >> 8)
+		}
+	}
+}
+
+// downsamplePremultipliedToSurface 按预乘透明度面积加权将8位设备样本图像直接写入池化gfxgo.Surface，跳过中间图像拷贝
+// 入参: ctx 取消Context, src 设备样本源图像, target 目标尺寸, maxBytes 流解压字节上限
+// 返回: *gfxgo.Surface 池化预乘表面, error 缓冲、超限或取消错误
+func downsamplePremultipliedToSurface(ctx context.Context, src *deviceSampleImage, target image.Point, maxBytes int64) (*gfxgo.Surface, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b := src.Bounds()
+	srcW, srcH := b.Dx(), b.Dy()
+	dstW, dstH := target.X, target.Y
+	if _, _, err := imageCompositeBufferSize(dstW, dstH, 4, maxBytes); err != nil {
+		return nil, err
+	}
+	surf, err := gfxgo.AcquireSurface(dstW, dstH, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
+	if err != nil {
+		return nil, err
+	}
+	clear(surf.Data[:dstH*surf.Stride])
+	out8 := &image.NRGBA{Pix: surf.Data[:dstH*surf.Stride], Stride: surf.Stride, Rect: image.Rect(0, 0, dstW, dstH)}
+	xStarts := downsampleBounds(srcW, dstW)
+	if !src.embedded && src.mask != nil && src.mask.source.Bounds() == b {
+		if _, handled, ferr := downsamplePremultipliedMask8(ctx, src, out8, xStarts, b, srcH, dstW, dstH, true); ferr != nil {
+			surf.Release()
+			return nil, ferr
+		} else if handled {
+			if err := ctx.Err(); err != nil {
+				surf.Release()
+				return nil, err
+			}
+			return surf, nil
+		}
+	}
+	for dy := 0; dy < dstH; dy++ {
+		if err := ctx.Err(); err != nil {
+			surf.Release()
+			return nil, err
+		}
+		y0, y1 := int(int64(dy)*int64(srcH)/int64(dstH)), int(int64(dy+1)*int64(srcH)/int64(dstH))
+		row8 := out8.Pix[dy*out8.Stride:]
+		for dx := 0; dx < dstW; dx++ {
+			if dx&255 == 255 {
+				if err := ctx.Err(); err != nil {
+					surf.Release()
+					return nil, err
+				}
+			}
+			x0, x1 := xStarts[dx], xStarts[dx+1]
+			var sumR, sumG, sumB, sumA uint64
+			for sy := y0; sy < y1; sy++ {
+				for sx := x0; sx < x1; sx++ {
+					if (sx-x0)&255 == 255 {
+						if err := ctx.Err(); err != nil {
+							surf.Release()
+							return nil, err
+						}
+					}
+					p := src.NRGBA64At(b.Min.X+sx, b.Min.Y+sy)
+					a := uint64(p.A >> 8)
+					sumR += uint64(p.R>>8) * a
+					sumG += uint64(p.G>>8) * a
+					sumB += uint64(p.B>>8) * a
+					sumA += a
+				}
+			}
+			if sumA == 0 {
+				continue
+			}
+			count := uint64(x1-x0) * uint64(y1-y0)
+			r := uint32((sumR + sumA/2) / sumA)
+			g := uint32((sumG + sumA/2) / sumA)
+			bl := uint32((sumB + sumA/2) / sumA)
+			a := uint32((sumA + count/2) / count)
+			di := dx * 4
+			if a == 255 {
+				row8[di], row8[di+1], row8[di+2], row8[di+3] = uint8(r), uint8(g), uint8(bl), 255
+			} else if a > 0 {
+				pr, pg, pb := r*a, g*a, bl*a
+				row8[di] = uint8((pr + 1 + (pr >> 8)) >> 8)
+				row8[di+1] = uint8((pg + 1 + (pg >> 8)) >> 8)
+				row8[di+2] = uint8((pb + 1 + (pb >> 8)) >> 8)
+				row8[di+3] = uint8(a)
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		surf.Release()
+		return nil, err
+	}
+	return surf, nil
+}
+
 // downsamplePremultipliedImage 按预乘透明度面积加权将设备样本图像缩放到目标尺寸
-// 入参: ctx 取消上下文, src 设备样本源图像, target 目标尺寸, maxBytes 流解压字节上限
+// 入参: ctx 取消Context, src 设备样本源图像, target 目标尺寸, maxBytes 流解压字节上限
 // 返回: image.Image 缩放后的非预乘图像, error 缓冲、超限或取消错误
 func downsamplePremultipliedImage(ctx context.Context, src *deviceSampleImage, target image.Point, maxBytes int64) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
@@ -5559,7 +2282,7 @@ func downsamplePremultipliedImage(ctx context.Context, src *deviceSampleImage, t
 		out16 = image.NewNRGBA64(rect)
 	}
 	if out8 != nil && !src.embedded && src.mask != nil && src.mask.source.Bounds() == b {
-		if fast, handled, err := downsamplePremultipliedMask8(ctx, src, out8, xStarts, b, srcH, dstW, dstH); err != nil {
+		if fast, handled, err := downsamplePremultipliedMask8(ctx, src, out8, xStarts, b, srcH, dstW, dstH, false); err != nil {
 			return nil, err
 		} else if handled {
 			return fast, ctx.Err()
@@ -5616,9 +2339,9 @@ func downsamplePremultipliedImage(ctx context.Context, src *deviceSampleImage, t
 }
 
 // downsamplePremultipliedMask8 为8位精确且含同尺寸灰度或1位紧凑遮罩的图像提供零装箱预乘降采样快路径
-// 入参: ctx 取消Context, src 设备样本源图像, out 目标8位非预乘图像, xStarts 列区间起止表, b 源边界, srcH 源高, dstW 目标宽, dstH 目标高
+// 入参: ctx 取消Context, src 设备样本源图像, out 目标8位输出图像, xStarts 列区间起止表, b 源边界, srcH 源高, dstW 目标宽, dstH 目标高, premulOut 是否直接写出预乘像素
 // 返回: image.Image 输出图像, bool 是否命中快路径, error 取消错误
-func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, out *image.NRGBA, xStarts []int, b image.Rectangle, srcH, dstW, dstH int) (image.Image, bool, error) {
+func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, out *image.NRGBA, xStarts []int, b image.Rectangle, srcH, dstW, dstH int, premulOut bool) (image.Image, bool, error) {
 	maskGray, isGrayMask := src.mask.source.(*image.Gray)
 	var maskPacked *packedGrayImage
 	var bitA0, bitA1 uint64
@@ -5646,6 +2369,7 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 	}
 	srcW := b.Dx()
 	var ycbcrSrc *image.YCbCr
+	var packedRGBSrc *packedRGB8Image
 	var nrgbaSrc *image.NRGBA
 	var rgbaSrc *image.RGBA
 	var graySrc *image.Gray
@@ -5655,6 +2379,8 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 	if src.palette == nil {
 		if ys, ok := src.source.(*image.YCbCr); ok && ys.Bounds() == b {
 			ycbcrSrc = ys
+		} else if pr, ok := src.source.(*packedRGB8Image); ok && pr.rect == b {
+			packedRGBSrc = pr
 		} else if ns, ok := src.source.(*image.NRGBA); ok && ns.Bounds() == b {
 			nrgbaSrc = ns
 		} else if rs, ok := src.source.(*image.RGBA); ok && rs.Bounds() == b {
@@ -5663,7 +2389,7 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 			graySrc = gs
 		}
 	}
-	if ycbcrSrc == nil && nrgbaSrc == nil && rgbaSrc == nil && graySrc == nil {
+	if ycbcrSrc == nil && packedRGBSrc == nil && nrgbaSrc == nil && rgbaSrc == nil && graySrc == nil {
 		if rs, ok := src.source.(*imageResample); ok && !rs.interpolate {
 			ob := rs.source.Bounds()
 			ow, oh := ob.Dx(), ob.Dy()
@@ -5695,6 +2421,9 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 			px, py := b.Min.X+sx, b.Min.Y+sy
 			r, g, bl := ycbcrToRGB8(ycbcrSrc.Y[ycbcrSrc.YOffset(px, py)], ycbcrSrc.Cb[ycbcrSrc.COffset(px, py)], ycbcrSrc.Cr[ycbcrSrc.COffset(px, py)])
 			return uint64(r), uint64(g), uint64(bl), maskA
+		case packedRGBSrc != nil:
+			off := sy*packedRGBSrc.stride + sx*3
+			return uint64(packedRGBSrc.data[off]), uint64(packedRGBSrc.data[off+1]), uint64(packedRGBSrc.data[off+2]), maskA
 		case nrgbaSrc != nil:
 			off := nrgbaSrc.PixOffset(b.Min.X+sx, b.Min.Y+sy)
 			return uint64(nrgbaSrc.Pix[off]), uint64(nrgbaSrc.Pix[off+1]), uint64(nrgbaSrc.Pix[off+2]), maskA
@@ -5797,6 +2526,42 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 								sA += a
 							}
 							sx++
+						}
+						acc[dx][0] += sR
+						acc[dx][1] += sG
+						acc[dx][2] += sB
+						acc[dx][3] += sA
+					}
+				case packedRGBSrc != nil:
+					sRow := packedRGBSrc.data[sy*packedRGBSrc.stride : sy*packedRGBSrc.stride+srcW*3]
+					for dx := 0; dx < dstW; dx++ {
+						x0, x1 := xStarts[dx], xStarts[dx+1]
+						var sR, sG, sB, sA uint64
+						sx := x0
+						for ; sx+4 <= x1; sx += 4 {
+							mv := binary.LittleEndian.Uint32(mRow[sx:])
+							if mv == skip4 {
+								continue
+							}
+							a0 := uint64(byte(mv) ^ maskXOR)
+							a1 := uint64(byte(mv>>8) ^ maskXOR)
+							a2 := uint64(byte(mv>>16) ^ maskXOR)
+							a3 := uint64(byte(mv>>24) ^ maskXOR)
+							off := sx * 3
+							sR += uint64(sRow[off])*a0 + uint64(sRow[off+3])*a1 + uint64(sRow[off+6])*a2 + uint64(sRow[off+9])*a3
+							sG += uint64(sRow[off+1])*a0 + uint64(sRow[off+4])*a1 + uint64(sRow[off+7])*a2 + uint64(sRow[off+10])*a3
+							sB += uint64(sRow[off+2])*a0 + uint64(sRow[off+5])*a1 + uint64(sRow[off+8])*a2 + uint64(sRow[off+11])*a3
+							sA += a0 + a1 + a2 + a3
+						}
+						for ; sx < x1; sx++ {
+							a := uint64(mRow[sx] ^ maskXOR)
+							if a != 0 {
+								off := sx * 3
+								sR += uint64(sRow[off]) * a
+								sG += uint64(sRow[off+1]) * a
+								sB += uint64(sRow[off+2]) * a
+								sA += a
+							}
 						}
 						acc[dx][0] += sR
 						acc[dx][1] += sG
@@ -6502,12 +3267,2512 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 				row8[di+3] = uint8((sumA + count/2) / count)
 			}
 		}
+		if premulOut {
+			premulNRGBAInPlace(row8, dstW*4, dstW, 1)
+		}
 	}
 	return out, true, nil
 }
 
-// paletteContext 在取消上下文内解析索引色查找表，保留原始索引样本供Decode和色键遮罩使用
-// 入参: ctx 取消上下文
+// release 幂等归还解码期间借用的流缓冲与像素表面句柄
+func (l *sampleLease) release() {
+	if l.buf != nil {
+		releaseStreamBuffer(l.buf)
+		l.buf = nil
+	}
+	if l.surf != nil {
+		l.surf.Release()
+		l.surf = nil
+	}
+	l.opaque = false
+}
+
+// moveToFront 将已存在缓存项移到LRU链头，调用方须持有互斥锁
+// 入参: entry 缓存项
+func (c *jbig2GlobalsCache) moveToFront(entry *jbig2GlobalsEntry) {
+	if c.head == entry {
+		return
+	}
+	if entry.prev != nil {
+		entry.prev.next = entry.next
+	}
+	if entry.next != nil {
+		entry.next.prev = entry.prev
+	}
+	if c.tail == entry {
+		c.tail = entry.prev
+	}
+	entry.prev = nil
+	entry.next = c.head
+	if c.head != nil {
+		c.head.prev = entry
+	}
+	c.head = entry
+	if c.tail == nil {
+		c.tail = entry
+	}
+}
+
+// evictOverBudget 淘汰最久未使用的JBIG2全局字典直至满足字节预算，调用方须持有互斥锁
+func (c *jbig2GlobalsCache) evictOverBudget() {
+	for c.used > c.budget && c.tail != nil {
+		victim := c.tail
+		c.tail = victim.prev
+		if c.tail != nil {
+			c.tail.next = nil
+		} else {
+			c.head = nil
+		}
+		victim.prev, victim.next = nil, nil
+		delete(c.entries, victim.ref)
+		c.used -= victim.size
+	}
+}
+
+// getRaw 查询已缓存的JBIG2全局字典原文并刷新LRU顺序
+// 入参: ref 全局字典对象引用
+// 返回: []byte 原文字节, bool 是否命中
+func (c *jbig2GlobalsCache) getRaw(ref Reference) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[ref]
+	if !ok || entry.raw == nil {
+		return nil, false
+	}
+	c.moveToFront(entry)
+	return entry.raw, true
+}
+
+// setRaw 写入JBIG2全局字典原文并按字节预算执行LRU淘汰
+// 入参: ref 全局字典对象引用, data 原文字节
+func (c *jbig2GlobalsCache) setRaw(ref Reference, data []byte) {
+	cost := max(int64(len(data)), 1)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cost > c.budget {
+		return
+	}
+	if entry, ok := c.entries[ref]; ok {
+		c.used -= entry.size
+		entry.raw = data
+		entry.size = cost
+		c.used += entry.size
+		c.moveToFront(entry)
+		c.evictOverBudget()
+		return
+	}
+	entry := &jbig2GlobalsEntry{ref: ref, raw: data, size: cost}
+	c.entries[ref] = entry
+	c.used += entry.size
+	c.moveToFront(entry)
+	c.evictOverBudget()
+}
+
+// getParsed 查询已缓存的JBIG2全局符号字典并刷新LRU顺序
+// 入参: ref 全局字典对象引用
+// 返回: *jbig2.Globals 已解析字典, bool 是否命中
+func (c *jbig2GlobalsCache) getParsed(ref Reference) (*jbig2.Globals, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[ref]
+	if !ok || entry.parsed == nil {
+		return nil, false
+	}
+	c.moveToFront(entry)
+	return entry.parsed, true
+}
+
+// setParsed 写入已解析的JBIG2全局符号字典并按字节预算执行LRU淘汰
+// 入参: ref 全局字典对象引用, parsed 已解析字典, rawLen 原始字节长度
+func (c *jbig2GlobalsCache) setParsed(ref Reference, parsed *jbig2.Globals, rawLen int) {
+	cost := max(int64(rawLen)*2, 4096)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cost > c.budget {
+		return
+	}
+	if entry, ok := c.entries[ref]; ok {
+		c.used -= entry.size
+		entry.parsed = parsed
+		entry.size = max(entry.size, cost)
+		c.used += entry.size
+		c.moveToFront(entry)
+		c.evictOverBudget()
+		return
+	}
+	entry := &jbig2GlobalsEntry{ref: ref, parsed: parsed, size: cost}
+	c.entries[ref] = entry
+	c.used += entry.size
+	c.moveToFront(entry)
+	c.evictOverBudget()
+}
+
+// HasMask 判断模板、显式、色键及JPEG2000/JXL内嵌遮罩，空引用不构成遮罩
+// 不解码像素，也不判断遮罩是否全不透明
+// 返回: bool 是否具有生效遮罩, error 引用或遮罩参数错误
+func (i *Image) HasMask() (bool, error) {
+	if i == nil {
+		return false, fmt.Errorf("missing image")
+	}
+	if i.reader != nil && i.reader.isClosed() {
+		return false, os.ErrClosed
+	}
+	if i.ImageMask {
+		return true, nil
+	}
+	if i.Stream == nil {
+		return false, fmt.Errorf("missing image stream")
+	}
+	mode, err := i.embeddedMaskMode(context.Background())
+	if err != nil || mode != 0 {
+		return mode != 0, err
+	}
+	object, _, err := i.maskObject()
+	return object != nil, err
+}
+
+// HasSoftMask 判断显式及JPEG2000/JXL内嵌软遮罩，不将硬遮罩当作软遮罩
+// 返回: bool 是否具有软遮罩, error 引用或遮罩参数错误
+func (i *Image) HasSoftMask() (bool, error) {
+	return i.HasSoftMaskContext(context.Background())
+}
+
+// HasSoftMaskContext 在取消Context内判断显式及JPEG2000/JXL内嵌软遮罩，不将硬遮罩当作软遮罩
+// 入参: ctx 取消Context
+// 返回: bool 是否具有软遮罩, error 引用、遮罩参数或取消错误
+func (i *Image) HasSoftMaskContext(ctx context.Context) (bool, error) {
+	if ctx == nil {
+		return false, fmt.Errorf("invalid image context")
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if i == nil {
+		return false, fmt.Errorf("missing image")
+	}
+	if i.reader != nil && i.reader.isClosed() {
+		return false, os.ErrClosed
+	}
+	if i.Stream == nil {
+		return false, fmt.Errorf("missing image stream")
+	}
+	mode, err := i.embeddedMaskMode(ctx)
+	if err != nil || mode != 0 {
+		return mode != 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if i.SoftMask == nil {
+		return false, nil
+	}
+	value, err := i.reader.resolveOptional(i.SoftMask)
+	if err != nil {
+		return false, err
+	}
+	return value != nil && value != Name("None"), ctx.Err()
+}
+
+// JBIG2File 无损封装可直接复用的单页JBIG2图像及全局段
+// 不适合直接复用的图像返回nil，调用DecodeImage可得到已应用颜色与遮罩的像素
+// 返回: []byte 完整JBIG2文件, error 解码参数或资源错误
+func (i *Image) JBIG2File() ([]byte, error) {
+	return i.JBIG2FileContext(context.Background())
+}
+
+// validateJBIG2FileHeader 校验PDF内JBIG2流是否含完整文件头，统一处理全局段冲突及严格模式拒收
+// 入参: data JBIG2编码数据, hasGlobals 是否配置JBIG2Globals
+// 返回: bool 是否含完整文件头, error 冲突或严格模式错误
+func (i *Image) validateJBIG2FileHeader(data []byte, hasGlobals bool) (bool, error) {
+	if !bytes.HasPrefix(data, jbig2FileHeader[:8]) {
+		return false, nil
+	}
+	if hasGlobals {
+		return false, fmt.Errorf("JBIG2 stream with file header cannot use JBIG2Globals")
+	}
+	if i.Warning == nil {
+		return false, fmt.Errorf("JBIG2 stream cannot contain file header")
+	}
+	i.Warning(Diagnostic{Message: "JBIG2 image contains a complete file header; retaining original file"})
+	return true, nil
+}
+
+// optionalNumberArray 解析可选定长有限数值数组，兼容未绑定阅读器的直构图像
+// 入参: object 数组或引用, count 期望长度
+// 返回: []float64 数值数组, bool 是否存在非空定义, error 解析、长度或非有限值错误
+func (i *Image) optionalNumberArray(object Object, count int) ([]float64, bool, error) {
+	value, err := i.reader.resolveOptional(object)
+	if err != nil || value == nil {
+		return nil, false, err
+	}
+	array, ok := value.(Array)
+	if !ok || len(array) != count {
+		return nil, false, fmt.Errorf("expected %d numbers", count)
+	}
+	values := make([]float64, count)
+	for n, item := range array {
+		resolved, err := i.reader.resolveOptional(item)
+		if err != nil {
+			return nil, false, err
+		}
+		switch num := resolved.(type) {
+		case Integer:
+			values[n] = float64(num)
+		case Real:
+			values[n] = float64(num)
+		default:
+			return nil, false, fmt.Errorf("expected number")
+		}
+		if math.IsNaN(values[n]) || math.IsInf(values[n], 0) {
+			return nil, false, fmt.Errorf("invalid numeric value")
+		}
+	}
+	return values, true, nil
+}
+
+// JBIG2FileContext 无损封装单页JBIG2，前置过滤器与全局段解码期间检查取消
+// 入参: ctx 取消Context
+// 返回: []byte 完整JBIG2文件或空值, error 参数、编码或取消错误
+func (i *Image) JBIG2FileContext(ctx context.Context) ([]byte, error) {
+	if ctx == nil || i == nil || i.Stream == nil {
+		return nil, fmt.Errorf("invalid image context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if i.reader != nil && i.reader.isClosed() {
+		return nil, os.ErrClosed
+	}
+	if i.ImageMask || i.BitsPerComponent != 1 || normalizeDeviceColorSpace(i.ColorSpace) != Name("DeviceGray") || len(i.Decode) != 0 || i.Stream.Dictionary["Matte"] != nil {
+		return nil, nil
+	}
+	masked, err := i.HasMask()
+	if err != nil || masked {
+		return nil, err
+	}
+	encoded, params, err := i.encodedFileContext(ctx, "JBIG2Decode")
+	if err != nil {
+		return nil, err
+	}
+	if encoded == nil {
+		return nil, nil
+	}
+	globalsObj := params["JBIG2Globals"]
+	if globalsObj != nil {
+		resolved, err := i.reader.resolveOptional(globalsObj)
+		if err != nil {
+			return nil, err
+		}
+		if resolved == nil {
+			globalsObj = nil
+		}
+	}
+	hasHeader, err := i.validateJBIG2FileHeader(encoded, globalsObj != nil)
+	if err != nil {
+		return nil, err
+	}
+	var globals []byte
+	if globalsObj != nil {
+		globals, err = i.jbig2GlobalsRaw(ctx, globalsObj)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	data := encoded
+	if !hasHeader {
+		data = make([]byte, 0, len(jbig2FileHeader)+len(globals)+len(encoded))
+		data = append(data, jbig2FileHeader...)
+		data = append(data, globals...)
+		data = append(data, encoded...)
+	}
+	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
+	config, err := jbig2.DecodeConfigBytesWithOptions(data, i.jbig2DecodeOptions(ctx, maxBytes))
+	if err != nil {
+		return nil, wrapJBIG2Error(err)
+	}
+	if config.Width != i.Width || config.Height != i.Height {
+		return nil, fmt.Errorf("JBIG2 dimensions differ from image dictionary")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// encodedFileContext 解析图像过滤器链，仅解码末级图像编码之前的通用过滤器
+// 入参: ctx 取消Context, terminal 末级图像过滤器
+// 返回: []byte 图像编码或空值, Dictionary 末级参数, error 编码或取消错误
+func (i *Image) encodedFileContext(ctx context.Context, terminal Name) ([]byte, Dictionary, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	filters, params, err := i.Stream.filterChain(i.reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(filters) == 0 || filters[len(filters)-1] != terminal {
+		return nil, nil, nil
+	}
+	data := i.Stream.Data
+	if len(filters) > 1 {
+		warning := i.Warning
+		if warning == nil && i.reader != nil {
+			warning = i.reader.warning
+		}
+		prefix := Stream{Dictionary: Dictionary{"Filter": filters[:len(filters)-1], "DecodeParms": params[:len(params)-1]}, Data: data}
+		data, err = prefix.decodeWith(ctx, i.reader, warning, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if data == nil {
+		data = []byte{}
+	}
+	dict, _ := params[len(params)-1].(Dictionary)
+	return data, dict, nil
+}
+
+// renderingIntent 取得图像有效渲染意图，支持直接构造的图像及间接字典值
+// 返回: Name 渲染意图, error 解析或类型错误
+func (i *Image) renderingIntent() (Name, error) {
+	if i.Intent != "" {
+		return normalizeRenderingIntent(i.Intent), nil
+	}
+	value, err := i.reader.resolveOptional(i.Stream.Dictionary["Intent"])
+	if err != nil {
+		return "", err
+	}
+	if value == nil {
+		return "RelativeColorimetric", nil
+	}
+	intent, ok := value.(Name)
+	if !ok {
+		return "", fmt.Errorf("invalid image rendering intent")
+	}
+	return normalizeRenderingIntent(intent), nil
+}
+
+// DecodeImage 应用Decode映射及颜色空间变换，合成遮罩后返回非预乘透明图像
+// 模板图像返回映射后的灰度样本，当前填充色由页面使用方应用
+// 异尺寸遮罩按单位方形对齐，输出尺寸取各轴较大的采样数以保留边缘精度
+// 返回: image.Image 解码图像, error 错误信息
+func (i *Image) DecodeImage() (image.Image, error) {
+	return i.DecodeImageContext(context.Background())
+}
+
+// DecodeImageContext 解码图像及遮罩，在读取和逐行映射之间检查取消
+// 返回图像的后续延迟采样由调用方管理，不持有取消Context
+// 入参: ctx 取消Context
+// 返回: image.Image 解码图像, error 解码或取消错误
+func (i *Image) DecodeImageContext(ctx context.Context) (image.Image, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("invalid image context")
+	}
+	result, err := i.decodeImage(ctx, nil, false)
+	if canceled := ctx.Err(); canceled != nil {
+		return nil, canceled
+	}
+	return result, err
+}
+
+// DecodeImage16Context 解码图像及遮罩并保留色彩管理与混合后的16位精度
+// 入参: ctx 取消Context
+// 返回: image.Image 解码图像, error 解码或取消错误
+func (i *Image) DecodeImage16Context(ctx context.Context) (image.Image, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("invalid image context")
+	}
+	result, err := i.decodeImageRows(ctx, nil, false, image.Point{}, nil, nil, nil, true)
+	if canceled := ctx.Err(); canceled != nil {
+		return nil, canceled
+	}
+	return result, err
+}
+
+// effectiveBitsPerComponent 校验并归一化图像分量位深，模板缺省按一位处理，JPEG2000与JXL按码流精度放行
+// 入参: flexibleDepth 末级过滤器是否为JPXDecode或JXLDecode
+// 返回: int 生效分量位深, error 非法位深错误
+func (i *Image) effectiveBitsPerComponent(flexibleDepth bool) (int, error) {
+	if i.ImageMask {
+		if i.BitsPerComponent == 0 || i.BitsPerComponent == 1 {
+			return 1, nil
+		}
+		return 0, fmt.Errorf("invalid stencil component depth")
+	}
+	if flexibleDepth {
+		if i.BitsPerComponent < 0 || i.BitsPerComponent > 38 {
+			return 0, fmt.Errorf("invalid image component depth")
+		}
+		return i.BitsPerComponent, nil
+	}
+	if i.BitsPerComponent != 1 && i.BitsPerComponent != 2 && i.BitsPerComponent != 4 && i.BitsPerComponent != 8 && i.BitsPerComponent != 16 {
+		return 0, fmt.Errorf("invalid image component depth")
+	}
+	return i.BitsPerComponent, nil
+}
+
+// jpxChannelDepths 从JPEG2000容器与码流头推导各颜色通道真实位深，供索引与色键范围计算
+// 入参: ctx 取消Context, components 期望颜色通道数, indexed 是否索引色图像
+// 返回: []int 各颜色通道真实位深, error 编码、精度或取消错误
+func (i *Image) jpxChannelDepths(ctx context.Context, components int, indexed bool) ([]int, error) {
+	data, _, err := i.encodedFileContext(ctx, "JPXDecode")
+	if err != nil {
+		return nil, err
+	}
+	code, err := jpxCodestream(data)
+	if err != nil {
+		return nil, err
+	}
+	_, _, count, err := jpxSize(code)
+	if err != nil {
+		return nil, err
+	}
+	mode, err := i.jpxMaskMode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	compBits, err := jpxCodestreamDepth(code, count)
+	if err != nil {
+		return nil, err
+	}
+	return jpxChannelPrecisions(data, compBits, components, i.Stream.Dictionary["ColorSpace"] != nil, indexed, mode != 0)
+}
+
+// DecodeSamples 解码原始图像样本，不应用Decode数组、遮罩或色彩管理
+// 返回的灰度值用于样本解释，不代表图像已完成页面合成
+// CMYK图像还原DCT分量，取消通用JPEG解码器的Adobe反相处理
+// 返回: image.Image 样本图像, error 错误信息
+func (i *Image) DecodeSamples() (image.Image, error) {
+	return i.DecodeSamplesContext(context.Background())
+}
+
+// DecodeSamplesContext 解码原始样本，在流读取及样本处理之间检查取消
+// JPEG2000解码过程中可取消，JBIG2内部运算完成后检查取消
+// 入参: ctx 取消Context
+// 返回: image.Image 独立原始样本, error 解码或取消错误
+func (i *Image) DecodeSamplesContext(ctx context.Context) (image.Image, error) {
+	return i.decodeSamplesRowsContext(ctx, image.Point{}, nil, 0)
+}
+
+// decodeSamplesRowsContext 解码原始样本，行输出时为JPEG2000保留有界解码窗口并执行流预算校验
+// 入参: ctx 取消Context, size 像素需求, rows 可选行解码资源, maxBytes 流解压字节上限
+// 返回: image.Image 原始样本, error 解码、超限或取消错误
+func (i *Image) decodeSamplesRowsContext(ctx context.Context, size image.Point, rows *imageRowContext, maxBytes int64) (image.Image, error) {
+	samples, lease, err := i.decodeSamplesRowsOwnedContext(ctx, size, rows, maxBytes, false)
+	if err != nil {
+		return nil, err
+	}
+	detachSampleLease(samples, &lease)
+	lease.release()
+	return samples, nil
+}
+
+// decodeSamplesRowsOwnedContext 解码原始样本并将可复用池缓冲与表面句柄所有权交由调用方管理，避免色彩转换中间样本产生垃圾堆分配
+// 入参: ctx 取消Context, size 像素需求, rows 可选行解码资源, maxBytes 流解压字节上限, allowRGBPacked 是否允许8位3通道以紧凑packedRGB8Image返回
+// 返回: image.Image 原始样本, sampleLease 关联池化资源句柄, error 解码、超限或取消错误
+func (i *Image) decodeSamplesRowsOwnedContext(ctx context.Context, size image.Point, rows *imageRowContext, maxBytes int64, allowRGBPacked bool) (image.Image, sampleLease, error) {
+	if ctx == nil || i == nil || i.Stream == nil {
+		return nil, sampleLease{}, fmt.Errorf("invalid image context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, sampleLease{}, err
+	}
+	if i.reader != nil && i.reader.isClosed() {
+		return nil, sampleLease{}, os.ErrClosed
+	}
+	if i.Width <= 0 || i.Height <= 0 {
+		return nil, sampleLease{}, fmt.Errorf("invalid image dimensions")
+	}
+	streamMax, _ := effectiveStreamLimits(i.reader, i.Stream)
+	if maxBytes <= 0 || streamMax > 0 && streamMax < maxBytes {
+		maxBytes = streamMax
+	}
+	var stackFilters [1]Object
+	var stackParams [1]Object
+	var filters, parameters Array
+	var err error
+	if singleName, singleDict, fast := i.Stream.fastSingleFilter(i.reader); fast {
+		if singleName != "" {
+			stackFilters[0] = singleName
+			if singleDict != nil {
+				stackParams[0] = singleDict
+			}
+			filters = stackFilters[:]
+			parameters = stackParams[:]
+		}
+	} else {
+		filters, parameters, err = i.Stream.filterChain(i.reader)
+		if err != nil {
+			return nil, sampleLease{}, err
+		}
+	}
+	terminal := Name("")
+	var terminalParams Dictionary
+	if len(filters) > 0 {
+		last := filters[len(filters)-1]
+		if last == Name("DCTDecode") || last == Name("JBIG2Decode") || last == Name("JPXDecode") || last == Name("JXLDecode") || last == Name("CCITTFaxDecode") {
+			terminal = last.(Name)
+			if parameters[len(filters)-1] != nil {
+				var ok bool
+				terminalParams, ok = parameters[len(filters)-1].(Dictionary)
+				if !ok {
+					return nil, sampleLease{}, fmt.Errorf("invalid image decode parameters")
+				}
+			}
+			filters = filters[:len(filters)-1]
+			parameters = parameters[:len(parameters)-1]
+		}
+	}
+	bits, err := i.effectiveBitsPerComponent(terminal == "JPXDecode" || terminal == "JXLDecode")
+	if err != nil {
+		return nil, sampleLease{}, err
+	}
+	if bits != i.BitsPerComponent {
+		normalized := *i
+		normalized.BitsPerComponent = bits
+		i = &normalized
+	}
+	target := image.Point{}
+	if size.X > 0 && size.Y > 0 {
+		bounded := boundedSampleSize(i.Width, i.Height, size)
+		if bounded.X < i.Width || bounded.Y < i.Height {
+			target = bounded
+		}
+	}
+	if terminal == "" && target != (image.Point{}) {
+		result, handled, err := i.downsampleRawStreamContext(ctx, filters, parameters, target, maxBytes)
+		if handled {
+			return result, sampleLease{}, err
+		}
+		if err != nil {
+			return nil, sampleLease{}, err
+		}
+	}
+	data := i.Stream.Data
+	var pooled *streamBuffer
+	var surf *gfxgo.Surface
+	sharedSrc := true
+	keepPooled := false
+	keepSurf := false
+	defer func() {
+		if !keepPooled {
+			releaseStreamBuffer(pooled)
+		}
+		if !keepSurf && surf != nil {
+			surf.Release()
+		}
+	}()
+	if terminal == "" || len(filters) != 0 {
+		var expectedHint int64
+		if terminal == "" {
+			if comps, cerr := i.rawSampleComponents(); cerr == nil {
+				if _, exp, serr := imageSampleSize(i.Width, i.Height, comps, i.BitsPerComponent); serr == nil {
+					expectedHint = int64(exp)
+					if len(parameters) > 0 {
+						if lastDict, ok := parameters[len(parameters)-1].(Dictionary); ok {
+							if pred, perr := integerDefault(lastDict, "Predictor", 1); perr == nil && pred >= 10 {
+								expectedHint += int64(i.Height)
+							}
+						}
+					}
+				}
+			}
+		}
+		pooled, data, err = i.Stream.decodePooledChain(ctx, filters, parameters, i.reader, i.Warning, 0, 0, expectedHint)
+		if err != nil {
+			if errors.Is(err, ErrStreamLimitExceeded) {
+				return nil, sampleLease{}, err
+			}
+			if terminal == "" {
+				recovered, recErr := i.recoverArrayPredictorSamplesContext(ctx, filters, parameters, err)
+				if recErr != nil || target == (image.Point{}) {
+					return recovered, sampleLease{}, recErr
+				}
+				ds, derr := downsampleDecodedImage(ctx, recovered, target, maxBytes)
+				return ds, sampleLease{}, derr
+			}
+			return nil, sampleLease{}, err
+		}
+		sharedSrc = len(filters) == 0 || (len(filters) == 1 && filters[0] == Name("Crypt"))
+	}
+	var result image.Image
+	dimensionsRecovered := false
+	downsampled := false
+	switch terminal {
+	case "CCITTFaxDecode":
+		result, err = i.ccittSamplesContext(ctx, data, terminalParams)
+	case "DCTDecode":
+		result, surf, err = i.jpegSamplesSizeOwnedContext(ctx, data, terminalParams, target)
+		if err != nil {
+			return nil, sampleLease{}, err
+		}
+		keepSurf = surf != nil
+		downsampled = target != (image.Point{})
+	case "JBIG2Decode":
+		if i.BitsPerComponent != 1 {
+			return nil, sampleLease{}, fmt.Errorf("invalid JBIG2 component depth")
+		}
+		if _, _, err := imageCompositeBufferSize(i.Width, i.Height, 1, maxBytes); err != nil {
+			return nil, sampleLease{}, err
+		}
+		globalsObj := terminalParams["JBIG2Globals"]
+		if globalsObj != nil {
+			resolved, err := i.reader.resolveOptional(globalsObj)
+			if err != nil {
+				return nil, sampleLease{}, err
+			}
+			if resolved == nil {
+				globalsObj = nil
+			}
+		}
+		if _, err := i.validateJBIG2FileHeader(data, globalsObj != nil); err != nil {
+			return nil, sampleLease{}, err
+		}
+		opts := i.jbig2DecodeOptions(ctx, maxBytes)
+		var parsedGlobals *jbig2.Globals
+		if globalsObj != nil {
+			parsedGlobals, err = i.jbig2GlobalsParsed(ctx, globalsObj, opts)
+			if err != nil {
+				return nil, sampleLease{}, wrapJBIG2Error(err)
+			}
+		}
+		decoder, err := jbig2.NewDecoderBytesWithParsedGlobalsAndOptions(data, parsedGlobals, opts)
+		if err != nil {
+			return nil, sampleLease{}, wrapJBIG2Error(err)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, sampleLease{}, err
+		}
+		bm, packErr := decoder.DecodePacked()
+		if packErr == nil {
+			pix := bm.Pix
+			if bm.Inverted {
+				idx := 0
+				for ; idx+8 <= len(pix); idx += 8 {
+					binary.LittleEndian.PutUint64(pix[idx:], ^binary.LittleEndian.Uint64(pix[idx:]))
+				}
+				for ; idx < len(pix); idx++ {
+					pix[idx] = ^pix[idx]
+				}
+			}
+			result = &packedGrayImage{
+				data:   pix,
+				rect:   image.Rect(0, 0, bm.Width, bm.Height),
+				stride: bm.Stride,
+				depth:  1,
+			}
+		} else if errors.Is(packErr, jbig2.ErrColorPage) {
+			decoder, err = jbig2.NewDecoderBytesWithParsedGlobalsAndOptions(data, parsedGlobals, opts)
+			if err != nil {
+				return nil, sampleLease{}, wrapJBIG2Error(err)
+			}
+			result, err = decoder.DecodeNative()
+			if err != nil {
+				return nil, sampleLease{}, wrapJBIG2Error(err)
+			}
+		} else {
+			return nil, sampleLease{}, wrapJBIG2Error(packErr)
+		}
+		bounds := result.Bounds()
+		if i.Warning != nil && (bounds.Dx() != i.Width || bounds.Dy() != i.Height) {
+			info, ok := decoder.GetDocument().GetPageInfo(0)
+			if !ok || uint64(info.Width) != uint64(bounds.Dx()) || (info.Height != 0xFFFFFFFF && uint64(info.Height) != uint64(bounds.Dy())) {
+				return nil, sampleLease{}, fmt.Errorf("JBIG2 decoded dimensions differ from coded page information")
+			}
+			if bounds.Dx() <= 0 || bounds.Dy() <= 0 || bounds.Dx() > jpegRecoveryPixelLimit/bounds.Dy() {
+				return nil, sampleLease{}, fmt.Errorf("JBIG2 dimension recovery exceeds sample budget")
+			}
+			if err := jbig2SinglePageContext(ctx, data); err != nil {
+				return nil, sampleLease{}, err
+			}
+			i.Warning(Diagnostic{Message: fmt.Sprintf("JBIG2 dimensions differ from image dictionary %dx%d; retaining complete coded image dimensions %dx%d", i.Width, i.Height, bounds.Dx(), bounds.Dy())})
+			dimensionsRecovered = true
+		}
+	case "JPXDecode":
+		if pooled != nil && rows != nil {
+			owned := make([]byte, len(data))
+			copy(owned, data)
+			releaseStreamBuffer(pooled)
+			pooled = nil
+			data = owned
+		}
+		cmyk := normalizeDeviceColorSpace(i.ColorSpace) == Name("DeviceCMYK")
+		result, err = i.jpxSamplesRowsContext(ctx, data, cmyk, size, rows, maxBytes)
+		downsampled = size.X > 0 && size.Y > 0
+	case "JXLDecode":
+		result, err = i.jxlSamplesContext(ctx, data, target, maxBytes)
+		downsampled = target != (image.Point{})
+	default:
+		var borrowed bool
+		result, borrowed, err = i.rawSamplesSizeBorrowed(ctx, data, target, maxBytes, pooled, sharedSrc, allowRGBPacked)
+		keepPooled = borrowed && err == nil
+		downsampled = target != (image.Point{})
+	}
+	if canceled := ctx.Err(); canceled != nil {
+		keepPooled = false
+		keepSurf = false
+		return nil, sampleLease{}, canceled
+	}
+	if err != nil {
+		keepPooled = false
+		keepSurf = false
+		return nil, sampleLease{}, err
+	}
+	if !dimensionsRecovered && !downsampled && (result.Bounds().Dx() != i.Width || result.Bounds().Dy() != i.Height) && (i.Warning == nil || terminal != "DCTDecode" && terminal != "JPXDecode" && terminal != "JXLDecode") {
+		keepPooled = false
+		keepSurf = false
+		return nil, sampleLease{}, fmt.Errorf("decoded image dimensions differ from dictionary")
+	}
+	if !downsampled && target != (image.Point{}) {
+		dst := boundedSampleSize(result.Bounds().Dx(), result.Bounds().Dy(), target)
+		if dst.X < result.Bounds().Dx() || dst.Y < result.Bounds().Dy() {
+			result, err = downsampleDecodedImage(ctx, result, dst, maxBytes)
+			if err != nil {
+				keepPooled = false
+				keepSurf = false
+				return nil, sampleLease{}, err
+			}
+			keepPooled = false
+			keepSurf = false
+		}
+	}
+	var lease sampleLease
+	if keepPooled {
+		lease.buf = pooled
+	}
+	if keepSurf && surf != nil {
+		lease.surf = surf
+		lease.opaque = surf.Opaque
+	}
+	return result, lease, nil
+}
+
+// recoverArrayPredictorSamplesContext 仅在无效参数数组的PNG预测失败且原始样本完整时恢复单层Flate图像
+// 入参: ctx 取消Context, filters 生效过滤器, parameters 已解析参数, originalErr 原解码错误
+// 返回: image.Image 精确尺寸的原始样本, error 原错误、校验或取消错误
+func (i *Image) recoverArrayPredictorSamplesContext(ctx context.Context, filters, parameters Array, originalErr error) (image.Image, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if i.Warning == nil || i.reader == nil || len(filters) != 1 || filters[0] != Name("FlateDecode") || len(parameters) != 1 {
+		return nil, originalErr
+	}
+	filter, err := i.reader.Resolve(i.Stream.Dictionary["Filter"])
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := filter.(Name); !ok {
+		return nil, originalErr
+	}
+	value, err := i.reader.Resolve(i.Stream.Dictionary["DecodeParms"])
+	if err != nil {
+		return nil, err
+	}
+	array, ok := value.(Array)
+	if !ok || len(array) != 1 {
+		return nil, originalErr
+	}
+	params, ok := parameters[0].(Dictionary)
+	if !ok {
+		return nil, originalErr
+	}
+	predictor, err := integerDefault(params, "Predictor", 1)
+	if err != nil || predictor < 10 || predictor > 15 {
+		return nil, originalErr
+	}
+	components, err := i.ColorSpaceComponents()
+	if err != nil {
+		return nil, err
+	}
+	for key, expected := range map[Name]int{"Columns": i.Width, "Colors": components, "BitsPerComponent": i.BitsPerComponent} {
+		fallback := int64(1)
+		if key == "BitsPerComponent" {
+			fallback = 8
+		}
+		actual, err := integerDefault(params, key, fallback)
+		if err != nil || actual != int64(expected) {
+			return nil, originalErr
+		}
+	}
+	stride, expected, err := imageSampleSize(i.Width, i.Height, components, i.BitsPerComponent)
+	if err != nil {
+		return nil, originalErr
+	}
+	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
+	if maxBytes > 0 && int64(expected) > maxBytes {
+		return nil, fmt.Errorf("Flate %w", ErrStreamLimitExceeded)
+	}
+	if expected >= imageBufferLimit() {
+		return nil, originalErr
+	}
+	br := acquireBytesReader(i.Stream.Data)
+	decoder, err := acquireZlibReader(br)
+	if err != nil {
+		releaseBytesReader(br)
+		return nil, err
+	}
+	raw, err := readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: decoder}, int64(expected)+1), expected)
+	closeErr := decoder.Close()
+	releaseZlibReader(decoder)
+	releaseBytesReader(br)
+	if canceled := ctx.Err(); canceled != nil {
+		return nil, canceled
+	}
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	if len(raw) != expected {
+		return nil, originalErr
+	}
+	invalidFilter := false
+	for position := 0; position < len(raw); {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if raw[position] > 4 {
+			invalidFilter = true
+			break
+		}
+		if len(raw)-position <= stride+1 {
+			break
+		}
+		position += stride + 1
+	}
+	if !invalidFilter {
+		return nil, originalErr
+	}
+	validation := *i
+	validation.Warning = nil
+	samples, err := validation.rawSamples(ctx, raw)
+	if err != nil {
+		return nil, err
+	}
+	i.Warning(Diagnostic{Message: fmt.Sprintf("image Filter is a Name but DecodeParms is an array; PNG predictor failed, retaining complete unpredicted samples %dx%d with %d components at %d bits", i.Width, i.Height, components, i.BitsPerComponent)})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return samples, nil
+}
+
+// jbig2GlobalsRaw 读取并按对象引用缓存JBIG2全局字典流字节
+// 入参: ctx 取消Context, obj JBIG2Globals对象
+// 返回: []byte 全局字典字节, error 解析或解码错误
+func (i *Image) jbig2GlobalsRaw(ctx context.Context, obj Object) ([]byte, error) {
+	ref, isRef := obj.(Reference)
+	var cache *jbig2GlobalsCache
+	if i.reader != nil {
+		cache = i.reader.jbig2Globals
+	}
+	if isRef && cache != nil {
+		if cached, ok := cache.getRaw(ref); ok {
+			return cached, nil
+		}
+	}
+	value := obj
+	var err error
+	if i.reader != nil {
+		value, err = i.reader.Resolve(obj)
+		if err != nil {
+			return nil, err
+		}
+	} else if isRef {
+		return nil, fmt.Errorf("missing reader for JBIG2 globals")
+	}
+	stream, ok := value.(*Stream)
+	if !ok || stream == nil {
+		return nil, fmt.Errorf("invalid JBIG2 globals")
+	}
+	var data []byte
+	if i.reader != nil {
+		data, err = i.reader.DecodeStreamContext(ctx, stream)
+	} else {
+		data, err = stream.decodeWith(ctx, nil, i.Warning, 0)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if isRef && cache != nil {
+		cache.setRaw(ref, data)
+	}
+	return data, nil
+}
+
+// jbig2GlobalsParsed 解析并按对象引用缓存可复用的JBIG2全局符号字典
+// 入参: ctx 取消Context, obj JBIG2Globals对象, opts 解码选项
+// 返回: *jbig2.Globals 已解析全局字典, error 解析错误
+func (i *Image) jbig2GlobalsParsed(ctx context.Context, obj Object, opts *jbig2.DecodeOptions) (*jbig2.Globals, error) {
+	ref, isRef := obj.(Reference)
+	var cache *jbig2GlobalsCache
+	if i.reader != nil {
+		cache = i.reader.jbig2Globals
+	}
+	if isRef && cache != nil {
+		if cached, ok := cache.getParsed(ref); ok {
+			return cached, nil
+		}
+	}
+	raw, err := i.jbig2GlobalsRaw(ctx, obj)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	parsed, err := jbig2.ParseGlobalsWithOptions(raw, opts)
+	if err != nil {
+		return nil, err
+	}
+	if isRef && cache != nil {
+		cache.setParsed(ref, parsed, len(raw))
+	}
+	return parsed, nil
+}
+
+// jbig2DecodeOptions 构造带Context取消与流像素内存上限的JBIG2解码选项
+// 入参: ctx 取消Context, maxBytes 流解压字节上限
+// 返回: *jbig2.DecodeOptions 解码选项
+func (i *Image) jbig2DecodeOptions(ctx context.Context, maxBytes int64) *jbig2.DecodeOptions {
+	streamMax, _ := effectiveStreamLimits(i.reader, i.Stream)
+	if maxBytes <= 0 || streamMax > 0 && streamMax < maxBytes {
+		maxBytes = streamMax
+	}
+	platformLimit := uint64(imageBufferLimit())
+	var declared uint64
+	if i.Width > 0 && i.Height > 0 {
+		if uint64(i.Width) <= platformLimit/uint64(i.Height) {
+			declared = uint64(i.Width) * uint64(i.Height)
+		} else {
+			declared = platformLimit
+		}
+	}
+	const strictPixelFloor uint64 = 1 << 20
+	if budget := imageCompositeBudget(maxBytes); budget > 0 {
+		limit := min(platformLimit, uint64(budget))
+		var maxPixels uint64
+		var maxMemory uint64
+		if i.Warning == nil {
+			maxPixels = min(limit, max(declared, strictPixelFloor))
+			maxMemory = min(limit, max(maxPixels*2, uint64(8<<20)))
+		} else {
+			maxPixels = min(limit, max(declared, uint64(jpegRecoveryPixelLimit)))
+			maxMemory = limit
+		}
+		return &jbig2.DecodeOptions{
+			Context: ctx,
+			Limits: jbig2.Limits{
+				MaxInputBytes:        limit,
+				MaxDecompressedBytes: limit,
+				MaxSegmentBytes:      limit,
+				MaxPixels:            maxPixels,
+				MaxMemoryBytes:       maxMemory,
+			},
+		}
+	}
+	maxPixels := max(declared, uint64(jpegRecoveryPixelLimit))
+	if i.Warning == nil {
+		maxPixels = max(declared, strictPixelFloor)
+	}
+	maxPixels = min(maxPixels, min(platformLimit, uint64(1<<30)))
+	maxMemoryFloor := uint64(256 << 20)
+	if i.Warning == nil {
+		maxMemoryFloor = uint64(16 << 20)
+	}
+	maxMemory := min(platformLimit, max(maxPixels*2, maxMemoryFloor))
+	maxMemory = min(maxMemory, uint64(512<<20))
+	return &jbig2.DecodeOptions{
+		Context: ctx,
+		Limits: jbig2.Limits{
+			MaxInputBytes:        min(platformLimit, uint64(256<<20)),
+			MaxDecompressedBytes: min(platformLimit, uint64(256<<20)),
+			MaxSegmentBytes:      min(platformLimit, uint64(256<<20)),
+			MaxPixels:            maxPixels,
+			MaxMemoryBytes:       maxMemory,
+		},
+	}
+}
+
+// decodeImage 共用解码、遮罩和预混合恢复流程，按需保留颜色分量
+// 入参: ctx 取消Context, target 可选分量输出, sampled 是否按需访问设备色分量
+// 返回: image.Image 显示图像，分量模式下为空, error 解码错误
+func (i *Image) decodeImage(ctx context.Context, target *ImageComponents, sampled bool) (image.Image, error) {
+	return i.decodeImageSize(ctx, target, sampled, image.Point{})
+}
+
+// decodeImageSize 共用颜色和遮罩解释，按显式像素需求对主图、遮罩及索引色分级降采样
+// 入参: ctx 取消Context, target 可选分量输出, sampled 延迟分量采样, size 显式像素需求
+// 返回: image.Image 显示图像，分量模式下为空, error 解码错误
+func (i *Image) decodeImageSize(ctx context.Context, target *ImageComponents, sampled bool, size image.Point) (image.Image, error) {
+	return i.decodeImageOutput(ctx, target, sampled, size, nil)
+}
+
+// decodeImageForRender 面向8位页面光栅化路径解码图像，避免8位常规与色彩管理图像升格16位NRGBA64
+// 入参: ctx 取消Context, size 可选目标像素尺寸
+// 返回: image.Image 适配渲染的像素图像, error 解码错误
+func (i *Image) decodeImageForRender(ctx context.Context, size image.Point) (image.Image, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("invalid image context")
+	}
+	return i.decodeImageRows(ctx, nil, false, size, nil, nil, nil, false)
+}
+
+// decodeImageForRenderOwned 面向8位页面光栅化路径解码图像并移交可池化表面句柄，供整页渲染结束后统一归还
+// 入参: ctx 取消Context, size 可选目标像素尺寸
+// 返回: image.Image 适配渲染的像素图像, *gfxgo.Surface 关联池化表面句柄, bool 表面是否可直接作为渲染源, error 解码错误
+func (i *Image) decodeImageForRenderOwned(ctx context.Context, size image.Point) (image.Image, *gfxgo.Surface, bool, error) {
+	if ctx == nil {
+		return nil, nil, false, fmt.Errorf("invalid image context")
+	}
+	var ownedSurf *gfxgo.Surface
+	var direct bool
+	img, err := i.decodeImageRowsOwned(ctx, nil, false, size, nil, nil, nil, false, &ownedSurf, &direct)
+	if err != nil {
+		if ownedSurf != nil {
+			ownedSurf.Release()
+		}
+		return nil, nil, false, err
+	}
+	return img, ownedSurf, direct, nil
+}
+
+// decodeImageOutput 共用颜色、遮罩及分量解释，可按行写出校准色图像
+// 入参: ctx 取消Context, target 可选分量输出, sampled 延迟分量采样, size 显式像素需求, writer 可选PNG输出流
+// 返回: image.Image 显示图像，分量或行输出模式下为空, error 解码或写入错误
+func (i *Image) decodeImageOutput(ctx context.Context, target *ImageComponents, sampled bool, size image.Point, writer io.Writer) (image.Image, error) {
+	var rows *imageRowContext
+	if writer != nil {
+		rows = &imageRowContext{}
+		defer rows.close()
+	}
+	result, err := i.decodeImageRows(ctx, target, sampled, size, writer, rows, nil, false)
+	if err != nil || result == nil || writer == nil {
+		return result, err
+	}
+	return nil, EncodePNG(ctx, writer, result)
+}
+
+// decodeImageRows 共用颜色和遮罩处理，行输出及其遮罩共享解码资源
+// 入参: ctx 取消Context, target 可选分量输出, sampled 延迟分量采样, size 像素需求, writer 可选PNG输出流, rows 可选行解码资源, probe 可选遮罩不透明单遍探测, force16 是否强制保留16位输出精度
+// 返回: image.Image 显示图像，直接输出时为空, error 解码或写入错误
+func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sampled bool, size image.Point, writer io.Writer, rows *imageRowContext, probe *maskOpaqueProbe, force16 bool) (image.Image, error) {
+	return i.decodeImageRowsOwned(ctx, target, sampled, size, writer, rows, probe, force16, nil, nil)
+}
+
+// decodeImageRowsOwned 共用颜色和遮罩处理并在调用方接管时零拷贝移交底层池化gfxgo.Surface所有权
+// 入参: ctx 取消Context, target 可选分量输出, sampled 延迟分量采样, size 像素需求, writer 可选PNG输出流, rows 可选行解码资源, probe 可选遮罩不透明单遍探测, force16 是否强制保留16位输出精度, outSurf 可选接收池化表面指针, outSurfDirect 可选直通渲染表面标记
+// 返回: image.Image 显示图像，直接输出时为空, error 解码或写入错误
+func (i *Image) decodeImageRowsOwned(ctx context.Context, target *ImageComponents, sampled bool, size image.Point, writer io.Writer, rows *imageRowContext, probe *maskOpaqueProbe, force16 bool, outSurf **gfxgo.Surface, outSurfDirect *bool) (image.Image, error) {
+	if i == nil || i.Stream == nil {
+		return nil, fmt.Errorf("missing image source")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if i.reader != nil && i.reader.isClosed() {
+		return nil, os.ErrClosed
+	}
+	if i.Width <= 0 || i.Height <= 0 {
+		return nil, fmt.Errorf("invalid image dimensions")
+	}
+	filters, _, err := i.Stream.filterChain(i.reader)
+	if err != nil {
+		return nil, err
+	}
+	isJPX := len(filters) != 0 && filters[len(filters)-1] == Name("JPXDecode")
+	isJXL := len(filters) != 0 && filters[len(filters)-1] == Name("JXLDecode")
+	bits, err := i.effectiveBitsPerComponent(isJPX || isJXL)
+	if err != nil {
+		return nil, err
+	}
+	if isJXL && bits == 0 {
+		data, _, jerr := i.encodedFileContext(ctx, "JXLDecode")
+		if jerr != nil {
+			return nil, jerr
+		}
+		maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
+		info, jerr := i.jxlInfoContext(ctx, data, maxBytes)
+		if jerr != nil {
+			return nil, jerr
+		}
+		bits = jxlBitDepth(info.BitDepth)
+	}
+	normalizedSpace := normalizeDeviceColorSpace(i.ColorSpace)
+	_, wasArray := i.ColorSpace.(Array)
+	_, isName := normalizedSpace.(Name)
+	if bits != i.BitsPerComponent || wasArray && isName {
+		normalized := *i
+		normalized.BitsPerComponent = bits
+		normalized.ColorSpace = normalizedSpace
+		i = &normalized
+	}
+	if target == nil && !i.ImageMask && i.reader != nil {
+		none, err := i.reader.colorSpaceNoneContext(ctx, i.ColorSpace, i.effectiveColorSpace)
+		if err != nil {
+			return nil, err
+		}
+		if none {
+			maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
+			if _, _, err := imageCompositeBufferSize(i.Width, i.Height, 8, maxBytes); err != nil {
+				return nil, err
+			}
+			return &emptySampleImage{rect: image.Rect(0, 0, i.Width, i.Height)}, nil
+		}
+	}
+	palette, err := i.paletteContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	components := 0
+	var calibrated *calRGBSpace
+	var lab *labSpace
+	var profile *iccColorSpace
+	var separation *separationSpace
+	var deviceN *deviceNSpace
+	switch i.ColorSpace {
+	case Name("DeviceGray"):
+		components = 1
+	case Name("DeviceRGB"):
+		components = 3
+	case Name("DeviceCMYK"):
+		components = 4
+	}
+	if space, ok := i.ColorSpace.(Array); ok && len(space) == 2 && space[0] == Name("CalRGB") {
+		calibrated, err = i.reader.readCalRGB(space)
+		if err != nil {
+			return nil, err
+		}
+		components = 3
+	}
+	if space, ok := i.ColorSpace.(Array); ok && len(space) == 2 && space[0] == Name("Lab") {
+		lab, err = i.reader.readLab(space)
+		if err != nil {
+			return nil, err
+		}
+		components = 3
+	}
+	if space, ok := i.ColorSpace.(Array); ok && len(space) == 2 && space[0] == Name("CalGray") {
+		calibrated, err = i.reader.readCalGray(space)
+		if err != nil {
+			return nil, err
+		}
+		components = 1
+	}
+	if space, ok := i.ColorSpace.(Array); ok && len(space) == 2 && space[0] == Name("ICCBased") {
+		profile, err = i.reader.readICCSourceSpaceContext(ctx, space, i.effectiveColorSpace)
+		if err != nil {
+			return nil, err
+		}
+		components = profile.components()
+	}
+	if space, ok := i.ColorSpace.(Array); ok && len(space) == 4 && space[0] == Name("Separation") {
+		separation, err = i.reader.readSeparationSpaceContext(ctx, space, i.effectiveColorSpace, 0)
+		if err != nil {
+			return nil, err
+		}
+		components = 1
+	}
+	if i.ImageMask {
+		components = 1
+	}
+	if space, ok := i.ColorSpace.(Array); ok && len(space) > 0 && space[0] == Name("DeviceN") {
+		deviceN, err = i.reader.readDeviceNSpaceContext(ctx, space, i.effectiveColorSpace, 0)
+		if err != nil {
+			return nil, err
+		}
+		components = deviceN.components
+	}
+	if palette != nil {
+		components = 1
+	}
+	if components == 0 {
+		return nil, &UnsupportedError{Feature: "image color space"}
+	}
+	var displaySpace *ColorSpace
+	ensureDisplaySpace := func() (*ColorSpace, error) {
+		if displaySpace != nil {
+			return displaySpace, nil
+		}
+		if palette != nil || deviceN != nil || separation != nil || lab != nil {
+			return nil, nil
+		}
+		if calibrated != nil {
+			var cerr error
+			displaySpace, cerr = calibratedSpaceFrom(calibrated, components == 1)
+			if cerr != nil {
+				return nil, cerr
+			}
+			return displaySpace, nil
+		}
+		displaySpace = &ColorSpace{Model: map[int]Name{1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK"}[components], profile: profile}
+		return displaySpace, nil
+	}
+	embeddedMask, err := i.embeddedMaskMode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if embeddedMask == 2 && palette != nil {
+		return nil, fmt.Errorf("invalid Matte for Indexed image")
+	}
+	intent, err := i.renderingIntent()
+	if err != nil {
+		return nil, err
+	}
+	ranges := make([]float64, components*2)
+	for c := 0; c < components; c++ {
+		ranges[c*2+1] = 1
+	}
+	if lab != nil {
+		copy(ranges, []float64{0, 100, lab.rangeAB[0], lab.rangeAB[1], lab.rangeAB[2], lab.rangeAB[3]})
+	}
+	if profile != nil {
+		bounds := profile.sourceRanges()
+		copy(ranges, bounds[:components*2])
+	}
+	var channelDepths []int
+	var channelMaxima []float64
+	if isJPX {
+		needDepth := palette != nil
+		if !needDepth && embeddedMask == 0 && i.Mask != nil {
+			maskObj, err := i.reader.resolveOptional(i.Mask)
+			if err != nil {
+				return nil, err
+			}
+			_, needDepth = maskObj.(Array)
+		}
+		if needDepth {
+			channelDepths, err = i.jpxChannelDepths(ctx, components, palette != nil)
+			if err != nil {
+				return nil, err
+			}
+			maxBits := 0
+			channelMaxima = make([]float64, len(channelDepths))
+			for c, depth := range channelDepths {
+				maxBits = max(maxBits, depth)
+				channelMaxima[c] = imageSampleMaximum(depth)
+			}
+			if maxBits != 0 {
+				bits = maxBits
+				if bits != i.BitsPerComponent {
+					normalized := *i
+					normalized.BitsPerComponent = bits
+					i = &normalized
+				}
+			}
+		}
+	}
+	limits := append([]float64(nil), ranges...)
+	if palette != nil {
+		ranges[1] = imageSampleMaximum(bits)
+	}
+	defaultDecode := true
+	decode := i.Decode
+	if len(decode) != 0 && !i.ImageMask && isJPX {
+		decode = nil
+	}
+	if len(decode) != 0 {
+		if len(decode) != len(ranges) {
+			if i.Warning == nil {
+				return nil, fmt.Errorf("invalid image Decode array")
+			}
+			if len(decode) < len(ranges) {
+				i.Warning(Diagnostic{Message: "image Decode array too short; using default component ranges"})
+				decode = nil
+			} else {
+				i.Warning(Diagnostic{Message: "image Decode array too long; retaining declared color component ranges"})
+				decode = decode[:len(ranges)]
+			}
+		}
+		for n, value := range decode {
+			resolved, err := i.reader.resolveOptional(value)
+			if err != nil {
+				return nil, fmt.Errorf("invalid image Decode value")
+			}
+			var v float64
+			switch num := resolved.(type) {
+			case Integer:
+				v = float64(num)
+			case Real:
+				v = float64(num)
+			default:
+				return nil, fmt.Errorf("invalid image Decode value")
+			}
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				return nil, fmt.Errorf("invalid image Decode value")
+			}
+			defaultDecode = defaultDecode && v == ranges[n]
+			ranges[n] = v
+		}
+	}
+	if target != nil || writer != nil {
+		size = image.Point{}
+	}
+	var maskImage *Image
+	var keys, matte []float64
+	var inverted bool
+	if embeddedMask == 0 {
+		var soft bool
+		maskImage, keys, soft, matte, err = i.prepareMask(ctx, components, channelDepths, palette != nil)
+		if err != nil {
+			return nil, err
+		}
+		inverted = !soft
+	}
+	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
+	if maskImage != nil {
+		if maskMax, _ := effectiveStreamLimits(maskImage.reader, maskImage.Stream); maskMax > 0 && (maxBytes == 0 || maskMax < maxBytes) {
+			maxBytes = maskMax
+		}
+	}
+	fullW, fullH := i.Width, i.Height
+	if maskImage != nil {
+		fullW, fullH = max(fullW, maskImage.Width), max(fullH, maskImage.Height)
+	}
+	outSize := image.Point{}
+	if size.X > 0 && size.Y > 0 {
+		candidate := scaledImageSize(fullW, fullH, size)
+		if candidate.X < fullW || candidate.Y < fullH {
+			outSize = candidate
+		}
+	}
+	var mask *imageResample
+	if maskImage != nil {
+		maskSize := image.Point{}
+		if outSize != (image.Point{}) {
+			if len(matte) != 0 {
+				maskSize = boundedSampleSize(maskImage.Width, maskImage.Height, outSize)
+			} else {
+				alignW := max(i.Width, outSize.X)
+				alignH := max(i.Height, outSize.Y)
+				if maskImage.Width > alignW || maskImage.Height > alignH {
+					maskSize = boundedSampleSize(maskImage.Width, maskImage.Height, image.Pt(alignW, alignH))
+				}
+			}
+		}
+		maskProbe := maskOpaqueProbe{inverted: inverted}
+		decoded, err := maskImage.decodeImageRows(ctx, nil, false, maskSize, nil, rows, &maskProbe, false)
+		if err != nil {
+			return nil, err
+		}
+		var opaque bool
+		if maskProbe.known {
+			opaque = maskProbe.opaque
+		} else {
+			opaque, err = imageMaskOpaque(ctx, decoded, inverted)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if opaque {
+			matte = nil
+			if size.X > 0 && size.Y > 0 {
+				candidate := scaledImageSize(i.Width, i.Height, size)
+				if candidate.X < i.Width || candidate.Y < i.Height {
+					outSize = candidate
+				} else {
+					outSize = image.Point{}
+				}
+			}
+		} else {
+			mask = &imageResample{source: decoded, bounds: decoded.Bounds(), interpolate: maskImage.Interpolate}
+		}
+	}
+	deferScale := outSize != (image.Point{}) && (mask != nil && len(matte) == 0 || len(keys) != 0 || embeddedMask == 1)
+	sampleSize := outSize
+	if deferScale || palette != nil {
+		sampleSize = image.Point{}
+	}
+	allowRGBPacked := target == nil && components == 3 && bits == 8 && (calibrated != nil || lab != nil || !defaultDecode || len(keys) != 0 || len(matte) != 0 || (deferScale && mask != nil && embeddedMask == 0) || (profile != nil && !(intent != "AbsoluteColorimetric" && profile.exactSRGB8())))
+	samples, lease, err := i.decodeSamplesRowsOwnedContext(ctx, sampleSize, rows, maxBytes, allowRGBPacked)
+	if err != nil {
+		return nil, err
+	}
+	defer lease.release()
+	if embeddedMask == 2 {
+		if parsed, ok, err := i.optionalNumberArray(i.Stream.Dictionary["Matte"], components); err != nil {
+			if isJXL {
+				return nil, fmt.Errorf("invalid JXL Matte: %w", err)
+			}
+			return nil, fmt.Errorf("invalid JPEG2000 Matte: %w", err)
+		} else if ok {
+			matte = parsed
+		} else {
+			matte = make([]float64, components)
+		}
+	}
+	sampleHasAlpha := false
+	if outSize != (image.Point{}) && !deferScale && palette != nil && len(keys) == 0 && embeddedMask == 0 && len(matte) == 0 {
+		sb := samples.Bounds()
+		if sb.Dx() > outSize.X || sb.Dy() > outSize.Y {
+			dst := boundedSampleSize(sb.Dx(), sb.Dy(), outSize)
+			var expanded image.Image
+			expanded, sampleHasAlpha, err = downsampleIndexedImage(ctx, samples, palette, ranges[0], ranges[1], dst, maxBytes)
+			if err != nil {
+				return nil, err
+			}
+			samples = expanded
+			lease.release()
+			palette = nil
+			components = 3
+			defaultDecode = true
+			calibrated, lab, profile, separation, deviceN = nil, nil, nil, nil, nil
+			ranges = []float64{0, 1, 0, 1, 0, 1}
+			limits = []float64{0, 1, 0, 1, 0, 1}
+			displaySpace = &ColorSpace{Model: "DeviceRGB"}
+		}
+	}
+	bounds := samples.Bounds()
+	var scaleTarget image.Point
+	if outSize != (image.Point{}) && !deferScale {
+		if mask == nil {
+			targetSize := boundedSampleSize(bounds.Dx(), bounds.Dy(), outSize)
+			bounds = image.Rect(0, 0, targetSize.X, targetSize.Y)
+		} else {
+			bounds = image.Rect(0, 0, outSize.X, outSize.Y)
+		}
+		if palette == nil && len(keys) == 0 && (samples.Bounds().Dx() > bounds.Dx() || samples.Bounds().Dy() > bounds.Dy()) {
+			dst := boundedSampleSize(samples.Bounds().Dx(), samples.Bounds().Dy(), bounds.Size())
+			samples, err = downsampleDecodedImageMode(ctx, samples, dst, embeddedMask == 2, maxBytes)
+			if err != nil {
+				return nil, err
+			}
+			lease.release()
+		}
+		if mask != nil && (mask.source.Bounds().Dx() > bounds.Dx() || mask.source.Bounds().Dy() > bounds.Dy()) {
+			dst := boundedSampleSize(mask.source.Bounds().Dx(), mask.source.Bounds().Dy(), bounds.Size())
+			scaledMask, err := downsampleDecodedImage(ctx, mask.source, dst, maxBytes)
+			if err != nil {
+				return nil, err
+			}
+			mask.source = scaledMask
+			mask.bounds = scaledMask.Bounds()
+		}
+	} else {
+		if mask != nil {
+			bounds = image.Rect(0, 0, max(bounds.Dx(), mask.Bounds().Dx()), max(bounds.Dy(), mask.Bounds().Dy()))
+		}
+		if deferScale {
+			candidate := scaledImageSize(bounds.Dx(), bounds.Dy(), size)
+			if candidate.X < bounds.Dx() || candidate.Y < bounds.Dy() {
+				scaleTarget = candidate
+			}
+		}
+	}
+	if target == nil && (i.ColorSpace == Name("DeviceGray") && !i.ImageMask || rows != nil && i.ImageMask) && embeddedMask == 0 && mask == nil && len(keys) == 0 && len(matte) == 0 {
+		gray, opaqueKnown, opaque, err := decodeGrayImageOpaqueContext(ctx, samples, ranges[0], ranges[1], maxBytes, probe != nil, probe != nil && probe.inverted)
+		if err != nil {
+			return nil, err
+		}
+		if gray != nil {
+			if mg, ok := gray.(*mappedGrayImage); ok {
+				detachSampleLease(mg.source, &lease)
+			} else if gray == samples {
+				if outSurf != nil && lease.surf != nil && !i.ImageMask {
+					*outSurf = lease.surf
+					if outSurfDirect != nil {
+						*outSurfDirect = true
+					}
+					lease.surf = nil
+					detachSampleLease(samples, &lease)
+				} else {
+					detachSampleLease(samples, &lease)
+				}
+			}
+			if probe != nil && opaqueKnown {
+				probe.known = true
+				probe.opaque = opaque
+			}
+			return gray, nil
+		}
+	}
+	if samples.Bounds() != bounds {
+		switch samples.(type) {
+		case *image.NRGBA, *image.NRGBA64:
+			samples = &deviceSampleImage{source: samples, byteExact: imageByteExact(samples), embedded: sampleHasAlpha}
+		}
+		samples = &imageResample{source: samples, bounds: bounds, interpolate: i.Interpolate && palette == nil && len(keys) == 0}
+	}
+	if mask != nil {
+		mask.bounds = bounds
+	}
+	if target == nil && calibrated == nil && lab == nil && (profile == nil || (components == 3 && intent != "AbsoluteColorimetric" && profile.exactSRGB8())) && separation == nil && deviceN == nil && components != 4 && len(keys) == 0 && len(matte) == 0 && defaultDecode {
+		byteExact := imageByteExact(samples)
+		if mask != nil {
+			byteExact = byteExact && imageByteExact(mask)
+		}
+		if palette != nil {
+			for _, c := range palette.colors {
+				if c.R%257 != 0 || c.G%257 != 0 || c.B%257 != 0 || c.A%257 != 0 {
+					byteExact = false
+					break
+				}
+			}
+		}
+		if palette != nil && !byteExact && !force16 && bits <= 8 && imageSource8Bit(samples) && (mask == nil || imageSource8Bit(mask)) {
+		} else {
+			pixelBytes := 4
+			if !byteExact {
+				pixelBytes = 8
+			}
+			if palette == nil && mask == nil && embeddedMask == 0 && !sampleHasAlpha && scaleTarget == (image.Point{}) && !i.ImageMask && bounds.Min == (image.Point{}) {
+				switch samples.(type) {
+				case *image.NRGBA, *image.RGBA, *image.Gray:
+					if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
+						return nil, err
+					}
+					if outSurf != nil && lease.surf != nil {
+						*outSurf = lease.surf
+						if outSurfDirect != nil {
+							*outSurfDirect = true
+						}
+						lease.surf = nil
+						detachSampleLease(samples, &lease)
+					} else {
+						detachSampleLease(samples, &lease)
+					}
+					return samples, nil
+				}
+			}
+			composed := &deviceSampleImage{source: samples, mask: mask, inverted: inverted, palette: palette, maximum: imageSampleMaximum(bits), byteExact: byteExact, embedded: embeddedMask != 0 || sampleHasAlpha}
+			if scaleTarget != (image.Point{}) {
+				if mask != nil {
+					if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
+						return nil, err
+					}
+				}
+				if outSurf != nil && byteExact {
+					surf, serr := downsamplePremultipliedToSurface(ctx, composed, scaleTarget, maxBytes)
+					if serr != nil {
+						return nil, serr
+					}
+					*outSurf = surf
+					if outSurfDirect != nil {
+						*outSurfDirect = true
+					}
+					return surf.AsRGBA(), nil
+				}
+				return downsamplePremultipliedImage(ctx, composed, scaleTarget, maxBytes)
+			}
+			if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
+				return nil, err
+			}
+			detachSampleLease(samples, &lease)
+			return composed, nil
+		}
+	}
+	var out *image.NRGBA64
+	var out8 *image.NRGBA
+	var out8FromSurf bool
+	var out8Opaque bool
+	var ownedDirectSurf *gfxgo.Surface
+	defer func() {
+		if ownedDirectSurf != nil {
+			ownedDirectSurf.Release()
+		}
+	}()
+	var streamEnc *gfxgo.PNGStreamEncoder
+	var streamRow []byte
+	streamDepth, streamChannels := 0, 0
+	var xStarts []int
+	var scaleAcc [][4]uint64
+	scaleDY, scaleY0, scaleY1 := 0, 0, 0
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rgbaOpaque := false
+	if rgba, ok := samples.(*image.RGBA); ok {
+		rgbaOpaque = lease.opaque || rgba.Opaque()
+	}
+	useOut8 := false
+	if target == nil {
+		if !force16 && bits <= 8 && imageSource8Bit(samples) && (mask == nil || imageSource8Bit(mask)) {
+			useOut8 = true
+		}
+		baseOpaque := mask == nil && embeddedMask == 0 && len(keys) == 0 && (profile == nil || profile.alternate == nil || !profile.alternate.invisible)
+		directOpaque := baseOpaque && palette == nil && (deviceN == nil || !deviceN.none) && (separation == nil || !separation.none)
+		if writer != nil {
+			channels, kind := 4, 6
+			if directOpaque && (separation == nil || separation.name != "None") {
+				channels, kind = 3, 2
+			}
+			depth := 16
+			pixelBytes := channels * 2
+			if useOut8 {
+				depth = 8
+				pixelBytes = channels
+			}
+			if mask != nil {
+				if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
+					return nil, err
+				}
+			}
+			streamEnc, err = newGFXPNGStreamEncoder(ctx, writer, bounds, depth, kind, nil, nil, false)
+			if err != nil {
+				return nil, err
+			}
+			defer func() {
+				if streamEnc != nil {
+					_ = streamEnc.Close()
+				}
+			}()
+			streamDepth, streamChannels = depth, channels
+			streamRow = make([]byte, streamEnc.RowBytes())
+			if depth == 16 {
+				if channels == 4 {
+					out = &image.NRGBA64{Pix: streamRow, Stride: len(streamRow), Rect: image.Rect(0, 0, bounds.Dx(), 1)}
+				} else {
+					stride, _, err := imageBufferSize(bounds.Dx(), 1, 8)
+					if err != nil {
+						return nil, err
+					}
+					out = &image.NRGBA64{Pix: make([]byte, stride), Stride: stride, Rect: image.Rect(0, 0, bounds.Dx(), 1)}
+				}
+			}
+		} else if scaleTarget != (image.Point{}) {
+			pixelBytes, accRows := 8, 4
+			if useOut8 {
+				pixelBytes, accRows = 4, 8
+			}
+			if mask != nil {
+				if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
+					return nil, err
+				}
+			}
+			if _, _, err := imageCompositeBufferSize(scaleTarget.X, scaleTarget.Y+accRows, pixelBytes, maxBytes); err != nil {
+				return nil, err
+			}
+			if useOut8 {
+				if outSurf != nil {
+					dsurf, derr := gfxgo.AcquireSurface(scaleTarget.X, scaleTarget.Y, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
+					if derr != nil {
+						return nil, derr
+					}
+					ownedDirectSurf = dsurf
+					out8 = &image.NRGBA{Pix: dsurf.Data[:scaleTarget.Y*dsurf.Stride], Stride: dsurf.Stride, Rect: image.Rect(0, 0, scaleTarget.X, scaleTarget.Y)}
+					out8Opaque = directOpaque
+				} else {
+					out8 = image.NewNRGBA(image.Rect(0, 0, scaleTarget.X, scaleTarget.Y))
+				}
+			} else {
+				out = image.NewNRGBA64(image.Rect(0, 0, scaleTarget.X, scaleTarget.Y))
+			}
+			xStarts = downsampleBounds(bounds.Dx(), scaleTarget.X)
+			scaleAcc = make([][4]uint64, scaleTarget.X)
+			scaleY1 = int(int64(bounds.Dy()) / int64(scaleTarget.Y))
+		} else if useOut8 {
+			if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), 4, maxBytes); err != nil {
+				return nil, err
+			}
+			if nrgba, ok := samples.(*image.NRGBA); ok && nrgba.Rect == bounds && len(matte) == 0 && outSurf == nil {
+				out8 = nrgba
+			} else if rgba, ok := samples.(*image.RGBA); ok && rgba.Rect == bounds && rgbaOpaque && len(matte) == 0 {
+				out8 = &image.NRGBA{Pix: rgba.Pix, Stride: rgba.Stride, Rect: rgba.Rect}
+				out8FromSurf = lease.surf != nil
+				out8Opaque = baseOpaque
+			} else if outSurf != nil && bounds.Min == (image.Point{}) {
+				dsurf, derr := gfxgo.AcquireSurface(bounds.Dx(), bounds.Dy(), gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
+				if derr != nil {
+					return nil, derr
+				}
+				ownedDirectSurf = dsurf
+				out8 = &image.NRGBA{Pix: dsurf.Data[:bounds.Dy()*dsurf.Stride], Stride: dsurf.Stride, Rect: bounds}
+				out8Opaque = directOpaque
+			} else {
+				out8 = image.NewNRGBA(bounds)
+			}
+		} else {
+			if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), 8, maxBytes); err != nil {
+				return nil, err
+			}
+			out = image.NewNRGBA64(bounds)
+		}
+	} else {
+		if palette != nil {
+			target.Space = palette.space
+			target.Process = palette.process
+			target.ColorantSpace = palette.colorants
+		} else if deviceN != nil {
+			target.Space = deviceN.alternate
+			target.Process = deviceN.process
+			target.ColorantSpace = deviceN.colorants
+		} else if separation != nil {
+			target.Space = separation.space
+			target.ColorantSpace = separation.colorants
+		} else if profile != nil {
+			target.Space = &ColorSpace{Model: map[int]Name{1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK"}[components], profile: profile}
+			if profile.alternate != nil {
+				paint, err := profile.paint(make([]float64, components), intent)
+				if err != nil {
+					return nil, err
+				}
+				target.Space = paint.Space
+				if target.Space == nil {
+					target.Space = &ColorSpace{Model: "DeviceRGB", mapped: true}
+				}
+			}
+		} else if calibrated != nil {
+			target.Space, err = calibratedSpaceFrom(calibrated, components == 1)
+			if err != nil {
+				return nil, err
+			}
+		} else if lab != nil {
+			target.Space = &ColorSpace{Model: "DeviceRGB", mapped: true}
+		} else {
+			target.Space = &ColorSpace{Model: map[int]Name{1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK"}[components]}
+		}
+		if target.Space == nil {
+			return nil, &UnsupportedError{Feature: "image source color components"}
+		}
+		target.Rect = bounds
+		target.Colorants, err = i.Colorants()
+		if err != nil {
+			return nil, err
+		}
+		if sampled && palette == nil && deviceN == nil && separation == nil && profile == nil && calibrated == nil && lab == nil {
+			if mask != nil {
+				if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), (components+1)*2, maxBytes); err != nil {
+					return nil, err
+				}
+			}
+			if components == 4 {
+				if _, ok := imageCMYKAt(samples, bounds.Min.X, bounds.Min.Y); !ok {
+					return nil, fmt.Errorf("invalid CMYK image samples")
+				}
+			}
+			detachSampleLease(samples, &lease)
+			view := &imageComponentView{source: samples, mask: mask, channels: components, ranges: ranges, keys: keys, matte: matte, inverted: inverted, embedded: embeddedMask != 0, maximum: imageSampleMaximum(bits), maxima: channelMaxima}
+			view.initFastPath()
+			target.view = view
+			return nil, nil
+		}
+		alphaRequired := false
+		if len(target.Colorants) > 0 {
+			alphaRequired = palette != nil && palette.colors[0].A == 0 || deviceN != nil && deviceN.none || separation != nil && separation.none
+			if target.processOnly {
+				alphaRequired = mask != nil || embeddedMask != 0 || len(keys) != 0
+			}
+		}
+		totalComponents := 0
+		if !target.processOnly {
+			totalComponents += target.Space.Components() + 1
+		}
+		if len(target.Colorants) > 0 {
+			if len(target.Colorants) > int(^uint(0)>>1)/2-totalComponents-1 {
+				return nil, fmt.Errorf("image sample size exceeds platform buffer range")
+			}
+			totalComponents += len(target.Colorants)
+			if alphaRequired {
+				totalComponents++
+			}
+		}
+		if totalComponents > 0 {
+			if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), totalComponents*2, maxBytes); err != nil {
+				return nil, err
+			}
+		} else if mask != nil {
+			if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), 2, maxBytes); err != nil {
+				return nil, err
+			}
+		}
+		size := 0
+		if !target.processOnly {
+			_, size, err = imageSampleSize(bounds.Dx(), bounds.Dy(), target.Space.Components()+1, 16)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if len(target.Colorants) > 0 {
+			_, tintSize, err := imageSampleSize(bounds.Dx(), bounds.Dy(), len(target.Colorants), 16)
+			if err != nil {
+				return nil, err
+			}
+			target.Tints = make([]uint16, tintSize/2)
+			if alphaRequired {
+				_, alphaSize, err := imageBufferSize(bounds.Dx(), bounds.Dy(), 2)
+				if err != nil {
+					return nil, err
+				}
+				target.ColorantAlpha = make([]uint16, alphaSize/2)
+			}
+		}
+		if !target.processOnly {
+			target.Pix = make([]uint16, size/2)
+		}
+	}
+	maximum := imageSampleMaximum(bits)
+	var componentBuffer [4]float64
+	inputs := componentBuffer[:min(components, len(componentBuffer))]
+	if components > len(componentBuffer) {
+		inputs = make([]float64, components)
+	}
+	var fastICC *iccRGBFastLUT
+	var fastICC16 *iccRGBFastLUT
+	var fastLUT8 *iccLUTFast
+	invertSrc := false
+	simpleDecode := defaultDecode
+	if !defaultDecode && palette == nil && lab == nil && (profile == nil || profile.ranges == nil) && components > 0 && len(ranges) == components*2 {
+		allInv := true
+		for c := range components {
+			if ranges[c*2] != 1 || ranges[c*2+1] != 0 {
+				allInv = false
+				break
+			}
+		}
+		if allInv {
+			simpleDecode = true
+			invertSrc = true
+		}
+	}
+	finalizeOut8 := func() (image.Image, error) {
+		if ownedDirectSurf != nil && outSurf != nil {
+			if out8Opaque {
+				ownedDirectSurf.Opaque = true
+			} else {
+				premulNRGBAInPlace(ownedDirectSurf.Data, ownedDirectSurf.Stride, ownedDirectSurf.Width, ownedDirectSurf.Height)
+			}
+			surf := ownedDirectSurf
+			ownedDirectSurf = nil
+			*outSurf = surf
+			if outSurfDirect != nil {
+				*outSurfDirect = true
+			}
+			return surf.AsRGBA(), nil
+		}
+		if out8FromSurf && lease.surf != nil {
+			if outSurf != nil {
+				if out8Opaque {
+					lease.surf.Opaque = true
+				} else {
+					premulNRGBAInPlace(lease.surf.Data, lease.surf.Stride, lease.surf.Width, lease.surf.Height)
+				}
+				*outSurf = lease.surf
+				if outSurfDirect != nil {
+					*outSurfDirect = true
+				}
+			}
+			lease.surf = nil
+		}
+		return out8, nil
+	}
+	nrgbaSrc, _ := samples.(*image.NRGBA)
+	rgbaSrc, _ := samples.(*image.RGBA)
+	stream8 := streamEnc != nil && streamDepth == 8
+	streamOpaque := streamEnc != nil && streamChannels == 3
+	if (out8 != nil || stream8) && components == 1 && len(matte) == 0 && bounds.Min == (image.Point{}) && (palette != nil || calibrated != nil || (profile != nil && !profile.lab && profile.ranges == nil) || separation != nil) {
+		if handled, ferr := decodeImageRowsFastLUT1D8(ctx, out8, streamEnc, streamOpaque, samples, mask, bounds, inverted, embeddedMask != 0, bits, maximum, ranges, limits, keys, palette, calibrated, profile, separation, intent, scaleTarget, xStarts, scaleAcc); ferr != nil {
+			return nil, ferr
+		} else if handled {
+			if streamEnc != nil {
+				cerr := streamEnc.Close()
+				streamEnc = nil
+				return nil, cerr
+			}
+			return finalizeOut8()
+		}
+	}
+	if target == nil && palette == nil && deviceN == nil && separation == nil && lab == nil && len(keys) == 0 && len(matte) == 0 {
+		if simpleDecode {
+			if components == 3 && profile != nil && !profile.lab {
+				if lut, ok := profile.cachedRGBFastLUT(intent); ok {
+					if defaultDecode {
+						fastICC16 = lut
+					}
+					if bounds.Min == (image.Point{}) {
+						if out8 != nil || stream8 {
+							if imageSource8Bit(samples) {
+								fastICC = lut
+							}
+						} else if defaultDecode && imageSource8Bit(samples) && imageByteExact(samples) {
+							if _, isYCbCr := samples.(*image.YCbCr); !isYCbCr {
+								fastICC = lut
+							}
+						}
+					}
+				}
+			}
+			if (out8 != nil || stream8) && bounds.Min == (image.Point{}) && fastICC == nil {
+				if profile != nil && (components == 3 || components == 4) {
+					if lut, ok := profile.cachedLUTFast(intent); ok && lut.channels == components {
+						fastLUT8 = lut
+					}
+				} else if profile == nil && components == 4 && i.ColorSpace == Name("DeviceCMYK") {
+					if prof := defaultCMYKSpace(); prof != nil {
+						if lut, ok := prof.cachedLUTFast("Perceptual"); ok && lut.channels == 4 {
+							fastLUT8 = lut
+						}
+					}
+				} else if calibrated != nil && components == 3 {
+					fastICC = calibrated.fastRGBLUT()
+				}
+			}
+		} else if (out8 != nil || stream8) && bounds.Min == (image.Point{}) && (profile == nil || (!profile.lab && profile.ranges == nil && profile.alternate == nil)) {
+			if components == 3 && profile != nil {
+				if lut, ok := profile.cachedRGBFastLUT(intent); ok {
+					if fused, fok := lut.withLinearDecode(ranges, limits); fok {
+						fastICC = fused
+					}
+				}
+			} else if components == 3 && calibrated != nil {
+				if fused, fok := calibrated.fastRGBLUT().withLinearDecode(ranges, limits); fok {
+					fastICC = fused
+				}
+			}
+			if fastICC == nil {
+				if profile != nil && (components == 3 || components == 4) {
+					if lut, ok := profile.cachedLUTFast(intent); ok && lut.channels == components {
+						fastLUT8 = lut.withLinearDecode(ranges, limits)
+					}
+				} else if profile == nil && components == 4 && i.ColorSpace == Name("DeviceCMYK") {
+					if prof := defaultCMYKSpace(); prof != nil {
+						if lut, ok := prof.cachedLUTFast("Perceptual"); ok && lut.channels == 4 {
+							fastLUT8 = lut.withLinearDecode(ranges, limits)
+						}
+					}
+				}
+			}
+		}
+	}
+	if (out8 != nil || stream8) && (fastICC != nil || fastLUT8 != nil) {
+		if handled, ferr := decodeImageRowsFastColor8(ctx, out8, streamEnc, streamOpaque, samples, mask, bounds, inverted, embeddedMask != 0, invertSrc, rgbaOpaque, components, fastICC, fastLUT8, scaleTarget, xStarts, scaleAcc); ferr != nil {
+			return nil, ferr
+		} else if handled {
+			if streamEnc != nil {
+				cerr := streamEnc.Close()
+				streamEnc = nil
+				return nil, cerr
+			}
+			return finalizeOut8()
+		}
+	}
+	if (out8 != nil || stream8) && target == nil && palette == nil && deviceN == nil && separation == nil && lab == nil && bounds.Min == (image.Point{}) && (profile == nil || (!profile.lab && profile.ranges == nil && profile.alternate == nil)) {
+		ds, derr := ensureDisplaySpace()
+		if derr != nil {
+			return nil, derr
+		}
+		if ds != nil {
+			if handled, ferr := decodeImageRowsSRGBRow8(ctx, out8, streamEnc, streamOpaque, samples, mask, bounds, inverted, embeddedMask != 0, simpleDecode, invertSrc, rgbaOpaque, components, ranges, limits, matte, keys, maximum, channelMaxima, ds, intent, scaleTarget, xStarts, scaleAcc); ferr != nil {
+				return nil, ferr
+			} else if handled {
+				if streamEnc != nil {
+					cerr := streamEnc.Close()
+					streamEnc = nil
+					return nil, cerr
+				}
+				return finalizeOut8()
+			}
+		}
+	}
+	if target == nil && palette == nil && deviceN == nil && separation == nil && lab == nil {
+		if _, derr := ensureDisplaySpace(); derr != nil {
+			return nil, derr
+		}
+	}
+	normIntent := normalizeRenderingIntent(intent)
+	if displaySpace != nil && displaySpace.Components() != components {
+		return nil, fmt.Errorf("invalid color component count")
+	}
+	var colors *imageColorCache
+	if target == nil && palette == nil && deviceN == nil && separation == nil && (profile != nil || calibrated != nil || lab != nil || i.ColorSpace == Name("DeviceCMYK")) && int64(bounds.Dx())*int64(bounds.Dy()) >= 4096 {
+		colors = acquireImageColorCache()
+		defer releaseImageColorCache(colors)
+	}
+	unitDirect := defaultDecode && len(keys) == 0 && len(matte) == 0 && palette == nil && lab == nil && (profile == nil || (!profile.lab && profile.ranges == nil))
+	var jpxRowBuf []byte
+	var jpxScratch jpxRowScratch
+	jpxSrc, _ := samples.(*jpxSampleImage)
+	if jpxSrc != nil && (jpxSrc.bounds != bounds || jpxSrc.cmyk || len(jpxSrc.channels) != 3) {
+		jpxSrc = nil
+	}
+	for y := 0; y < bounds.Dy(); y++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := prepareImageRows(ctx, samples, y, y+1); err != nil {
+			return nil, err
+		}
+		if mask != nil {
+			if err := prepareImageRows(ctx, mask, y, y+1); err != nil {
+				return nil, err
+			}
+		}
+		if fastICC != nil && out != nil {
+			dx := bounds.Dx()
+			scaleDX := 0
+			var nrgbaRow, rgbaRow, jpxRow []byte
+			if nrgbaSrc != nil {
+				nrgbaRow = nrgbaSrc.Pix[nrgbaSrc.PixOffset(bounds.Min.X, bounds.Min.Y+y):]
+			} else if rgbaSrc != nil {
+				rgbaRow = rgbaSrc.Pix[rgbaSrc.PixOffset(bounds.Min.X, bounds.Min.Y+y):]
+			} else if jpxSrc != nil {
+				stride := 3
+				if embeddedMask != 0 {
+					stride = 4
+				}
+				if cap(jpxRowBuf) < dx*stride {
+					jpxRowBuf = make([]byte, dx*stride)
+				}
+				if ok, jerr := jpxSrc.readRowPacked8(ctx, jpxRowBuf[:dx*stride], bounds.Min.Y+y, embeddedMask != 0, &jpxScratch); jerr != nil {
+					return nil, jerr
+				} else if ok {
+					jpxRow = jpxRowBuf[:dx*stride]
+				}
+			}
+			var outRow []byte
+			if scaleAcc == nil {
+				if streamEnc != nil {
+					outRow = out.Pix
+				} else {
+					outRow = out.Pix[out.PixOffset(bounds.Min.X, bounds.Min.Y+y):]
+				}
+			}
+			for x := 0; x < dx; x++ {
+				if scaleAcc != nil && x == xStarts[scaleDX+1] {
+					scaleDX++
+				}
+				if x&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				var sr, sg, sb uint8
+				alpha := uint16(65535)
+				if mask != nil {
+					alpha = imageRGBA64At(mask, x, y).R
+					if inverted {
+						alpha = 65535 - alpha
+					}
+				}
+				switch {
+				case nrgbaRow != nil:
+					off := x * 4
+					sr, sg, sb = nrgbaRow[off], nrgbaRow[off+1], nrgbaRow[off+2]
+					if embeddedMask != 0 {
+						alpha = uint16(nrgbaRow[off+3]) * 257
+					}
+				case rgbaRow != nil:
+					off := x * 4
+					ra := rgbaRow[off+3]
+					if ra == 255 {
+						sr, sg, sb = rgbaRow[off], rgbaRow[off+1], rgbaRow[off+2]
+					} else {
+						sp := imageNRGBA64At(samples, x, y)
+						sr, sg, sb = uint8(sp.R>>8), uint8(sp.G>>8), uint8(sp.B>>8)
+						if embeddedMask != 0 {
+							alpha = sp.A
+						}
+					}
+				case jpxRow != nil:
+					if embeddedMask != 0 {
+						off := x * 4
+						sr, sg, sb = jpxRow[off], jpxRow[off+1], jpxRow[off+2]
+						alpha = uint16(jpxRow[off+3]) * 257
+					} else {
+						off := x * 3
+						sr, sg, sb = jpxRow[off], jpxRow[off+1], jpxRow[off+2]
+					}
+				default:
+					sp := imageNRGBA64At(samples, x, y)
+					sr, sg, sb = uint8(sp.R>>8), uint8(sp.G>>8), uint8(sp.B>>8)
+					if embeddedMask != 0 {
+						alpha = sp.A
+					}
+				}
+				pr, pg, pb := fastICC.evalRGB8(sr, sg, sb)
+				if scaleAcc != nil {
+					a := uint64(alpha)
+					scaleAcc[scaleDX][0] += uint64(pr) * a
+					scaleAcc[scaleDX][1] += uint64(pg) * a
+					scaleAcc[scaleDX][2] += uint64(pb) * a
+					scaleAcc[scaleDX][3] += a
+				} else {
+					off := x * 8
+					outRow[off] = uint8(pr >> 8)
+					outRow[off+1] = uint8(pr)
+					outRow[off+2] = uint8(pg >> 8)
+					outRow[off+3] = uint8(pg)
+					outRow[off+4] = uint8(pb >> 8)
+					outRow[off+5] = uint8(pb)
+					outRow[off+6] = uint8(alpha >> 8)
+					outRow[off+7] = uint8(alpha)
+				}
+			}
+			if scaleAcc != nil && y+1 == scaleY1 {
+				rowsCount := uint64(scaleY1 - scaleY0)
+				for sx := 0; sx < scaleTarget.X; sx++ {
+					sumA := scaleAcc[sx][3]
+					if sumA == 0 {
+						continue
+					}
+					count := uint64(xStarts[sx+1]-xStarts[sx]) * rowsCount
+					out.SetNRGBA64(sx, scaleDY, color.NRGBA64{
+						R: uint16((scaleAcc[sx][0] + sumA/2) / sumA),
+						G: uint16((scaleAcc[sx][1] + sumA/2) / sumA),
+						B: uint16((scaleAcc[sx][2] + sumA/2) / sumA),
+						A: uint16((sumA + count/2) / count),
+					})
+				}
+				scaleDY++
+				if scaleDY < scaleTarget.Y {
+					clear(scaleAcc)
+					scaleY0 = scaleY1
+					scaleY1 = int(int64(scaleDY+1) * int64(bounds.Dy()) / int64(scaleTarget.Y))
+				}
+			}
+			if streamEnc != nil {
+				if streamChannels == 3 {
+					for start := 0; start < dx; start += 4096 {
+						if err := ctx.Err(); err != nil {
+							return nil, err
+						}
+						for x := start; x < min(start+4096, dx); x++ {
+							copy(streamRow[x*6:x*6+6], out.Pix[x*8:x*8+6])
+						}
+					}
+				}
+				if err := streamEnc.WritePackedRow(streamRow); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		scaleDX := 0
+		for x := 0; x < bounds.Dx(); x++ {
+			if scaleAcc != nil && x == xStarts[scaleDX+1] {
+				scaleDX++
+			}
+			if x&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			alpha := uint16(65535)
+			if mask != nil {
+				alpha = imageRGBA64At(mask, x, y).R
+				if inverted {
+					alpha = 65535 - alpha
+				}
+			}
+			var sampleColor color.Color
+			var samplePixel color.NRGBA64
+			if components > 4 || components == 4 && embeddedMask != 0 {
+				sampleColor = samples.At(x, y)
+			} else if components != 4 {
+				samplePixel = imageNRGBA64At(samples, x, y)
+			}
+			if embeddedMask != 0 {
+				if sampleColor != nil {
+					_, _, _, value := sampleColor.RGBA()
+					alpha = uint16(value)
+				} else {
+					alpha = samplePixel.A
+				}
+			}
+			var raw [4]uint16
+			if components > 4 {
+				sample, ok := sampleColor.(imageComponentSample)
+				if !ok {
+					return nil, fmt.Errorf("invalid DeviceN image samples")
+				}
+				for c := range inputs {
+					inputs[c] = float64(sample.component(c)) / 65535
+				}
+			} else if components == 4 {
+				var cmyk cmykSample
+				var ok bool
+				if embeddedMask == 0 {
+					cmyk, ok = imageCMYKAt(samples, x, y)
+				} else {
+					cmyk, ok = imageCMYKSample(sampleColor)
+				}
+				if !ok {
+					return nil, fmt.Errorf("invalid CMYK image samples")
+				}
+				raw = [4]uint16(cmyk)
+			} else {
+				raw = [4]uint16{samplePixel.R, samplePixel.G, samplePixel.B}
+			}
+			var matteAlpha uint16
+			if len(matte) != 0 {
+				matteAlpha = alpha
+			}
+			entry, colorKey := colors.entry(raw, matteAlpha)
+			if entry != nil && entry.gen == colors.gen && entry.key == colorKey {
+				pixel := entry.pixel
+				if mask != nil || embeddedMask != 0 {
+					pixel.A = uint16(uint32(pixel.A) * uint32(alpha) / 65535)
+				}
+				if scaleAcc != nil {
+					a := uint64(pixel.A)
+					scaleAcc[scaleDX][0] += uint64(pixel.R) * a
+					scaleAcc[scaleDX][1] += uint64(pixel.G) * a
+					scaleAcc[scaleDX][2] += uint64(pixel.B) * a
+					scaleAcc[scaleDX][3] += a
+				} else if streamEnc != nil {
+					if streamDepth == 8 {
+						off := x * streamChannels
+						streamRow[off] = uint8((uint32(pixel.R) + 128) / 257)
+						streamRow[off+1] = uint8((uint32(pixel.G) + 128) / 257)
+						streamRow[off+2] = uint8((uint32(pixel.B) + 128) / 257)
+						if streamChannels == 4 {
+							streamRow[off+3] = uint8((uint32(pixel.A) + 128) / 257)
+						}
+					} else {
+						out.SetNRGBA64(x, 0, pixel)
+					}
+				} else if out8 != nil {
+					off := out8.PixOffset(bounds.Min.X+x, bounds.Min.Y+y)
+					out8.Pix[off] = uint8((uint32(pixel.R) + 128) / 257)
+					out8.Pix[off+1] = uint8((uint32(pixel.G) + 128) / 257)
+					out8.Pix[off+2] = uint8((uint32(pixel.B) + 128) / 257)
+					out8.Pix[off+3] = uint8((uint32(pixel.A) + 128) / 257)
+				} else {
+					out.SetNRGBA64(x, y, pixel)
+				}
+				continue
+			}
+			values := [4]float64{float64(raw[0]) / 65535, float64(raw[1]) / 65535, float64(raw[2]) / 65535, float64(raw[3]) / 65535}
+			if components <= 4 {
+				copy(inputs, values[:components])
+			}
+			transparent := false
+			if !unitDirect {
+				transparent = len(keys) != 0
+				for c := 0; c < components; c++ {
+					if transparent {
+						maxSample := maximum
+						if c < len(channelMaxima) {
+							maxSample = channelMaxima[c]
+						}
+						sample := math.Round(inputs[c] * maxSample)
+						transparent = sample >= keys[c*2] && sample <= keys[c*2+1]
+					}
+					inputs[c] = functionValue(inputs[c], ranges[c*2], ranges[c*2+1])
+					if palette == nil {
+						inputs[c] = max(limits[c*2], min(limits[c*2+1], inputs[c]))
+						if len(matte) != 0 {
+							if alpha == 0 {
+								inputs[c] = max(limits[c*2], min(limits[c*2+1], matte[c]))
+							} else {
+								inputs[c] = max(limits[c*2], min(limits[c*2+1], matte[c]+(inputs[c]-matte[c])*65535/float64(alpha)))
+							}
+						}
+					}
+				}
+				copy(values[:], inputs)
+			}
+			if profile != nil && (!unitDirect || profile.ranges != nil) {
+				values = profile.normalize(values[:components])
+			}
+			if target != nil && len(target.Colorants) > 0 {
+				tints := inputs
+				if palette != nil {
+					index := int(math.Max(0, math.Min(float64(len(palette.tints)-1), math.Round(values[0]))))
+					tints = palette.tints[index]
+				}
+				offset := (y*bounds.Dx() + x) * len(target.Colorants)
+				for c := range target.Colorants {
+					target.Tints[offset+c] = uint16(math.Round(math.Max(0, math.Min(1, tints[c])) * 65535))
+				}
+				if target.ColorantAlpha != nil {
+					coverage := alpha
+					if transparent {
+						coverage = 0
+					}
+					target.ColorantAlpha[y*bounds.Dx()+x] = coverage
+				}
+				if target.processOnly {
+					continue
+				}
+			}
+			if deviceN != nil {
+				values, err = deviceN.values(inputs...)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if target != nil {
+				if profile != nil && profile.alternate != nil {
+					paint, err := profile.paint(inputs, intent)
+					if err != nil {
+						return nil, err
+					}
+					values = paint.Values
+					if paint.Space == nil {
+						copy(values[:], paint.RGB[:])
+					}
+					if paint.None {
+						alpha = 0
+					}
+				}
+				if palette != nil {
+					index := int(math.Max(0, math.Min(float64(len(palette.values)-1), math.Round(values[0]))))
+					values = palette.values[index]
+					alpha = uint16(uint32(alpha) * uint32(palette.colors[index].A) / 65535)
+				} else if lab != nil {
+					pixel := lab.color(values[0], values[1], values[2])
+					values = [4]float64{float64(pixel.R) / 65535, float64(pixel.G) / 65535, float64(pixel.B) / 65535}
+				} else if separation != nil {
+					values, err = separation.values(values[0])
+					if err != nil {
+						return nil, err
+					}
+					if separation.name == "None" || separation.none {
+						alpha = 0
+					}
+				}
+				channels := target.Space.Components()
+				offset := (y*bounds.Dx() + x) * (channels + 1)
+				for c := 0; c < channels; c++ {
+					target.Pix[offset+c] = uint16(math.Round(values[c] * 65535))
+				}
+				if transparent || deviceN != nil && deviceN.none {
+					alpha = 0
+				}
+				target.Pix[offset+channels] = alpha
+				continue
+			}
+			var pixel color.NRGBA64
+			if palette != nil {
+				index := int(math.Max(0, math.Min(float64(len(palette.colors)-1), math.Round(values[0]))))
+				pixel = palette.colors[index]
+			} else if deviceN != nil {
+				rgb, err := deviceN.alternate.SRGB(values[:deviceN.alternate.Components()], normIntent)
+				if err != nil {
+					return nil, err
+				}
+				pixel = color.NRGBA64{R: uint16(math.Round(rgb[0] * 65535)), G: uint16(math.Round(rgb[1] * 65535)), B: uint16(math.Round(rgb[2] * 65535)), A: 65535}
+				if deviceN.none {
+					pixel.A = 0
+				}
+			} else if separation != nil {
+				paint, err := separation.alternatePaint(values[0], normIntent)
+				if err != nil {
+					return nil, err
+				}
+				pixel = color.NRGBA64{R: uint16(math.Round(paint.RGB[0] * 65535)), G: uint16(math.Round(paint.RGB[1] * 65535)), B: uint16(math.Round(paint.RGB[2] * 65535)), A: 65535}
+				if separation.name == "None" || separation.none {
+					pixel.A = 0
+				}
+			} else if lab != nil {
+				pixel = lab.color(values[0], values[1], values[2])
+			} else if fastICC16 != nil {
+				pr, pg, pb := fastICC16.evalRGB16(raw[0], raw[1], raw[2])
+				pixel = color.NRGBA64{R: pr, G: pg, B: pb, A: 65535}
+			} else {
+				converted, err := displaySpace.srgbNormalized(values[:components], normIntent)
+				if err != nil {
+					return nil, err
+				}
+				pixel = color.NRGBA64{R: uint16(math.Round(converted[0] * 65535)), G: uint16(math.Round(converted[1] * 65535)), B: uint16(math.Round(converted[2] * 65535)), A: 65535}
+				if profile != nil && profile.alternate != nil && profile.alternate.invisible {
+					pixel.A = 0
+				}
+			}
+			if transparent {
+				pixel.A = 0
+			}
+			if entry != nil {
+				entry.key, entry.pixel, entry.gen = colorKey, pixel, colors.gen
+			}
+			if mask != nil || embeddedMask != 0 {
+				pixel.A = uint16(uint32(pixel.A) * uint32(alpha) / 65535)
+			}
+			if scaleAcc != nil {
+				a := uint64(pixel.A)
+				scaleAcc[scaleDX][0] += uint64(pixel.R) * a
+				scaleAcc[scaleDX][1] += uint64(pixel.G) * a
+				scaleAcc[scaleDX][2] += uint64(pixel.B) * a
+				scaleAcc[scaleDX][3] += a
+			} else if streamEnc != nil {
+				if streamDepth == 8 {
+					off := x * streamChannels
+					streamRow[off] = uint8((uint32(pixel.R) + 128) / 257)
+					streamRow[off+1] = uint8((uint32(pixel.G) + 128) / 257)
+					streamRow[off+2] = uint8((uint32(pixel.B) + 128) / 257)
+					if streamChannels == 4 {
+						streamRow[off+3] = uint8((uint32(pixel.A) + 128) / 257)
+					}
+				} else {
+					out.SetNRGBA64(x, 0, pixel)
+				}
+			} else if out8 != nil {
+				off := out8.PixOffset(bounds.Min.X+x, bounds.Min.Y+y)
+				out8.Pix[off] = uint8((uint32(pixel.R) + 128) / 257)
+				out8.Pix[off+1] = uint8((uint32(pixel.G) + 128) / 257)
+				out8.Pix[off+2] = uint8((uint32(pixel.B) + 128) / 257)
+				out8.Pix[off+3] = uint8((uint32(pixel.A) + 128) / 257)
+			} else {
+				out.SetNRGBA64(x, y, pixel)
+			}
+		}
+		if scaleAcc != nil && y+1 == scaleY1 {
+			rowsCount := uint64(scaleY1 - scaleY0)
+			for dx := 0; dx < scaleTarget.X; dx++ {
+				sumA := scaleAcc[dx][3]
+				if sumA == 0 {
+					continue
+				}
+				count := uint64(xStarts[dx+1]-xStarts[dx]) * rowsCount
+				r16 := uint16((scaleAcc[dx][0] + sumA/2) / sumA)
+				g16 := uint16((scaleAcc[dx][1] + sumA/2) / sumA)
+				b16 := uint16((scaleAcc[dx][2] + sumA/2) / sumA)
+				a16 := uint16((sumA + count/2) / count)
+				if out8 != nil {
+					off := out8.PixOffset(dx, scaleDY)
+					out8.Pix[off] = uint8((uint32(r16) + 128) / 257)
+					out8.Pix[off+1] = uint8((uint32(g16) + 128) / 257)
+					out8.Pix[off+2] = uint8((uint32(b16) + 128) / 257)
+					out8.Pix[off+3] = uint8((uint32(a16) + 128) / 257)
+				} else {
+					out.SetNRGBA64(dx, scaleDY, color.NRGBA64{R: r16, G: g16, B: b16, A: a16})
+				}
+			}
+			scaleDY++
+			if scaleDY < scaleTarget.Y {
+				clear(scaleAcc)
+				scaleY0 = scaleY1
+				scaleY1 = int(int64(scaleDY+1) * int64(bounds.Dy()) / int64(scaleTarget.Y))
+			}
+		}
+		if streamEnc != nil {
+			if streamDepth == 16 && streamChannels == 3 {
+				for start := 0; start < bounds.Dx(); start += 4096 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					for x := start; x < min(start+4096, bounds.Dx()); x++ {
+						copy(streamRow[x*6:x*6+6], out.Pix[x*8:x*8+6])
+					}
+				}
+			}
+			if err := streamEnc.WritePackedRow(streamRow); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if streamEnc != nil {
+		cerr := streamEnc.Close()
+		streamEnc = nil
+		return nil, cerr
+	}
+	if out8 != nil {
+		return finalizeOut8()
+	}
+	if out == nil {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// paletteContext 在取消Context内解析索引色查找表，保留原始索引样本供Decode和色键遮罩使用
+// 入参: ctx 取消Context
 // 返回: *imagePalette 调色板，非索引色时为空, error 解析或取消错误
 func (i *Image) paletteContext(ctx context.Context) (*imagePalette, error) {
 	if err := ctx.Err(); err != nil {
@@ -6750,7 +6015,7 @@ func (i *Image) paletteContext(ctx context.Context) (*imagePalette, error) {
 }
 
 // prepareMask 解析有效外部遮罩描述、色键和预混合底色，不提前解码遮罩像素
-// 入参: ctx 取消上下文, components 原始图像分量数, channelDepths 可选各通道位深, indexed 是否索引色图像
+// 入参: ctx 取消Context, components 原始图像分量数, channelDepths 可选各通道位深, indexed 是否索引色图像
 // 返回: *Image 遮罩图像描述, []float64 色键范围, bool 是否软遮罩, []float64 预混合底色, error 错误信息
 func (i *Image) prepareMask(ctx context.Context, components int, channelDepths []int, indexed bool) (*Image, []float64, bool, []float64, error) {
 	if err := ctx.Err(); err != nil {
@@ -6886,7 +6151,7 @@ func (i *Image) maskObject() (Object, bool, error) {
 }
 
 // ccittSamplesContext 按行边界读取CCITT样本并检查取消
-// 入参: ctx 取消上下文, data 编码数据, params 解码参数
+// 入参: ctx 取消Context, data 编码数据, params 解码参数
 // 返回: image.Image 样本图像, error 解码或取消错误
 func (i *Image) ccittSamplesContext(ctx context.Context, data []byte, params Dictionary) (image.Image, error) {
 	if i.BitsPerComponent != 1 {
@@ -6900,17 +6165,16 @@ func (i *Image) ccittSamplesContext(ctx context.Context, data []byte, params Dic
 	if maxBytes > 0 && int64(expected) > maxBytes {
 		return nil, fmt.Errorf("CCITT %w", ErrStreamLimitExceeded)
 	}
-	reader, endOfBlock, err := ccittImageReader(&contextInput{ctx: ctx, reader: bytes.NewReader(data)}, i.Width, i.Height, params)
+	reader, endOfBlock, err := ccittImageReaderWithData(ctx, nil, data, i.Width, i.Height, params)
 	if err != nil {
 		return nil, err
 	}
-	reader = &contextInput{ctx: ctx, reader: reader}
-	samples, err := io.ReadAll(io.LimitReader(reader, int64(expected)))
-	if err != nil {
+	samples := make([]byte, expected)
+	if _, err := io.ReadFull(reader, samples); err != nil {
+		if err == io.EOF {
+			return nil, io.ErrUnexpectedEOF
+		}
 		return nil, err
-	}
-	if len(samples) != expected {
-		return nil, io.ErrUnexpectedEOF
 	}
 	if endOfBlock {
 		var extra [1]byte
@@ -6991,7 +6255,7 @@ func (i *Image) rawSampleComponents() (int, error) {
 }
 
 // rawSamples 接管独立解压缓冲，将设备色彩样本或颜色索引解释为图像
-// 入参: ctx 取消上下文, data 独立原始样本字节
+// 入参: ctx 取消Context, data 独立原始样本字节
 // 返回: image.Image 样本图像, error 错误信息
 func (i *Image) rawSamples(ctx context.Context, data []byte) (image.Image, error) {
 	return i.rawSamplesSize(ctx, data, image.Point{}, 0)
@@ -7128,4 +6392,987 @@ func (i *Image) rawSamplesSizeBorrowed(ctx context.Context, data []byte, target 
 		return &image.Gray16{Pix: data, Stride: stride, Rect: image.Rect(0, 0, i.Width, i.Height)}, borrowed, nil
 	}
 	return &image.Gray{Pix: data, Stride: stride, Rect: image.Rect(0, 0, i.Width, i.Height)}, borrowed, nil
+}
+
+// ColorModel 返回透明图像的非预乘颜色模型
+// 返回: color.Model 颜色模型
+func (s *emptySampleImage) ColorModel() color.Model { return color.NRGBA64Model }
+
+// Bounds 返回声明的图像边界
+// 返回: image.Rectangle 图像边界
+func (s *emptySampleImage) Bounds() image.Rectangle { return s.rect }
+
+// At 返回None色料的零覆盖率
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.Color 透明颜色
+func (s *emptySampleImage) At(x, y int) color.Color { return color.NRGBA64{} }
+
+// NRGBA64At 返回None色料的零覆盖率十六位颜色
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.NRGBA64 透明颜色
+func (s *emptySampleImage) NRGBA64At(x, y int) color.NRGBA64 { return color.NRGBA64{} }
+
+// RGBA64At 返回None色料的零覆盖率预乘颜色，避免Interface装箱
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.RGBA64 透明颜色
+func (s *emptySampleImage) RGBA64At(x, y int) color.RGBA64 { return color.RGBA64{} }
+
+// Opaque 报告图像并非全不透明，恒返回false
+// 返回: bool 是否完全不透明
+func (s *emptySampleImage) Opaque() bool { return false }
+
+// ReadImage 读取图像XObject描述，按标准选择生效属性，不隐式转换颜色
+// 入参: object 图像对象或引用
+// 返回: *Image 图像描述, error 错误信息
+func (r *Reader) ReadImage(object Object) (*Image, error) {
+	return r.readImage(context.Background(), object, nil)
+}
+
+// ReadImageWithResources 读取图像并按当前资源解析颜色空间及默认设备色
+// 入参: object 图像对象或引用, resources 当前资源字典
+// 返回: *Image 图像描述, error 图像或颜色空间错误
+func (r *Reader) ReadImageWithResources(object Object, resources Dictionary) (*Image, error) {
+	return r.ReadImageWithResourcesContext(context.Background(), object, resources)
+}
+
+// ReadImageWithResourcesContext 在取消Context内读取图像并按当前资源解析颜色空间及默认设备色
+// 入参: ctx 取消Context, object 图像对象或引用, resources 当前资源字典
+// 返回: *Image 图像描述, error 图像、颜色空间或取消错误
+func (r *Reader) ReadImageWithResourcesContext(ctx context.Context, object Object, resources Dictionary) (*Image, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("invalid image context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if resources == nil {
+		resources = Dictionary{}
+	}
+	return r.readImage(ctx, object, resources)
+}
+
+// readImage 在取消Context内读取图像XObject描述，并在给定资源时先解析颜色空间再推导JPX默认位深
+// 入参: ctx 取消Context, object 图像对象或引用, resources 可选当前资源字典
+// 返回: *Image 图像描述, error 图像、颜色空间或取消错误
+func (r *Reader) readImage(ctx context.Context, object Object, resources Dictionary) (*Image, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	resolved, err := r.Resolve(object)
+	if err != nil {
+		return nil, err
+	}
+	stream, ok := resolved.(*Stream)
+	if !ok || stream == nil {
+		return nil, fmt.Errorf("expected image XObject")
+	}
+	kind, err := r.Resolve(stream.Dictionary["Subtype"])
+	if err != nil {
+		return nil, err
+	}
+	if kind != Name("Image") {
+		return nil, fmt.Errorf("expected image XObject")
+	}
+	dict := stream.Dictionary
+	readInteger := func(key Name) (int64, error) {
+		value, err := r.Resolve(dict[key])
+		if err != nil {
+			return 0, err
+		}
+		n, ok := value.(Integer)
+		if !ok {
+			return 0, fmt.Errorf("invalid image %s", key)
+		}
+		return int64(n), nil
+	}
+	w, widthErr := readInteger("Width")
+	h, heightErr := readInteger("Height")
+	if widthErr != nil || heightErr != nil || w <= 0 || h <= 0 || uint64(w) > uint64(^uint(0)>>1) || uint64(h) > uint64(^uint(0)>>1) {
+		width, height := 0, 0
+		var encodedErr error
+		if r.warning != nil {
+			width, height, encodedErr = r.encodedImageDimensions(ctx, stream)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if r.warning != nil && encodedErr == nil && width > 0 && height > 0 {
+			w, h = int64(width), int64(height)
+			r.warning(Diagnostic{Message: fmt.Sprintf("invalid image dictionary dimensions; using encoded image dimensions %dx%d", width, height)})
+		} else if widthErr != nil {
+			return nil, widthErr
+		} else if heightErr != nil {
+			return nil, heightErr
+		} else {
+			return nil, fmt.Errorf("invalid image dimensions or platform integer overflow")
+		}
+	}
+	maskObject, err := r.Resolve(dict["ImageMask"])
+	if err != nil {
+		return nil, err
+	}
+	mask := false
+	if maskObject != nil {
+		b, ok := maskObject.(Boolean)
+		if !ok {
+			return nil, fmt.Errorf("invalid image mask flag")
+		}
+		mask = bool(b)
+	}
+	var space Object
+	effectiveColorSpace := false
+	imageMask := dict["Mask"]
+	if mask {
+		imageMask = nil
+	} else {
+		space, err = r.resolveColorSpace(dict["ColorSpace"])
+		if err != nil {
+			return nil, err
+		}
+		space = normalizeDeviceColorSpace(space)
+		if resources != nil && space != nil {
+			space, err = r.resourceColorSpaceContext(ctx, space, resources)
+			if err != nil {
+				return nil, err
+			}
+			space = normalizeDeviceColorSpace(space)
+			effectiveColorSpace = true
+		}
+	}
+	bits := int64(1)
+	var embeddedSpace Object
+	var jpxDepth int
+	var jxlDepth int
+	var jxlSlot *jxlDecoderSlot
+	if !mask {
+		jpxDepth, embeddedSpace, err = r.jpxDefaults(ctx, stream, space)
+		if err != nil {
+			return nil, err
+		}
+		if jpxDepth != 0 {
+			bits = int64(jpxDepth)
+		} else {
+			jxlDepth, embeddedSpace, jxlSlot, err = r.jxlDefaults(ctx, stream, space)
+			if err != nil {
+				return nil, err
+			}
+			if jxlDepth != 0 {
+				bits = int64(jxlDepth)
+			}
+		}
+		if space == nil {
+			space = embeddedSpace
+			if resources != nil {
+				space, err = r.resourceColorSpaceContext(ctx, space, resources)
+				if err != nil {
+					return nil, err
+				}
+				space = normalizeDeviceColorSpace(space)
+				effectiveColorSpace = true
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if jpxDepth == 0 && (dict["BitsPerComponent"] != nil || !mask && jxlDepth == 0) {
+		bits, err = readInteger("BitsPerComponent")
+		if err != nil {
+			return nil, err
+		}
+	}
+	if jpxDepth == 0 && jxlDepth == 0 {
+		if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 {
+			return nil, fmt.Errorf("invalid image component depth")
+		}
+	} else if bits < 1 || bits > 16 {
+		return nil, fmt.Errorf("invalid image component depth")
+	}
+	if mask && bits != 1 {
+		return nil, fmt.Errorf("invalid stencil component depth")
+	}
+	var decodeObject Object
+	if jpxDepth == 0 {
+		decodeObject, err = r.Resolve(dict["Decode"])
+		if err != nil {
+			return nil, err
+		}
+	}
+	decode, ok := decodeObject.(Array)
+	if decodeObject != nil && !ok {
+		return nil, fmt.Errorf("invalid image decode array")
+	}
+	interpolate, err := r.Resolve(dict["Interpolate"])
+	if err != nil {
+		return nil, err
+	}
+	if interpolate != nil && interpolate != Boolean(true) && interpolate != Boolean(false) {
+		return nil, fmt.Errorf("invalid image interpolation flag")
+	}
+	var intent Name
+	value, err := r.Resolve(dict["Intent"])
+	if err != nil {
+		return nil, err
+	}
+	if value != nil {
+		var ok bool
+		intent, ok = value.(Name)
+		if !ok {
+			return nil, fmt.Errorf("invalid image rendering intent")
+		}
+		intent = normalizeRenderingIntent(intent)
+	}
+	var jpxSlot *jpxDecoderSlot
+	if jpxDepth != 0 {
+		jpxSlot = &jpxDecoderSlot{}
+	}
+	return &Image{Width: int(w), Height: int(h), BitsPerComponent: int(bits), ColorSpace: space, Intent: intent, Decode: decode, ImageMask: mask, Interpolate: interpolate == Boolean(true), Mask: imageMask, SoftMask: dict["SMask"], Stream: stream, reader: r, effectiveColorSpace: effectiveColorSpace, jpxSlot: jpxSlot, jxlSlot: jxlSlot}, nil
+}
+
+// ColorModel 返回可无损表达原始采样精度的非预乘颜色模型
+// 返回: color.Model 颜色模型
+func (s *deviceSampleImage) ColorModel() color.Model {
+	if s.byteExact {
+		return color.NRGBAModel
+	}
+	return color.NRGBA64Model
+}
+
+// Bounds 返回对齐后的图像边界
+// 返回: image.Rectangle 图像边界
+func (s *deviceSampleImage) Bounds() image.Rectangle { return s.source.Bounds() }
+
+// Opaque 对无透明度来源的图像直接返回结果，其余图像按覆盖率检查
+// 返回: bool 是否完全不透明
+func (s *deviceSampleImage) Opaque() bool {
+	if s.mask == nil {
+		opaque := !s.embedded
+		if s.embedded {
+			if source, ok := s.source.(interface{ Opaque() bool }); ok {
+				opaque = source.Opaque()
+			}
+		}
+		if opaque && s.palette != nil {
+			for _, pixel := range s.palette.colors {
+				if pixel.A != 65535 {
+					opaque = false
+					break
+				}
+			}
+		}
+		if opaque {
+			return true
+		}
+	}
+	bounds := s.Bounds()
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			if s.NRGBA64At(x, y).A != 65535 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// At 按原始采样精度返回非预乘颜色，边界外透明
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.Color 像素颜色
+func (s *deviceSampleImage) At(x, y int) color.Color {
+	pixel := s.NRGBA64At(x, y)
+	if s.byteExact {
+		return color.NRGBA{R: uint8(pixel.R >> 8), G: uint8(pixel.G >> 8), B: uint8(pixel.B >> 8), A: uint8(pixel.A >> 8)}
+	}
+	return pixel
+}
+
+// NRGBA64At 直接读取非预乘颜色，避免逐像素Interface分配
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.NRGBA64 像素颜色
+func (s *deviceSampleImage) NRGBA64At(x, y int) color.NRGBA64 {
+	if !image.Pt(x, y).In(s.Bounds()) {
+		return color.NRGBA64{}
+	}
+	pixel := imageNRGBA64At(s.source, x, y)
+	return s.combine(pixel, x, y)
+}
+
+// RGBA64At 直接返回预乘十六位颜色以实现image.RGBA64Image，彻底消除At的Interface装箱
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.RGBA64 预乘像素颜色
+func (s *deviceSampleImage) RGBA64At(x, y int) color.RGBA64 {
+	p := s.NRGBA64At(x, y)
+	a := uint32(p.A)
+	return color.RGBA64{
+		R: uint16(uint32(p.R) * a / 65535),
+		G: uint16(uint32(p.G) * a / 65535),
+		B: uint16(uint32(p.B) * a / 65535),
+		A: p.A,
+	}
+}
+
+// canWriteRowRGBA8 零分配预检当前deviceSampleImage是否支持writeRowRGBA8逐行合成快路
+// 返回: bool 是否支持逐行合成快路
+func (s *deviceSampleImage) canWriteRowRGBA8() bool {
+	if s == nil || !s.byteExact || s.embedded || s.source == nil {
+		return false
+	}
+	b := s.source.Bounds()
+	if b.Empty() {
+		return false
+	}
+	if s.mask != nil && s.mask.source == nil {
+		return false
+	}
+	if s.palette != nil {
+		if len(s.palette.colors) == 0 {
+			return false
+		}
+		switch src := s.source.(type) {
+		case *image.Gray:
+			return s.maximum == 255
+		case *packedGrayImage:
+			return src.depth > 0 && src.depth <= 8 && s.maximum == float64((uint(1)<<uint(src.depth))-1)
+		default:
+			return false
+		}
+	}
+	switch src := s.source.(type) {
+	case *image.NRGBA, *image.RGBA, *image.Gray, *image.YCbCr, *packedRGB8Image:
+		return true
+	case *packedGrayImage:
+		return src.depth == 1 || src.depth == 2 || src.depth == 4 || src.depth == 8
+	case *jpxSampleImage:
+		return !src.cmyk && !src.ycc && (len(src.channels) == 1 || len(src.channels) == 3) && src.channelsMax8(false)
+	default:
+		return false
+	}
+}
+
+// writeRowRGBA8 为8位精确常见RGB/Gray/YCbCr/Indexed图像及同尺寸SMask/1位遮罩提供零虚调用行级合成快路
+// 入参: dst 目标4字节RGBA行缓冲, y 源行纵坐标, premul 是否输出预乘RGBA
+// 返回: bool 是否命中快路
+func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
+	if !s.byteExact || s.embedded {
+		return false
+	}
+	b := s.source.Bounds()
+	w := b.Dx()
+	if y < b.Min.Y || y >= b.Max.Y || len(dst) < w*4 {
+		return false
+	}
+	var maskGray *image.Gray
+	var maskPacked *packedGrayImage
+	var alphaRow []byte
+	var alphaStack [2048]byte
+	var bitA0, bitA1 uint8
+	hasMask := s.mask != nil
+	if hasMask {
+		if s.mask.source.Bounds() == b {
+			switch ms := s.mask.source.(type) {
+			case *image.Gray:
+				maskGray = ms
+			case *packedGrayImage:
+				if ms.depth == 1 {
+					maskPacked = ms
+					bitA0, bitA1 = 0, 255
+				}
+			case *mappedGrayImage:
+				if ms.byteExact && ms.source != nil && ms.source.depth == 1 {
+					maskPacked = ms.source
+					bitA0, bitA1 = uint8(ms.lookup[0]>>8), uint8(ms.lookup[1]>>8)
+				}
+			}
+			if maskPacked != nil && s.inverted {
+				bitA0, bitA1 = 255-bitA0, 255-bitA1
+			}
+		}
+		if maskGray == nil && maskPacked == nil {
+			if w <= len(alphaStack) {
+				alphaRow = alphaStack[:w]
+			} else {
+				alphaRow = make([]byte, w)
+			}
+			s.mask.WriteAlphaRow8(alphaRow, y, s.inverted)
+		}
+	}
+	var mRow []byte
+	if maskGray != nil {
+		mRow = maskGray.Pix[maskGray.PixOffset(b.Min.X, y):]
+	} else if maskPacked != nil {
+		mRow = maskPacked.data[(y-b.Min.Y)*maskPacked.stride:]
+	}
+	inv := s.inverted
+	readMaskAlpha := func(x int) uint8 {
+		if alphaRow != nil {
+			return alphaRow[x]
+		}
+		if maskGray != nil {
+			a := mRow[x]
+			if inv {
+				a = 255 - a
+			}
+			return a
+		}
+		if (mRow[x>>3]>>uint(7-(x&7)))&1 == 0 {
+			return bitA0
+		}
+		return bitA1
+	}
+	writePixel := func(off int, r, g, bl, a uint8) {
+		if premul && a != 255 {
+			if a == 0 {
+				dst[off], dst[off+1], dst[off+2], dst[off+3] = 0, 0, 0, 0
+				return
+			}
+			a32 := uint32(a)
+			tR := uint32(r)*a32 + 128
+			tG := uint32(g)*a32 + 128
+			tB := uint32(bl)*a32 + 128
+			dst[off] = uint8((tR + (tR >> 8)) >> 8)
+			dst[off+1] = uint8((tG + (tG >> 8)) >> 8)
+			dst[off+2] = uint8((tB + (tB >> 8)) >> 8)
+			dst[off+3] = a
+			return
+		}
+		dst[off], dst[off+1], dst[off+2], dst[off+3] = r, g, bl, a
+	}
+	if s.palette != nil {
+		palColors := s.palette.colors
+		maxIdx := len(palColors) - 1
+		if maxIdx < 0 {
+			return false
+		}
+		switch src := s.source.(type) {
+		case *image.Gray:
+			if s.maximum != 255 {
+				return false
+			}
+			sRow := src.Pix[src.PixOffset(b.Min.X, y):]
+			for x := 0; x < w; x++ {
+				idx := min(int(sRow[x]), maxIdx)
+				c := palColors[idx]
+				ca := uint8(c.A >> 8)
+				if hasMask {
+					ma := readMaskAlpha(x)
+					if ca == 255 {
+						ca = ma
+					} else if ma != 255 {
+						ca = uint8((uint32(ca) * 257 * uint32(ma) * 257 / 65535) >> 8)
+					}
+				}
+				writePixel(x*4, uint8(c.R>>8), uint8(c.G>>8), uint8(c.B>>8), ca)
+			}
+			return true
+		case *packedGrayImage:
+			if src.depth <= 0 || src.depth > 8 || s.maximum != float64((uint(1)<<uint(src.depth))-1) {
+				return false
+			}
+			sRow := src.data[(y-b.Min.Y)*src.stride:]
+			for x := 0; x < w; x++ {
+				idx := min(int(packedSample(sRow, int64(x), src.depth)), maxIdx)
+				c := palColors[idx]
+				ca := uint8(c.A >> 8)
+				if hasMask {
+					ma := readMaskAlpha(x)
+					if ca == 255 {
+						ca = ma
+					} else if ma != 255 {
+						ca = uint8((uint32(ca) * 257 * uint32(ma) * 257 / 65535) >> 8)
+					}
+				}
+				writePixel(x*4, uint8(c.R>>8), uint8(c.G>>8), uint8(c.B>>8), ca)
+			}
+			return true
+		}
+		return false
+	}
+	switch src := s.source.(type) {
+	case *image.NRGBA:
+		sRow := src.Pix[src.PixOffset(b.Min.X, y):]
+		if !hasMask {
+			for x := 0; x < w; x++ {
+				off := x * 4
+				dst[off], dst[off+1], dst[off+2], dst[off+3] = sRow[off], sRow[off+1], sRow[off+2], 255
+			}
+			return true
+		}
+		if maskGray != nil {
+			for x := 0; x < w; x++ {
+				a := mRow[x]
+				if inv {
+					a = 255 - a
+				}
+				off := x * 4
+				writePixel(off, sRow[off], sRow[off+1], sRow[off+2], a)
+			}
+			return true
+		}
+		if alphaRow != nil {
+			for x := 0; x < w; x++ {
+				off := x * 4
+				writePixel(off, sRow[off], sRow[off+1], sRow[off+2], alphaRow[x])
+			}
+			return true
+		}
+		for x := 0; x < w; x++ {
+			a := bitA0
+			if (mRow[x>>3]>>uint(7-(x&7)))&1 != 0 {
+				a = bitA1
+			}
+			off := x * 4
+			writePixel(off, sRow[off], sRow[off+1], sRow[off+2], a)
+		}
+		return true
+	case *image.RGBA:
+		sRow := src.Pix[src.PixOffset(b.Min.X, y):]
+		if !hasMask {
+			for x := 0; x < w; x++ {
+				off := x * 4
+				if sRow[off+3] == 255 {
+					dst[off], dst[off+1], dst[off+2], dst[off+3] = sRow[off], sRow[off+1], sRow[off+2], 255
+				} else {
+					p := imageNRGBA64At(src, b.Min.X+x, y)
+					dst[off], dst[off+1], dst[off+2], dst[off+3] = uint8(p.R>>8), uint8(p.G>>8), uint8(p.B>>8), 255
+				}
+			}
+			return true
+		}
+		for x := 0; x < w; x++ {
+			a := readMaskAlpha(x)
+			off := x * 4
+			var r, g, bl uint8
+			if sRow[off+3] == 255 {
+				r, g, bl = sRow[off], sRow[off+1], sRow[off+2]
+			} else {
+				p := imageNRGBA64At(src, b.Min.X+x, y)
+				r, g, bl = uint8(p.R>>8), uint8(p.G>>8), uint8(p.B>>8)
+			}
+			writePixel(off, r, g, bl, a)
+		}
+		return true
+	case *image.Gray:
+		sRow := src.Pix[src.PixOffset(b.Min.X, y):]
+		if !hasMask {
+			for x := 0; x < w; x++ {
+				v := sRow[x]
+				off := x * 4
+				dst[off], dst[off+1], dst[off+2], dst[off+3] = v, v, v, 255
+			}
+			return true
+		}
+		if maskGray != nil {
+			for x := 0; x < w; x++ {
+				a := mRow[x]
+				if inv {
+					a = 255 - a
+				}
+				v := sRow[x]
+				writePixel(x*4, v, v, v, a)
+			}
+			return true
+		}
+		for x := 0; x < w; x++ {
+			v := sRow[x]
+			writePixel(x*4, v, v, v, readMaskAlpha(x))
+		}
+		return true
+	case *packedGrayImage:
+		if src.depth != 1 && src.depth != 2 && src.depth != 4 && src.depth != 8 {
+			return false
+		}
+		sRow := src.data[(y-b.Min.Y)*src.stride:]
+		scale := uint8(255 / ((1 << src.depth) - 1))
+		for x := 0; x < w; x++ {
+			v := uint8(packedSample(sRow, int64(x), src.depth)) * scale
+			if !hasMask {
+				off := x * 4
+				dst[off], dst[off+1], dst[off+2], dst[off+3] = v, v, v, 255
+				continue
+			}
+			writePixel(x*4, v, v, v, readMaskAlpha(x))
+		}
+		return true
+	case *packedRGB8Image:
+		sRow := src.data[(y-b.Min.Y)*src.stride:]
+		if !hasMask {
+			for x := 0; x < w; x++ {
+				si, di := x*3, x*4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = sRow[si], sRow[si+1], sRow[si+2], 255
+			}
+			return true
+		}
+		for x := 0; x < w; x++ {
+			si, di := x*3, x*4
+			writePixel(di, sRow[si], sRow[si+1], sRow[si+2], readMaskAlpha(x))
+		}
+		return true
+	case *jpxSampleImage:
+		ch := len(src.channels)
+		if src.cmyk || src.ycc || (ch != 1 && ch != 3) || !src.channelsMax8(false) {
+			return false
+		}
+		var jpxStack [6144]byte
+		var jpxBuf []byte
+		if w*ch <= len(jpxStack) {
+			jpxBuf = jpxStack[:w*ch]
+		} else {
+			jpxBuf = make([]byte, w*ch)
+		}
+		ok, err := src.readRowPacked8(context.Background(), jpxBuf, y, false, nil)
+		if err != nil || !ok {
+			return false
+		}
+		if ch == 1 {
+			if !hasMask {
+				for x := 0; x < w; x++ {
+					v := jpxBuf[x]
+					di := x * 4
+					dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
+				}
+				return true
+			}
+			for x := 0; x < w; x++ {
+				v := jpxBuf[x]
+				writePixel(x*4, v, v, v, readMaskAlpha(x))
+			}
+			return true
+		}
+		if !hasMask {
+			for x := 0; x < w; x++ {
+				si, di := x*3, x*4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = jpxBuf[si], jpxBuf[si+1], jpxBuf[si+2], 255
+			}
+			return true
+		}
+		for x := 0; x < w; x++ {
+			si, di := x*3, x*4
+			writePixel(di, jpxBuf[si], jpxBuf[si+1], jpxBuf[si+2], readMaskAlpha(x))
+		}
+		return true
+	case *image.YCbCr:
+		yOff := src.YOffset(b.Min.X, y)
+		cOff := src.COffset(b.Min.X, y)
+		yRow := src.Y[yOff:]
+		cbRow := src.Cb[cOff:]
+		crRow := src.Cr[cOff:]
+		shiftX := uint(0)
+		switch src.SubsampleRatio {
+		case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+			shiftX = 1
+		case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+			shiftX = 2
+		}
+		cBaseX := b.Min.X >> shiftX
+		if !hasMask {
+			for x := 0; x < w; x++ {
+				ci := ((b.Min.X + x) >> shiftX) - cBaseX
+				r, g, bl := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+				off := x * 4
+				dst[off], dst[off+1], dst[off+2], dst[off+3] = r, g, bl, 255
+			}
+			return true
+		}
+		if maskGray != nil {
+			for x := 0; x < w; x++ {
+				a := mRow[x]
+				if inv {
+					a = 255 - a
+				}
+				off := x * 4
+				if premul && a == 0 {
+					dst[off], dst[off+1], dst[off+2], dst[off+3] = 0, 0, 0, 0
+					continue
+				}
+				ci := ((b.Min.X + x) >> shiftX) - cBaseX
+				r, g, bl := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+				writePixel(off, r, g, bl, a)
+			}
+			return true
+		}
+		for x := 0; x < w; x++ {
+			a := readMaskAlpha(x)
+			off := x * 4
+			if premul && a == 0 {
+				dst[off], dst[off+1], dst[off+2], dst[off+3] = 0, 0, 0, 0
+				continue
+			}
+			ci := ((b.Min.X + x) >> shiftX) - cBaseX
+			r, g, bl := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+			writePixel(off, r, g, bl, a)
+		}
+		return true
+	}
+	return false
+}
+
+// combine 将已采样颜色与索引色、内嵌透明度和显式遮罩合成
+// 入参: pixel 非预乘颜色, x 横向坐标, y 纵向坐标
+// 返回: color.NRGBA64 合成颜色
+func (s *deviceSampleImage) combine(pixel color.NRGBA64, x, y int) color.NRGBA64 {
+	alpha := uint32(65535)
+	if s.mask != nil {
+		gray := imageRGBA64At(s.mask, x, y)
+		alpha = uint32(gray.R)
+		if s.inverted {
+			alpha = 65535 - alpha
+		}
+	}
+	return s.combineAlpha(pixel, alpha)
+}
+
+// combineAlpha 将已采样颜色和遮罩覆盖率合成，保持索引色及精度规则
+// 入参: pixel 非预乘颜色, alpha 遮罩覆盖率
+// 返回: color.NRGBA64 合成颜色
+func (s *deviceSampleImage) combineAlpha(pixel color.NRGBA64, alpha uint32) color.NRGBA64 {
+	if !s.embedded {
+		pixel.A = 65535
+	}
+	if s.palette != nil {
+		index := int(math.Max(0, math.Min(float64(len(s.palette.colors)-1), math.Round(float64(pixel.R)/65535*s.maximum))))
+		alpha := pixel.A
+		pixel = s.palette.colors[index]
+		if s.embedded {
+			pixel.A = uint16(uint32(pixel.A) * uint32(alpha) / 65535)
+		}
+	}
+	pixel.A = uint16(uint32(pixel.A) * alpha / 65535)
+	if s.byteExact {
+		pixel = color.NRGBA64{R: pixel.R >> 8 * 257, G: pixel.G >> 8 * 257, B: pixel.B >> 8 * 257, A: pixel.A >> 8 * 257}
+	}
+	return pixel
+}
+
+// ColorModel 返回原始图像的颜色模型
+// 返回: color.Model 颜色模型
+func (s *imageResample) ColorModel() color.Model { return s.source.ColorModel() }
+
+// Bounds 返回合成图像的采样边界
+// 返回: image.Rectangle 采样边界
+func (s *imageResample) Bounds() image.Rectangle { return s.bounds }
+
+// At 按像素中心执行最近邻或双线性采样，保留原始设备色和专色分量
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.Color 采样颜色
+func (s *imageResample) At(x, y int) color.Color {
+	b := s.source.Bounds()
+	if b == s.bounds {
+		if source, ok := s.source.(*image.CMYK); ok {
+			pixel, _ := imageCMYKSample(source.CMYKAt(x, y))
+			return pixel
+		}
+		return s.source.At(x, y)
+	}
+	sx := (float64(x-s.bounds.Min.X)+.5)*float64(b.Dx())/float64(s.bounds.Dx()) - .5
+	sy := (float64(y-s.bounds.Min.Y)+.5)*float64(b.Dy())/float64(s.bounds.Dy()) - .5
+	if !s.interpolate {
+		pixel := s.source.At(b.Min.X+min(b.Dx()-1, max(0, int(math.Floor(sx+.5)))), b.Min.Y+min(b.Dy()-1, max(0, int(math.Floor(sy+.5)))))
+		if _, ok := pixel.(color.CMYK); ok {
+			sample, _ := imageCMYKSample(pixel)
+			return sample
+		}
+		return pixel
+	}
+	x0, y0 := int(math.Floor(sx)), int(math.Floor(sy))
+	fx, fy := sx-float64(x0), sy-float64(y0)
+	if _, ok := s.source.At(b.Min.X, b.Min.Y).(imageComponentSample); ok {
+		var sample resampledDeviceNSample
+		for dy := 0; dy < 2; dy++ {
+			for dx := 0; dx < 2; dx++ {
+				weightX, weightY := 1-fx, 1-fy
+				if dx == 1 {
+					weightX = fx
+				}
+				if dy == 1 {
+					weightY = fy
+				}
+				index := 2*dy + dx
+				sample.samples[index] = s.source.At(b.Min.X+min(b.Dx()-1, max(0, x0+dx)), b.Min.Y+min(b.Dy()-1, max(0, y0+dy))).(imageComponentSample)
+				sample.weights[index] = weightX * weightY
+			}
+		}
+		return sample
+	}
+	var values [4]float64
+	var alpha float64
+	first := s.source.At(b.Min.X, b.Min.Y)
+	_, cmyk := imageCMYKSample(first)
+	cmykAlpha := false
+	if sample, ok := first.(jpxSample); ok && sample.cmyk {
+		cmykAlpha = true
+	}
+	for dy := 0; dy < 2; dy++ {
+		for dx := 0; dx < 2; dx++ {
+			weightX, weightY := 1-fx, 1-fy
+			if dx == 1 {
+				weightX = fx
+			}
+			if dy == 1 {
+				weightY = fy
+			}
+			weight := weightX * weightY
+			pixel := s.source.At(b.Min.X+min(b.Dx()-1, max(0, x0+dx)), b.Min.Y+min(b.Dy()-1, max(0, y0+dy)))
+			if cmyk {
+				c, _ := imageCMYKSample(pixel)
+				for i, v := range c {
+					values[i] += float64(v) * weight
+				}
+				if cmykAlpha {
+					alpha += float64(pixel.(jpxSample).alpha) * weight
+				}
+				continue
+			}
+			r, g, b, a := pixel.RGBA()
+			for i, v := range [4]uint32{r, g, b, a} {
+				values[i] += float64(v) * weight
+			}
+		}
+	}
+	if cmyk {
+		sample := cmykSample{uint16(math.Round(values[0])), uint16(math.Round(values[1])), uint16(math.Round(values[2])), uint16(math.Round(values[3]))}
+		if cmykAlpha {
+			return jpxSample{values: sample, alpha: uint16(math.Round(alpha)), cmyk: true}
+		}
+		return sample
+	}
+	return color.RGBA64{R: uint16(math.Round(values[0])), G: uint16(math.Round(values[1])), B: uint16(math.Round(values[2])), A: uint16(math.Round(values[3]))}
+}
+
+// RGBA 返回不透明的设备色预览，原始分量由图像解码流程解释
+// 返回: uint32 红、绿、蓝及透明度
+func (c cmykSample) RGBA() (uint32, uint32, uint32, uint32) {
+	values := [4]float64{float64(c[0]) / 65535, float64(c[1]) / 65535, float64(c[2]) / 65535, float64(c[3]) / 65535}
+	rgb := deviceCMYKRGB(values[:])
+	return uint32(math.Round(rgb[0] * 65535)), uint32(math.Round(rgb[1] * 65535)), uint32(math.Round(rgb[2] * 65535)), 65535
+}
+
+// ColorModel 返回八位非预乘颜色模型
+// 返回: color.Model 颜色模型
+func (s *packedRGB8Image) ColorModel() color.Model { return color.NRGBAModel }
+
+// Bounds 返回紧凑RGB样本边界
+// 返回: image.Rectangle 图像边界
+func (s *packedRGB8Image) Bounds() image.Rectangle { return s.rect }
+
+// At 按8位RGB返回非预乘颜色
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.Color 像素颜色
+func (s *packedRGB8Image) At(x, y int) color.Color {
+	if x < s.rect.Min.X || x >= s.rect.Max.X || y < s.rect.Min.Y || y >= s.rect.Max.Y {
+		return color.NRGBA{}
+	}
+	off := (y-s.rect.Min.Y)*s.stride + (x-s.rect.Min.X)*3
+	return color.NRGBA{R: s.data[off], G: s.data[off+1], B: s.data[off+2], A: 255}
+}
+
+// NRGBA64At 直接读取十六位非预乘不透明颜色
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.NRGBA64 像素颜色
+func (s *packedRGB8Image) NRGBA64At(x, y int) color.NRGBA64 {
+	if x < s.rect.Min.X || x >= s.rect.Max.X || y < s.rect.Min.Y || y >= s.rect.Max.Y {
+		return color.NRGBA64{}
+	}
+	off := (y-s.rect.Min.Y)*s.stride + (x-s.rect.Min.X)*3
+	return color.NRGBA64{R: uint16(s.data[off]) * 257, G: uint16(s.data[off+1]) * 257, B: uint16(s.data[off+2]) * 257, A: 65535}
+}
+
+// RGBA64At 直接读取十六位不透明预乘颜色
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.RGBA64 像素颜色
+func (s *packedRGB8Image) RGBA64At(x, y int) color.RGBA64 {
+	if x < s.rect.Min.X || x >= s.rect.Max.X || y < s.rect.Min.Y || y >= s.rect.Max.Y {
+		return color.RGBA64{}
+	}
+	off := (y-s.rect.Min.Y)*s.stride + (x-s.rect.Min.X)*3
+	return color.RGBA64{R: uint16(s.data[off]) * 257, G: uint16(s.data[off+1]) * 257, B: uint16(s.data[off+2]) * 257, A: 65535}
+}
+
+// ColorModel 返回保留十六位四色样本的颜色模型
+// 返回: color.Model 颜色模型
+func (s *packedCMYKImage) ColorModel() color.Model {
+	return color.ModelFunc(func(c color.Color) color.Color {
+		if sample, ok := imageCMYKSample(c); ok {
+			return sample
+		}
+		r, g, b, _ := c.RGBA()
+		white := max(r, g, b)
+		if white == 0 {
+			return cmykSample{0, 0, 0, 65535}
+		}
+		return cmykSample{uint16(white - r), uint16(white - g), uint16(white - b), uint16(65535 - white)}
+	})
+}
+
+// Bounds 返回原始样本边界
+// 返回: image.Rectangle 图像边界
+func (s *packedCMYKImage) Bounds() image.Rectangle { return s.rect }
+
+// At 读取逐行打包的四色分量，边界外返回零透明度
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.Color 样本颜色
+func (s *packedCMYKImage) At(x, y int) color.Color {
+	if !image.Pt(x, y).In(s.rect) {
+		return color.RGBA64{}
+	}
+	return s.sample(x, y)
+}
+
+// RGBA64At 直接返回转换后的十六位不透明RGB颜色，避免At的Interface装箱
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.RGBA64 像素颜色
+func (s *packedCMYKImage) RGBA64At(x, y int) color.RGBA64 {
+	if !image.Pt(x, y).In(s.rect) {
+		return color.RGBA64{}
+	}
+	r, g, b, a := s.sample(x, y).RGBA()
+	return color.RGBA64{R: uint16(r), G: uint16(g), B: uint16(b), A: uint16(a)}
+}
+
+// sample 读取已校验边界内的打包四色，供解码循环复用而不创建color.Color Interface
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: cmykSample 原始四色分量
+func (s *packedCMYKImage) sample(x, y int) cmykSample {
+	line := s.data[(y-s.rect.Min.Y)*s.stride:]
+	var sample cmykSample
+	for c := range sample {
+		value := uint32(packedSample(line, int64(x-s.rect.Min.X)*4+int64(c), s.depth))
+		v := uint16(value * 65535 / ((uint32(1) << s.depth) - 1))
+		if s.inverted {
+			v = 65535 - v
+		}
+		sample[c] = v
+	}
+	return sample
+}
+
+// ColorModel 返回十六位灰度模型
+// 返回: color.Model 颜色模型
+func (s *packedGrayImage) ColorModel() color.Model { return color.Gray16Model }
+
+// Bounds 返回原始采样边界
+// 返回: image.Rectangle 图像边界
+func (s *packedGrayImage) Bounds() image.Rectangle { return s.rect }
+
+// At 将单个紧凑样本无损展开为十六位灰度，边界外返回零值
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.Color 灰度样本
+func (s *packedGrayImage) At(x, y int) color.Color {
+	if !image.Pt(x, y).In(s.rect) {
+		return color.Gray16{}
+	}
+	line := s.data[(y-s.rect.Min.Y)*s.stride:]
+	value := uint32(packedSample(line, int64(x-s.rect.Min.X), s.depth))
+	return color.Gray16{Y: uint16(value * 65535 / ((uint32(1) << s.depth) - 1))}
+}
+
+// RGBA64At 直接返回十六位灰度预乘颜色，避免At的Interface装箱
+// 入参: x 横向坐标, y 纵向坐标
+// 返回: color.RGBA64 灰度样本
+func (s *packedGrayImage) RGBA64At(x, y int) color.RGBA64 {
+	if !image.Pt(x, y).In(s.rect) {
+		return color.RGBA64{}
+	}
+	line := s.data[(y-s.rect.Min.Y)*s.stride:]
+	value := uint16(uint32(packedSample(line, int64(x-s.rect.Min.X), s.depth)) * 65535 / ((uint32(1) << s.depth) - 1))
+	return color.RGBA64{R: value, G: value, B: value, A: 65535}
 }

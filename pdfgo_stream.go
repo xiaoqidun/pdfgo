@@ -2780,7 +2780,7 @@ func (s *Stream) decodePooledChain(ctx context.Context, filters, params Array, r
 	return prevPooled, data, nil
 }
 
-// pdfObject 实现Object接口
+// pdfObject 实现Object Interface
 func (*Stream) pdfObject() {}
 
 // cacheFilterRefs 在流进入共享缓存前记录过滤器与解码参数中的间接引用快照，不修改源字典

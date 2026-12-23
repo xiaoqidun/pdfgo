@@ -17,13 +17,10 @@ package font
 import (
 	"fmt"
 	"math"
-	"sync"
+	"sync/atomic"
 
 	"github.com/xiaoqidun/gfxgo"
 )
-
-// FaceKind 表示字体程序底层格式类型
-type FaceKind uint8
 
 // 字体程序格式类型枚举
 const (
@@ -32,6 +29,12 @@ const (
 	KindCFF
 	KindType1
 )
+
+// nextFaceID 为每个已解析字体面分配进程内唯一标识
+var nextFaceID atomic.Uint64
+
+// FaceKind 表示字体程序底层格式类型
+type FaceKind uint8
 
 // FaceInfo 描述字体或字体集合中的单个字体面元信息
 type FaceInfo struct {
@@ -45,23 +48,28 @@ type FaceInfo struct {
 	Italic         bool
 }
 
-// Face 表示并发只读安全的矢量字体面，支持轮廓提取、字符映射与度量查询
+// Face 表示并发只读安全的矢量字体面，支持无锁轮廓提取、字符映射与度量查询
 type Face struct {
-	Kind       FaceKind
-	Data       []byte
-	FaceIndex  int
-	Info       FaceInfo
-	unitsPerEm float64
-	ascent     float64
-	descent    float64
-	bbox       [4]float64
-	fontMatrix [6]float64
-	numGlyphs  int
-	sfnt       *sfntFace
-	cff        *cffProgram
-	type1      *type1Program
-	mu         sync.RWMutex
-	outlines   map[uint16]cachedOutline
+	ID           uint64
+	Kind         FaceKind
+	Data         []byte
+	FaceIndex    int
+	Info         FaceInfo
+	unitsPerEm   float64
+	ascent       float64
+	descent      float64
+	bbox         [4]float64
+	fontMatrix   [6]float64
+	numGlyphs    int
+	sfnt         *sfntFace
+	cff          *cffProgram
+	type1        *type1Program
+	outlinePages [256]atomic.Pointer[outlinePage]
+}
+
+// outlinePage 保存连续256个字形编号对应的无锁原子轮廓槽
+type outlinePage struct {
+	slots [256]atomic.Pointer[cachedOutline]
 }
 
 // cachedOutline 缓存单字形归一化轮廓结果
@@ -77,16 +85,79 @@ func Parse(data []byte, faceIndex int) (*Face, error) {
 	if len(data) < 4 {
 		return nil, fmt.Errorf("empty font program")
 	}
-	if isSFNT(data) {
-		return parseSFNTFace(data, faceIndex)
+	var face *Face
+	var err error
+	switch {
+	case isSFNT(data):
+		face, err = parseSFNTFace(data, faceIndex)
+	case isBareCFF(data):
+		face, err = parseBareCFFFace(data)
+	case isType1(data):
+		face, err = parseType1Face(data)
+	default:
+		return nil, fmt.Errorf("unsupported font program format")
 	}
-	if isBareCFF(data) {
-		return parseBareCFFFace(data)
+	if err != nil {
+		return nil, err
 	}
-	if isType1(data) {
-		return parseType1Face(data)
+	face.ID = nextFaceID.Add(1)
+	return face, nil
+}
+
+// isSFNT 判断数据是否为SFNT或TTC容器
+// 入参: data 字体字节
+// 返回: bool 是否为SFNT或TTC
+func isSFNT(data []byte) bool {
+	if len(data) < 12 {
+		return false
 	}
-	return nil, fmt.Errorf("unsupported font program format")
+	switch string(data[:4]) {
+	case "\x00\x01\x00\x00", "OTTO", "true", "ttcf":
+		return true
+	}
+	return false
+}
+
+// isBareCFF 判断数据是否为裸CFF 1.0流
+// 入参: data 字体字节
+// 返回: bool 是否为裸CFF
+func isBareCFF(data []byte) bool {
+	return len(data) >= 4 && data[0] == 1 && data[1] == 0 && data[2] >= 4 && data[3] >= 1 && data[3] <= 4
+}
+
+// isType1 判断数据是否为PFA或PFB格式的Type1字体
+// 入参: data 字体字节
+// 返回: bool 是否为Type1
+func isType1(data []byte) bool {
+	if len(data) >= 6 && data[0] == 0x80 && (data[1] == 1 || data[1] == 2) {
+		return true
+	}
+	for i := 0; i < len(data) && i < 64; i++ {
+		if data[i] == '%' && i+1 < len(data) && data[i+1] == '!' {
+			return true
+		}
+		if data[i] != ' ' && data[i] != '\t' && data[i] != '\r' && data[i] != '\n' {
+			break
+		}
+	}
+	return false
+}
+
+// applyFontMatrix 将字形设计坐标按字体矩阵变换到1-EM空间
+// 入参: m 字体矩阵, x 横坐标, y 纵坐标
+// 返回: gfxgo.Point 变换后的点
+func applyFontMatrix(m [6]float64, x, y float64) gfxgo.Point {
+	return gfxgo.Point{
+		X: m[0]*x + m[2]*y + m[4],
+		Y: m[1]*x + m[3]*y + m[5],
+	}
+}
+
+// isFinite 判断浮点数是否为有限值
+// 入参: v 浮点数
+// 返回: bool 是否有限
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 // UnitsPerEm 返回字体每EM设计单位数
@@ -197,16 +268,18 @@ func (f *Face) Advance(gid uint16) float64 {
 	return 500
 }
 
-// Outline 返回字形在1-EM空间（Y轴向上）的矢量轮廓路径
+// Outline 返回字形在1-EM空间（Y轴向上）的矢量轮廓路径，采用两级无锁原子数组缓存
 // 入参: gid 字形编号
 // 返回: gfxgo.Path 轮廓路径, bool 是否包含可见轮廓, error 解析错误
 func (f *Face) Outline(gid uint16) (gfxgo.Path, bool, error) {
-	f.mu.RLock()
-	if cached, ok := f.outlines[gid]; ok {
-		f.mu.RUnlock()
-		return cached.path, cached.ok, nil
+	hi := gid >> 8
+	lo := gid & 0xFF
+	page := f.outlinePages[hi].Load()
+	if page != nil {
+		if cached := page.slots[lo].Load(); cached != nil {
+			return cached.path, cached.ok, nil
+		}
 	}
-	f.mu.RUnlock()
 	var path gfxgo.Path
 	var err error
 	switch f.Kind {
@@ -223,12 +296,20 @@ func (f *Face) Outline(gid uint16) (gfxgo.Path, bool, error) {
 		return gfxgo.Path{}, false, err
 	}
 	ok := !path.Empty()
-	f.mu.Lock()
-	if f.outlines == nil {
-		f.outlines = make(map[uint16]cachedOutline)
+	if page == nil {
+		created := &outlinePage{}
+		if f.outlinePages[hi].CompareAndSwap(nil, created) {
+			page = created
+		} else {
+			page = f.outlinePages[hi].Load()
+		}
 	}
-	f.outlines[gid] = cachedOutline{path: path, ok: ok}
-	f.mu.Unlock()
+	entry := &cachedOutline{path: path, ok: ok}
+	if !page.slots[lo].CompareAndSwap(nil, entry) {
+		if existing := page.slots[lo].Load(); existing != nil {
+			return existing.path, existing.ok, nil
+		}
+	}
 	return path, ok, nil
 }
 
@@ -241,60 +322,4 @@ func (f *Face) OutlineByName(name string) (gfxgo.Path, bool, error) {
 		return gfxgo.Path{}, false, nil
 	}
 	return f.Outline(gid)
-}
-
-// isSFNT 判断数据是否为SFNT或TTC容器
-// 入参: data 字体字节
-// 返回: bool 是否为SFNT或TTC
-func isSFNT(data []byte) bool {
-	if len(data) < 12 {
-		return false
-	}
-	switch string(data[:4]) {
-	case "\x00\x01\x00\x00", "OTTO", "true", "ttcf":
-		return true
-	}
-	return false
-}
-
-// isBareCFF 判断数据是否为裸CFF 1.0流
-// 入参: data 字体字节
-// 返回: bool 是否为裸CFF
-func isBareCFF(data []byte) bool {
-	return len(data) >= 4 && data[0] == 1 && data[1] == 0 && data[2] >= 4 && data[3] >= 1 && data[3] <= 4
-}
-
-// isType1 判断数据是否为PFA或PFB格式的Type1字体
-// 入参: data 字体字节
-// 返回: bool 是否为Type1
-func isType1(data []byte) bool {
-	if len(data) >= 6 && data[0] == 0x80 && (data[1] == 1 || data[1] == 2) {
-		return true
-	}
-	for i := 0; i < len(data) && i < 64; i++ {
-		if data[i] == '%' && i+1 < len(data) && data[i+1] == '!' {
-			return true
-		}
-		if data[i] != ' ' && data[i] != '\t' && data[i] != '\r' && data[i] != '\n' {
-			break
-		}
-	}
-	return false
-}
-
-// applyFontMatrix 将字形设计坐标按字体矩阵变换到1-EM空间
-// 入参: m 字体矩阵, x 横坐标, y 纵坐标
-// 返回: gfxgo.Point 变换后的点
-func applyFontMatrix(m [6]float64, x, y float64) gfxgo.Point {
-	return gfxgo.Point{
-		X: m[0]*x + m[2]*y + m[4],
-		Y: m[1]*x + m[3]*y + m[5],
-	}
-}
-
-// isFinite 判断浮点数是否为有限值
-// 入参: v 浮点数
-// 返回: bool 是否有限
-func isFinite(v float64) bool {
-	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }

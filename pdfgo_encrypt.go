@@ -19,6 +19,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/md5"
+	"crypto/rand"
 	"crypto/rc4"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -26,38 +27,28 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
 
+// 标准PDF加密写出算法名称常量
+const (
+	EncryptionAES256 = "AES-256"
+	EncryptionAES128 = "AES-128"
+)
+
+// defaultEncryptionPermissions 表示ISO 32000全权限允许的P字段默认值，不施加打印、复制或编辑限制
+const defaultEncryptionPermissions uint32 = 0xFFFFFFFC
+
 // ErrPassword 表示需要提供正确的PDF用户或所有者密码
 var ErrPassword = errors.New("PDF password required or incorrect")
 
 // passwordPadding 保存PDF标准安全处理器的密码填充字节
 var passwordPadding = [32]byte{0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41, 0x64, 0x00, 0x4e, 0x56, 0xff, 0xfa, 0x01, 0x08, 0x2e, 0x2e, 0x00, 0xb6, 0xd0, 0x68, 0x3e, 0x80, 0x2f, 0x0c, 0xa9, 0xfe, 0x64, 0x53, 0x69, 0x7a}
-
-// EncryptionInfo 保存标准安全处理器版本、用户权限位和所有者认证状态
-// Permissions采用ISO32000的P字段位定义，Owner为true时不受用户权限限制
-// 阅读器只解析数据，权限控制由调用方实施
-type EncryptionInfo struct {
-	Revision    int
-	Permissions uint32
-	Owner       bool
-}
-
-// standardSecurity 保存标准安全处理器的文件密钥及加密过滤器
-type standardSecurity struct {
-	info            EncryptionInfo
-	key             []byte
-	filters         Dictionary
-	streamFilter    Name
-	stringFilter    Name
-	embeddedFilter  Name
-	encryptMetadata bool
-	unencrypted     map[Reference]bool
-}
 
 // passwordUnassigned 保存RFC3454的Unicode3.2未分配字符区间
 var passwordUnassigned = [][2]rune{
@@ -921,6 +912,343 @@ var passwordLeft = [][2]rune{
 	{0x100000, 0x10fffd},
 }
 
+// EncryptionInfo 保存标准安全处理器版本、用户权限位和所有者认证状态
+// Permissions采用ISO32000的P字段位定义，Owner为true时不受用户权限限制
+// 阅读器只解析数据，权限控制由调用方实施
+type EncryptionInfo struct {
+	Revision    int
+	Permissions uint32
+	Owner       bool
+}
+
+// EncryptionOptions 配置标准PDF密码加密写出参数
+// Algorithm为空时默认采用ISO 32000-2 AES-256（V=5,R=6），可选EncryptionAES128（V=4,R=4）
+// Permissions为nil时默认允许全部权限，绝不默认施加打印、复制或编辑限制
+// EncryptMetadata为nil时默认加密元数据流，为false时符合EncryptMetadata=false规范
+type EncryptionOptions struct {
+	UserPassword    []byte
+	OwnerPassword   []byte
+	Algorithm       string
+	Permissions     *uint32
+	EncryptMetadata *bool
+}
+
+// standardSecurity 保存标准安全处理器的文件密钥及加密过滤器
+type standardSecurity struct {
+	info            EncryptionInfo
+	key             []byte
+	filters         Dictionary
+	streamFilter    Name
+	stringFilter    Name
+	embeddedFilter  Name
+	encryptMetadata bool
+	unencrypted     map[Reference]bool
+}
+
+// pdfEncryptionState 保存加密写出阶段生成的文件密钥、Encrypt字典、文件标识与目标PDF版本
+type pdfEncryptionState struct {
+	security    *standardSecurity
+	encryptDict Dictionary
+	fileID      []byte
+	pdfVersion  string
+}
+
+// buildStandardEncryption 按ISO 32000标准安全处理器规范构造写出加密状态与Encrypt字典
+// 入参: opts 加密写出配置
+// 返回: *pdfEncryptionState 加密写出状态, error 算法、密码编码或随机数错误
+func buildStandardEncryption(opts *EncryptionOptions) (*pdfEncryptionState, error) {
+	if opts == nil {
+		return nil, nil
+	}
+	alg := opts.Algorithm
+	if alg == "" {
+		alg = EncryptionAES256
+	}
+	if alg != EncryptionAES256 && alg != EncryptionAES128 {
+		return nil, fmt.Errorf("unsupported PDF encryption algorithm %q", opts.Algorithm)
+	}
+	perms := defaultEncryptionPermissions
+	if opts.Permissions != nil {
+		perms = (*opts.Permissions &^ uint32(0x3)) | uint32(0xFFFFF0C0)
+	}
+	encryptMetadata := true
+	if opts.EncryptMetadata != nil {
+		encryptMetadata = *opts.EncryptMetadata
+	}
+	fileID := make([]byte, 16)
+	if _, err := rand.Read(fileID); err != nil {
+		return nil, err
+	}
+	userPass := opts.UserPassword
+	ownerPass := opts.OwnerPassword
+	if len(ownerPass) == 0 {
+		ownerPass = userPass
+	}
+	if alg == EncryptionAES256 {
+		return buildAES256Encryption(userPass, ownerPass, perms, encryptMetadata, fileID)
+	}
+	return buildAES128Encryption(userPass, ownerPass, perms, encryptMetadata, fileID)
+}
+
+// buildAES256Encryption 按ISO 32000-2 V=5 R=6规范计算U/UE/O/OE/Perms并生成加密状态
+// 入参: userPass 用户口令, ownerPass 所有者口令, perms 权限位, encryptMetadata 是否加密元数据, fileID 16字节文件标识
+// 返回: *pdfEncryptionState 加密状态, error 口令准备或随机数错误
+func buildAES256Encryption(userPass, ownerPass []byte, perms uint32, encryptMetadata bool, fileID []byte) (*pdfEncryptionState, error) {
+	uPass, err := preparePassword(userPass)
+	if err != nil {
+		return nil, fmt.Errorf("invalid UTF-8 user password for AES-256 encryption")
+	}
+	defer clear(uPass)
+	oPass, err := preparePassword(ownerPass)
+	if err != nil {
+		return nil, fmt.Errorf("invalid UTF-8 owner password for AES-256 encryption")
+	}
+	defer clear(oPass)
+	fileKey := make([]byte, 32)
+	if _, err := rand.Read(fileKey); err != nil {
+		return nil, err
+	}
+	var salts [36]byte
+	if _, err := rand.Read(salts[:]); err != nil {
+		clear(fileKey)
+		return nil, err
+	}
+	uValSalt := salts[0:8]
+	uKeySalt := salts[8:16]
+	oValSalt := salts[16:24]
+	oKeySalt := salts[24:32]
+	uHash := aes256PasswordHash(uPass, uValSalt, nil, 6)
+	uEntry := make([]byte, 48)
+	copy(uEntry[0:32], uHash)
+	copy(uEntry[32:40], uValSalt)
+	copy(uEntry[40:48], uKeySalt)
+	clear(uHash)
+	uWrap := aes256PasswordHash(uPass, uKeySalt, nil, 6)
+	uBlock, _ := aes.NewCipher(uWrap)
+	clear(uWrap)
+	ueEntry := make([]byte, 32)
+	var zeroIV [aes.BlockSize]byte
+	cipher.NewCBCEncrypter(uBlock, zeroIV[:]).CryptBlocks(ueEntry, fileKey)
+	oHash := aes256PasswordHash(oPass, oValSalt, uEntry, 6)
+	oEntry := make([]byte, 48)
+	copy(oEntry[0:32], oHash)
+	copy(oEntry[32:40], oValSalt)
+	copy(oEntry[40:48], oKeySalt)
+	clear(oHash)
+	oWrap := aes256PasswordHash(oPass, oKeySalt, uEntry, 6)
+	oBlock, _ := aes.NewCipher(oWrap)
+	clear(oWrap)
+	oeEntry := make([]byte, 32)
+	cipher.NewCBCEncrypter(oBlock, zeroIV[:]).CryptBlocks(oeEntry, fileKey)
+	var permsPlain [16]byte
+	binary.LittleEndian.PutUint32(permsPlain[0:4], perms)
+	permsPlain[4], permsPlain[5], permsPlain[6], permsPlain[7] = 0xFF, 0xFF, 0xFF, 0xFF
+	if encryptMetadata {
+		permsPlain[8] = 'T'
+	} else {
+		permsPlain[8] = 'F'
+	}
+	permsPlain[9], permsPlain[10], permsPlain[11] = 'a', 'd', 'b'
+	copy(permsPlain[12:16], salts[32:36])
+	keyBlock, _ := aes.NewCipher(fileKey)
+	var permsEnc [16]byte
+	keyBlock.Encrypt(permsEnc[:], permsPlain[:])
+	clear(permsPlain[:])
+	stdCF := Dictionary{
+		"Type":      Name("CryptFilter"),
+		"AuthEvent": Name("DocOpen"),
+		"CFM":       Name("AESV3"),
+		"Length":    Integer(32),
+	}
+	encryptDict := Dictionary{
+		"Filter": Name("Standard"),
+		"V":      Integer(5),
+		"R":      Integer(6),
+		"Length": Integer(256),
+		"CF":     Dictionary{"StdCF": stdCF},
+		"StmF":   Name("StdCF"),
+		"StrF":   Name("StdCF"),
+		"O":      String(oEntry),
+		"OE":     String(oeEntry),
+		"U":      String(uEntry),
+		"UE":     String(ueEntry),
+		"P":      Integer(int32(perms)),
+		"Perms":  String(bytes.Clone(permsEnc[:])),
+	}
+	if !encryptMetadata {
+		encryptDict["EncryptMetadata"] = Boolean(false)
+	}
+	sec := &standardSecurity{
+		info:            EncryptionInfo{Revision: 6, Permissions: perms, Owner: true},
+		key:             fileKey,
+		filters:         Dictionary{"StdCF": stdCF},
+		streamFilter:    "StdCF",
+		stringFilter:    "StdCF",
+		embeddedFilter:  "StdCF",
+		encryptMetadata: encryptMetadata,
+	}
+	return &pdfEncryptionState{
+		security:    sec,
+		encryptDict: encryptDict,
+		fileID:      fileID,
+		pdfVersion:  "2.0",
+	}, nil
+}
+
+// buildAES128Encryption 按ISO 32000-1 V=4 R=4规范计算O/U/文件密钥并生成加密状态
+// 入参: userPass 用户口令, ownerPass 所有者口令, perms 权限位, encryptMetadata 是否加密元数据, fileID 16字节文件标识
+// 返回: *pdfEncryptionState 加密状态, error 口令编码或随机数错误
+func buildAES128Encryption(userPass, ownerPass []byte, perms uint32, encryptMetadata bool, fileID []byte) (*pdfEncryptionState, error) {
+	uPass, err := encodePasswordForRevision(userPass, 4)
+	if err != nil {
+		return nil, fmt.Errorf("user password unsupported by AES-128 encryption; use AES-256 for Unicode passwords")
+	}
+	defer clear(uPass)
+	oPass, err := encodePasswordForRevision(ownerPass, 4)
+	if err != nil {
+		return nil, fmt.Errorf("owner password unsupported by AES-128 encryption; use AES-256 for Unicode passwords")
+	}
+	defer clear(oPass)
+	oDigest := md5.Sum(padPassword(oPass))
+	for range 50 {
+		oDigest = md5.Sum(oDigest[:])
+	}
+	defer clear(oDigest[:])
+	oEntry := padPassword(uPass)
+	for i := range 20 {
+		k := bytes.Clone(oDigest[:16])
+		for j := range k {
+			k[j] ^= byte(i)
+		}
+		c, _ := rc4.NewCipher(k)
+		clear(k)
+		c.XORKeyStream(oEntry, oEntry)
+	}
+	h := md5.New()
+	h.Write(padPassword(uPass))
+	h.Write(oEntry)
+	var pBytes [4]byte
+	binary.LittleEndian.PutUint32(pBytes[:], perms)
+	h.Write(pBytes[:])
+	h.Write(fileID)
+	if !encryptMetadata {
+		h.Write([]byte{0xFF, 0xFF, 0xFF, 0xFF})
+	}
+	digest := h.Sum(nil)
+	for range 50 {
+		sum := md5.Sum(digest[:16])
+		digest = sum[:]
+	}
+	fileKey := bytes.Clone(digest[:16])
+	h.Reset()
+	h.Write(passwordPadding[:])
+	h.Write(fileID)
+	uPrefix := h.Sum(nil)
+	for i := range 20 {
+		k := bytes.Clone(fileKey)
+		for j := range k {
+			k[j] ^= byte(i)
+		}
+		c, _ := rc4.NewCipher(k)
+		clear(k)
+		c.XORKeyStream(uPrefix, uPrefix)
+	}
+	uEntry := make([]byte, 32)
+	copy(uEntry[:16], uPrefix)
+	if _, err := rand.Read(uEntry[16:32]); err != nil {
+		clear(fileKey)
+		return nil, err
+	}
+	stdCF := Dictionary{
+		"Type":      Name("CryptFilter"),
+		"AuthEvent": Name("DocOpen"),
+		"CFM":       Name("AESV2"),
+		"Length":    Integer(16),
+	}
+	encryptDict := Dictionary{
+		"Filter": Name("Standard"),
+		"V":      Integer(4),
+		"R":      Integer(4),
+		"Length": Integer(128),
+		"CF":     Dictionary{"StdCF": stdCF},
+		"StmF":   Name("StdCF"),
+		"StrF":   Name("StdCF"),
+		"O":      String(oEntry),
+		"U":      String(uEntry),
+		"P":      Integer(int32(perms)),
+	}
+	if !encryptMetadata {
+		encryptDict["EncryptMetadata"] = Boolean(false)
+	}
+	sec := &standardSecurity{
+		info:            EncryptionInfo{Revision: 4, Permissions: perms, Owner: true},
+		key:             fileKey,
+		filters:         Dictionary{"StdCF": stdCF},
+		streamFilter:    "StdCF",
+		stringFilter:    "StdCF",
+		embeddedFilter:  "StdCF",
+		encryptMetadata: encryptMetadata,
+	}
+	return &pdfEncryptionState{
+		security:    sec,
+		encryptDict: encryptDict,
+		fileID:      fileID,
+		pdfVersion:  "1.7",
+	}, nil
+}
+
+// stripLeadingCryptFilter 剥离流字典中来自旧加密方案的首层Crypt过滤器及对应参数，不修改调用方字典
+// 入参: dict 原始流字典
+// 返回: Dictionary 剥离后的流字典
+func stripLeadingCryptFilter(dict Dictionary) Dictionary {
+	if dict == nil {
+		return nil
+	}
+	switch f := dict["Filter"].(type) {
+	case Name:
+		if f != Name("Crypt") {
+			return dict
+		}
+		cloned := maps.Clone(dict)
+		delete(cloned, "Filter")
+		delete(cloned, "DecodeParms")
+		return cloned
+	case Array:
+		if len(f) == 0 || f[0] != Name("Crypt") {
+			return dict
+		}
+		cloned := maps.Clone(dict)
+		rest := f[1:]
+		if len(rest) == 0 {
+			delete(cloned, "Filter")
+			delete(cloned, "DecodeParms")
+			return cloned
+		}
+		if len(rest) == 1 {
+			cloned["Filter"] = rest[0]
+		} else {
+			cloned["Filter"] = slices.Clone(rest)
+		}
+		if parms, ok := cloned["DecodeParms"].(Array); ok && len(parms) > 1 {
+			rem := parms[1:]
+			if len(rest) == 1 {
+				if rem[0] == nil {
+					delete(cloned, "DecodeParms")
+				} else {
+					cloned["DecodeParms"] = rem[0]
+				}
+			} else {
+				cloned["DecodeParms"] = slices.Clone(rem)
+			}
+		} else {
+			delete(cloned, "DecodeParms")
+		}
+		return cloned
+	default:
+		return dict
+	}
+}
+
 // collectUnencryptedRefs 递归收集Trailer中Encrypt与ID可达的全部非流间接引用
 // 入参: trailer 文件尾字典, fetch 对象读取函数
 // 返回: map[Reference]bool 豁免加密及对象流打包的引用集合, error 读取或嵌套错误
@@ -992,6 +1320,188 @@ func padPassword(password []byte) []byte {
 	n := copy(data, password)
 	copy(data[n:], passwordPadding[:])
 	return data
+}
+
+// resolveObjectType 安全解析字典Type字段的直接或间接名称，避免自引用循环
+// 入参: r 阅读器, value Type字段值, ref 当前对象引用
+// 返回: Name 对象类型名称, error 引用读取错误
+func resolveObjectType(r *Reader, value Object, ref Reference) (Name, error) {
+	if name, ok := value.(Name); ok {
+		return name, nil
+	}
+	target, ok := value.(Reference)
+	if !ok {
+		return "", nil
+	}
+	seen := map[Reference]bool{ref: true}
+	for {
+		if seen[target] || r.loading[target] {
+			return "", nil
+		}
+		seen[target] = true
+		resolved, err := r.Object(target)
+		if err != nil {
+			return "", err
+		}
+		if name, ok := resolved.(Name); ok {
+			return name, nil
+		}
+		target, ok = resolved.(Reference)
+		if !ok {
+			return "", nil
+		}
+	}
+}
+
+// aes256PasswordHash 按R5或算法2.B派生密码摘要
+// 入参: password 截断后的密码, salt 盐, user 所有者认证使用的U条目, revision 版本
+// 返回: []byte 32字节摘要
+func aes256PasswordHash(password, salt, user []byte, revision int) []byte {
+	h := sha256.New()
+	h.Write(password)
+	h.Write(salt)
+	h.Write(user)
+	key := h.Sum(nil)
+	if revision == 5 {
+		return key
+	}
+	buffer := make([]byte, 64*(len(password)+64+len(user)))
+	defer clear(buffer)
+	for round, last := 0, 0; round < 64 || last > round-32; round++ {
+		size := len(password) + len(key) + len(user)
+		copy(buffer, password)
+		copy(buffer[len(password):], key)
+		copy(buffer[len(password)+len(key):], user)
+		for i := 1; i < 64; i++ {
+			copy(buffer[i*size:], buffer[:size])
+		}
+		data := buffer[:size*64]
+		block, _ := aes.NewCipher(key[:16])
+		cipher.NewCBCEncrypter(block, key[16:32]).CryptBlocks(data, data)
+		selector := 0
+		for _, b := range data[:16] {
+			selector += int(b)
+		}
+		switch selector % 3 {
+		case 0:
+			sum := sha256.Sum256(data)
+			key = append(key[:0], sum[:]...)
+		case 1:
+			sum := sha512.Sum384(data)
+			key = append(key[:0], sum[:]...)
+		case 2:
+			sum := sha512.Sum512(data)
+			key = append(key[:0], sum[:]...)
+		}
+		last = int(data[len(data)-1])
+	}
+	result := bytes.Clone(key[:32])
+	clear(key)
+	return result
+}
+
+// preparePassword 执行RFC4013的查询字符串准备及Unicode3.2双向文字检查
+// 入参: password UTF-8密码
+// 返回: []byte SASLprep结果, error 准备错误
+func preparePassword(password []byte) ([]byte, error) {
+	if !utf8.Valid(password) {
+		return nil, ErrPassword
+	}
+	mapped := make([]byte, 0, len(password))
+	defer func() { clear(mapped) }()
+	for _, c := range string(password) {
+		if passwordRangeContains(passwordMapped, c) {
+			continue
+		}
+		if passwordRangeContains(passwordSpace, c) {
+			c = ' '
+		}
+		switch c {
+		case 194664:
+			c = 0x2136a
+		case 194676:
+			c = 0x5f33
+		case 194847:
+			c = 0x43ab
+		case 194911:
+			c = 0x7aae
+		case 195007:
+			c = 0x4d57
+		}
+		mapped = utf8.AppendRune(mapped, c)
+	}
+	result := make([]byte, 0, len(mapped))
+	defer func() { clear(result) }()
+	start := 0
+	for offset, c := range string(mapped) {
+		if !passwordRangeContains(passwordUnassigned, c) {
+			continue
+		}
+		result = append(result, norm.NFKC.Bytes(mapped[start:offset])...)
+		result = utf8.AppendRune(result, c)
+		start = offset + utf8.RuneLen(c)
+	}
+	result = append(result, norm.NFKC.Bytes(mapped[start:])...)
+	randal, left := false, false
+	for _, c := range string(result) {
+		if passwordRangeContains(passwordProhibited, c) {
+			return nil, ErrPassword
+		}
+		randal = randal || passwordRangeContains(passwordRandal, c)
+		left = left || passwordRangeContains(passwordLeft, c)
+	}
+	first, _ := utf8.DecodeRune(result)
+	last, _ := utf8.DecodeLastRune(result)
+	if randal && (left || !passwordRangeContains(passwordRandal, first) || !passwordRangeContains(passwordRandal, last)) {
+		return nil, ErrPassword
+	}
+	return bytes.Clone(result[:min(len(result), 127)]), nil
+}
+
+// passwordRangeContains 在RFC3454的Unicode3.2区间表中查找字符
+// 入参: ranges 有序闭区间, value 字符
+// 返回: bool 是否包含
+func passwordRangeContains(ranges [][2]rune, value rune) bool {
+	i := sort.Search(len(ranges), func(i int) bool { return ranges[i][1] >= value })
+	return i < len(ranges) && ranges[i][0] <= value
+}
+
+// encodePasswordForRevision 按已校验的加密修订版转换UTF-8密码，不改变调用方的密码字节
+// 入参: password UTF-8密码, revision 标准安全处理器修订号
+// 返回: []byte 已编码密码, error 编码或准备错误
+func encodePasswordForRevision(password []byte, revision int) ([]byte, error) {
+	if revision >= 5 {
+		return preparePassword(password)
+	}
+	if !utf8.Valid(password) {
+		return nil, ErrPassword
+	}
+	result := make([]byte, 0, len(password))
+	for _, c := range string(password) {
+		found := false
+		for code := 0; code < 256; code++ {
+			if code < 0x18 && code != '\t' && code != '\n' && code != '\r' {
+				continue
+			}
+			decoded := rune(code)
+			if mapped, ok := pdfDocCharacters[byte(code)]; ok {
+				if mapped == 0 {
+					continue
+				}
+				decoded = mapped
+			}
+			if decoded == c {
+				result = append(result, byte(code))
+				found = true
+				break
+			}
+		}
+		if !found {
+			clear(result)
+			return nil, ErrPassword
+		}
+	}
+	return result, nil
 }
 
 // Encryption 返回加密信息副本，未加密文档返回nil
@@ -1273,317 +1783,6 @@ func (r *Reader) securityFilters(object Object) (Dictionary, error) {
 	return result, nil
 }
 
-// authenticateUser 按标准安全处理器算法2、4、5验证用户密码并派生文件密钥
-// 入参: password 密码, owner 所有者条目, user 用户条目, id 文件标识, n 密钥字节数
-// 返回: []byte 文件密钥，认证失败时为nil
-func (s *standardSecurity) authenticateUser(password, owner, user, id []byte, n int) []byte {
-	h := md5.New()
-	h.Write(padPassword(password))
-	h.Write(owner)
-	var p [4]byte
-	binary.LittleEndian.PutUint32(p[:], s.info.Permissions)
-	h.Write(p[:])
-	h.Write(id)
-	if s.info.Revision >= 4 && !s.encryptMetadata {
-		h.Write([]byte{255, 255, 255, 255})
-	}
-	digest := h.Sum(nil)
-	if s.info.Revision >= 3 {
-		for range 50 {
-			sum := md5.Sum(digest[:n])
-			digest = sum[:]
-		}
-	}
-	key := bytes.Clone(digest[:n])
-	check := bytes.Clone(passwordPadding[:])
-	if s.info.Revision >= 3 {
-		h.Reset()
-		h.Write(check)
-		h.Write(id)
-		check = h.Sum(nil)
-	}
-	for i := 0; i == 0 || s.info.Revision >= 3 && i < 20; i++ {
-		k := bytes.Clone(key)
-		for j := range k {
-			k[j] ^= byte(i)
-		}
-		c, _ := rc4.NewCipher(k)
-		clear(k)
-		c.XORKeyStream(check, check)
-	}
-	if subtle.ConstantTimeCompare(check, user[:len(check)]) != 1 {
-		clear(key)
-		return nil
-	}
-	return key
-}
-
-// cryptMethod 解析命名加密过滤器并检查密钥长度
-// 入参: name 过滤器名称
-// 返回: Name 加密方法, error 过滤器错误
-func (s *standardSecurity) cryptMethod(name Name) (Name, error) {
-	if name == "Identity" {
-		return name, nil
-	}
-	if s.info.Revision < 4 {
-		if name != "V2" {
-			return "", fmt.Errorf("unsupported crypt filter %s for encryption revision %d", name, s.info.Revision)
-		}
-		return "V2", nil
-	}
-	dict, ok := s.filters[name].(Dictionary)
-	if !ok {
-		return "", fmt.Errorf("missing crypt filter %s", name)
-	}
-	method, ok := dict["CFM"].(Name)
-	if dict["CFM"] == nil || method == "None" {
-		return "Identity", nil
-	}
-	if !ok || method != "V2" && method != "AESV2" && method != "AESV3" {
-		return "", &UnsupportedError{Feature: "crypt filter method"}
-	}
-	if (s.info.Revision >= 5) != (method == "AESV3") {
-		return "", fmt.Errorf("crypt filter does not match encryption revision")
-	}
-	length, err := integerDefault(dict, "Length", int64(len(s.key)))
-	if err != nil || length != int64(len(s.key)) || method == "AESV2" && length != 16 || method == "AESV3" && length != 32 {
-		return "", fmt.Errorf("invalid crypt filter key length")
-	}
-	return method, nil
-}
-
-// decryptBytes 按对象编号和代数解密RC4或AES数据并验证填充
-// 入参: data 加密数据, ref 所属对象, name 过滤器名称
-// 返回: []byte 解密数据, error 解密错误
-func (s *standardSecurity) decryptBytes(data []byte, ref Reference, name Name) ([]byte, error) {
-	method, err := s.cryptMethod(name)
-	if err != nil || method == "Identity" {
-		return data, err
-	}
-	key := s.key
-	if method != "AESV3" {
-		seed := append(bytes.Clone(s.key), byte(ref.Number), byte(ref.Number>>8), byte(ref.Number>>16), byte(ref.Generation), byte(ref.Generation>>8))
-		if method == "AESV2" {
-			seed = append(seed, 's', 'A', 'l', 'T')
-		}
-		digest := md5.Sum(seed)
-		clear(seed)
-		key = digest[:min(len(s.key)+5, 16)]
-	}
-	if method == "V2" {
-		c, err := rc4.NewCipher(key)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]byte, len(data))
-		c.XORKeyStream(out, data)
-		return out, nil
-	}
-	if len(data) == 0 {
-		return nil, nil
-	}
-	if len(data) < 2*aes.BlockSize || len(data)%aes.BlockSize != 0 {
-		return nil, fmt.Errorf("invalid AES encrypted data length")
-	}
-	c, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]byte, len(data)-aes.BlockSize)
-	cipher.NewCBCDecrypter(c, data[:aes.BlockSize]).CryptBlocks(out, data[aes.BlockSize:])
-	padding := int(out[len(out)-1])
-	if padding == 0 || padding > aes.BlockSize {
-		return nil, fmt.Errorf("invalid AES padding")
-	}
-	for _, b := range out[len(out)-padding:] {
-		if int(b) != padding {
-			return nil, fmt.Errorf("invalid AES padding")
-		}
-	}
-	return out[:len(out)-padding], nil
-}
-
-// resolveObjectType 安全解析字典Type字段的直接或间接名称，避免自引用循环
-// 入参: r 阅读器, value Type字段值, ref 当前对象引用
-// 返回: Name 对象类型名称, error 引用读取错误
-func resolveObjectType(r *Reader, value Object, ref Reference) (Name, error) {
-	if name, ok := value.(Name); ok {
-		return name, nil
-	}
-	target, ok := value.(Reference)
-	if !ok {
-		return "", nil
-	}
-	seen := map[Reference]bool{ref: true}
-	for {
-		if seen[target] || r.loading[target] {
-			return "", nil
-		}
-		seen[target] = true
-		resolved, err := r.Object(target)
-		if err != nil {
-			return "", err
-		}
-		if name, ok := resolved.(Name); ok {
-			return name, nil
-		}
-		target, ok = resolved.(Reference)
-		if !ok {
-			return "", nil
-		}
-	}
-}
-
-// decryptObject 解密直接字符串与流，保留签名值和交叉引用流
-// 入参: r 阅读器, value 对象, ref 所属间接引用, embedded 是否按内嵌文件流过滤器解密
-// 返回: Object 解密对象, error 解密错误
-func (s *standardSecurity) decryptObject(r *Reader, value Object, ref Reference, embedded bool) (Object, error) {
-	switch v := value.(type) {
-	case String:
-		data, err := s.decryptBytes(v, ref, s.stringFilter)
-		return String(data), err
-	case Array:
-		for i, item := range v {
-			decoded, err := s.decryptObject(r, item, ref, false)
-			if err != nil {
-				return nil, err
-			}
-			v[i] = decoded
-		}
-	case Dictionary:
-		skipContents := false
-		if v["Contents"] != nil {
-			if v["ByteRange"] != nil && v["Filter"] != nil {
-				skipContents = true
-			} else if v["Type"] != nil {
-				dictType, err := resolveObjectType(r, v["Type"], ref)
-				if err != nil {
-					return nil, fmt.Errorf("decrypt object %d %d /Type: %w", ref.Number, ref.Generation, err)
-				}
-				skipContents = dictType == Name("Sig") || dictType == Name("DocTimeStamp")
-			}
-		}
-		for name, item := range v {
-			if name == "Contents" && skipContents {
-				continue
-			}
-			decoded, err := s.decryptObject(r, item, ref, false)
-			if err != nil {
-				return nil, fmt.Errorf("decrypt object %d %d /%s: %w", ref.Number, ref.Generation, name, err)
-			}
-			v[name] = decoded
-		}
-	case *Stream:
-		streamType, err := resolveObjectType(r, v.Dictionary["Type"], ref)
-		if err != nil {
-			return nil, fmt.Errorf("decrypt stream %d %d /Type: %w", ref.Number, ref.Generation, err)
-		}
-		if streamType == Name("XRef") {
-			return v, nil
-		}
-		if _, err := s.decryptObject(r, v.Dictionary, ref, false); err != nil {
-			return nil, err
-		}
-		name := s.streamFilter
-		if embedded || streamType == Name("EmbeddedFile") {
-			name = s.embeddedFilter
-		}
-		if streamType == Name("Metadata") && !s.encryptMetadata {
-			name = "Identity"
-		}
-		filters, params, err := v.filterChain(r)
-		if err != nil {
-			return nil, err
-		}
-		for i, filter := range filters {
-			if filter != Name("Crypt") {
-				continue
-			}
-			if s.info.Revision < 4 {
-				return nil, fmt.Errorf("Crypt stream filter requires encryption revision 4 or higher")
-			}
-			if i != 0 {
-				return nil, fmt.Errorf("Crypt must be the first stream filter")
-			}
-			name = "Identity"
-			if dict, ok := params[i].(Dictionary); ok && dict["Name"] != nil {
-				name, ok = dict["Name"].(Name)
-				if !ok {
-					return nil, fmt.Errorf("invalid Crypt filter name")
-				}
-			}
-		}
-		if v.Dictionary["F"] != nil {
-			name = "Identity"
-		}
-		if len(v.Data) == aes.BlockSize && r.warning != nil {
-			method, err := s.cryptMethod(name)
-			if err != nil {
-				return nil, fmt.Errorf("decrypt stream %d %d: %w", ref.Number, ref.Generation, err)
-			}
-			if method == "AESV2" || method == "AESV3" {
-				r.warning(Diagnostic{Message: fmt.Sprintf("authenticated IV-only AES stream %d %d decoded as empty without changing source bytes", ref.Number, ref.Generation)})
-				v.Data = nil
-				v.decrypted = true
-				return v, nil
-			}
-		}
-		v.Data, err = s.decryptBytes(v.Data, ref, name)
-		if err != nil {
-			return nil, fmt.Errorf("decrypt stream %d %d: %w", ref.Number, ref.Generation, err)
-		}
-		v.decrypted = true
-	}
-	return value, nil
-}
-
-// aes256PasswordHash 按R5或算法2.B派生密码摘要
-// 入参: password 截断后的密码, salt 盐, user 所有者认证使用的U条目, revision 版本
-// 返回: []byte 32字节摘要
-func aes256PasswordHash(password, salt, user []byte, revision int) []byte {
-	h := sha256.New()
-	h.Write(password)
-	h.Write(salt)
-	h.Write(user)
-	key := h.Sum(nil)
-	if revision == 5 {
-		return key
-	}
-	buffer := make([]byte, 64*(len(password)+64+len(user)))
-	defer clear(buffer)
-	for round, last := 0, 0; round < 64 || last > round-32; round++ {
-		size := len(password) + len(key) + len(user)
-		copy(buffer, password)
-		copy(buffer[len(password):], key)
-		copy(buffer[len(password)+len(key):], user)
-		for i := 1; i < 64; i++ {
-			copy(buffer[i*size:], buffer[:size])
-		}
-		data := buffer[:size*64]
-		block, _ := aes.NewCipher(key[:16])
-		cipher.NewCBCEncrypter(block, key[16:32]).CryptBlocks(data, data)
-		selector := 0
-		for _, b := range data[:16] {
-			selector += int(b)
-		}
-		switch selector % 3 {
-		case 0:
-			sum := sha256.Sum256(data)
-			key = append(key[:0], sum[:]...)
-		case 1:
-			sum := sha512.Sum384(data)
-			key = append(key[:0], sum[:]...)
-		case 2:
-			sum := sha512.Sum512(data)
-			key = append(key[:0], sum[:]...)
-		}
-		last = int(data[len(data)-1])
-	}
-	result := bytes.Clone(key[:32])
-	clear(key)
-	return result
-}
-
 // openAES256Security 认证R5/R6密码并校验AES-256文件密钥和权限
 // 入参: dict 加密字典, password 已编码密码, revision 安全处理器版本, unencrypted 豁免加密引用集合
 // 返回: error 认证或参数错误
@@ -1733,106 +1932,396 @@ func (r *Reader) openAES256Security(dict Dictionary, password []byte, revision i
 	return nil
 }
 
-// preparePassword 执行RFC4013的查询字符串准备及Unicode3.2双向文字检查
-// 入参: password UTF-8密码
-// 返回: []byte SASLprep结果, error 准备错误
-func preparePassword(password []byte) ([]byte, error) {
-	if !utf8.Valid(password) {
-		return nil, ErrPassword
+// encryptBytes 使用文件密钥与对象引用加密输出数据，并发安全且每次独立生成随机AES IV
+// 入参: data 原始数据, ref 对象引用, name 加密过滤器名称
+// 返回: []byte 加密数据, error 加密错误
+func (s *standardSecurity) encryptBytes(data []byte, ref Reference, name Name) ([]byte, error) {
+	method, err := s.cryptMethod(name)
+	if err != nil || method == "Identity" {
+		return data, err
 	}
-	mapped := make([]byte, 0, len(password))
-	defer func() { clear(mapped) }()
-	for _, c := range string(password) {
-		if passwordRangeContains(passwordMapped, c) {
-			continue
+	key := s.key
+	if method != "AESV3" {
+		seed := append(bytes.Clone(s.key), byte(ref.Number), byte(ref.Number>>8), byte(ref.Number>>16), byte(ref.Generation), byte(ref.Generation>>8))
+		if method == "AESV2" {
+			seed = append(seed, 's', 'A', 'l', 'T')
 		}
-		if passwordRangeContains(passwordSpace, c) {
-			c = ' '
-		}
-		switch c {
-		case 194664:
-			c = 0x2136a
-		case 194676:
-			c = 0x5f33
-		case 194847:
-			c = 0x43ab
-		case 194911:
-			c = 0x7aae
-		case 195007:
-			c = 0x4d57
-		}
-		mapped = utf8.AppendRune(mapped, c)
+		sum := md5.Sum(seed)
+		clear(seed)
+		key = sum[:min(len(s.key)+5, 16)]
 	}
-	result := make([]byte, 0, len(mapped))
-	defer func() { clear(result) }()
-	start := 0
-	for offset, c := range string(mapped) {
-		if !passwordRangeContains(passwordUnassigned, c) {
-			continue
+	if method == "V2" {
+		c, err := rc4.NewCipher(key)
+		if err != nil {
+			return nil, err
 		}
-		result = append(result, norm.NFKC.Bytes(mapped[start:offset])...)
-		result = utf8.AppendRune(result, c)
-		start = offset + utf8.RuneLen(c)
+		result := make([]byte, len(data))
+		c.XORKeyStream(result, data)
+		return result, nil
 	}
-	result = append(result, norm.NFKC.Bytes(mapped[start:])...)
-	randal, left := false, false
-	for _, c := range string(result) {
-		if passwordRangeContains(passwordProhibited, c) {
-			return nil, ErrPassword
-		}
-		randal = randal || passwordRangeContains(passwordRandal, c)
-		left = left || passwordRangeContains(passwordLeft, c)
+	c, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
 	}
-	first, _ := utf8.DecodeRune(result)
-	last, _ := utf8.DecodeLastRune(result)
-	if randal && (left || !passwordRangeContains(passwordRandal, first) || !passwordRangeContains(passwordRandal, last)) {
-		return nil, ErrPassword
+	padding := aes.BlockSize - len(data)%aes.BlockSize
+	result := make([]byte, aes.BlockSize+len(data)+padding)
+	if _, err := rand.Read(result[:aes.BlockSize]); err != nil {
+		return nil, err
 	}
-	return bytes.Clone(result[:min(len(result), 127)]), nil
+	copy(result[aes.BlockSize:], data)
+	for i := aes.BlockSize + len(data); i < len(result); i++ {
+		result[i] = byte(padding)
+	}
+	cipher.NewCBCEncrypter(c, result[:aes.BlockSize]).CryptBlocks(result[aes.BlockSize:], result[aes.BlockSize:])
+	return result, nil
 }
 
-// passwordRangeContains 在RFC3454的Unicode3.2区间表中查找字符
-// 入参: ranges 有序闭区间, value 字符
-// 返回: bool 是否包含
-func passwordRangeContains(ranges [][2]rune, value rune) bool {
-	i := sort.Search(len(ranges), func(i int) bool { return ranges[i][1] >= value })
-	return i < len(ranges) && ranges[i][0] <= value
+// streamFilterForDict 按ISO 32000流字典规则确定流加密过滤器名称，自动豁免XRef、外部文件流及未加密Metadata流
+// 入参: dict 流字典
+// 返回: Name 有效加密过滤器名称, error 过滤器参数错误
+func (s *standardSecurity) streamFilterForDict(dict Dictionary) (Name, error) {
+	if s == nil || dict == nil {
+		return "Identity", nil
+	}
+	if dict["Type"] == Name("XRef") || dict["F"] != nil {
+		return "Identity", nil
+	}
+	if dict["Type"] == Name("Metadata") && !s.encryptMetadata {
+		return "Identity", nil
+	}
+	if s.info.Revision >= 4 {
+		switch f := dict["Filter"].(type) {
+		case Name:
+			if f == Name("Crypt") {
+				if dp, ok := dict["DecodeParms"].(Dictionary); ok && dp["Name"] != nil {
+					if name, ok := dp["Name"].(Name); ok {
+						return name, nil
+					}
+					return "", fmt.Errorf("invalid stream crypt filter")
+				}
+				return "Identity", nil
+			}
+		case Array:
+			if len(f) > 0 && f[0] == Name("Crypt") {
+				if dpArr, ok := dict["DecodeParms"].(Array); ok && len(dpArr) > 0 {
+					if dp, ok := dpArr[0].(Dictionary); ok && dp["Name"] != nil {
+						if name, ok := dp["Name"].(Name); ok {
+							return name, nil
+						}
+						return "", fmt.Errorf("invalid stream crypt filter")
+					}
+				}
+				return "Identity", nil
+			}
+		}
+	}
+	return s.streamFilter, nil
 }
 
-// encodePasswordForRevision 按已校验的加密修订版转换UTF-8密码，不改变调用方的密码字节
-// 入参: password UTF-8密码, revision 标准安全处理器修订号
-// 返回: []byte 已编码密码, error 编码或准备错误
-func encodePasswordForRevision(password []byte, revision int) ([]byte, error) {
-	if revision >= 5 {
-		return preparePassword(password)
+// encryptObjectStrings 按写时复制递归加密PDF对象中的直接字符串，绝不修改调用方原始容器并豁免签名值
+// 入参: value PDF对象, ref 所属间接对象引用
+// 返回: Object 加密后的对象, error 加密错误
+func (s *standardSecurity) encryptObjectStrings(value Object, ref Reference) (Object, error) {
+	if s == nil || s.stringFilter == "Identity" || value == nil {
+		return value, nil
 	}
-	if !utf8.Valid(password) {
-		return nil, ErrPassword
+	enc, _, err := s.encryptObjectStringsDepth(value, ref, 0)
+	return enc, err
+}
+
+// encryptObjectStringsDepth 带深度限制递归加密PDF对象树中的全部直接字符串并汇报容器是否发生变更
+// 入参: value PDF对象, ref 所属间接对象引用, depth 当前嵌套深度
+// 返回: Object 加密后的对象, bool 对象或其子树是否发生变更, error 嵌套或加密错误
+func (s *standardSecurity) encryptObjectStringsDepth(value Object, ref Reference, depth int) (Object, bool, error) {
+	if depth > 256 {
+		return nil, false, fmt.Errorf("excessive PDF object nesting")
 	}
-	result := make([]byte, 0, len(password))
-	for _, c := range string(password) {
-		found := false
-		for code := 0; code < 256; code++ {
-			if code < 0x18 && code != '\t' && code != '\n' && code != '\r' {
+	switch v := value.(type) {
+	case String:
+		enc, err := s.encryptBytes([]byte(v), ref, s.stringFilter)
+		if err != nil {
+			return nil, false, err
+		}
+		return String(enc), true, nil
+	case Array:
+		var cloned Array
+		for i, item := range v {
+			enc, changed, err := s.encryptObjectStringsDepth(item, ref, depth+1)
+			if err != nil {
+				return nil, false, err
+			}
+			if changed {
+				if cloned == nil {
+					cloned = slices.Clone(v)
+				}
+				cloned[i] = enc
+			}
+		}
+		if cloned != nil {
+			return cloned, true, nil
+		}
+		return v, false, nil
+	case Dictionary:
+		skipContents := false
+		if v["Contents"] != nil {
+			if (v["ByteRange"] != nil && v["Filter"] != nil) || v["Type"] == Name("Sig") || v["Type"] == Name("DocTimeStamp") {
+				skipContents = true
+			}
+		}
+		var cloned Dictionary
+		for key, item := range v {
+			if key == "Contents" && skipContents {
 				continue
 			}
-			decoded := rune(code)
-			if mapped, ok := pdfDocCharacters[byte(code)]; ok {
-				if mapped == 0 {
-					continue
-				}
-				decoded = mapped
+			enc, changed, err := s.encryptObjectStringsDepth(item, ref, depth+1)
+			if err != nil {
+				return nil, false, err
 			}
-			if decoded == c {
-				result = append(result, byte(code))
-				found = true
-				break
+			if changed {
+				if cloned == nil {
+					cloned = maps.Clone(v)
+				}
+				cloned[key] = enc
 			}
 		}
-		if !found {
-			clear(result)
-			return nil, ErrPassword
+		if cloned != nil {
+			return cloned, true, nil
+		}
+		return v, false, nil
+	default:
+		return value, false, nil
+	}
+}
+
+// authenticateUser 按标准安全处理器算法2、4、5验证用户密码并派生文件密钥
+// 入参: password 密码, owner 所有者条目, user 用户条目, id 文件标识, n 密钥字节数
+// 返回: []byte 文件密钥，认证失败时为nil
+func (s *standardSecurity) authenticateUser(password, owner, user, id []byte, n int) []byte {
+	h := md5.New()
+	h.Write(padPassword(password))
+	h.Write(owner)
+	var p [4]byte
+	binary.LittleEndian.PutUint32(p[:], s.info.Permissions)
+	h.Write(p[:])
+	h.Write(id)
+	if s.info.Revision >= 4 && !s.encryptMetadata {
+		h.Write([]byte{255, 255, 255, 255})
+	}
+	digest := h.Sum(nil)
+	if s.info.Revision >= 3 {
+		for range 50 {
+			sum := md5.Sum(digest[:n])
+			digest = sum[:]
 		}
 	}
-	return result, nil
+	key := bytes.Clone(digest[:n])
+	check := bytes.Clone(passwordPadding[:])
+	if s.info.Revision >= 3 {
+		h.Reset()
+		h.Write(check)
+		h.Write(id)
+		check = h.Sum(nil)
+	}
+	for i := 0; i == 0 || s.info.Revision >= 3 && i < 20; i++ {
+		k := bytes.Clone(key)
+		for j := range k {
+			k[j] ^= byte(i)
+		}
+		c, _ := rc4.NewCipher(k)
+		clear(k)
+		c.XORKeyStream(check, check)
+	}
+	if subtle.ConstantTimeCompare(check, user[:len(check)]) != 1 {
+		clear(key)
+		return nil
+	}
+	return key
+}
+
+// cryptMethod 解析命名加密过滤器并检查密钥长度
+// 入参: name 过滤器名称
+// 返回: Name 加密方法, error 过滤器错误
+func (s *standardSecurity) cryptMethod(name Name) (Name, error) {
+	if name == "Identity" {
+		return name, nil
+	}
+	if s.info.Revision < 4 {
+		if name != "V2" {
+			return "", fmt.Errorf("unsupported crypt filter %s for encryption revision %d", name, s.info.Revision)
+		}
+		return "V2", nil
+	}
+	dict, ok := s.filters[name].(Dictionary)
+	if !ok {
+		return "", fmt.Errorf("missing crypt filter %s", name)
+	}
+	method, ok := dict["CFM"].(Name)
+	if dict["CFM"] == nil || method == "None" {
+		return "Identity", nil
+	}
+	if !ok || method != "V2" && method != "AESV2" && method != "AESV3" {
+		return "", &UnsupportedError{Feature: "crypt filter method"}
+	}
+	if (s.info.Revision >= 5) != (method == "AESV3") {
+		return "", fmt.Errorf("crypt filter does not match encryption revision")
+	}
+	length, err := integerDefault(dict, "Length", int64(len(s.key)))
+	if err != nil || length != int64(len(s.key)) || method == "AESV2" && length != 16 || method == "AESV3" && length != 32 {
+		return "", fmt.Errorf("invalid crypt filter key length")
+	}
+	return method, nil
+}
+
+// decryptBytes 按对象编号和代数解密RC4或AES数据并验证填充
+// 入参: data 加密数据, ref 所属对象, name 过滤器名称
+// 返回: []byte 解密数据, error 解密错误
+func (s *standardSecurity) decryptBytes(data []byte, ref Reference, name Name) ([]byte, error) {
+	method, err := s.cryptMethod(name)
+	if err != nil || method == "Identity" {
+		return data, err
+	}
+	key := s.key
+	if method != "AESV3" {
+		seed := append(bytes.Clone(s.key), byte(ref.Number), byte(ref.Number>>8), byte(ref.Number>>16), byte(ref.Generation), byte(ref.Generation>>8))
+		if method == "AESV2" {
+			seed = append(seed, 's', 'A', 'l', 'T')
+		}
+		digest := md5.Sum(seed)
+		clear(seed)
+		key = digest[:min(len(s.key)+5, 16)]
+	}
+	if method == "V2" {
+		c, err := rc4.NewCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]byte, len(data))
+		c.XORKeyStream(out, data)
+		return out, nil
+	}
+	if len(data) == 0 {
+		return nil, nil
+	}
+	if len(data) < 2*aes.BlockSize || len(data)%aes.BlockSize != 0 {
+		return nil, fmt.Errorf("invalid AES encrypted data length")
+	}
+	c, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(data)-aes.BlockSize)
+	cipher.NewCBCDecrypter(c, data[:aes.BlockSize]).CryptBlocks(out, data[aes.BlockSize:])
+	padding := int(out[len(out)-1])
+	if padding == 0 || padding > aes.BlockSize {
+		return nil, fmt.Errorf("invalid AES padding")
+	}
+	for _, b := range out[len(out)-padding:] {
+		if int(b) != padding {
+			return nil, fmt.Errorf("invalid AES padding")
+		}
+	}
+	return out[:len(out)-padding], nil
+}
+
+// decryptObject 解密直接字符串与流，保留签名值和交叉引用流
+// 入参: r 阅读器, value 对象, ref 所属间接引用, embedded 是否按内嵌文件流过滤器解密
+// 返回: Object 解密对象, error 解密错误
+func (s *standardSecurity) decryptObject(r *Reader, value Object, ref Reference, embedded bool) (Object, error) {
+	switch v := value.(type) {
+	case String:
+		data, err := s.decryptBytes(v, ref, s.stringFilter)
+		return String(data), err
+	case Array:
+		for i, item := range v {
+			decoded, err := s.decryptObject(r, item, ref, false)
+			if err != nil {
+				return nil, err
+			}
+			v[i] = decoded
+		}
+	case Dictionary:
+		skipContents := false
+		if v["Contents"] != nil {
+			if v["ByteRange"] != nil && v["Filter"] != nil {
+				skipContents = true
+			} else if v["Type"] != nil {
+				dictType, err := resolveObjectType(r, v["Type"], ref)
+				if err != nil {
+					return nil, fmt.Errorf("decrypt object %d %d /Type: %w", ref.Number, ref.Generation, err)
+				}
+				skipContents = dictType == Name("Sig") || dictType == Name("DocTimeStamp")
+			}
+		}
+		for name, item := range v {
+			if name == "Contents" && skipContents {
+				continue
+			}
+			decoded, err := s.decryptObject(r, item, ref, false)
+			if err != nil {
+				return nil, fmt.Errorf("decrypt object %d %d /%s: %w", ref.Number, ref.Generation, name, err)
+			}
+			v[name] = decoded
+		}
+	case *Stream:
+		streamType, err := resolveObjectType(r, v.Dictionary["Type"], ref)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt stream %d %d /Type: %w", ref.Number, ref.Generation, err)
+		}
+		if streamType == Name("XRef") {
+			return v, nil
+		}
+		if _, err := s.decryptObject(r, v.Dictionary, ref, false); err != nil {
+			return nil, err
+		}
+		name := s.streamFilter
+		if embedded || streamType == Name("EmbeddedFile") {
+			name = s.embeddedFilter
+		}
+		if streamType == Name("Metadata") && !s.encryptMetadata {
+			name = "Identity"
+		}
+		filters, params, err := v.filterChain(r)
+		if err != nil {
+			return nil, err
+		}
+		for i, filter := range filters {
+			if filter != Name("Crypt") {
+				continue
+			}
+			if s.info.Revision < 4 {
+				return nil, fmt.Errorf("Crypt stream filter requires encryption revision 4 or higher")
+			}
+			if i != 0 {
+				return nil, fmt.Errorf("Crypt must be the first stream filter")
+			}
+			name = "Identity"
+			if dict, ok := params[i].(Dictionary); ok && dict["Name"] != nil {
+				name, ok = dict["Name"].(Name)
+				if !ok {
+					return nil, fmt.Errorf("invalid Crypt filter name")
+				}
+			}
+		}
+		if v.Dictionary["F"] != nil {
+			name = "Identity"
+		}
+		if len(v.Data) == aes.BlockSize && r.warning != nil {
+			method, err := s.cryptMethod(name)
+			if err != nil {
+				return nil, fmt.Errorf("decrypt stream %d %d: %w", ref.Number, ref.Generation, err)
+			}
+			if method == "AESV2" || method == "AESV3" {
+				r.warning(Diagnostic{Message: fmt.Sprintf("authenticated IV-only AES stream %d %d decoded as empty without changing source bytes", ref.Number, ref.Generation)})
+				v.Data = nil
+				v.decrypted = true
+				return v, nil
+			}
+		}
+		v.Data, err = s.decryptBytes(v.Data, ref, name)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt stream %d %d: %w", ref.Number, ref.Generation, err)
+		}
+		v.decrypted = true
+	}
+	return value, nil
 }

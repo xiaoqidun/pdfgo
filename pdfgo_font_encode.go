@@ -30,45 +30,6 @@ import (
 	"unicode/utf8"
 )
 
-// fontEncodeCache 保存按需懒构建的反向Unicode索引与已验证字符编码缓存，支持跨Fork并发读取
-type fontEncodeCache struct {
-	mu                  sync.RWMutex
-	reverseReady        bool
-	unicodeSingle       map[rune][]string
-	unicodeMulti        map[string][]string
-	unicodeMultiByFirst map[rune][]string
-	cidRev              *unicodeCIDReverse
-	single              map[rune]fontEncodedGlyph
-	miss                map[rune]struct{}
-	simpleBuilt         bool
-}
-
-// fontEncodedGlyph 保存源字体字符码及对应字形，不改变字体资源
-type fontEncodedGlyph struct {
-	code  string
-	glyph Glyph
-}
-
-// fontEncodingNode 按Unicode字符索引源字体的多字符映射
-type fontEncodingNode struct {
-	children map[rune]*fontEncodingNode
-	entry    *fontEncodedGlyph
-}
-
-// type1EncodingScanner 按词项读取Type1字体明文段
-type type1EncodingScanner struct {
-	ctx  context.Context
-	data []byte
-	pos  int
-}
-
-// GlyphWidth 指定内嵌字形及其字体程序字宽，单位为千分之一字号
-// Width不含字距、字偶调整或整形偏移，不以整形后的推进量代替
-type GlyphWidth struct {
-	ID    uint16
-	Width float64
-}
-
 // pdfWinAnsiNames 保存PDF标准WinAnsiEncoding的字形名称
 var pdfWinAnsiNames = [256]string{
 	".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef", ".notdef",
@@ -298,6 +259,45 @@ var pdfStandardNames = [256]string{
 	".notdef", "ae", ".notdef", ".notdef", ".notdef", "dotlessi", ".notdef", ".notdef", "lslash", "oslash", "oe", "germandbls", ".notdef", ".notdef", ".notdef", ".notdef",
 }
 
+// fontEncodeCache 保存按需懒构建的反向Unicode索引与已验证字符编码缓存，支持跨Fork并发读取
+type fontEncodeCache struct {
+	mu                  sync.RWMutex
+	reverseReady        bool
+	unicodeSingle       map[rune][]string
+	unicodeMulti        map[string][]string
+	unicodeMultiByFirst map[rune][]string
+	cidRev              *unicodeCIDReverse
+	single              map[rune]fontEncodedGlyph
+	miss                map[rune]struct{}
+	simpleBuilt         bool
+}
+
+// fontEncodedGlyph 保存源字体字符码及对应字形，不改变字体资源
+type fontEncodedGlyph struct {
+	code  string
+	glyph Glyph
+}
+
+// fontEncodingNode 按Unicode字符索引源字体的多字符映射
+type fontEncodingNode struct {
+	children map[rune]*fontEncodingNode
+	entry    *fontEncodedGlyph
+}
+
+// type1EncodingScanner 按词项读取Type1字体明文段
+type type1EncodingScanner struct {
+	ctx  context.Context
+	data []byte
+	pos  int
+}
+
+// GlyphWidth 指定内嵌字形及其字体程序字宽，单位为千分之一字号
+// Width不含字距、字偶调整或整形偏移，不以整形后的推进量代替
+type GlyphWidth struct {
+	ID    uint16
+	Width float64
+}
+
 // encodeFontSequence 选择可完整覆盖原文的编码，不在连字匹配失败时丢弃字符
 // 入参: ctx 取消上下文, text 原文, lookup 单字符编码, sequences 多字符编码
 // 返回: []*fontEncodedGlyph 只读编码与字形, error 缺字或取消错误
@@ -368,6 +368,206 @@ func encodeFontSequence(ctx context.Context, text string, lookup map[rune]fontEn
 	}
 	clear(entries[len(result):])
 	return result, nil
+}
+
+// ignorableEncodingGlyphError 判断单候选字符码的解码错误是否仅表示该槽位无可用字形
+// 入参: err 解码错误
+// 返回: bool 是否可跳过该候选码
+func ignorableEncodingGlyphError(err error) bool {
+	if errors.Is(err, errRecoveredCmapGlyphUnavailable) {
+		return true
+	}
+	var unsupported *UnsupportedError
+	return errors.As(err, &unsupported) && (unsupported.Feature == "unmapped simple font character" || unsupported.Feature == "CID without Unicode mapping")
+}
+
+// type1BuiltInEncoding 读取嵌入Type1字体明文段中的内建编码表
+// 入参: ctx 取消Context, program PFA或PFB字体数据
+// 返回: map[uint32]string 字码与字形名称, error 错误或取消信息
+func type1BuiltInEncoding(ctx context.Context, program []byte) (map[uint32]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(program) >= 6 && program[0] == 0x80 && program[1] == 1 {
+		length := binary.LittleEndian.Uint32(program[2:6])
+		if uint64(length) > uint64(len(program)-6) {
+			return nil, fmt.Errorf("truncated PFB header")
+		}
+		header, rest := program[6:6+length], program[6+length:]
+		if len(rest) >= 2 && rest[0] == 0x80 && rest[1] == 1 {
+			header = bytes.Clone(header)
+			for steps := 0; len(rest) >= 2 && rest[0] == 0x80 && rest[1] == 1; steps++ {
+				if steps&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				if len(rest) < 6 {
+					return nil, fmt.Errorf("truncated PFB header")
+				}
+				length = binary.LittleEndian.Uint32(rest[2:6])
+				if uint64(length) > uint64(len(rest)-6) {
+					return nil, fmt.Errorf("truncated PFB header")
+				}
+				header = append(header, rest[6:6+length]...)
+				rest = rest[6+length:]
+			}
+		}
+		program = header
+	}
+	scanner := type1EncodingScanner{ctx: ctx, data: program}
+	dictDepth := 0
+	for steps := 0; ; steps++ {
+		if steps&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		token := scanner.next()
+		if token == "" {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			break
+		}
+		if token == "eexec" {
+			break
+		}
+		if token == "<<" {
+			dictDepth++
+			continue
+		}
+		if token == ">>" {
+			if dictDepth > 0 {
+				dictDepth--
+			}
+			continue
+		}
+		if token != "/Encoding" {
+			continue
+		}
+		switch scanner.next() {
+		case "StandardEncoding":
+			names := make(map[uint32]string, 256)
+			for code, name := range pdfStandardNames {
+				names[uint32(code)] = name
+			}
+			return names, ctx.Err()
+		case "256":
+			if scanner.next() != "array" {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return nil, fmt.Errorf("invalid Type1 encoding array")
+			}
+			names := make(map[uint32]string, 256)
+			for code := 0; code < 256; code++ {
+				names[uint32(code)] = ".notdef"
+			}
+			braceDepth := 0
+			for entrySteps := 0; ; entrySteps++ {
+				if entrySteps&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				token := scanner.next()
+				if token == "" {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					break
+				}
+				if token == "eexec" {
+					break
+				}
+				if token == "{" {
+					braceDepth++
+					continue
+				}
+				if token == "}" {
+					if braceDepth > 0 {
+						braceDepth--
+					}
+					continue
+				}
+				if braceDepth > 0 {
+					continue
+				}
+				if token == "def" {
+					return names, ctx.Err()
+				}
+				if dictDepth > 0 && (token == ">>" || token[0] == '/') {
+					return names, ctx.Err()
+				}
+				if token != "dup" {
+					continue
+				}
+				code, err := strconv.Atoi(scanner.next())
+				if err != nil || code < 0 || code > 255 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					return nil, fmt.Errorf("invalid Type1 encoding code")
+				}
+				name := scanner.next()
+				if len(name) < 2 || name[0] != '/' || scanner.next() != "put" {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					return nil, fmt.Errorf("invalid Type1 encoding entry")
+				}
+				names[uint32(code)] = name[1:]
+			}
+			return nil, fmt.Errorf("incomplete Type1 encoding")
+		default:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, &UnsupportedError{Feature: "Type1 built-in encoding"}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("Type1 font has no built-in encoding")
+}
+
+// type1EncodingSpace 判断PostScript空白字节
+// 入参: value 待检查的字节
+// 返回: bool 是否为空白字节
+func type1EncodingSpace(value byte) bool {
+	return value == ' ' || value == '\t' || value == '\r' || value == '\n' || value == '\f' || value == 0
+}
+
+// type1EexecSpace 判断Type1规范7.2节允许在eexec后跳过的前导空白字节
+// 入参: value 待检查的字节
+// 返回: bool 是否为eexec前导空白字节
+func type1EexecSpace(value byte) bool {
+	return value == ' ' || value == '\t' || value == '\r' || value == '\n'
+}
+
+// glyphResourceCMap 生成仅包含所需CID的双字节横排编码，未列出的字符映射到缺省字形
+// 入参: ctx 取消Context, cids 有序CID, info 字符集标识
+// 返回: *Stream 编码流, error 取消错误
+func glyphResourceCMap(ctx context.Context, cids []uint16, info Dictionary) (*Stream, error) {
+	var content strings.Builder
+	content.WriteString("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n")
+	fmt.Fprintf(&content, "/CIDSystemInfo << /Registry <%X> /Ordering <%X> /Supplement %d >> def\n", []byte(info["Registry"].(String)), []byte(info["Ordering"].(String)), info["Supplement"])
+	content.WriteString("/CMapName /Glyph-H def\n/CMapType 1 def\n/WMode 0 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+	for start := 0; start < len(cids); start += 100 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		part := cids[start:min(start+100, len(cids))]
+		fmt.Fprintf(&content, "%d begincidchar\n", len(part))
+		for _, cid := range part {
+			fmt.Fprintf(&content, "<%04X> %d\n", cid, cid)
+		}
+		content.WriteString("endcidchar\n")
+	}
+	content.WriteString("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+	return &Stream{Data: []byte(content.String()), Dictionary: Dictionary{"Type": Name("CMap"), "CMapName": Name("Glyph-H"), "CIDSystemInfo": maps.Clone(info), "WMode": Integer(0)}}, nil
 }
 
 // Encode 将Unicode文本编码为源字体字符码，不执行整形、换行或字体替换
@@ -974,19 +1174,8 @@ func (f *Font) isUnassignedWinAnsiFallback(code string) bool {
 	return !overridden
 }
 
-// ignorableEncodingGlyphError 判断单候选字符码的解码错误是否仅表示该槽位无可用字形
-// 入参: err 解码错误
-// 返回: bool 是否可跳过该候选码
-func ignorableEncodingGlyphError(err error) bool {
-	if errors.Is(err, errRecoveredCmapGlyphUnavailable) {
-		return true
-	}
-	var unsupported *UnsupportedError
-	return errors.As(err, &unsupported) && (unsupported.Feature == "unmapped simple font character" || unsupported.Feature == "CID without Unicode mapping")
-}
-
 // encodingGlyph 验证候选字符码对应单个已定义字形，不使用缺省字形代替原文
-// 入参: ctx 取消上下文, code 字符码
+// 入参: ctx 取消Context, code 字符码
 // 返回: Glyph 原字形, bool 是否可用于编码, error 解码错误
 func (f *Font) encodingGlyph(ctx context.Context, code string) (Glyph, bool, error) {
 	if f.cidMap == nil && (f.composite && len(code) != 2 || !f.composite && len(code) != 1) {
@@ -1038,259 +1227,13 @@ func (f *Font) encodingGlyph(ctx context.Context, code string) (Glyph, bool, err
 			return Glyph{}, false, nil
 		}
 		if state == 0 {
-			_, hasW := f.widths[glyphs[0].Code]
+			_, hasW := f.simpleWidth(glyphs[0].Code)
 			if (glyphs[0].Name != "space" && glyphs[0].Name != "nonbreakingspace") || (!hasW && !f.defaultWidthDeclared) {
 				return Glyph{}, false, nil
 			}
 		}
 	}
 	return glyphs[0], true, nil
-}
-
-// type1BuiltInEncoding 读取嵌入Type1字体明文段中的内建编码表
-// 入参: ctx 取消上下文, program PFA或PFB字体数据
-// 返回: map[uint32]string 字码与字形名称, error 错误或取消信息
-func type1BuiltInEncoding(ctx context.Context, program []byte) (map[uint32]string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if len(program) >= 6 && program[0] == 0x80 && program[1] == 1 {
-		length := binary.LittleEndian.Uint32(program[2:6])
-		if uint64(length) > uint64(len(program)-6) {
-			return nil, fmt.Errorf("truncated PFB header")
-		}
-		header, rest := program[6:6+length], program[6+length:]
-		if len(rest) >= 2 && rest[0] == 0x80 && rest[1] == 1 {
-			header = bytes.Clone(header)
-			for steps := 0; len(rest) >= 2 && rest[0] == 0x80 && rest[1] == 1; steps++ {
-				if steps&255 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				if len(rest) < 6 {
-					return nil, fmt.Errorf("truncated PFB header")
-				}
-				length = binary.LittleEndian.Uint32(rest[2:6])
-				if uint64(length) > uint64(len(rest)-6) {
-					return nil, fmt.Errorf("truncated PFB header")
-				}
-				header = append(header, rest[6:6+length]...)
-				rest = rest[6+length:]
-			}
-		}
-		program = header
-	}
-	scanner := type1EncodingScanner{ctx: ctx, data: program}
-	dictDepth := 0
-	for steps := 0; ; steps++ {
-		if steps&255 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		token := scanner.next()
-		if token == "" {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			break
-		}
-		if token == "eexec" {
-			break
-		}
-		if token == "<<" {
-			dictDepth++
-			continue
-		}
-		if token == ">>" {
-			if dictDepth > 0 {
-				dictDepth--
-			}
-			continue
-		}
-		if token != "/Encoding" {
-			continue
-		}
-		switch scanner.next() {
-		case "StandardEncoding":
-			names := make(map[uint32]string, 256)
-			for code, name := range pdfStandardNames {
-				names[uint32(code)] = name
-			}
-			return names, ctx.Err()
-		case "256":
-			if scanner.next() != "array" {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				return nil, fmt.Errorf("invalid Type1 encoding array")
-			}
-			names := make(map[uint32]string, 256)
-			for code := 0; code < 256; code++ {
-				names[uint32(code)] = ".notdef"
-			}
-			braceDepth := 0
-			for entrySteps := 0; ; entrySteps++ {
-				if entrySteps&255 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				token := scanner.next()
-				if token == "" {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					break
-				}
-				if token == "eexec" {
-					break
-				}
-				if token == "{" {
-					braceDepth++
-					continue
-				}
-				if token == "}" {
-					if braceDepth > 0 {
-						braceDepth--
-					}
-					continue
-				}
-				if braceDepth > 0 {
-					continue
-				}
-				if token == "def" {
-					return names, ctx.Err()
-				}
-				if dictDepth > 0 && (token == ">>" || token[0] == '/') {
-					return names, ctx.Err()
-				}
-				if token != "dup" {
-					continue
-				}
-				code, err := strconv.Atoi(scanner.next())
-				if err != nil || code < 0 || code > 255 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					return nil, fmt.Errorf("invalid Type1 encoding code")
-				}
-				name := scanner.next()
-				if len(name) < 2 || name[0] != '/' || scanner.next() != "put" {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					return nil, fmt.Errorf("invalid Type1 encoding entry")
-				}
-				names[uint32(code)] = name[1:]
-			}
-			return nil, fmt.Errorf("incomplete Type1 encoding")
-		default:
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			return nil, &UnsupportedError{Feature: "Type1 built-in encoding"}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return nil, fmt.Errorf("Type1 font has no built-in encoding")
-}
-
-// type1EncodingSpace 判断PostScript空白字节
-// 入参: value 待检查的字节
-// 返回: bool 是否为空白字节
-func type1EncodingSpace(value byte) bool {
-	return value == ' ' || value == '\t' || value == '\r' || value == '\n' || value == '\f' || value == 0
-}
-
-// type1EexecSpace 判断Type1规范7.2节允许在eexec后跳过的前导空白字节
-// 入参: value 待检查的字节
-// 返回: bool 是否为eexec前导空白字节
-func type1EexecSpace(value byte) bool {
-	return value == ' ' || value == '\t' || value == '\r' || value == '\n'
-}
-
-// next 读取Type1明文段的下一个PostScript词项
-// 返回: string 词项
-func (s *type1EncodingScanner) next() string {
-	for steps := 0; s.pos < len(s.data); steps++ {
-		if steps&4095 == 0 && s.ctx != nil && s.ctx.Err() != nil {
-			return ""
-		}
-		c := s.data[s.pos]
-		if type1EncodingSpace(c) {
-			s.pos++
-			continue
-		}
-		if c == '%' {
-			for commentSteps := 0; s.pos < len(s.data) && s.data[s.pos] != '\r' && s.data[s.pos] != '\n'; commentSteps++ {
-				if commentSteps&4095 == 0 && s.ctx != nil && s.ctx.Err() != nil {
-					return ""
-				}
-				s.pos++
-			}
-			continue
-		}
-		break
-	}
-	if s.pos == len(s.data) {
-		return ""
-	}
-	start := s.pos
-	if s.data[s.pos] == '(' {
-		depth := 1
-		s.pos++
-		for steps := 0; s.pos < len(s.data) && depth > 0; steps++ {
-			if steps&4095 == 0 && s.ctx != nil && s.ctx.Err() != nil {
-				return ""
-			}
-			switch s.data[s.pos] {
-			case '\\':
-				if s.pos+1 < len(s.data) {
-					s.pos++
-				}
-			case '(':
-				depth++
-			case ')':
-				depth--
-			}
-			s.pos++
-		}
-		return string(s.data[start:s.pos])
-	}
-	if s.pos+1 < len(s.data) && (s.data[s.pos] == '<' && s.data[s.pos+1] == '<' || s.data[s.pos] == '>' && s.data[s.pos+1] == '>') {
-		s.pos += 2
-		return string(s.data[start:s.pos])
-	}
-	if s.data[s.pos] == '<' {
-		for steps := 0; s.pos < len(s.data) && s.data[s.pos] != '>'; steps++ {
-			if steps&4095 == 0 && s.ctx != nil && s.ctx.Err() != nil {
-				return ""
-			}
-			s.pos++
-		}
-		if s.pos < len(s.data) {
-			s.pos++
-		}
-		return string(s.data[start:s.pos])
-	}
-	if bytes.IndexByte([]byte("[]{}()<>"), s.data[s.pos]) >= 0 {
-		s.pos++
-		return string(s.data[start:s.pos])
-	}
-	if s.data[s.pos] == '/' {
-		s.pos++
-	}
-	for steps := 0; s.pos < len(s.data) && !type1EncodingSpace(s.data[s.pos]) && bytes.IndexByte([]byte("[]{}%()/<>"), s.data[s.pos]) < 0; steps++ {
-		if steps&4095 == 0 && s.ctx != nil && s.ctx.Err() != nil {
-			return ""
-		}
-		s.pos++
-	}
-	return string(s.data[start:s.pos])
 }
 
 // EncodeGlyphs 将内嵌字体的字形编号转换为源字体字符码，不修改字体资源
@@ -1454,29 +1397,6 @@ func (f *Font) glyphCIDs(ctx context.Context, wanted map[uint16]int) ([]uint16, 
 		return nil, err
 	}
 	return cids, nil
-}
-
-// glyphResourceCMap 生成仅包含所需CID的双字节横排编码，未列出的字符映射到缺省字形
-// 入参: ctx 取消上下文, cids 有序CID, info 字符集标识
-// 返回: *Stream 编码流, error 取消错误
-func glyphResourceCMap(ctx context.Context, cids []uint16, info Dictionary) (*Stream, error) {
-	var content strings.Builder
-	content.WriteString("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n")
-	fmt.Fprintf(&content, "/CIDSystemInfo << /Registry <%X> /Ordering <%X> /Supplement %d >> def\n", []byte(info["Registry"].(String)), []byte(info["Ordering"].(String)), info["Supplement"])
-	content.WriteString("/CMapName /Glyph-H def\n/CMapType 1 def\n/WMode 0 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
-	for start := 0; start < len(cids); start += 100 {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		part := cids[start:min(start+100, len(cids))]
-		fmt.Fprintf(&content, "%d begincidchar\n", len(part))
-		for _, cid := range part {
-			fmt.Fprintf(&content, "<%04X> %d\n", cid, cid)
-		}
-		content.WriteString("endcidchar\n")
-	}
-	content.WriteString("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
-	return &Stream{Data: []byte(content.String()), Dictionary: Dictionary{"Type": Name("CMap"), "CMapName": Name("Glyph-H"), "CIDSystemInfo": maps.Clone(info), "WMode": Integer(0)}}, nil
 }
 
 // GlyphFont 复用内嵌程序建立横排复合字体，使指定字形不受源字符编码限制
@@ -1841,4 +1761,84 @@ func (f *Font) validCIDRange(ctx context.Context) ([]uint16, uint16, error) {
 		return nil, 0, ctx.Err()
 	}
 	return nil, uint16(min(uint32(65535), f.glyphCount-1)), ctx.Err()
+}
+
+// next 读取Type1明文段的下一个PostScript词项
+// 返回: string 词项
+func (s *type1EncodingScanner) next() string {
+	for steps := 0; s.pos < len(s.data); steps++ {
+		if steps&4095 == 0 && s.ctx != nil && s.ctx.Err() != nil {
+			return ""
+		}
+		c := s.data[s.pos]
+		if type1EncodingSpace(c) {
+			s.pos++
+			continue
+		}
+		if c == '%' {
+			for commentSteps := 0; s.pos < len(s.data) && s.data[s.pos] != '\r' && s.data[s.pos] != '\n'; commentSteps++ {
+				if commentSteps&4095 == 0 && s.ctx != nil && s.ctx.Err() != nil {
+					return ""
+				}
+				s.pos++
+			}
+			continue
+		}
+		break
+	}
+	if s.pos == len(s.data) {
+		return ""
+	}
+	start := s.pos
+	if s.data[s.pos] == '(' {
+		depth := 1
+		s.pos++
+		for steps := 0; s.pos < len(s.data) && depth > 0; steps++ {
+			if steps&4095 == 0 && s.ctx != nil && s.ctx.Err() != nil {
+				return ""
+			}
+			switch s.data[s.pos] {
+			case '\\':
+				if s.pos+1 < len(s.data) {
+					s.pos++
+				}
+			case '(':
+				depth++
+			case ')':
+				depth--
+			}
+			s.pos++
+		}
+		return string(s.data[start:s.pos])
+	}
+	if s.pos+1 < len(s.data) && (s.data[s.pos] == '<' && s.data[s.pos+1] == '<' || s.data[s.pos] == '>' && s.data[s.pos+1] == '>') {
+		s.pos += 2
+		return string(s.data[start:s.pos])
+	}
+	if s.data[s.pos] == '<' {
+		for steps := 0; s.pos < len(s.data) && s.data[s.pos] != '>'; steps++ {
+			if steps&4095 == 0 && s.ctx != nil && s.ctx.Err() != nil {
+				return ""
+			}
+			s.pos++
+		}
+		if s.pos < len(s.data) {
+			s.pos++
+		}
+		return string(s.data[start:s.pos])
+	}
+	if bytes.IndexByte([]byte("[]{}()<>"), s.data[s.pos]) >= 0 {
+		s.pos++
+		return string(s.data[start:s.pos])
+	}
+	if s.data[s.pos] == '/' {
+		s.pos++
+	}
+	for steps := 0; s.pos < len(s.data) && !type1EncodingSpace(s.data[s.pos]) && bytes.IndexByte([]byte("[]{}%()/<>"), s.data[s.pos]) < 0; steps++ {
+		if steps&4095 == 0 && s.ctx != nil && s.ctx.Err() != nil {
+			return ""
+		}
+		s.pos++
+	}
+	return string(s.data[start:s.pos])
 }

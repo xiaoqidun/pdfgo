@@ -19,11 +19,6 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/md5"
-	"crypto/rand"
-	"crypto/rc4"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -80,6 +75,7 @@ type pdfOutput struct {
 	writer        io.Writer
 	reader        *Reader
 	security      *standardSecurity
+	reencrypt     bool
 	unencrypted   map[Reference]bool
 	embeddedFiles map[Reference]bool
 	aliases       map[Reference]Reference
@@ -293,18 +289,696 @@ func recompressPDFBytes(ctx context.Context, data []byte) ([]byte, error) {
 	return result.Bytes(), ctx.Err()
 }
 
-// OptimizeTo 重写PDF对象及资源并保留未知字典、表单、附件、导航与加密配置，无损仅改表示压缩、有损可重编可识别RGB/灰度图
-// 签名文件原样交付，出错须丢弃输出，调用期间Reader须保持源数据可读
-// 入参: ctx 取消上下文, writer 输出流, options 优化配置
-// 返回: OptimizeReport 优化结果, error 读写错误
-func (r *Reader) OptimizeTo(ctx context.Context, writer io.Writer, options OptimizeOptions) (report OptimizeReport, err error) {
-	return r.rewriteTo(ctx, writer, options, nil, nil, nil)
+// validPDFName 检查PDF名称对象是否不含标准禁止的空字节
+// 入参: name PDF名称对象
+// 返回: bool 是否合法
+func validPDFName(name Name) bool {
+	return strings.IndexByte(string(name), 0) < 0
 }
 
-// rewriteTo 写出资源替换与可选优化，保持原阅读器的对象和安全配置
-// 入参: ctx 取消上下文, writer 输出流, options 优化配置, replacements 替换对象, lazyImages 延迟编码替换图像, information 信息字典修改
+// fatalFilespecResolveError 过滤文件说明探测中可容忍的安全与非致命解析错误，保留致命读取与取消错误
+// 入参: ctx 取消Context, err 非空解析错误
+// 返回: error 应向上传播的致命读取或取消错误，可容忍时返回空值
+func fatalFilespecResolveError(ctx context.Context, err error) error {
+	if cErr := ctx.Err(); cErr != nil {
+		return cErr
+	}
+	var secErr *objectSecurityError
+	if errors.As(err, &secErr) {
+		return nil
+	}
+	if isFatalOptimizationReadError(ctx, err) {
+		return err
+	}
+	return nil
+}
+
+// isFileSpecDictionary 判断宿主字典是否为合法文件说明字典，排除明确非Filespec类型及其他命名空间字典
+// 入参: ctx 取消Context, dict 候选字典, resolve 安全对象解析函数
+// 返回: bool 是否为文件说明字典, error 致命读取或取消错误
+func isFileSpecDictionary(ctx context.Context, dict Dictionary, resolve func(Object) (Object, error)) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if dict["EF"] == nil {
+		return false, nil
+	}
+	if dict["Type"] != nil {
+		typeVal, err := resolve(dict["Type"])
+		if err != nil {
+			return false, fatalFilespecResolveError(ctx, err)
+		}
+		if typeVal != nil {
+			return typeVal == Name("Filespec"), nil
+		}
+	}
+	for _, key := range embeddedFileSpecKeys {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if dict[key] == nil {
+			continue
+		}
+		val, err := resolve(dict[key])
+		if err != nil {
+			if fatalErr := fatalFilespecResolveError(ctx, err); fatalErr != nil {
+				return false, fatalErr
+			}
+			continue
+		}
+		if _, ok := val.(String); ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// isEmbeddedFileStream 判断候选流是否满足内嵌文件流特征，排除明确非附件的类型与子类型
+// 入参: ctx 取消Context, stream 候选流对象, resolve 安全对象解析函数
+// 返回: bool 是否可按内嵌文件流处理, error 致命读取或取消错误
+func isEmbeddedFileStream(ctx context.Context, stream *Stream, resolve func(Object) (Object, error)) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if stream.Dictionary["Type"] != nil {
+		typeVal, err := resolve(stream.Dictionary["Type"])
+		if err != nil {
+			return false, fatalFilespecResolveError(ctx, err)
+		}
+		if typeName, ok := typeVal.(Name); ok && typeName != Name("EmbeddedFile") {
+			return false, nil
+		}
+	}
+	if stream.Dictionary["Subtype"] != nil {
+		subVal, err := resolve(stream.Dictionary["Subtype"])
+		if err != nil {
+			return false, fatalFilespecResolveError(ctx, err)
+		}
+		if subName, ok := subVal.(Name); ok {
+			switch subName {
+			case Name("Image"), Name("Form"), Name("PS"), Name("Type1C"), Name("CIDFontType0C"), Name("OpenType"), Name("XML"):
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+// optimizationCompressor 从gfxgo无锁池取得独占的高压缩级别编码器，每次使用后须归还
+// 入参: writer 压缩数据输出
+// 返回: *gfxgo.ZlibWriter 高压缩级别编码器
+func optimizationCompressor(writer io.Writer) *gfxgo.ZlibWriter {
+	return optimizationCompressorLevel(writer, zlib.BestCompression)
+}
+
+// releaseOptimizationCompressor 解除输出引用并归还高压缩级别编码缓冲，允许错误或取消后复用
+// 入参: writer 本次独占的压缩器
+func releaseOptimizationCompressor(writer *gfxgo.ZlibWriter) {
+	gfxgo.ReleaseZlibWriter(writer)
+}
+
+// optimizationCompressorLevel 从gfxgo无锁池按压缩级别取得独占zlib编码器，每次使用后须归还
+// 入参: writer 压缩数据输出, level zlib压缩级别
+// 返回: *gfxgo.ZlibWriter 对应级别的编码器
+func optimizationCompressorLevel(writer io.Writer, level int) *gfxgo.ZlibWriter {
+	if level != zlib.DefaultCompression {
+		level = zlib.BestCompression
+	}
+	return gfxgo.AcquireZlibWriter(writer, gfxFlateLevel(level))
+}
+
+// releaseOptimizationCompressorLevel 解除输出引用并归还zlib编码器至gfxgo无锁池
+// 入参: writer 本次独占的压缩器, level 获取时指定的压缩级别
+func releaseOptimizationCompressorLevel(writer *gfxgo.ZlibWriter, level int) {
+	gfxgo.ReleaseZlibWriter(writer)
+}
+
+// buildBalancedPageTree 在页面树过宽过深时重建度为64的平衡Pages树并下推可继承属性，有外部引用或未知键时保守跳过
+// 入参: ctx 取消Context, trailer 尾字典, refs 当前可达对象, isStream 流对象标记, metadata 对象属性映射, aliases 对象别名映射, maxID 当前最大对象号指针
+// 返回: *balancedPageTree 重建结果，无需或不宜重建时为nil, error 取消错误
+func buildBalancedPageTree(ctx context.Context, trailer Dictionary, refs []Reference, isStream map[Reference]bool, metadata map[Reference]Object, aliases map[Reference]Reference, maxID *int64) (*balancedPageTree, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	resolveAlias := func(ref Reference) Reference {
+		if canonical, ok := aliases[ref]; ok {
+			return canonical
+		}
+		return ref
+	}
+	rootRef, ok := trailer["Root"].(Reference)
+	if !ok {
+		return nil, nil
+	}
+	rootRef = resolveAlias(rootRef)
+	catalog, ok := metadata[rootRef].(Dictionary)
+	if !ok || isStream[rootRef] {
+		return nil, nil
+	}
+	rootPagesRef, ok := catalog["Pages"].(Reference)
+	if !ok {
+		return nil, nil
+	}
+	rootPagesRef = resolveAlias(rootPagesRef)
+	if isStream[rootPagesRef] {
+		return nil, nil
+	}
+	rootPagesDict, ok := metadata[rootPagesRef].(Dictionary)
+	if !ok || rootPagesDict["Type"] != Name("Pages") {
+		return nil, nil
+	}
+	type inheritedAttrs struct {
+		resources Object
+		mediaBox  Object
+		cropBox   Object
+		rotation  Object
+	}
+	type pageEntry struct {
+		ref   Reference
+		dict  Dictionary
+		attrs inheritedAttrs
+	}
+	var pages []pageEntry
+	oldInternal := make(map[Reference]bool)
+	seenNodes := make(map[Reference]bool)
+	wide := false
+	maxDepth := 0
+	var walk func(ref Reference, depth int, attrs inheritedAttrs, isRoot bool) bool
+	walk = func(ref Reference, depth int, attrs inheritedAttrs, isRoot bool) bool {
+		if ctx.Err() != nil || depth > 256 || seenNodes[ref] || isStream[ref] {
+			return false
+		}
+		dict, ok := metadata[ref].(Dictionary)
+		if !ok {
+			return false
+		}
+		seenNodes[ref] = true
+		if depth > maxDepth {
+			maxDepth = depth
+		}
+		switch dict["Type"] {
+		case Name("Pages"):
+			if !isRoot {
+				for key := range dict {
+					switch key {
+					case "Type", "Parent", "Kids", "Count", "Resources", "MediaBox", "CropBox", "Rotate":
+					default:
+						return false
+					}
+				}
+				oldInternal[ref] = true
+				if dict["Resources"] != nil {
+					attrs.resources = dict["Resources"]
+				}
+				if dict["MediaBox"] != nil {
+					attrs.mediaBox = dict["MediaBox"]
+				}
+				if dict["CropBox"] != nil {
+					attrs.cropBox = dict["CropBox"]
+				}
+				if dict["Rotate"] != nil {
+					attrs.rotation = dict["Rotate"]
+				}
+			}
+			kids, ok := dict["Kids"].(Array)
+			if !ok {
+				return false
+			}
+			if len(kids) > pageTreeDegree {
+				wide = true
+			}
+			for _, kid := range kids {
+				kidRef, ok := kid.(Reference)
+				if !ok {
+					return false
+				}
+				if !walk(resolveAlias(kidRef), depth+1, attrs, false) {
+					return false
+				}
+			}
+			return true
+		case Name("Page"):
+			pages = append(pages, pageEntry{ref: ref, dict: dict, attrs: attrs})
+			return true
+		default:
+			return false
+		}
+	}
+	if !walk(rootPagesRef, 0, inheritedAttrs{}, true) {
+		return nil, ctx.Err()
+	}
+	if len(pages) <= pageTreeDegree {
+		return nil, ctx.Err()
+	}
+	idealDepth := 1
+	for capacity := pageTreeDegree; capacity < len(pages); capacity *= pageTreeDegree {
+		idealDepth++
+	}
+	if !wide && maxDepth <= idealDepth+2 {
+		return nil, ctx.Err()
+	}
+	if len(oldInternal) > 0 {
+		pageSet := make(map[Reference]bool, len(pages))
+		for _, page := range pages {
+			pageSet[page.ref] = true
+		}
+		var hasExternalRef func(val Object, depth int) bool
+		hasExternalRef = func(val Object, depth int) bool {
+			if depth > 256 {
+				return true
+			}
+			switch v := val.(type) {
+			case Reference:
+				return oldInternal[resolveAlias(v)]
+			case Array:
+				for _, item := range v {
+					if hasExternalRef(item, depth+1) {
+						return true
+					}
+				}
+			case Dictionary:
+				for _, item := range v {
+					if hasExternalRef(item, depth+1) {
+						return true
+					}
+				}
+			case *Stream:
+				return hasExternalRef(v.Dictionary, depth+1)
+			}
+			return false
+		}
+		if hasExternalRef(trailer, 0) {
+			return nil, ctx.Err()
+		}
+		for _, ref := range refs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if oldInternal[ref] {
+				continue
+			}
+			if ref == rootPagesRef {
+				for key, item := range rootPagesDict {
+					if key == "Kids" {
+						continue
+					}
+					if hasExternalRef(item, 0) {
+						return nil, ctx.Err()
+					}
+				}
+				continue
+			}
+			if pageSet[ref] {
+				if dict, ok := metadata[ref].(Dictionary); ok {
+					for key, item := range dict {
+						if key == "Parent" {
+							continue
+						}
+						if hasExternalRef(item, 0) {
+							return nil, ctx.Err()
+						}
+					}
+				}
+				continue
+			}
+			if hasExternalRef(metadata[ref], 0) {
+				return nil, ctx.Err()
+			}
+		}
+	}
+	type treeNode struct {
+		ref   Reference
+		count int
+		dict  Dictionary
+	}
+	overrides := make(map[Reference]Object, len(pages)+len(pages)/pageTreeDegree+2)
+	current := make([]treeNode, len(pages))
+	for i, page := range pages {
+		cloned := maps.Clone(page.dict)
+		if cloned["Resources"] == nil && page.attrs.resources != nil {
+			cloned["Resources"] = page.attrs.resources
+		}
+		if cloned["MediaBox"] == nil && page.attrs.mediaBox != nil {
+			cloned["MediaBox"] = page.attrs.mediaBox
+		}
+		if cloned["CropBox"] == nil && page.attrs.cropBox != nil {
+			cloned["CropBox"] = page.attrs.cropBox
+		}
+		if cloned["Rotate"] == nil && page.attrs.rotation != nil {
+			cloned["Rotate"] = page.attrs.rotation
+		}
+		overrides[page.ref] = cloned
+		current[i] = treeNode{ref: page.ref, count: 1, dict: cloned}
+	}
+	var added []Reference
+	for len(current) > pageTreeDegree {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		next := make([]treeNode, 0, (len(current)+pageTreeDegree-1)/pageTreeDegree)
+		for start := 0; start < len(current); start += pageTreeDegree {
+			end := min(start+pageTreeDegree, len(current))
+			*maxID++
+			parentRef := Reference{Number: *maxID}
+			kids := make(Array, 0, end-start)
+			count := 0
+			for _, child := range current[start:end] {
+				child.dict["Parent"] = parentRef
+				kids = append(kids, child.ref)
+				count += child.count
+			}
+			nodeDict := Dictionary{"Type": Name("Pages"), "Kids": kids, "Count": Integer(count)}
+			overrides[parentRef] = nodeDict
+			added = append(added, parentRef)
+			next = append(next, treeNode{ref: parentRef, count: count, dict: nodeDict})
+		}
+		current = next
+	}
+	rootDict := maps.Clone(rootPagesDict)
+	delete(rootDict, "Parent")
+	rootKids := make(Array, 0, len(current))
+	totalCount := 0
+	for _, child := range current {
+		child.dict["Parent"] = rootPagesRef
+		rootKids = append(rootKids, child.ref)
+		totalCount += child.count
+	}
+	rootDict["Type"] = Name("Pages")
+	rootDict["Kids"] = rootKids
+	rootDict["Count"] = Integer(totalCount)
+	overrides[rootPagesRef] = rootDict
+	return &balancedPageTree{overrides: overrides, removed: oldInternal, added: added}, ctx.Err()
+}
+
+// compactGrayPixels 将八位灰度精确打包为一、二或四位样本，不改变归一化值
+// 入参: ctx 取消Context, pixels 已校验的灰度样本, width 宽度, height 高度
+// 返回: []byte 打包结果，不能降位深时为空, int 位深, error 取消错误
+func compactGrayPixels(ctx context.Context, pixels []byte, width, height int) ([]byte, int, error) {
+	step := byte(255)
+	bits := 1
+	for i, value := range pixels {
+		if i&65535 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+		}
+		if value%step == 0 {
+			continue
+		}
+		if step == 255 && value%85 == 0 {
+			step, bits = 85, 2
+		} else if value%17 == 0 {
+			step, bits = 17, 4
+		} else {
+			return nil, 8, ctx.Err()
+		}
+	}
+	row := (width*bits + 7) / 8
+	packed := make([]byte, row*height)
+	for y := range height {
+		for x := range width {
+			if x&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, 0, err
+				}
+			}
+			packed[y*row+x*bits/8] |= (pixels[y*width+x] / step) << uint(8-bits-x*bits%8)
+		}
+	}
+	return packed, bits, ctx.Err()
+}
+
+// hasStreamIdentityKeys 检查流字典是否包含不可合并的身份或外部引用属性
+// 入参: dict 流字典
+// 返回: bool 是否含受保护属性
+func hasStreamIdentityKeys(dict Dictionary) bool {
+	return dict["StructParent"] != nil || dict["StructParents"] != nil || dict["ID"] != nil || dict["OPI"] != nil || dict["F"] != nil || dict["Ref"] != nil
+}
+
+// hasDictIdentityKeys 检查非流字典是否包含页面、结构、交互或外部身份语义键
+// 入参: dict 对象字典
+// 返回: bool 是否含受保护属性
+func hasDictIdentityKeys(dict Dictionary) bool {
+	return hasStreamIdentityKeys(dict) || dict["Parent"] != nil || dict["Kids"] != nil || dict["Annots"] != nil || dict["P"] != nil || dict["T"] != nil || dict["V"] != nil || dict["Rect"] != nil
+}
+
+// hashLazyReplacementImage 流式计算延迟替换图像的字典、配置及像素内容摘要，不分配整图编码缓冲
+// 入参: ctx 取消Context, item 延迟替换图像, aliases 已有合并引用
+// 返回: [32]byte 内容摘要, error 哈希或取消错误
+func hashLazyReplacementImage(ctx context.Context, item *lazyReplacementImage, aliases map[Reference]Reference) ([32]byte, error) {
+	hash := sha256.New()
+	hash.Write([]byte("lazyimage\x00"))
+	out := pdfOutput{ctx: ctx, writer: hash, aliases: aliases}
+	if err := out.object(item.baseDict, Reference{}, 0, false); err != nil {
+		return [32]byte{}, err
+	}
+	var flags [2]byte
+	if item.interpolate {
+		flags[0] = 1
+	}
+	if item.options.PreblendBinary {
+		flags[1] = 1
+	}
+	hash.Write(flags[:])
+	img := unwrapImage(item.image)
+	bits, channels, space, alwaysOpaque := imageEncodingSpec(img)
+	var spec [6]byte
+	spec[0] = byte(bits)
+	spec[1] = byte(channels)
+	if alwaysOpaque {
+		spec[2] = 1
+	}
+	if img.ColorModel() == color.RGBAModel {
+		spec[3] = 1
+	}
+	binary.BigEndian.PutUint16(spec[4:6], uint16(len(space)))
+	hash.Write(spec[:])
+	hash.Write([]byte(space))
+	b := img.Bounds()
+	var dims [12]byte
+	binary.BigEndian.PutUint32(dims[0:4], uint32(b.Dx()))
+	binary.BigEndian.PutUint32(dims[4:8], uint32(b.Dy()))
+	switch src := img.(type) {
+	case *image.RGBA:
+		binary.BigEndian.PutUint32(dims[8:12], 1)
+		hash.Write(dims[:])
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return [32]byte{}, err
+			}
+			off := src.PixOffset(b.Min.X, y)
+			hash.Write(src.Pix[off : off+b.Dx()*4])
+		}
+	case *image.NRGBA:
+		binary.BigEndian.PutUint32(dims[8:12], 2)
+		hash.Write(dims[:])
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return [32]byte{}, err
+			}
+			off := src.PixOffset(b.Min.X, y)
+			hash.Write(src.Pix[off : off+b.Dx()*4])
+		}
+	case *image.Gray:
+		binary.BigEndian.PutUint32(dims[8:12], 3)
+		hash.Write(dims[:])
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return [32]byte{}, err
+			}
+			off := src.PixOffset(b.Min.X, y)
+			hash.Write(src.Pix[off : off+b.Dx()])
+		}
+	case *image.Gray16:
+		binary.BigEndian.PutUint32(dims[8:12], 4)
+		hash.Write(dims[:])
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return [32]byte{}, err
+			}
+			off := src.PixOffset(b.Min.X, y)
+			hash.Write(src.Pix[off : off+b.Dx()*2])
+		}
+	case *image.CMYK:
+		binary.BigEndian.PutUint32(dims[8:12], 5)
+		hash.Write(dims[:])
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return [32]byte{}, err
+			}
+			off := src.PixOffset(b.Min.X, y)
+			hash.Write(src.Pix[off : off+b.Dx()*4])
+		}
+	case *image.Paletted:
+		binary.BigEndian.PutUint32(dims[8:12], 6)
+		hash.Write(dims[:])
+		var palLen [4]byte
+		binary.BigEndian.PutUint32(palLen[:], uint32(len(src.Palette)))
+		hash.Write(palLen[:])
+		var entry [9]byte
+		for _, colorEntry := range src.Palette {
+			if colorEntry == nil {
+				entry = [9]byte{}
+			} else {
+				c := imageNRGBASample(colorEntry)
+				entry[0] = 1
+				binary.BigEndian.PutUint16(entry[1:3], c.R)
+				binary.BigEndian.PutUint16(entry[3:5], c.G)
+				binary.BigEndian.PutUint16(entry[5:7], c.B)
+				binary.BigEndian.PutUint16(entry[7:9], c.A)
+			}
+			hash.Write(entry[:])
+		}
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return [32]byte{}, err
+			}
+			off := src.PixOffset(b.Min.X, y)
+			hash.Write(src.Pix[off : off+b.Dx()])
+		}
+	default:
+		if channels == 4 && space == Name("DeviceCMYK") {
+			binary.BigEndian.PutUint32(dims[8:12], 8)
+			hash.Write(dims[:])
+			stride := 8
+			if !alwaysOpaque {
+				stride = 10
+			}
+			line := make([]byte, b.Dx()*stride)
+			for y := b.Min.Y; y < b.Max.Y; y++ {
+				if err := ctx.Err(); err != nil {
+					return [32]byte{}, err
+				}
+				for x := 0; x < b.Dx(); x++ {
+					var values [4]uint16
+					if c, ok := imageCMYKAt(img, b.Min.X+x, y); ok {
+						values = [4]uint16(c)
+					} else {
+						c := color.CMYKModel.Convert(img.At(b.Min.X+x, y)).(color.CMYK)
+						values = [4]uint16{uint16(c.C) * 257, uint16(c.M) * 257, uint16(c.Y) * 257, uint16(c.K) * 257}
+					}
+					off := x * stride
+					binary.BigEndian.PutUint16(line[off:off+2], values[0])
+					binary.BigEndian.PutUint16(line[off+2:off+4], values[1])
+					binary.BigEndian.PutUint16(line[off+4:off+6], values[2])
+					binary.BigEndian.PutUint16(line[off+6:off+8], values[3])
+					if !alwaysOpaque {
+						_, _, _, alphaValue := img.At(b.Min.X+x, y).RGBA()
+						binary.BigEndian.PutUint16(line[off+8:off+10], uint16(alphaValue))
+					}
+				}
+				hash.Write(line)
+			}
+			break
+		}
+		binary.BigEndian.PutUint32(dims[8:12], 7)
+		hash.Write(dims[:])
+		line := make([]byte, b.Dx()*8)
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return [32]byte{}, err
+			}
+			for x := 0; x < b.Dx(); x++ {
+				c := imageNRGBA64At(img, b.Min.X+x, y)
+				off := x * 8
+				binary.BigEndian.PutUint16(line[off:off+2], c.R)
+				binary.BigEndian.PutUint16(line[off+2:off+4], c.G)
+				binary.BigEndian.PutUint16(line[off+4:off+6], c.B)
+				binary.BigEndian.PutUint16(line[off+6:off+8], c.A)
+			}
+			hash.Write(line)
+		}
+	}
+	var key [32]byte
+	copy(key[:], hash.Sum(nil))
+	return key, nil
+}
+
+// pdfPredictorFilterRow 为PDF FlateDecode PNG预测器逐行选择最小绝对残差和的滤波类型
+// 入参: ctx 取消Context, row 当前行, previous 上一行, pixelBytes 单像素字节数, filters 复用滤波缓冲
+// 返回: []byte 带滤波前缀的行切片, error 取消错误
+func pdfPredictorFilterRow(ctx context.Context, row, previous []byte, pixelBytes int, filters *[2][]byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if bytes.Equal(row, previous) {
+		clear(filters[0])
+		if !bytes.Equal(row, filters[0][1:]) {
+			filters[0][0] = 2
+		}
+		return filters[0], ctx.Err()
+	}
+	filters[0][0] = 0
+	copy(filters[0][1:], row)
+	var score uint64
+	for i, v := range row {
+		if i&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		score += uint64(min(int(v), 256-int(v)))
+	}
+	prefix := min(pixelBytes, len(row))
+	for _, kind := range [4]byte{1, 2, 3, 4} {
+		if score == 0 {
+			break
+		}
+		var candidate uint64
+		filters[1][0] = kind
+		out := filters[1][1:]
+		for i := 0; i < prefix; i++ {
+			var pred byte
+			if kind == 2 || kind == 4 {
+				pred = previous[i]
+			} else if kind == 3 {
+				pred = previous[i] >> 1
+			}
+			r := row[i] - pred
+			out[i] = r
+			candidate += uint64(min(int(r), 256-int(r)))
+		}
+		for i := prefix; i < len(row) && candidate < score; i++ {
+			if (i-prefix)&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			var pred byte
+			switch kind {
+			case 1:
+				pred = row[i-pixelBytes]
+			case 2:
+				pred = previous[i]
+			case 3:
+				pred = byte((uint16(row[i-pixelBytes]) + uint16(previous[i])) >> 1)
+			case 4:
+				pred = paeth(row[i-pixelBytes], previous[i], previous[i-pixelBytes])
+			}
+			r := row[i] - pred
+			out[i] = r
+			candidate += uint64(min(int(r), 256-int(r)))
+		}
+		if candidate < score {
+			filters[0], filters[1] = filters[1], filters[0]
+			score = candidate
+		}
+	}
+	return filters[0], ctx.Err()
+}
+
+// OptimizeTo 重写PDF对象及资源并保留未知字典、表单、附件、导航与加密配置，无损仅改表示压缩、有损可重编可识别RGB/灰度图
+// 签名文件原样交付，出错须丢弃输出，调用期间Reader须保持源数据可读
+// 入参: ctx 取消Context, writer 输出流, options 优化配置
+// 返回: OptimizeReport 优化结果, error 读写错误
+func (r *Reader) OptimizeTo(ctx context.Context, writer io.Writer, options OptimizeOptions) (report OptimizeReport, err error) {
+	return r.rewriteTo(ctx, writer, options, nil, nil, nil, nil)
+}
+
+// rewriteTo 写出资源替换、可选优化与可选重新加密，未指定Encryption时保留原阅读器的安全配置
+// 入参: ctx 取消Context, writer 输出流, options 优化配置, replacements 替换对象, lazyImages 延迟编码替换图像, information 信息字典修改, encryption 可选新加密配置
 // 返回: OptimizeReport 写出结果, error 读写错误
-func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options OptimizeOptions, replacements map[Reference]Object, lazyImages map[Reference]*lazyReplacementImage, information Dictionary) (report OptimizeReport, err error) {
+func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options OptimizeOptions, replacements map[Reference]Object, lazyImages map[Reference]*lazyReplacementImage, information Dictionary, encryption *EncryptionOptions) (report OptimizeReport, err error) {
 	if r == nil || ctx == nil {
 		return report, fmt.Errorf("invalid PDF optimize context")
 	}
@@ -317,6 +991,14 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 	if writer == nil {
 		return report, fmt.Errorf("missing output writer")
 	}
+	var encState *pdfEncryptionState
+	if encryption != nil {
+		encState, err = buildStandardEncryption(encryption)
+		if err != nil {
+			return report, err
+		}
+		defer clear(encState.security.key)
+	}
 	embeddedFiles := make(map[Reference]bool)
 	trackEmbedded := r.security != nil && r.security.embeddedFilter != r.security.streamFilter
 	var buffered *bufio.Writer
@@ -328,7 +1010,11 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		defer releaseOutputBufioWriter(buffered)
 		targetWriter = buffered
 	}
-	out := &pdfOutput{ctx: ctx, writer: targetWriter, reader: r, security: r.security, embeddedFiles: embeddedFiles}
+	outSecurity := r.security
+	if encState != nil {
+		outSecurity = encState.security
+	}
+	out := &pdfOutput{ctx: ctx, writer: targetWriter, reader: r, security: outSecurity, reencrypt: encState != nil, embeddedFiles: embeddedFiles}
 	defer func() { report.Bytes = out.count }()
 	flushOutput := func() error {
 		if err := ctx.Err(); err != nil {
@@ -373,7 +1059,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		}
 		return progress("write", 1, 1)
 	}
-	if options.Compression.Mode == CompressionUnchanged && len(replacements) == 0 && len(lazyImages) == 0 && len(information) == 0 {
+	if options.Compression.Mode == CompressionUnchanged && len(replacements) == 0 && len(lazyImages) == 0 && len(information) == 0 && encState == nil {
 		return report, copySource()
 	}
 	object := func(ref Reference) (Object, error) {
@@ -385,6 +1071,10 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 	trailer := maps.Clone(r.Trailer)
 	for _, name := range []Name{"Prev", "XRefStm", "Type", "W", "Index", "Length", "Filter", "DecodeParms"} {
 		delete(trailer, name)
+	}
+	if encState != nil {
+		delete(trailer, "Encrypt")
+		trailer["ID"] = Array{String(encState.fileID), String(encState.fileID)}
 	}
 	if len(information) != 0 {
 		value, err := r.Resolve(trailer["Info"])
@@ -592,7 +1282,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 	var reprocess []Reference
 	queuedReprocess := make(map[Reference]bool)
 	finishSigned := func() error {
-		if len(replacements) != 0 || len(lazyImages) != 0 || len(information) != 0 {
+		if len(replacements) != 0 || len(lazyImages) != 0 || len(information) != 0 || encState != nil {
 			return ErrSignedDocument
 		}
 		return copySource()
@@ -883,7 +1573,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 			protectedAliases[ref] = true
 		}
 	}
-	if r.security != nil || trailer["Encrypt"] != nil {
+	if encState == nil && (r.security != nil || trailer["Encrypt"] != nil) {
 		out.unencrypted, err = collectUnencryptedRefs(trailer, func(ref Reference) (Object, error) {
 			if value, ok := metadata[ref]; ok {
 				if isStream[ref] {
@@ -1114,9 +1804,23 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 			trailer["Info"] = infoRef
 		}
 	}
-	out.live = make(map[Reference]bool, len(refs)+len(lazyImages))
+	var encryptRef Reference
+	if encState != nil {
+		maxID++
+		encryptRef = Reference{Number: maxID}
+		trailer["Encrypt"] = encryptRef
+		if out.unencrypted == nil {
+			out.unencrypted = make(map[Reference]bool, 1)
+		}
+		out.unencrypted[encryptRef] = true
+		report.Objects++
+	}
+	out.live = make(map[Reference]bool, len(refs)+len(lazyImages)+1)
 	for _, ref := range refs {
 		out.live[ref] = true
+	}
+	if encryptRef.Number != 0 {
+		out.live[encryptRef] = true
 	}
 	version := r.Version
 	if newInfo != nil && version < "1.2" {
@@ -1195,6 +1899,9 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 	if err != nil {
 		return report, err
 	}
+	if encState != nil && encState.pdfVersion > version {
+		version = encState.pdfVersion
+	}
 	if !validPDFVersion(version) {
 		return report, fmt.Errorf("invalid PDF output version %q", version)
 	}
@@ -1211,7 +1918,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		generation int64
 	}
 	entries := map[int64]entry{0: {0, 0, 65535}}
-	packed := version >= "1.5" && (r.security == nil || r.security.stringFilter == r.security.streamFilter)
+	packed := version >= "1.5" && (out.security == nil || out.security.stringFilter == out.security.streamFilter)
 	var group []Reference
 	var values [][]byte
 	groupSize := 0
@@ -1649,6 +2356,11 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 	if err := flush(); err != nil {
 		return report, err
 	}
+	if encState != nil {
+		if err := writeObject(encryptRef, encState.encryptDict); err != nil {
+			return report, err
+		}
+	}
 	offset := out.count
 	if packed {
 		maxID++
@@ -1819,230 +2531,6 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 	return report, progress("write", len(refs), len(refs))
 }
 
-// Write 按块级节流检查取消并写出字节，保留写入及短写错误
-// 入参: data 待写数据
-// 返回: int 已写字节数, error 写入错误
-func (w *pdfOutput) Write(data []byte) (int, error) {
-	if w.ctx != nil && (!w.ctxChecked || w.ctxBytes >= 64<<10) {
-		w.ctxChecked = true
-		w.ctxBytes = 0
-		if err := w.ctx.Err(); err != nil {
-			return 0, err
-		}
-	}
-	n, err := w.writer.Write(data)
-	w.count += int64(n)
-	w.ctxBytes += n
-	if err == nil && n != len(data) {
-		err = io.ErrShortWrite
-	}
-	return n, err
-}
-
-// flushScratch 将暂存字节块一次性写出并重置切片，超大缓冲自动释放
-// 返回: error 写入错误
-func (w *pdfOutput) flushScratch() error {
-	if len(w.scratch) == 0 {
-		return nil
-	}
-	_, err := w.Write(w.scratch)
-	w.resetScratch()
-	return err
-}
-
-// resetScratch 重置暂存切片，容量超过1MiB时交由GC回收
-func (w *pdfOutput) resetScratch() {
-	if cap(w.scratch) > 1<<20 {
-		w.scratch = nil
-		return
-	}
-	w.scratch = w.scratch[:0]
-}
-
-// validPDFName 检查PDF名称对象是否不含标准禁止的空字节
-// 入参: name PDF名称对象
-// 返回: bool 是否合法
-func validPDFName(name Name) bool {
-	return strings.IndexByte(string(name), 0) < 0
-}
-
-// object 编码PDF对象到复用缓冲并一次性写出，保留aliases、live及加密语义
-// 入参: value 对象, ref 所属间接对象, depth 嵌套深度, encrypt 是否加密
-// 返回: error 编码或写入错误
-func (w *pdfOutput) object(value Object, ref Reference, depth int, encrypt bool) error {
-	if err := w.appendObject(value, ref, depth, encrypt); err != nil {
-		w.resetScratch()
-		return err
-	}
-	return w.flushScratch()
-}
-
-// appendObject 将PDF对象零分配追加到暂存缓冲，超大复合对象分段刷出
-// 入参: value 对象, ref 所属间接对象, depth 嵌套深度, encrypt 是否加密
-// 返回: error 编码或写入错误
-func (w *pdfOutput) appendObject(value Object, ref Reference, depth int, encrypt bool) error {
-	if depth > 256 {
-		return fmt.Errorf("excessive PDF object nesting")
-	}
-	if w.unencrypted[ref] {
-		encrypt = false
-	}
-	if w.writer != nil && len(w.scratch) >= 64<<10 {
-		if err := w.flushScratch(); err != nil {
-			return err
-		}
-	}
-	switch v := value.(type) {
-	case nil:
-		w.scratch = append(w.scratch, "null"...)
-	case Boolean:
-		if v {
-			w.scratch = append(w.scratch, "true"...)
-		} else {
-			w.scratch = append(w.scratch, "false"...)
-		}
-	case Integer:
-		w.scratch = strconv.AppendInt(w.scratch, int64(v), 10)
-	case Real:
-		fv := float64(v)
-		if math.IsNaN(fv) || math.IsInf(fv, 0) {
-			return fmt.Errorf("invalid PDF real")
-		}
-		w.scratch = AppendNumber(w.scratch, fv, -1)
-	case Name:
-		if !validPDFName(v) {
-			return fmt.Errorf("null byte in PDF name")
-		}
-		w.scratch = AppendName(w.scratch, string(v))
-	case String:
-		data := []byte(v)
-		if encrypt && w.security != nil {
-			var err error
-			data, err = w.security.encryptBytes(data, ref, w.security.stringFilter)
-			if err != nil {
-				return err
-			}
-		}
-		w.scratch = append(w.scratch, '<')
-		w.scratch = hex.AppendEncode(w.scratch, data)
-		w.scratch = append(w.scratch, '>')
-	case Reference:
-		if canonical, ok := w.aliases[v]; ok {
-			v = canonical
-		}
-		if w.live != nil && !w.live[v] {
-			w.scratch = append(w.scratch, "null"...)
-			return nil
-		}
-		w.scratch = strconv.AppendInt(w.scratch, v.Number, 10)
-		w.scratch = append(w.scratch, ' ')
-		w.scratch = strconv.AppendInt(w.scratch, v.Generation, 10)
-		w.scratch = append(w.scratch, " R"...)
-	case Array:
-		w.scratch = append(w.scratch, '[')
-		for i, item := range v {
-			if i > 0 {
-				w.scratch = append(w.scratch, ' ')
-			}
-			if err := w.appendObject(item, ref, depth+1, encrypt); err != nil {
-				return err
-			}
-		}
-		w.scratch = append(w.scratch, ']')
-	case Dictionary:
-		return w.appendDictionary(v, ref, depth, encrypt, -1)
-	case *Stream:
-		data := v.Data
-		var streamType Name
-		if w.reader != nil {
-			var err error
-			streamType, err = resolveObjectType(w.reader, v.Dictionary["Type"], ref)
-			if err != nil {
-				return err
-			}
-		} else {
-			streamType, _ = v.Dictionary["Type"].(Name)
-		}
-		if streamType == Name("XRef") {
-			encrypt = false
-		}
-		if encrypt && w.security != nil {
-			name, err := w.security.outputStreamFilter(v, w.reader, streamType, w.embeddedFiles[ref])
-			if err != nil {
-				return err
-			}
-			data, err = w.security.encryptBytes(data, ref, name)
-			if err != nil {
-				return err
-			}
-		}
-		if err := w.appendDictionary(v.Dictionary, ref, depth+1, encrypt, len(data)); err != nil {
-			return err
-		}
-		w.scratch = append(w.scratch, "\nstream\n"...)
-		if err := w.flushScratch(); err != nil {
-			return err
-		}
-		if len(data) > 0 {
-			if _, err := w.Write(data); err != nil {
-				return err
-			}
-		}
-		w.scratch = append(w.scratch, "\nendstream"...)
-	default:
-		return fmt.Errorf("unsupported PDF object %T", value)
-	}
-	return nil
-}
-
-// appendDictionary 将字典按键序写入暂存缓冲，streamLength非负时原地覆盖Length键避免克隆字典
-// 入参: dict PDF字典, ref 所属间接对象, depth 嵌套深度, encrypt 是否加密, streamLength 流长度或负值
-// 返回: error 编码或写入错误
-func (w *pdfOutput) appendDictionary(dict Dictionary, ref Reference, depth int, encrypt bool, streamLength int) error {
-	if depth > 256 {
-		return fmt.Errorf("excessive PDF object nesting")
-	}
-	var keyBuf [16]Name
-	keys := keyBuf[:0]
-	need := len(dict)
-	if streamLength >= 0 {
-		need++
-	}
-	if need > len(keyBuf) {
-		keys = make([]Name, 0, need)
-	}
-	hasLength := false
-	for k := range dict {
-		if k == "Length" {
-			if streamLength == -2 {
-				continue
-			}
-			hasLength = true
-		}
-		keys = append(keys, k)
-	}
-	if streamLength >= 0 && !hasLength {
-		keys = append(keys, "Length")
-	}
-	sortNames(keys)
-	w.scratch = append(w.scratch, '<', '<')
-	for _, key := range keys {
-		if !validPDFName(key) {
-			return fmt.Errorf("null byte in PDF name")
-		}
-		w.scratch = AppendName(w.scratch, string(key))
-		w.scratch = append(w.scratch, ' ')
-		if streamLength >= 0 && key == "Length" {
-			w.scratch = strconv.AppendInt(w.scratch, int64(streamLength), 10)
-		} else if err := w.appendObject(dict[key], ref, depth+1, encrypt); err != nil {
-			return err
-		}
-		w.scratch = append(w.scratch, '\n')
-	}
-	w.scratch = append(w.scratch, '>', '>')
-	return nil
-}
-
 // workerReader 创建共享底层数据与安全缓存的工作阅读器副本，共享无锁xref快照并固定解码并发为1以防竞态与过度订阅
 // 入参: warning 并发安全的警告回调
 // 返回: *Reader 独立工作阅读器
@@ -2081,8 +2569,8 @@ func (r *Reader) workerReader(warning func(Diagnostic)) *Reader {
 	}
 }
 
-// executeStreamJob 在独占阅读器上下文中执行单个流或延迟图像的编码与压缩优化
-// 入参: ctx 取消上下文, job 待执行任务
+// executeStreamJob 在独占阅读器实例中执行单个流或延迟图像的编码与压缩优化
+// 入参: ctx 取消Context, job 待执行任务
 func (r *Reader) executeStreamJob(ctx context.Context, job *streamOptJob) {
 	if err := ctx.Err(); err != nil {
 		job.err = err
@@ -2247,14 +2735,14 @@ func (r *Reader) executeStreamJob(ctx context.Context, job *streamOptJob) {
 }
 
 // optimizeStreamSize 优化流编码并按已知显示尺寸缩小图片
-// 入参: ctx 取消上下文, s 原始流, options 压缩配置, size 像素上限
+// 入参: ctx 取消Context, s 原始流, options 压缩配置, size 像素上限
 // 返回: *Stream 输出流, error 优化错误
 func (r *Reader) optimizeStreamSize(ctx context.Context, s *Stream, options CompressionOptions, size image.Point) (*Stream, error) {
 	return r.optimizeStreamSizeWithContext(ctx, s, options, size, nil, false)
 }
 
 // optimizeStreamSizeWithContext 结合默认颜色空间与软遮罩策略优化流编码并剪枝冗余的无损像素重压
-// 入参: ctx 取消上下文, s 原始流, options 压缩配置, size 像素上限, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩
+// 入参: ctx 取消Context, s 原始流, options 压缩配置, size 像素上限, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩
 // 返回: *Stream 输出流, error 优化错误
 func (r *Reader) optimizeStreamSizeWithContext(ctx context.Context, s *Stream, options CompressionOptions, size image.Point, colorResources Dictionary, ignoreSMask bool) (*Stream, error) {
 	encoded, err := r.optimizeStreamEncoding(ctx, s, options, size, colorResources, ignoreSMask)
@@ -2288,7 +2776,7 @@ func (r *Reader) optimizeStreamSizeWithContext(ctx context.Context, s *Stream, o
 }
 
 // optimizeStreamEncoding 优化通用流和有损图片编码，未变小时返回原始流以保留间接引用
-// 入参: ctx 取消上下文, s 原始流, options 压缩配置, size 像素需求, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩
+// 入参: ctx 取消Context, s 原始流, options 压缩配置, size 像素需求, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩
 // 返回: *Stream 输出流, error 编码错误
 func (r *Reader) optimizeStreamEncoding(ctx context.Context, s *Stream, options CompressionOptions, size image.Point, colorResources Dictionary, ignoreSMask bool) (*Stream, error) {
 	if len(s.Data) > optimizationBufferLimit {
@@ -2343,7 +2831,7 @@ func (r *Reader) optimizeStreamEncoding(ctx context.Context, s *Stream, options 
 }
 
 // optimizeDataStream 优化通用流编码，支持剥离ASCII包装的Flate流并保留原始未优化流
-// 入参: ctx 取消上下文, s 原始流
+// 入参: ctx 取消Context, s 原始流
 // 返回: *Stream 输出流, error 取消或编码错误
 func (r *Reader) optimizeDataStream(ctx context.Context, s *Stream) (*Stream, error) {
 	if err := ctx.Err(); err != nil {
@@ -2576,511 +3064,6 @@ func (r *Reader) reencodedStream(source *Stream, data []byte, filter Name) (*Str
 		return nil, err
 	}
 	return &result, nil
-}
-
-// explicitStreamCryptFilter 提取V4及以上原流显式声明的Crypt过滤器名称
-// 入参: stream 原始流, r 阅读器
-// 返回: Name 过滤器名称, bool 是否显式声明, error 解析错误
-func (s *standardSecurity) explicitStreamCryptFilter(stream *Stream, r *Reader) (Name, bool, error) {
-	if s == nil || s.info.Revision < 4 {
-		return "", false, nil
-	}
-	copy := *stream
-	copy.decrypted = false
-	filters, params, err := copy.filterChain(r)
-	if err != nil {
-		return "", false, err
-	}
-	if len(filters) == 0 || filters[0] != Name("Crypt") {
-		return "", false, nil
-	}
-	name := Name("Identity")
-	if dict, ok := params[0].(Dictionary); ok && dict["Name"] != nil {
-		var valid bool
-		name, valid = dict["Name"].(Name)
-		if !valid {
-			return "", false, fmt.Errorf("invalid stream crypt filter")
-		}
-	}
-	return name, true, nil
-}
-
-// outputStreamFilter 获取原流的加密过滤器，保留显式Identity、流类型及内嵌文件策略
-// 入参: stream 原始流, r 阅读器, streamType 已解析的流类型, embedded 是否属于内嵌文件流
-// 返回: Name 过滤器名称, error 解析错误
-func (s *standardSecurity) outputStreamFilter(stream *Stream, r *Reader, streamType Name, embedded bool) (Name, error) {
-	if stream.Dictionary["F"] != nil {
-		return "Identity", nil
-	}
-	name := s.streamFilter
-	if embedded || streamType == Name("EmbeddedFile") {
-		name = s.embeddedFilter
-	}
-	if streamType == Name("Metadata") && !s.encryptMetadata {
-		name = "Identity"
-	}
-	if explicitName, explicit, err := s.explicitStreamCryptFilter(stream, r); err != nil {
-		return "", err
-	} else if explicit {
-		return explicitName, nil
-	}
-	return name, nil
-}
-
-// encryptBytes 使用现有文件密钥和对象编号重新加密输出数据
-// 入参: data 原始数据, ref 对象引用, name 加密过滤器
-// 返回: []byte 加密数据, error 加密错误
-func (s *standardSecurity) encryptBytes(data []byte, ref Reference, name Name) ([]byte, error) {
-	method, err := s.cryptMethod(name)
-	if err != nil || method == "Identity" {
-		return data, err
-	}
-	key := s.key
-	if method != "AESV3" {
-		seed := append(bytes.Clone(s.key), byte(ref.Number), byte(ref.Number>>8), byte(ref.Number>>16), byte(ref.Generation), byte(ref.Generation>>8))
-		if method == "AESV2" {
-			seed = append(seed, 's', 'A', 'l', 'T')
-		}
-		sum := md5.Sum(seed)
-		clear(seed)
-		key = sum[:min(len(s.key)+5, 16)]
-	}
-	if method == "V2" {
-		c, err := rc4.NewCipher(key)
-		if err != nil {
-			return nil, err
-		}
-		result := make([]byte, len(data))
-		c.XORKeyStream(result, data)
-		return result, nil
-	}
-	c, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	padding := aes.BlockSize - len(data)%aes.BlockSize
-	result := make([]byte, aes.BlockSize+len(data)+padding)
-	if _, err := rand.Read(result[:aes.BlockSize]); err != nil {
-		return nil, err
-	}
-	copy(result[aes.BlockSize:], data)
-	for i := aes.BlockSize + len(data); i < len(result); i++ {
-		result[i] = byte(padding)
-	}
-	cipher.NewCBCEncrypter(c, result[:aes.BlockSize]).CryptBlocks(result[aes.BlockSize:], result[aes.BlockSize:])
-	return result, nil
-}
-
-// fatalFilespecResolveError 过滤文件说明探测中可容忍的安全与非致命解析错误，保留致命读取与取消错误
-// 入参: ctx 取消上下文, err 非空解析错误
-// 返回: error 应向上传播的致命读取或取消错误，可容忍时返回空值
-func fatalFilespecResolveError(ctx context.Context, err error) error {
-	if cErr := ctx.Err(); cErr != nil {
-		return cErr
-	}
-	var secErr *objectSecurityError
-	if errors.As(err, &secErr) {
-		return nil
-	}
-	if isFatalOptimizationReadError(ctx, err) {
-		return err
-	}
-	return nil
-}
-
-// isFileSpecDictionary 判断宿主字典是否为合法文件说明字典，排除明确非Filespec类型及其他命名空间字典
-// 入参: ctx 取消上下文, dict 候选字典, resolve 安全对象解析函数
-// 返回: bool 是否为文件说明字典, error 致命读取或取消错误
-func isFileSpecDictionary(ctx context.Context, dict Dictionary, resolve func(Object) (Object, error)) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	if dict["EF"] == nil {
-		return false, nil
-	}
-	if dict["Type"] != nil {
-		typeVal, err := resolve(dict["Type"])
-		if err != nil {
-			return false, fatalFilespecResolveError(ctx, err)
-		}
-		if typeVal != nil {
-			return typeVal == Name("Filespec"), nil
-		}
-	}
-	for _, key := range embeddedFileSpecKeys {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		if dict[key] == nil {
-			continue
-		}
-		val, err := resolve(dict[key])
-		if err != nil {
-			if fatalErr := fatalFilespecResolveError(ctx, err); fatalErr != nil {
-				return false, fatalErr
-			}
-			continue
-		}
-		if _, ok := val.(String); ok {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// isEmbeddedFileStream 判断候选流是否满足内嵌文件流特征，排除明确非附件的类型与子类型
-// 入参: ctx 取消上下文, stream 候选流对象, resolve 安全对象解析函数
-// 返回: bool 是否可按内嵌文件流处理, error 致命读取或取消错误
-func isEmbeddedFileStream(ctx context.Context, stream *Stream, resolve func(Object) (Object, error)) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	if stream.Dictionary["Type"] != nil {
-		typeVal, err := resolve(stream.Dictionary["Type"])
-		if err != nil {
-			return false, fatalFilespecResolveError(ctx, err)
-		}
-		if typeName, ok := typeVal.(Name); ok && typeName != Name("EmbeddedFile") {
-			return false, nil
-		}
-	}
-	if stream.Dictionary["Subtype"] != nil {
-		subVal, err := resolve(stream.Dictionary["Subtype"])
-		if err != nil {
-			return false, fatalFilespecResolveError(ctx, err)
-		}
-		if subName, ok := subVal.(Name); ok {
-			switch subName {
-			case Name("Image"), Name("Form"), Name("PS"), Name("Type1C"), Name("CIDFontType0C"), Name("OpenType"), Name("XML"):
-				return false, nil
-			}
-		}
-	}
-	return true, nil
-}
-
-// optimizationCompressor 从gfxgo无锁池取得独占的高压缩级别编码器，每次使用后须归还
-// 入参: writer 压缩数据输出
-// 返回: *gfxgo.ZlibWriter 高压缩级别编码器
-func optimizationCompressor(writer io.Writer) *gfxgo.ZlibWriter {
-	return optimizationCompressorLevel(writer, zlib.BestCompression)
-}
-
-// releaseOptimizationCompressor 解除输出引用并归还高压缩级别编码缓冲，允许错误或取消后复用
-// 入参: writer 本次独占的压缩器
-func releaseOptimizationCompressor(writer *gfxgo.ZlibWriter) {
-	gfxgo.ReleaseZlibWriter(writer)
-}
-
-// optimizationCompressorLevel 从gfxgo无锁池按压缩级别取得独占zlib编码器，每次使用后须归还
-// 入参: writer 压缩数据输出, level zlib压缩级别
-// 返回: *gfxgo.ZlibWriter 对应级别的编码器
-func optimizationCompressorLevel(writer io.Writer, level int) *gfxgo.ZlibWriter {
-	if level != zlib.DefaultCompression {
-		level = zlib.BestCompression
-	}
-	return gfxgo.AcquireZlibWriter(writer, gfxFlateLevel(level))
-}
-
-// releaseOptimizationCompressorLevel 解除输出引用并归还zlib编码器至gfxgo无锁池
-// 入参: writer 本次独占的压缩器, level 获取时指定的压缩级别
-func releaseOptimizationCompressorLevel(writer *gfxgo.ZlibWriter, level int) {
-	gfxgo.ReleaseZlibWriter(writer)
-}
-
-// buildBalancedPageTree 在页面树过宽过深时重建度为64的平衡Pages树并下推可继承属性，有外部引用或未知键时保守跳过
-// 入参: ctx 取消上下文, trailer 尾字典, refs 当前可达对象, isStream 流对象标记, metadata 对象属性映射, aliases 对象别名映射, maxID 当前最大对象号指针
-// 返回: *balancedPageTree 重建结果，无需或不宜重建时为nil, error 取消错误
-func buildBalancedPageTree(ctx context.Context, trailer Dictionary, refs []Reference, isStream map[Reference]bool, metadata map[Reference]Object, aliases map[Reference]Reference, maxID *int64) (*balancedPageTree, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	resolveAlias := func(ref Reference) Reference {
-		if canonical, ok := aliases[ref]; ok {
-			return canonical
-		}
-		return ref
-	}
-	rootRef, ok := trailer["Root"].(Reference)
-	if !ok {
-		return nil, nil
-	}
-	rootRef = resolveAlias(rootRef)
-	catalog, ok := metadata[rootRef].(Dictionary)
-	if !ok || isStream[rootRef] {
-		return nil, nil
-	}
-	rootPagesRef, ok := catalog["Pages"].(Reference)
-	if !ok {
-		return nil, nil
-	}
-	rootPagesRef = resolveAlias(rootPagesRef)
-	if isStream[rootPagesRef] {
-		return nil, nil
-	}
-	rootPagesDict, ok := metadata[rootPagesRef].(Dictionary)
-	if !ok || rootPagesDict["Type"] != Name("Pages") {
-		return nil, nil
-	}
-	type inheritedAttrs struct {
-		resources Object
-		mediaBox  Object
-		cropBox   Object
-		rotation  Object
-	}
-	type pageEntry struct {
-		ref   Reference
-		dict  Dictionary
-		attrs inheritedAttrs
-	}
-	var pages []pageEntry
-	oldInternal := make(map[Reference]bool)
-	seenNodes := make(map[Reference]bool)
-	wide := false
-	maxDepth := 0
-	var walk func(ref Reference, depth int, attrs inheritedAttrs, isRoot bool) bool
-	walk = func(ref Reference, depth int, attrs inheritedAttrs, isRoot bool) bool {
-		if ctx.Err() != nil || depth > 256 || seenNodes[ref] || isStream[ref] {
-			return false
-		}
-		dict, ok := metadata[ref].(Dictionary)
-		if !ok {
-			return false
-		}
-		seenNodes[ref] = true
-		if depth > maxDepth {
-			maxDepth = depth
-		}
-		switch dict["Type"] {
-		case Name("Pages"):
-			if !isRoot {
-				for key := range dict {
-					switch key {
-					case "Type", "Parent", "Kids", "Count", "Resources", "MediaBox", "CropBox", "Rotate":
-					default:
-						return false
-					}
-				}
-				oldInternal[ref] = true
-				if dict["Resources"] != nil {
-					attrs.resources = dict["Resources"]
-				}
-				if dict["MediaBox"] != nil {
-					attrs.mediaBox = dict["MediaBox"]
-				}
-				if dict["CropBox"] != nil {
-					attrs.cropBox = dict["CropBox"]
-				}
-				if dict["Rotate"] != nil {
-					attrs.rotation = dict["Rotate"]
-				}
-			}
-			kids, ok := dict["Kids"].(Array)
-			if !ok {
-				return false
-			}
-			if len(kids) > pageTreeDegree {
-				wide = true
-			}
-			for _, kid := range kids {
-				kidRef, ok := kid.(Reference)
-				if !ok {
-					return false
-				}
-				if !walk(resolveAlias(kidRef), depth+1, attrs, false) {
-					return false
-				}
-			}
-			return true
-		case Name("Page"):
-			pages = append(pages, pageEntry{ref: ref, dict: dict, attrs: attrs})
-			return true
-		default:
-			return false
-		}
-	}
-	if !walk(rootPagesRef, 0, inheritedAttrs{}, true) {
-		return nil, ctx.Err()
-	}
-	if len(pages) <= pageTreeDegree {
-		return nil, ctx.Err()
-	}
-	idealDepth := 1
-	for capacity := pageTreeDegree; capacity < len(pages); capacity *= pageTreeDegree {
-		idealDepth++
-	}
-	if !wide && maxDepth <= idealDepth+2 {
-		return nil, ctx.Err()
-	}
-	if len(oldInternal) > 0 {
-		pageSet := make(map[Reference]bool, len(pages))
-		for _, page := range pages {
-			pageSet[page.ref] = true
-		}
-		var hasExternalRef func(val Object, depth int) bool
-		hasExternalRef = func(val Object, depth int) bool {
-			if depth > 256 {
-				return true
-			}
-			switch v := val.(type) {
-			case Reference:
-				return oldInternal[resolveAlias(v)]
-			case Array:
-				for _, item := range v {
-					if hasExternalRef(item, depth+1) {
-						return true
-					}
-				}
-			case Dictionary:
-				for _, item := range v {
-					if hasExternalRef(item, depth+1) {
-						return true
-					}
-				}
-			case *Stream:
-				return hasExternalRef(v.Dictionary, depth+1)
-			}
-			return false
-		}
-		if hasExternalRef(trailer, 0) {
-			return nil, ctx.Err()
-		}
-		for _, ref := range refs {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if oldInternal[ref] {
-				continue
-			}
-			if ref == rootPagesRef {
-				for key, item := range rootPagesDict {
-					if key == "Kids" {
-						continue
-					}
-					if hasExternalRef(item, 0) {
-						return nil, ctx.Err()
-					}
-				}
-				continue
-			}
-			if pageSet[ref] {
-				if dict, ok := metadata[ref].(Dictionary); ok {
-					for key, item := range dict {
-						if key == "Parent" {
-							continue
-						}
-						if hasExternalRef(item, 0) {
-							return nil, ctx.Err()
-						}
-					}
-				}
-				continue
-			}
-			if hasExternalRef(metadata[ref], 0) {
-				return nil, ctx.Err()
-			}
-		}
-	}
-	type treeNode struct {
-		ref   Reference
-		count int
-		dict  Dictionary
-	}
-	overrides := make(map[Reference]Object, len(pages)+len(pages)/pageTreeDegree+2)
-	current := make([]treeNode, len(pages))
-	for i, page := range pages {
-		cloned := maps.Clone(page.dict)
-		if cloned["Resources"] == nil && page.attrs.resources != nil {
-			cloned["Resources"] = page.attrs.resources
-		}
-		if cloned["MediaBox"] == nil && page.attrs.mediaBox != nil {
-			cloned["MediaBox"] = page.attrs.mediaBox
-		}
-		if cloned["CropBox"] == nil && page.attrs.cropBox != nil {
-			cloned["CropBox"] = page.attrs.cropBox
-		}
-		if cloned["Rotate"] == nil && page.attrs.rotation != nil {
-			cloned["Rotate"] = page.attrs.rotation
-		}
-		overrides[page.ref] = cloned
-		current[i] = treeNode{ref: page.ref, count: 1, dict: cloned}
-	}
-	var added []Reference
-	for len(current) > pageTreeDegree {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		next := make([]treeNode, 0, (len(current)+pageTreeDegree-1)/pageTreeDegree)
-		for start := 0; start < len(current); start += pageTreeDegree {
-			end := min(start+pageTreeDegree, len(current))
-			*maxID++
-			parentRef := Reference{Number: *maxID}
-			kids := make(Array, 0, end-start)
-			count := 0
-			for _, child := range current[start:end] {
-				child.dict["Parent"] = parentRef
-				kids = append(kids, child.ref)
-				count += child.count
-			}
-			nodeDict := Dictionary{"Type": Name("Pages"), "Kids": kids, "Count": Integer(count)}
-			overrides[parentRef] = nodeDict
-			added = append(added, parentRef)
-			next = append(next, treeNode{ref: parentRef, count: count, dict: nodeDict})
-		}
-		current = next
-	}
-	rootDict := maps.Clone(rootPagesDict)
-	delete(rootDict, "Parent")
-	rootKids := make(Array, 0, len(current))
-	totalCount := 0
-	for _, child := range current {
-		child.dict["Parent"] = rootPagesRef
-		rootKids = append(rootKids, child.ref)
-		totalCount += child.count
-	}
-	rootDict["Type"] = Name("Pages")
-	rootDict["Kids"] = rootKids
-	rootDict["Count"] = Integer(totalCount)
-	overrides[rootPagesRef] = rootDict
-	return &balancedPageTree{overrides: overrides, removed: oldInternal, added: added}, ctx.Err()
-}
-
-// compactGrayPixels 将八位灰度精确打包为一、二或四位样本，不改变归一化值
-// 入参: ctx 取消上下文, pixels 已校验的灰度样本, width 宽度, height 高度
-// 返回: []byte 打包结果，不能降位深时为空, int 位深, error 取消错误
-func compactGrayPixels(ctx context.Context, pixels []byte, width, height int) ([]byte, int, error) {
-	step := byte(255)
-	bits := 1
-	for i, value := range pixels {
-		if i&65535 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, 0, err
-			}
-		}
-		if value%step == 0 {
-			continue
-		}
-		if step == 255 && value%85 == 0 {
-			step, bits = 85, 2
-		} else if value%17 == 0 {
-			step, bits = 17, 4
-		} else {
-			return nil, 8, ctx.Err()
-		}
-	}
-	row := (width*bits + 7) / 8
-	packed := make([]byte, row*height)
-	for y := range height {
-		for x := range width {
-			if x&4095 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, 0, err
-				}
-			}
-			packed[y*row+x*bits/8] |= (pixels[y*width+x] / step) << uint(8-bits-x*bits%8)
-		}
-	}
-	return packed, bits, ctx.Err()
 }
 
 // encodeLosslessPixels 编码降采样后的线稿，避免JPEG引入边缘振铃
@@ -3327,192 +3310,6 @@ func (r *Reader) optimizeImagePixels(ctx context.Context, stream *Stream) (*Stre
 	return best, ctx.Err()
 }
 
-// hasStreamIdentityKeys 检查流字典是否包含不可合并的身份或外部引用属性
-// 入参: dict 流字典
-// 返回: bool 是否含受保护属性
-func hasStreamIdentityKeys(dict Dictionary) bool {
-	return dict["StructParent"] != nil || dict["StructParents"] != nil || dict["ID"] != nil || dict["OPI"] != nil || dict["F"] != nil || dict["Ref"] != nil
-}
-
-// hasDictIdentityKeys 检查非流字典是否包含页面、结构、交互或外部身份语义键
-// 入参: dict 对象字典
-// 返回: bool 是否含受保护属性
-func hasDictIdentityKeys(dict Dictionary) bool {
-	return hasStreamIdentityKeys(dict) || dict["Parent"] != nil || dict["Kids"] != nil || dict["Annots"] != nil || dict["P"] != nil || dict["T"] != nil || dict["V"] != nil || dict["Rect"] != nil
-}
-
-// hashLazyReplacementImage 流式计算延迟替换图像的字典、配置及像素内容摘要，不分配整图编码缓冲
-// 入参: ctx 取消上下文, item 延迟替换图像, aliases 已有合并引用
-// 返回: [32]byte 内容摘要, error 哈希或取消错误
-func hashLazyReplacementImage(ctx context.Context, item *lazyReplacementImage, aliases map[Reference]Reference) ([32]byte, error) {
-	hash := sha256.New()
-	hash.Write([]byte("lazyimage\x00"))
-	out := pdfOutput{ctx: ctx, writer: hash, aliases: aliases}
-	if err := out.object(item.baseDict, Reference{}, 0, false); err != nil {
-		return [32]byte{}, err
-	}
-	var flags [2]byte
-	if item.interpolate {
-		flags[0] = 1
-	}
-	if item.options.PreblendBinary {
-		flags[1] = 1
-	}
-	hash.Write(flags[:])
-	img := unwrapImage(item.image)
-	bits, channels, space, alwaysOpaque := imageEncodingSpec(img)
-	var spec [6]byte
-	spec[0] = byte(bits)
-	spec[1] = byte(channels)
-	if alwaysOpaque {
-		spec[2] = 1
-	}
-	if img.ColorModel() == color.RGBAModel {
-		spec[3] = 1
-	}
-	binary.BigEndian.PutUint16(spec[4:6], uint16(len(space)))
-	hash.Write(spec[:])
-	hash.Write([]byte(space))
-	b := img.Bounds()
-	var dims [12]byte
-	binary.BigEndian.PutUint32(dims[0:4], uint32(b.Dx()))
-	binary.BigEndian.PutUint32(dims[4:8], uint32(b.Dy()))
-	switch src := img.(type) {
-	case *image.RGBA:
-		binary.BigEndian.PutUint32(dims[8:12], 1)
-		hash.Write(dims[:])
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			if err := ctx.Err(); err != nil {
-				return [32]byte{}, err
-			}
-			off := src.PixOffset(b.Min.X, y)
-			hash.Write(src.Pix[off : off+b.Dx()*4])
-		}
-	case *image.NRGBA:
-		binary.BigEndian.PutUint32(dims[8:12], 2)
-		hash.Write(dims[:])
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			if err := ctx.Err(); err != nil {
-				return [32]byte{}, err
-			}
-			off := src.PixOffset(b.Min.X, y)
-			hash.Write(src.Pix[off : off+b.Dx()*4])
-		}
-	case *image.Gray:
-		binary.BigEndian.PutUint32(dims[8:12], 3)
-		hash.Write(dims[:])
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			if err := ctx.Err(); err != nil {
-				return [32]byte{}, err
-			}
-			off := src.PixOffset(b.Min.X, y)
-			hash.Write(src.Pix[off : off+b.Dx()])
-		}
-	case *image.Gray16:
-		binary.BigEndian.PutUint32(dims[8:12], 4)
-		hash.Write(dims[:])
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			if err := ctx.Err(); err != nil {
-				return [32]byte{}, err
-			}
-			off := src.PixOffset(b.Min.X, y)
-			hash.Write(src.Pix[off : off+b.Dx()*2])
-		}
-	case *image.CMYK:
-		binary.BigEndian.PutUint32(dims[8:12], 5)
-		hash.Write(dims[:])
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			if err := ctx.Err(); err != nil {
-				return [32]byte{}, err
-			}
-			off := src.PixOffset(b.Min.X, y)
-			hash.Write(src.Pix[off : off+b.Dx()*4])
-		}
-	case *image.Paletted:
-		binary.BigEndian.PutUint32(dims[8:12], 6)
-		hash.Write(dims[:])
-		var palLen [4]byte
-		binary.BigEndian.PutUint32(palLen[:], uint32(len(src.Palette)))
-		hash.Write(palLen[:])
-		var entry [9]byte
-		for _, colorEntry := range src.Palette {
-			if colorEntry == nil {
-				entry = [9]byte{}
-			} else {
-				c := imageNRGBASample(colorEntry)
-				entry[0] = 1
-				binary.BigEndian.PutUint16(entry[1:3], c.R)
-				binary.BigEndian.PutUint16(entry[3:5], c.G)
-				binary.BigEndian.PutUint16(entry[5:7], c.B)
-				binary.BigEndian.PutUint16(entry[7:9], c.A)
-			}
-			hash.Write(entry[:])
-		}
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			if err := ctx.Err(); err != nil {
-				return [32]byte{}, err
-			}
-			off := src.PixOffset(b.Min.X, y)
-			hash.Write(src.Pix[off : off+b.Dx()])
-		}
-	default:
-		if channels == 4 && space == Name("DeviceCMYK") {
-			binary.BigEndian.PutUint32(dims[8:12], 8)
-			hash.Write(dims[:])
-			stride := 8
-			if !alwaysOpaque {
-				stride = 10
-			}
-			line := make([]byte, b.Dx()*stride)
-			for y := b.Min.Y; y < b.Max.Y; y++ {
-				if err := ctx.Err(); err != nil {
-					return [32]byte{}, err
-				}
-				for x := 0; x < b.Dx(); x++ {
-					var values [4]uint16
-					if c, ok := imageCMYKAt(img, b.Min.X+x, y); ok {
-						values = [4]uint16(c)
-					} else {
-						c := color.CMYKModel.Convert(img.At(b.Min.X+x, y)).(color.CMYK)
-						values = [4]uint16{uint16(c.C) * 257, uint16(c.M) * 257, uint16(c.Y) * 257, uint16(c.K) * 257}
-					}
-					off := x * stride
-					binary.BigEndian.PutUint16(line[off:off+2], values[0])
-					binary.BigEndian.PutUint16(line[off+2:off+4], values[1])
-					binary.BigEndian.PutUint16(line[off+4:off+6], values[2])
-					binary.BigEndian.PutUint16(line[off+6:off+8], values[3])
-					if !alwaysOpaque {
-						_, _, _, alphaValue := img.At(b.Min.X+x, y).RGBA()
-						binary.BigEndian.PutUint16(line[off+8:off+10], uint16(alphaValue))
-					}
-				}
-				hash.Write(line)
-			}
-			break
-		}
-		binary.BigEndian.PutUint32(dims[8:12], 7)
-		hash.Write(dims[:])
-		line := make([]byte, b.Dx()*8)
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			if err := ctx.Err(); err != nil {
-				return [32]byte{}, err
-			}
-			for x := 0; x < b.Dx(); x++ {
-				c := imageNRGBA64At(img, b.Min.X+x, y)
-				off := x * 8
-				binary.BigEndian.PutUint16(line[off:off+2], c.R)
-				binary.BigEndian.PutUint16(line[off+2:off+4], c.G)
-				binary.BigEndian.PutUint16(line[off+4:off+6], c.B)
-				binary.BigEndian.PutUint16(line[off+6:off+8], c.A)
-			}
-			hash.Write(line)
-		}
-	}
-	var key [32]byte
-	copy(key[:], hash.Sum(nil))
-	return key, nil
-}
-
 // optimizationAliases 复用扫描流摘要合并完全一致的图片、字体、流、资源与替换图像，同时维持对象身份与语义边界
 // 入参: ctx 取消上下文, refs 可达对象, isStream 流对象标记, metadata 已读取的对象属性, streamHashes 已计算的流内容摘要, skip 延迟编码替换图像集合, protected 不可合并的根级保护引用, lightOnly 是否仅执行轻量流与替换图去重
 // 返回: map[Reference]Reference 重复引用映射, error 哈希或取消错误
@@ -3747,75 +3544,280 @@ func (r *Reader) optimizationAliases(ctx context.Context, refs []Reference, isSt
 	return aliases, nil
 }
 
-// pdfPredictorFilterRow 为PDF FlateDecode PNG预测器逐行选择最小绝对残差和的滤波类型
-// 入参: ctx 取消上下文, row 当前行, previous 上一行, pixelBytes 单像素字节数, filters 复用滤波缓冲
-// 返回: []byte 带滤波前缀的行切片, error 取消错误
-func pdfPredictorFilterRow(ctx context.Context, row, previous []byte, pixelBytes int, filters *[2][]byte) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if bytes.Equal(row, previous) {
-		clear(filters[0])
-		if !bytes.Equal(row, filters[0][1:]) {
-			filters[0][0] = 2
+// Write 按块级节流检查取消并写出字节，保留写入及短写错误
+// 入参: data 待写数据
+// 返回: int 已写字节数, error 写入错误
+func (w *pdfOutput) Write(data []byte) (int, error) {
+	if w.ctx != nil && (!w.ctxChecked || w.ctxBytes >= 64<<10) {
+		w.ctxChecked = true
+		w.ctxBytes = 0
+		if err := w.ctx.Err(); err != nil {
+			return 0, err
 		}
-		return filters[0], ctx.Err()
 	}
-	filters[0][0] = 0
-	copy(filters[0][1:], row)
-	var score uint64
-	for i, v := range row {
-		if i&4095 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+	n, err := w.writer.Write(data)
+	w.count += int64(n)
+	w.ctxBytes += n
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
+
+// flushScratch 将暂存字节块一次性写出并重置切片，超大缓冲自动释放
+// 返回: error 写入错误
+func (w *pdfOutput) flushScratch() error {
+	if len(w.scratch) == 0 {
+		return nil
+	}
+	_, err := w.Write(w.scratch)
+	w.resetScratch()
+	return err
+}
+
+// resetScratch 重置暂存切片，容量超过1MiB时交由GC回收
+func (w *pdfOutput) resetScratch() {
+	if cap(w.scratch) > 1<<20 {
+		w.scratch = nil
+		return
+	}
+	w.scratch = w.scratch[:0]
+}
+
+// object 编码PDF对象到复用缓冲并一次性写出，保留aliases、live及加密语义
+// 入参: value 对象, ref 所属间接对象, depth 嵌套深度, encrypt 是否加密
+// 返回: error 编码或写入错误
+func (w *pdfOutput) object(value Object, ref Reference, depth int, encrypt bool) error {
+	if err := w.appendObject(value, ref, depth, encrypt); err != nil {
+		w.resetScratch()
+		return err
+	}
+	return w.flushScratch()
+}
+
+// appendObject 将PDF对象零分配追加到暂存缓冲，超大复合对象分段刷出
+// 入参: value 对象, ref 所属间接对象, depth 嵌套深度, encrypt 是否加密
+// 返回: error 编码或写入错误
+func (w *pdfOutput) appendObject(value Object, ref Reference, depth int, encrypt bool) error {
+	if depth > 256 {
+		return fmt.Errorf("excessive PDF object nesting")
+	}
+	if w.unencrypted[ref] {
+		encrypt = false
+	}
+	if w.writer != nil && len(w.scratch) >= 64<<10 {
+		if err := w.flushScratch(); err != nil {
+			return err
+		}
+	}
+	switch v := value.(type) {
+	case nil:
+		w.scratch = append(w.scratch, "null"...)
+	case Boolean:
+		if v {
+			w.scratch = append(w.scratch, "true"...)
+		} else {
+			w.scratch = append(w.scratch, "false"...)
+		}
+	case Integer:
+		w.scratch = strconv.AppendInt(w.scratch, int64(v), 10)
+	case Real:
+		fv := float64(v)
+		if math.IsNaN(fv) || math.IsInf(fv, 0) {
+			return fmt.Errorf("invalid PDF real")
+		}
+		w.scratch = AppendNumber(w.scratch, fv, -1)
+	case Name:
+		if !validPDFName(v) {
+			return fmt.Errorf("null byte in PDF name")
+		}
+		w.scratch = AppendName(w.scratch, string(v))
+	case String:
+		data := []byte(v)
+		if encrypt && w.security != nil {
+			var err error
+			data, err = w.security.encryptBytes(data, ref, w.security.stringFilter)
+			if err != nil {
+				return err
 			}
 		}
-		score += uint64(min(int(v), 256-int(v)))
-	}
-	prefix := min(pixelBytes, len(row))
-	for _, kind := range [4]byte{1, 2, 3, 4} {
-		if score == 0 {
-			break
+		w.scratch = append(w.scratch, '<')
+		w.scratch = hex.AppendEncode(w.scratch, data)
+		w.scratch = append(w.scratch, '>')
+	case Reference:
+		if canonical, ok := w.aliases[v]; ok {
+			v = canonical
 		}
-		var candidate uint64
-		filters[1][0] = kind
-		out := filters[1][1:]
-		for i := 0; i < prefix; i++ {
-			var pred byte
-			if kind == 2 || kind == 4 {
-				pred = previous[i]
-			} else if kind == 3 {
-				pred = previous[i] >> 1
+		if w.live != nil && !w.live[v] {
+			w.scratch = append(w.scratch, "null"...)
+			return nil
+		}
+		w.scratch = strconv.AppendInt(w.scratch, v.Number, 10)
+		w.scratch = append(w.scratch, ' ')
+		w.scratch = strconv.AppendInt(w.scratch, v.Generation, 10)
+		w.scratch = append(w.scratch, " R"...)
+	case Array:
+		w.scratch = append(w.scratch, '[')
+		for i, item := range v {
+			if i > 0 {
+				w.scratch = append(w.scratch, ' ')
 			}
-			r := row[i] - pred
-			out[i] = r
-			candidate += uint64(min(int(r), 256-int(r)))
+			if err := w.appendObject(item, ref, depth+1, encrypt); err != nil {
+				return err
+			}
 		}
-		for i := prefix; i < len(row) && candidate < score; i++ {
-			if (i-prefix)&4095 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
+		w.scratch = append(w.scratch, ']')
+	case Dictionary:
+		return w.appendDictionary(v, ref, depth, encrypt, -1)
+	case *Stream:
+		data := v.Data
+		dict := v.Dictionary
+		var streamType Name
+		if w.reader != nil {
+			var err error
+			streamType, err = resolveObjectType(w.reader, dict["Type"], ref)
+			if err != nil {
+				return err
+			}
+		} else {
+			streamType, _ = dict["Type"].(Name)
+		}
+		if streamType == Name("XRef") {
+			encrypt = false
+		}
+		if encrypt && w.security != nil {
+			var name Name
+			var err error
+			if w.reencrypt {
+				dict = stripLeadingCryptFilter(dict)
+				if dict["F"] != nil || (streamType == Name("Metadata") && !w.security.encryptMetadata) {
+					name = "Identity"
+				} else {
+					name = w.security.streamFilter
+				}
+			} else {
+				name, err = w.security.outputStreamFilter(v, w.reader, streamType, w.embeddedFiles[ref])
+				if err != nil {
+					return err
 				}
 			}
-			var pred byte
-			switch kind {
-			case 1:
-				pred = row[i-pixelBytes]
-			case 2:
-				pred = previous[i]
-			case 3:
-				pred = byte((uint16(row[i-pixelBytes]) + uint16(previous[i])) >> 1)
-			case 4:
-				pred = paeth(row[i-pixelBytes], previous[i], previous[i-pixelBytes])
+			data, err = w.security.encryptBytes(data, ref, name)
+			if err != nil {
+				return err
 			}
-			r := row[i] - pred
-			out[i] = r
-			candidate += uint64(min(int(r), 256-int(r)))
 		}
-		if candidate < score {
-			filters[0], filters[1] = filters[1], filters[0]
-			score = candidate
+		if err := w.appendDictionary(dict, ref, depth+1, encrypt, len(data)); err != nil {
+			return err
+		}
+		w.scratch = append(w.scratch, "\nstream\n"...)
+		if err := w.flushScratch(); err != nil {
+			return err
+		}
+		if len(data) > 0 {
+			if _, err := w.Write(data); err != nil {
+				return err
+			}
+		}
+		w.scratch = append(w.scratch, "\nendstream"...)
+	default:
+		return fmt.Errorf("unsupported PDF object %T", value)
+	}
+	return nil
+}
+
+// appendDictionary 将字典按键序写入暂存缓冲，streamLength非负时原地覆盖Length键避免克隆字典
+// 入参: dict PDF字典, ref 所属间接对象, depth 嵌套深度, encrypt 是否加密, streamLength 流长度或负值
+// 返回: error 编码或写入错误
+func (w *pdfOutput) appendDictionary(dict Dictionary, ref Reference, depth int, encrypt bool, streamLength int) error {
+	if depth > 256 {
+		return fmt.Errorf("excessive PDF object nesting")
+	}
+	var keyBuf [16]Name
+	keys := keyBuf[:0]
+	need := len(dict)
+	if streamLength >= 0 {
+		need++
+	}
+	if need > len(keyBuf) {
+		keys = make([]Name, 0, need)
+	}
+	hasLength := false
+	for k := range dict {
+		if k == "Length" {
+			if streamLength == -2 {
+				continue
+			}
+			hasLength = true
+		}
+		keys = append(keys, k)
+	}
+	if streamLength >= 0 && !hasLength {
+		keys = append(keys, "Length")
+	}
+	sortNames(keys)
+	w.scratch = append(w.scratch, '<', '<')
+	for _, key := range keys {
+		if !validPDFName(key) {
+			return fmt.Errorf("null byte in PDF name")
+		}
+		w.scratch = AppendName(w.scratch, string(key))
+		w.scratch = append(w.scratch, ' ')
+		if streamLength >= 0 && key == "Length" {
+			w.scratch = strconv.AppendInt(w.scratch, int64(streamLength), 10)
+		} else if err := w.appendObject(dict[key], ref, depth+1, encrypt); err != nil {
+			return err
+		}
+		w.scratch = append(w.scratch, '\n')
+	}
+	w.scratch = append(w.scratch, '>', '>')
+	return nil
+}
+
+// explicitStreamCryptFilter 提取V4及以上原流显式声明的Crypt过滤器名称
+// 入参: stream 原始流, r 阅读器
+// 返回: Name 过滤器名称, bool 是否显式声明, error 解析错误
+func (s *standardSecurity) explicitStreamCryptFilter(stream *Stream, r *Reader) (Name, bool, error) {
+	if s == nil || s.info.Revision < 4 {
+		return "", false, nil
+	}
+	copy := *stream
+	copy.decrypted = false
+	filters, params, err := copy.filterChain(r)
+	if err != nil {
+		return "", false, err
+	}
+	if len(filters) == 0 || filters[0] != Name("Crypt") {
+		return "", false, nil
+	}
+	name := Name("Identity")
+	if dict, ok := params[0].(Dictionary); ok && dict["Name"] != nil {
+		var valid bool
+		name, valid = dict["Name"].(Name)
+		if !valid {
+			return "", false, fmt.Errorf("invalid stream crypt filter")
 		}
 	}
-	return filters[0], ctx.Err()
+	return name, true, nil
+}
+
+// outputStreamFilter 获取原流的加密过滤器，保留显式Identity、流类型及内嵌文件策略
+// 入参: stream 原始流, r 阅读器, streamType 已解析的流类型, embedded 是否属于内嵌文件流
+// 返回: Name 过滤器名称, error 解析错误
+func (s *standardSecurity) outputStreamFilter(stream *Stream, r *Reader, streamType Name, embedded bool) (Name, error) {
+	if stream.Dictionary["F"] != nil {
+		return "Identity", nil
+	}
+	name := s.streamFilter
+	if embedded || streamType == Name("EmbeddedFile") {
+		name = s.embeddedFilter
+	}
+	if streamType == Name("Metadata") && !s.encryptMetadata {
+		name = "Identity"
+	}
+	if explicitName, explicit, err := s.explicitStreamCryptFilter(stream, r); err != nil {
+		return "", err
+	} else if explicit {
+		return explicitName, nil
+	}
+	return name, nil
 }

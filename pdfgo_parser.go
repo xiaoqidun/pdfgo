@@ -68,104 +68,6 @@ type objectParser struct {
 	readOff   int64
 }
 
-// hasSource 判断解析器是否绑定增量底层数据源
-// 返回: bool 是否可按需增量补给
-func (p *objectParser) hasSource() bool {
-	return p.src != nil || p.srcAt != nil
-}
-
-// readSource 从流式或随机读底层数据源完整读取至dst，消除io.SectionReader堆分配
-// 入参: dst 目标字节切片
-// 返回: int 实际读取字节数, error 读取或EOF错误
-func (p *objectParser) readSource(dst []byte) (int, error) {
-	if p.src != nil {
-		return io.ReadFull(p.src, dst)
-	}
-	if p.srcAt != nil {
-		n, err := readAtFull(p.srcAt, dst, p.srcOff)
-		p.srcOff += int64(n)
-		return n, err
-	}
-	return 0, io.EOF
-}
-
-// offset 返回相对当前解析起点的已消费字节偏移
-// 返回: int64 字节偏移
-func (p *objectParser) offset() int64 {
-	return p.discarded + int64(p.pos)
-}
-
-// baseOffset 返回相对文档基址的绝对字节偏移
-// 入参: pos 当前缓冲位置
-// 返回: int64 绝对偏移
-func (p *objectParser) baseOffset(pos int) int64 {
-	return p.base + p.discarded + int64(pos)
-}
-
-// refill 按需从流式数据源增量补充字节，避免从头重复扫描
-// 返回: bool 是否成功读入新字节
-func (p *objectParser) refill() bool {
-	if !p.hasSource() || p.srcRem <= 0 || p.readErr != nil {
-		p.exhausted = true
-		return false
-	}
-	chunk := p.srcChunk
-	if chunk <= 0 {
-		chunk = 4096
-	}
-	want := int(min(p.srcRem, int64(chunk)))
-	oldLen := len(p.data)
-	if cap(p.data)-oldLen < want {
-		nextCap := max(cap(p.data)*2, oldLen+want)
-		buf := make([]byte, oldLen, nextCap)
-		copy(buf, p.data)
-		p.data = buf
-	}
-	dst := p.data[oldLen : oldLen+want]
-	n, err := p.readSource(dst)
-	if err != nil {
-		p.readErr = err
-		p.readOff = p.discarded + int64(oldLen+n)
-		p.exhausted = true
-		return false
-	}
-	p.data = p.data[:oldLen+n]
-	p.srcRem -= int64(n)
-	if p.srcChunk < 65536 {
-		p.srcChunk = min(p.srcChunk*2, 65536)
-	}
-	return n > 0
-}
-
-// atEOF 判断是否已到达输入末尾，流式模式下自动尝试增量补给
-// 返回: bool 是否已到末尾
-func (p *objectParser) atEOF() bool {
-	return p.pos >= len(p.data) && !p.refill()
-}
-
-// ensure 确保当前位置起至少有n字节可读
-// 入参: n 所需字节数
-// 返回: bool 是否满足长度要求
-func (p *objectParser) ensure(n int) bool {
-	for len(p.data)-p.pos < n {
-		if !p.refill() {
-			return false
-		}
-	}
-	return true
-}
-
-// compact 丢弃流式解析器中已安全消费的前缀字节，将峰值内存固定在窗口大小内
-func (p *objectParser) compact() {
-	if !p.hasSource() || p.pos == 0 {
-		return
-	}
-	rem := copy(p.data, p.data[p.pos:])
-	p.discarded += int64(p.pos)
-	p.data = p.data[:rem]
-	p.pos = 0
-}
-
 // readAtFull 直接从io.ReaderAt按偏移完整填满dst，语义等价于io.ReadFull(io.NewSectionReader(...))且零堆分配
 // 入参: src 随机数据源, dst 目标字节切片, offset 起始偏移
 // 返回: int 实际读取字节数, error 读取或截断错误
@@ -380,12 +282,6 @@ func parseNonNegIntBytes(raw []byte) (int64, bool) {
 	return int64(val), true
 }
 
-// parseNonNegIntToken 直接按字节扫描非负十进制整数，避免字符串分配与strconv开销
-// 返回: int64 整数值, bool 是否解析成功
-func (p *objectParser) parseNonNegIntToken() (int64, bool) {
-	return parseNonNegIntBytes(p.tokenBytes())
-}
-
 // isSpace 判断PDF空白字节
 // 入参: b 待检查的字节
 // 返回: bool 是否为空白字节
@@ -579,6 +475,110 @@ func fontNamePart(part string) bool {
 	return part != ""
 }
 
+// hasSource 判断解析器是否绑定增量底层数据源
+// 返回: bool 是否可按需增量补给
+func (p *objectParser) hasSource() bool {
+	return p.src != nil || p.srcAt != nil
+}
+
+// readSource 从流式或随机读底层数据源完整读取至dst，消除io.SectionReader堆分配
+// 入参: dst 目标字节切片
+// 返回: int 实际读取字节数, error 读取或EOF错误
+func (p *objectParser) readSource(dst []byte) (int, error) {
+	if p.src != nil {
+		return io.ReadFull(p.src, dst)
+	}
+	if p.srcAt != nil {
+		n, err := readAtFull(p.srcAt, dst, p.srcOff)
+		p.srcOff += int64(n)
+		return n, err
+	}
+	return 0, io.EOF
+}
+
+// offset 返回相对当前解析起点的已消费字节偏移
+// 返回: int64 字节偏移
+func (p *objectParser) offset() int64 {
+	return p.discarded + int64(p.pos)
+}
+
+// baseOffset 返回相对文档基址的绝对字节偏移
+// 入参: pos 当前缓冲位置
+// 返回: int64 绝对偏移
+func (p *objectParser) baseOffset(pos int) int64 {
+	return p.base + p.discarded + int64(pos)
+}
+
+// refill 按需从流式数据源增量补充字节，避免从头重复扫描
+// 返回: bool 是否成功读入新字节
+func (p *objectParser) refill() bool {
+	if !p.hasSource() || p.srcRem <= 0 || p.readErr != nil {
+		p.exhausted = true
+		return false
+	}
+	chunk := p.srcChunk
+	if chunk <= 0 {
+		chunk = 4096
+	}
+	want := int(min(p.srcRem, int64(chunk)))
+	oldLen := len(p.data)
+	if cap(p.data)-oldLen < want {
+		nextCap := max(cap(p.data)*2, oldLen+want)
+		buf := make([]byte, oldLen, nextCap)
+		copy(buf, p.data)
+		p.data = buf
+	}
+	dst := p.data[oldLen : oldLen+want]
+	n, err := p.readSource(dst)
+	if err != nil {
+		p.readErr = err
+		p.readOff = p.discarded + int64(oldLen+n)
+		p.exhausted = true
+		return false
+	}
+	p.data = p.data[:oldLen+n]
+	p.srcRem -= int64(n)
+	if p.srcChunk < 65536 {
+		p.srcChunk = min(p.srcChunk*2, 65536)
+	}
+	return n > 0
+}
+
+// atEOF 判断是否已到达输入末尾，流式模式下自动尝试增量补给
+// 返回: bool 是否已到末尾
+func (p *objectParser) atEOF() bool {
+	return p.pos >= len(p.data) && !p.refill()
+}
+
+// ensure 确保当前位置起至少有n字节可读
+// 入参: n 所需字节数
+// 返回: bool 是否满足长度要求
+func (p *objectParser) ensure(n int) bool {
+	for len(p.data)-p.pos < n {
+		if !p.refill() {
+			return false
+		}
+	}
+	return true
+}
+
+// compact 丢弃流式解析器中已安全消费的前缀字节，将峰值内存固定在窗口大小内
+func (p *objectParser) compact() {
+	if !p.hasSource() || p.pos == 0 {
+		return
+	}
+	rem := copy(p.data, p.data[p.pos:])
+	p.discarded += int64(p.pos)
+	p.data = p.data[:rem]
+	p.pos = 0
+}
+
+// parseNonNegIntToken 直接按字节扫描非负十进制整数，避免字符串分配与strconv开销
+// 返回: int64 整数值, bool 是否解析成功
+func (p *objectParser) parseNonNegIntToken() (int64, bool) {
+	return parseNonNegIntBytes(p.tokenBytes())
+}
+
 // skipSpace 跳过空白与注释
 func (p *objectParser) skipSpace() {
 	for !p.atEOF() {
@@ -659,8 +659,8 @@ func (p *objectParser) object() (Object, error) {
 	return p.objectContext(nil)
 }
 
-// objectContext 在可选取消上下文内读取单个PDF对象并在复合对象长循环中响应取消
-// 入参: ctx 可选取消上下文，nil表示不检查取消
+// objectContext 在可选取消Context内读取单个PDF对象并在复合对象长循环中响应取消，标量热路径零Defer开销
+// 入参: ctx 可选取消Context，nil表示不检查取消
 // 返回: Object 对象，null对应nil, error 语法或取消错误
 func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 	if ctx != nil {
@@ -675,8 +675,6 @@ func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 	if p.depth >= 256 {
 		return nil, p.fail("object nesting limit exceeded")
 	}
-	p.depth++
-	defer func() { p.depth-- }()
 	switch p.data[p.pos] {
 	case '/':
 		return p.name(ctx)
@@ -684,29 +682,37 @@ func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 		return p.literalString(ctx)
 	case '<':
 		if p.ensure(2) && p.data[p.pos+1] == '<' {
-			return p.dictionary(ctx)
+			p.depth++
+			dict, err := p.dictionary(ctx)
+			p.depth--
+			return dict, err
 		}
 		return p.hexString(ctx)
 	case '[':
+		p.depth++
 		p.pos++
 		values := Array{}
 		for steps := 0; ; steps++ {
 			if ctx != nil && steps&255 == 255 {
 				if err := ctx.Err(); err != nil {
+					p.depth--
 					return nil, err
 				}
 			}
 			p.skipSpace()
 			if p.atEOF() && p.final && p.warning != nil {
 				p.warning(Diagnostic{Offset: p.baseOffset(p.pos), Message: "array closed at source EOF; parsed elements retained"})
+				p.depth--
 				return values, nil
 			}
 			if !p.atEOF() && p.data[p.pos] == ']' {
 				p.pos++
+				p.depth--
 				return values, nil
 			}
 			value, err := p.objectContext(ctx)
 			if err != nil {
+				p.depth--
 				return nil, err
 			}
 			values = append(values, value)
@@ -781,7 +787,7 @@ func (p *objectParser) integerOrReference(value int64) Object {
 }
 
 // name 读取名称并解除十六进制转义
-// 入参: ctx 可选取消上下文
+// 入参: ctx 可选取消Context
 // 返回: Object 名称对象, error 语法或取消错误
 func (p *objectParser) name(ctx context.Context) (Object, error) {
 	p.pos++
@@ -821,7 +827,7 @@ func (p *objectParser) name(ctx context.Context) (Object, error) {
 }
 
 // literalString 读取括号字符串并处理嵌套与转义，普通无转义串走单次切片复制快路
-// 入参: ctx 可选取消上下文
+// 入参: ctx 可选取消Context
 // 返回: Object 字符串对象, error 语法或取消错误
 func (p *objectParser) literalString(ctx context.Context) (Object, error) {
 	p.pos++
@@ -922,7 +928,7 @@ func (p *objectParser) literalString(ctx context.Context) (Object, error) {
 }
 
 // hexString 单遍解码十六进制字符串，短串复用栈缓冲避免中间切片分配
-// 入参: ctx 可选取消上下文
+// 入参: ctx 可选取消Context
 // 返回: Object 字符串对象, error 语法或取消错误
 func (p *objectParser) hexString(ctx context.Context) (Object, error) {
 	p.pos++
@@ -1002,7 +1008,7 @@ func (p *objectParser) hexString(ctx context.Context) (Object, error) {
 }
 
 // dictionary 读取字典并拒绝有歧义的重复键
-// 入参: ctx 可选取消上下文
+// 入参: ctx 可选取消Context
 // 返回: Object 字典对象, error 语法或取消错误
 func (p *objectParser) dictionary(ctx context.Context) (Object, error) {
 	p.pos += 2

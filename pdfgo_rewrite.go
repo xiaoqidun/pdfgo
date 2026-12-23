@@ -32,7 +32,7 @@ import (
 	"strings"
 )
 
-// RewriteOptions 批量修改文档信息、图像、文字、链接、大纲、附件及动作，保留原加密配置；图像与页面引用须指向原间接对象，空配置原样写出
+// RewriteOptions 批量修改文档信息、图像、文字、链接、大纲、附件、动作与加密配置；Encryption为空时保留原加密配置，图像与页面引用须指向原间接对象
 // Information按键更新且nil删除，文本须由调用方预先用EncodeTextString编码为String（不同步XMP），Optimization.Creator非空时覆盖Creator与Producer
 // OutlineActions与LinkActions替换动作序列（空序列清除）且不可与同项Destination并用；OpenActions为nil保留、空切片清除，页级事件按页替换
 // Attachments按名称树原始键增删（nil删除）；MovieAnnotations与ScreenAnnotations按页追加且同指针仅限一次，大纲标题使用UTF-8
@@ -56,6 +56,7 @@ type RewriteOptions struct {
 	TextReplacements    map[Reference][]TextReplacement
 	TransformContent    func(context.Context, *Page, []byte) ([]byte, error)
 	Optimization        OptimizeOptions
+	Encryption          *EncryptionOptions
 }
 
 // rewriteResources 保存本次写出使用的动作资源
@@ -177,6 +178,215 @@ func rewriteInformation(ctx context.Context, changes Dictionary) (Dictionary, er
 	return result, ctx.Err()
 }
 
+// compareReference 按对象编号和代号升序比较间接引用
+// 入参: a 首个引用, b 第二个引用
+// 返回: int 比较结果
+func compareReference(a, b Reference) int {
+	if a.Number < b.Number {
+		return -1
+	}
+	if a.Number > b.Number {
+		return 1
+	}
+	if a.Generation < b.Generation {
+		return -1
+	}
+	if a.Generation > b.Generation {
+		return 1
+	}
+	return 0
+}
+
+// compareAnnotationLocation 按页面引用与注解索引升序比较注解位置
+// 入参: a 首个位置, b 第二个位置
+// 返回: int 比较结果
+func compareAnnotationLocation(a, b AnnotationLocation) int {
+	if cmp := compareReference(a.Page, b.Page); cmp != 0 {
+		return cmp
+	}
+	if a.Index < b.Index {
+		return -1
+	}
+	if a.Index > b.Index {
+		return 1
+	}
+	return 0
+}
+
+// appendRewriteObject 分配未被源文件及其他替换占用的对象编号
+// 入参: objects 输出对象, number 已分配最大编号, value 新对象
+// 返回: Reference 对象引用, error 编号越界错误
+func appendRewriteObject(objects map[Reference]Object, number *int64, value Object) (Reference, error) {
+	if *number >= math.MaxInt32-1024 {
+		return Reference{}, fmt.Errorf("PDF object number exceeds output limit")
+	}
+	*number++
+	ref := Reference{Number: *number}
+	objects[ref] = value
+	return ref, nil
+}
+
+// rewriteNameTree 按原始字节顺序构建名称树，每个节点最多保存64项
+// 入参: ctx 取消Context, keys 有序键, values 名称映射, objects 输出对象, number 最大对象编号
+// 返回: Dictionary 名称树根节点, error 分配或取消错误
+func rewriteNameTree(ctx context.Context, keys []string, values map[string]Object, objects map[Reference]Object, number *int64) (Dictionary, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(keys) <= 64 {
+		pairs := make(Array, 0, len(keys)*2)
+		for _, key := range keys {
+			pairs = append(pairs, String(key), values[key])
+		}
+		return Dictionary{"Names": pairs}, nil
+	}
+	nodes := make([]Dictionary, 0, (len(keys)-1)/64+1)
+	for start := 0; start < len(keys); start += 64 {
+		end := min(start+64, len(keys))
+		child, err := rewriteNameTree(ctx, keys[start:end], values, objects, number)
+		if err != nil {
+			return nil, err
+		}
+		child["Limits"] = Array{String(keys[start]), String(keys[end-1])}
+		nodes = append(nodes, child)
+	}
+	for len(nodes) > 1 {
+		parents := make([]Dictionary, 0, (len(nodes)-1)/64+1)
+		for start := 0; start < len(nodes); start += 64 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			end := min(start+64, len(nodes))
+			kids := make(Array, 0, end-start)
+			for _, child := range nodes[start:end] {
+				ref, err := appendRewriteObject(objects, number, child)
+				if err != nil {
+					return nil, err
+				}
+				kids = append(kids, ref)
+			}
+			limits := Array{nodes[start]["Limits"].(Array)[0], nodes[end-1]["Limits"].(Array)[1]}
+			parents = append(parents, Dictionary{"Kids": kids, "Limits": limits})
+		}
+		nodes = parents
+	}
+	delete(nodes[0], "Limits")
+	return nodes[0], nil
+}
+
+// rewriteFile 写出结构化文件说明及可选内嵌内容，不访问外部文件或添加时间信息
+// 入参: ctx 取消Context, r 当前阅读器, file 文件说明, result 输出对象, number 最大对象编号
+// 返回: Reference 文件说明引用, error 参数、资源复制或取消错误
+func rewriteFile(ctx context.Context, r *Reader, file FileSpecification, result map[Reference]Object, number *int64) (Reference, error) {
+	embedded := file.Embedded
+	file.Embedded = nil
+	spec, err := externalFileSpecification(file)
+	if err != nil {
+		return Reference{}, err
+	}
+	if embedded != nil {
+		source := r
+		if !r.ownsObject(embedded.reader, embedded.cache) {
+			source = embedded.reader
+		}
+		if source != nil && source.isClosed() {
+			return Reference{}, os.ErrClosed
+		}
+		copier := rewriteObjectCopy{ctx: ctx, source: source, objects: result, number: number, copied: make(map[rewriteObjectIdentity]Reference)}
+		value, err := copier.copy(embedded, 0)
+		if err != nil {
+			return Reference{}, err
+		}
+		ref := value.(Reference)
+		result[ref].(*Stream).Dictionary["Type"] = Name("EmbeddedFile")
+		spec["EF"] = Dictionary{"F": ref, "UF": ref}
+	}
+	if err := ctx.Err(); err != nil {
+		return Reference{}, err
+	}
+	return appendRewriteObject(result, number, spec)
+}
+
+// CompactText 合并相邻且显式重设文字矩阵的文字对象，不跨越内容标记、裁剪模式及外部图形状态边界
+// 入参: ctx 取消Context, data 解码页面内容
+// 返回: []byte 精简内容，未变化时为nil, error 解析或取消错误
+func CompactText(ctx context.Context, data []byte) ([]byte, error) {
+	type textCompactState struct {
+		clipMode bool
+		gsDirty  bool
+	}
+	var output bytes.Buffer
+	position, endText, beginText := 0, -1, -1
+	pendingEnd, pendingBegin := -1, -1
+	var state textCompactState
+	var stack []textCompactState
+	inText, blocked := false, false
+	err := walkOperationsBorrowed(ctx, data, func(op Operation) error {
+		switch op.Operator {
+		case "q":
+			stack = append(stack, state)
+		case "Q":
+			if len(stack) > 0 {
+				state, stack = stack[len(stack)-1], stack[:len(stack)-1]
+			}
+		case "gs":
+			state.gsDirty = true
+		case "Tr":
+			state.clipMode = true
+			if len(op.Operands) == 1 {
+				switch v := op.Operands[0].(type) {
+				case Integer:
+					state.clipMode = v < 0 || v >= 4
+				case Real:
+					f := float64(v)
+					state.clipMode = math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < 0 || f >= 4
+				}
+			}
+		}
+		if op.Operator == "BT" {
+			if inText {
+				pendingEnd, pendingBegin = -1, -1
+			}
+			inText = true
+			blocked = state.clipMode || state.gsDirty
+		} else if inText {
+			blocked = blocked || state.clipMode || state.gsDirty
+		}
+		if op.Operator == "Tm" && len(op.Operands) == 6 && beginText >= 0 {
+			pendingEnd, pendingBegin = endText, beginText
+		}
+		if op.Operator == "BT" && endText >= 0 && len(op.Operands) == 0 {
+			beginText = int(op.Offset)
+		} else {
+			beginText = -1
+			endText = -1
+			if op.Operator == "ET" && len(op.Operands) == 0 {
+				if !blocked {
+					if pendingEnd >= 0 {
+						output.Write(data[position:pendingEnd])
+						position = pendingBegin + 2
+					}
+					endText = int(op.Offset)
+				}
+			}
+		}
+		if op.Operator == "ET" {
+			inText = false
+			blocked = false
+			pendingEnd, pendingBegin = -1, -1
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if position == 0 {
+		return nil, ctx.Err()
+	}
+	output.Write(data[position:])
+	return output.Bytes(), ctx.Err()
+}
+
 // RewriteTo 按配置一次写出全部文档修改并保留外观与未知属性，不修改签名文件；出错须丢弃输出，调用期间源数据与替换图像须可读
 // 指定目标时替换主动作（已有GoTo保留后续动作，其余整体替换）；修改大纲按实际层级修正父引用且保持顺序与样式
 // 独占链接保留原引用，共享链接按页复制，带结构标记的共享链接不可单独拆分
@@ -267,42 +477,7 @@ func (r *Reader) RewriteTo(ctx context.Context, writer io.Writer, options Rewrit
 	if textChanged {
 		r.Version = max(r.Version, "1.4")
 	}
-	return r.rewriteTo(ctx, writer, options.Optimization, replacements, lazyImages, information)
-}
-
-// compareReference 按对象编号和代号升序比较间接引用
-// 入参: a 首个引用, b 第二个引用
-// 返回: int 比较结果
-func compareReference(a, b Reference) int {
-	if a.Number < b.Number {
-		return -1
-	}
-	if a.Number > b.Number {
-		return 1
-	}
-	if a.Generation < b.Generation {
-		return -1
-	}
-	if a.Generation > b.Generation {
-		return 1
-	}
-	return 0
-}
-
-// compareAnnotationLocation 按页面引用与注解索引升序比较注解位置
-// 入参: a 首个位置, b 第二个位置
-// 返回: int 比较结果
-func compareAnnotationLocation(a, b AnnotationLocation) int {
-	if cmp := compareReference(a.Page, b.Page); cmp != 0 {
-		return cmp
-	}
-	if a.Index < b.Index {
-		return -1
-	}
-	if a.Index > b.Index {
-		return 1
-	}
-	return 0
+	return r.rewriteTo(ctx, writer, options.Optimization, replacements, lazyImages, information, options.Encryption)
 }
 
 // isLiveXrefRef 判断间接引用是否对应交叉引用表中的有效对象
@@ -466,41 +641,6 @@ func (r *Reader) maxRewriteObjectID(ctx context.Context, replacements map[Refere
 		maximum = max(maximum, ref.Number)
 	}
 	return maximum, ctx.Err()
-}
-
-// actionSequences 按确定顺序遍历待写动作序列，不改变各序列内部顺序
-// 返回: iter.Seq[[]NavigationAction] 动作序列迭代器
-func (o RewriteOptions) actionSequences() iter.Seq[[]NavigationAction] {
-	return func(yield func([]NavigationAction) bool) {
-		if !yield(o.OpenActions) {
-			return
-		}
-		for _, group := range []map[Reference][]NavigationAction{o.OutlineActions, o.PageOpenActions, o.PageCloseActions} {
-			refs := slices.Collect(maps.Keys(group))
-			slices.SortFunc(refs, compareReference)
-			for _, ref := range refs {
-				if !yield(group[ref]) {
-					return
-				}
-			}
-		}
-		locations := slices.Collect(maps.Keys(o.LinkActions))
-		slices.SortFunc(locations, compareAnnotationLocation)
-		for _, location := range locations {
-			if !yield(o.LinkActions[location]) {
-				return
-			}
-		}
-		screenPages := slices.Collect(maps.Keys(o.ScreenAnnotations))
-		slices.SortFunc(screenPages, compareReference)
-		for _, pageRef := range screenPages {
-			for _, annotation := range o.ScreenAnnotations[pageRef] {
-				if annotation != nil && !yield(annotation.Actions) {
-					return
-				}
-			}
-		}
-	}
 }
 
 // rewriteReader 建立写出期间使用的替换后只读视图，不接管源文件与解密密钥，供压缩与去重读取一致对象
@@ -710,100 +850,6 @@ func (r *Reader) linkReferenceUses(ctx context.Context, locations map[Annotation
 	return uses, err
 }
 
-// quadPoints 校验链接矩形与凸四边形，生成PDF1.6链接坐标数组
-// 入参: ctx 取消上下文
-// 返回: Array 顶点坐标, error 非有限值、越界或方向错误
-func (r LinkRegion) quadPoints(ctx context.Context) (Array, error) {
-	box := r.Rect
-	for _, value := range [...]float64{box.XMin, box.YMin, box.XMax, box.YMax} {
-		if math.IsNaN(value) || math.IsInf(value, 0) {
-			return nil, fmt.Errorf("invalid PDF link rectangle")
-		}
-	}
-	if box.XMin >= box.XMax || box.YMin >= box.YMax {
-		return nil, fmt.Errorf("empty PDF link rectangle")
-	}
-	var result Array
-	for _, quad := range r.Quads {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		for i, point := range quad {
-			if math.IsNaN(point.X) || math.IsNaN(point.Y) || point.X < box.XMin || point.X > box.XMax || point.Y < box.YMin || point.Y > box.YMax {
-				return nil, fmt.Errorf("PDF link vertex lies outside its rectangle")
-			}
-			a, b := quad[(i+1)%4], quad[(i+2)%4]
-			cross := (a.X-point.X)*(b.Y-a.Y) - (a.Y-point.Y)*(b.X-a.X)
-			if cross <= 0 || math.IsNaN(cross) || math.IsInf(cross, 0) {
-				return nil, fmt.Errorf("PDF link quadrilateral must be convex and counterclockwise")
-			}
-			result = append(result, Real(point.X), Real(point.Y))
-		}
-	}
-	return result, nil
-}
-
-// appendRewriteObject 分配未被源文件及其他替换占用的对象编号
-// 入参: objects 输出对象, number 已分配最大编号, value 新对象
-// 返回: Reference 对象引用, error 编号越界错误
-func appendRewriteObject(objects map[Reference]Object, number *int64, value Object) (Reference, error) {
-	if *number >= math.MaxInt32-1024 {
-		return Reference{}, fmt.Errorf("PDF object number exceeds output limit")
-	}
-	*number++
-	ref := Reference{Number: *number}
-	objects[ref] = value
-	return ref, nil
-}
-
-// rewriteNameTree 按原始字节顺序构建名称树，每个节点最多保存64项
-// 入参: ctx 取消上下文, keys 有序键, values 名称映射, objects 输出对象, number 最大对象编号
-// 返回: Dictionary 名称树根节点, error 分配或取消错误
-func rewriteNameTree(ctx context.Context, keys []string, values map[string]Object, objects map[Reference]Object, number *int64) (Dictionary, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if len(keys) <= 64 {
-		pairs := make(Array, 0, len(keys)*2)
-		for _, key := range keys {
-			pairs = append(pairs, String(key), values[key])
-		}
-		return Dictionary{"Names": pairs}, nil
-	}
-	nodes := make([]Dictionary, 0, (len(keys)-1)/64+1)
-	for start := 0; start < len(keys); start += 64 {
-		end := min(start+64, len(keys))
-		child, err := rewriteNameTree(ctx, keys[start:end], values, objects, number)
-		if err != nil {
-			return nil, err
-		}
-		child["Limits"] = Array{String(keys[start]), String(keys[end-1])}
-		nodes = append(nodes, child)
-	}
-	for len(nodes) > 1 {
-		parents := make([]Dictionary, 0, (len(nodes)-1)/64+1)
-		for start := 0; start < len(nodes); start += 64 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			end := min(start+64, len(nodes))
-			kids := make(Array, 0, end-start)
-			for _, child := range nodes[start:end] {
-				ref, err := appendRewriteObject(objects, number, child)
-				if err != nil {
-					return nil, err
-				}
-				kids = append(kids, ref)
-			}
-			limits := Array{nodes[start]["Limits"].(Array)[0], nodes[end-1]["Limits"].(Array)[1]}
-			parents = append(parents, Dictionary{"Kids": kids, "Limits": limits})
-		}
-		nodes = parents
-	}
-	delete(nodes[0], "Limits")
-	return nodes[0], nil
-}
-
 // attachmentReplacements 更新附件名称树，保留其他名称树及未修改的文件引用
 // 入参: ctx 取消上下文, options 替换配置, result 已有替换对象
 // 返回: map[string]Object 动作使用的附件引用, error 名称树、附件或取消错误
@@ -942,37 +988,322 @@ func (r *Reader) attachmentReplacements(ctx context.Context, options RewriteOpti
 	return files, nil
 }
 
-// rewriteFile 写出结构化文件说明及可选内嵌内容，不访问外部文件或添加时间信息
-// 入参: ctx 取消上下文, r 当前阅读器, file 文件说明, result 输出对象, number 最大对象编号
-// 返回: Reference 文件说明引用, error 参数、资源复制或取消错误
-func rewriteFile(ctx context.Context, r *Reader, file FileSpecification, result map[Reference]Object, number *int64) (Reference, error) {
-	embedded := file.Embedded
-	file.Embedded = nil
-	spec, err := externalFileSpecification(file)
+// textReplacements 按页写入标准替换文本，复制内容流以隔离共享资源
+// 入参: ctx 取消Context, changes 页面替换区段, result 已有替换对象, deferCompress 是否延后至内容变换阶段压缩, compressLevel 流压缩级别
+// 返回: map[Reference][]byte 待变换的未压缩页面内容, bool 是否修改内容, error 参数、内容或取消错误
+func (r *Reader) textReplacements(ctx context.Context, changes map[Reference][]TextReplacement, result map[Reference]Object, deferCompress bool, compressLevel int) (map[Reference][]byte, bool, error) {
+	if len(changes) == 0 {
+		return nil, false, nil
+	}
+	number, err := r.maxRewriteObjectID(ctx, result)
 	if err != nil {
-		return Reference{}, err
+		return nil, false, err
 	}
-	if embedded != nil {
-		source := r
-		if !r.ownsObject(embedded.reader, embedded.cache) {
-			source = embedded.reader
+	var pending map[Reference][]byte
+	if deferCompress {
+		pending = make(map[Reference][]byte, len(changes))
+	}
+	seen := make(map[Reference]bool)
+	matched := make(map[Reference]bool, len(changes))
+	changed := false
+	err = r.WalkPages(ctx, func(_ int, source *Page) error {
+		if source.Reference != (Reference{}) {
+			if seen[source.Reference] {
+				return nil
+			}
+			seen[source.Reference] = true
 		}
-		if source != nil && source.isClosed() {
-			return Reference{}, os.ErrClosed
+		spans, exists := changes[source.Reference]
+		if !exists {
+			return nil
 		}
-		copier := rewriteObjectCopy{ctx: ctx, source: source, objects: result, number: number, copied: make(map[rewriteObjectIdentity]Reference)}
-		value, err := copier.copy(embedded, 0)
+		matched[source.Reference] = true
+		if len(spans) == 0 {
+			return nil
+		}
+		content, err := source.ContentContext(ctx)
 		if err != nil {
-			return Reference{}, err
+			return err
 		}
-		ref := value.(Reference)
-		result[ref].(*Stream).Dictionary["Type"] = Name("EmbeddedFile")
-		spec["EF"] = Dictionary{"F": ref, "UF": ref}
+		data, err := r.replaceContentText(ctx, content, source.Resources, spans)
+		if err != nil {
+			return err
+		}
+		if deferCompress {
+			pending[source.Reference] = data
+			changed = true
+			return nil
+		}
+		encoded, err := compressPDFBytesLevel(ctx, data, compressLevel)
+		if err != nil {
+			return err
+		}
+		ref, err := appendRewriteObject(result, &number, &Stream{Dictionary: Dictionary{"Filter": Name("FlateDecode")}, Data: encoded, compressed: compressLevel == zlib.BestCompression})
+		if err != nil {
+			return err
+		}
+		page, err := r.rewriteDictionary(source.Reference, result)
+		if err != nil {
+			return err
+		}
+		page["Contents"] = ref
+		result[source.Reference] = page
+		changed = true
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
 	}
-	if err := ctx.Err(); err != nil {
-		return Reference{}, err
+	if len(matched) != len(changes) {
+		return nil, false, fmt.Errorf("PDF text replacement page is not in the page tree")
 	}
-	return appendRewriteObject(result, number, spec)
+	return pending, changed, ctx.Err()
+}
+
+// replaceContentText 在完整文字区段外写入ActualText，保留原始操作字节
+// 入参: ctx 取消Context, data 解码内容, resources 页面资源, changes 替换区段
+// 返回: []byte 更新内容, error 范围、标记或取消错误
+func (r *Reader) replaceContentText(ctx context.Context, data []byte, resources Dictionary, changes []TextReplacement) ([]byte, error) {
+	spans := slices.Clone(changes)
+	slices.SortFunc(spans, func(a, b TextReplacement) int {
+		if a.First < b.First {
+			return -1
+		}
+		if a.First > b.First {
+			return 1
+		}
+		return 0
+	})
+	texts := make([]String, len(spans))
+	for i, span := range spans {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if span.First < 0 || span.Count <= 0 || span.First+span.Count <= span.First || i > 0 && span.First < spans[i-1].First+spans[i-1].Count {
+			return nil, fmt.Errorf("invalid or overlapping PDF text replacement range")
+		}
+		var err error
+		texts[i], err = EncodeTextString(span.Text)
+		if err != nil {
+			return nil, err
+		}
+	}
+	p := pageInterpreter{reader: r, ctx: ctx, resources: resources, visitor: Visitor{MarkedContent: func(MarkedContentMark) error { return nil }}}
+	var result bytes.Buffer
+	var frames []int64
+	var gstack []int64
+	position, object, current := 0, 0, 0
+	inside, replacing := false, false
+	var frame int64 = -1
+	var gframe int64 = -1
+	depth, gdepth := 0, 0
+	err := walkOperations(ctx, data, func(op Operation) error {
+		switch op.Operator {
+		case "q":
+			if len(op.Operands) != 0 {
+				return fmt.Errorf("invalid PDF graphics state save")
+			}
+			gstack = append(gstack, op.Offset)
+		case "Q":
+			if len(op.Operands) != 0 || len(gstack) == 0 {
+				return fmt.Errorf("invalid PDF graphics state restore")
+			}
+			gstack = gstack[:len(gstack)-1]
+			if replacing && len(gstack) < gdepth {
+				return fmt.Errorf("PDF text replacement crosses graphics state boundary")
+			}
+		case "BMC", "BDC", "EMC", "MP", "DP":
+			if err := p.markedContent(op); err != nil {
+				return err
+			}
+			if replacing && p.replacement != nil {
+				return fmt.Errorf("PDF text replacement contains ActualText")
+			}
+			if op.Operator == "BMC" || op.Operator == "BDC" {
+				frames = append(frames, op.Offset)
+			} else if op.Operator == "EMC" {
+				frames = frames[:len(frames)-1]
+				if replacing && len(frames) < depth {
+					return fmt.Errorf("PDF text replacement crosses marked content boundary")
+				}
+			}
+		case "BT":
+			if inside || len(op.Operands) != 0 {
+				return fmt.Errorf("invalid PDF text object begin")
+			}
+			inside = true
+			if current < len(spans) && object == spans[current].First {
+				if p.replacement != nil {
+					return fmt.Errorf("PDF text replacement is enclosed by ActualText")
+				}
+				depth, frame = len(frames), -1
+				if depth > 0 {
+					frame = frames[depth-1]
+				}
+				gdepth, gframe = len(gstack), -1
+				if gdepth > 0 {
+					gframe = gstack[gdepth-1]
+				}
+				result.Write(data[position:int(op.Offset)])
+				result.WriteString("\n/Span << /ActualText <")
+				result.WriteString(hex.EncodeToString(texts[current]))
+				result.WriteString("> >> BDC\n")
+				position, replacing = int(op.Offset), true
+			}
+		case "ET":
+			if !inside || len(op.Operands) != 0 {
+				return fmt.Errorf("invalid PDF text object end")
+			}
+			inside = false
+			object++
+			if replacing && object == spans[current].First+spans[current].Count {
+				if len(frames) != depth || depth > 0 && frames[depth-1] != frame {
+					return fmt.Errorf("PDF text replacement crosses marked content boundary")
+				}
+				if len(gstack) != gdepth || gdepth > 0 && gstack[gdepth-1] != gframe {
+					return fmt.Errorf("PDF text replacement crosses graphics state boundary")
+				}
+				end := int(op.Offset) + len(op.Operator)
+				result.Write(data[position:end])
+				result.WriteString("\nEMC\n")
+				position, replacing = end, false
+				current++
+			}
+		}
+		return nil
+	}, func(value Object) (Object, error) { return r.resourceColorSpace(value, resources) }, nil, true)
+	if err != nil {
+		return nil, err
+	}
+	if inside || len(frames) != 0 || current != len(spans) {
+		return nil, fmt.Errorf("incomplete PDF text replacement range")
+	}
+	result.Write(data[position:])
+	return result.Bytes(), ctx.Err()
+}
+
+// transformPageContent 逐页替换内容流，独立封装共享内容并保留已有页面修改
+// 入参: ctx 取消Context, transform 内容变换, pending 文字替换后的未压缩页面内容, result 本次替换对象, compressLevel 流压缩级别
+// 返回: error 读取、变换、写出或取消错误
+func (r *Reader) transformPageContent(ctx context.Context, transform func(context.Context, *Page, []byte) ([]byte, error), pending map[Reference][]byte, result map[Reference]Object, compressLevel int) error {
+	number, err := r.maxRewriteObjectID(ctx, result)
+	if err != nil {
+		return err
+	}
+	seen := make(map[Reference]bool)
+	return r.rewriteReader(result).WalkPages(ctx, func(_ int, page *Page) error {
+		if page.Reference != (Reference{}) {
+			if seen[page.Reference] {
+				return nil
+			}
+			seen[page.Reference] = true
+		}
+		raw, hasPending := pending[page.Reference]
+		var input []byte
+		if hasPending {
+			input = bytes.Clone(raw)
+		} else {
+			var err error
+			input, err = page.ContentContext(ctx)
+			if err != nil {
+				return err
+			}
+		}
+		data, err := transform(ctx, page, input)
+		if err != nil {
+			return err
+		}
+		if data == nil {
+			if !hasPending {
+				return ctx.Err()
+			}
+			data = raw
+		}
+		encoded, err := compressPDFBytesLevel(ctx, data, compressLevel)
+		if err != nil {
+			return err
+		}
+		stream := &Stream{Dictionary: Dictionary{"Filter": Name("FlateDecode")}, Data: encoded, compressed: compressLevel == zlib.BestCompression}
+		ref, err := appendRewriteObject(result, &number, stream)
+		if err != nil {
+			return err
+		}
+		dict, err := r.rewriteDictionary(page.Reference, result)
+		if err != nil {
+			return err
+		}
+		dict["Contents"] = ref
+		result[page.Reference] = dict
+		return ctx.Err()
+	})
+}
+
+// actionSequences 按确定顺序遍历待写动作序列，不改变各序列内部顺序
+// 返回: iter.Seq[[]NavigationAction] 动作序列迭代器
+func (o RewriteOptions) actionSequences() iter.Seq[[]NavigationAction] {
+	return func(yield func([]NavigationAction) bool) {
+		if !yield(o.OpenActions) {
+			return
+		}
+		for _, group := range []map[Reference][]NavigationAction{o.OutlineActions, o.PageOpenActions, o.PageCloseActions} {
+			refs := slices.Collect(maps.Keys(group))
+			slices.SortFunc(refs, compareReference)
+			for _, ref := range refs {
+				if !yield(group[ref]) {
+					return
+				}
+			}
+		}
+		locations := slices.Collect(maps.Keys(o.LinkActions))
+		slices.SortFunc(locations, compareAnnotationLocation)
+		for _, location := range locations {
+			if !yield(o.LinkActions[location]) {
+				return
+			}
+		}
+		screenPages := slices.Collect(maps.Keys(o.ScreenAnnotations))
+		slices.SortFunc(screenPages, compareReference)
+		for _, pageRef := range screenPages {
+			for _, annotation := range o.ScreenAnnotations[pageRef] {
+				if annotation != nil && !yield(annotation.Actions) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// quadPoints 校验链接矩形与凸四边形，生成PDF1.6链接坐标数组
+// 入参: ctx 取消Context
+// 返回: Array 顶点坐标, error 非有限值、越界或方向错误
+func (r LinkRegion) quadPoints(ctx context.Context) (Array, error) {
+	box := r.Rect
+	for _, value := range [...]float64{box.XMin, box.YMin, box.XMax, box.YMax} {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return nil, fmt.Errorf("invalid PDF link rectangle")
+		}
+	}
+	if box.XMin >= box.XMax || box.YMin >= box.YMax {
+		return nil, fmt.Errorf("empty PDF link rectangle")
+	}
+	var result Array
+	for _, quad := range r.Quads {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		for i, point := range quad {
+			if math.IsNaN(point.X) || math.IsNaN(point.Y) || point.X < box.XMin || point.X > box.XMax || point.Y < box.YMin || point.Y > box.YMax {
+				return nil, fmt.Errorf("PDF link vertex lies outside its rectangle")
+			}
+			a, b := quad[(i+1)%4], quad[(i+2)%4]
+			cross := (a.X-point.X)*(b.Y-a.Y) - (a.Y-point.Y)*(b.X-a.X)
+			if cross <= 0 || math.IsNaN(cross) || math.IsInf(cross, 0) {
+				return nil, fmt.Errorf("PDF link quadrilateral must be convex and counterclockwise")
+			}
+			result = append(result, Real(point.X), Real(point.Y))
+		}
+	}
+	return result, nil
 }
 
 // ensureMaps 惰性初始化引用与内联容器去重映射，保证值拷贝共享底层表
@@ -1174,334 +1505,4 @@ func (c *rewriteObjectCopy) copyStream(stream *Stream, depth int) (*Stream, erro
 		return nil, err
 	}
 	return &Stream{Dictionary: dict, Data: bytes.Clone(stream.Data)}, c.ctx.Err()
-}
-
-// CompactText 合并相邻且显式重设文字矩阵的文字对象，不跨越内容标记、裁剪模式及外部图形状态边界
-// 入参: ctx 取消上下文, data 解码页面内容
-// 返回: []byte 精简内容，未变化时为nil, error 解析或取消错误
-func CompactText(ctx context.Context, data []byte) ([]byte, error) {
-	type textCompactState struct {
-		clipMode bool
-		gsDirty  bool
-	}
-	var output bytes.Buffer
-	position, endText, beginText := 0, -1, -1
-	pendingEnd, pendingBegin := -1, -1
-	var state textCompactState
-	var stack []textCompactState
-	inText, blocked := false, false
-	err := walkOperationsBorrowed(ctx, data, func(op Operation) error {
-		switch op.Operator {
-		case "q":
-			stack = append(stack, state)
-		case "Q":
-			if len(stack) > 0 {
-				state, stack = stack[len(stack)-1], stack[:len(stack)-1]
-			}
-		case "gs":
-			state.gsDirty = true
-		case "Tr":
-			state.clipMode = true
-			if len(op.Operands) == 1 {
-				switch v := op.Operands[0].(type) {
-				case Integer:
-					state.clipMode = v < 0 || v >= 4
-				case Real:
-					f := float64(v)
-					state.clipMode = math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < 0 || f >= 4
-				}
-			}
-		}
-		if op.Operator == "BT" {
-			if inText {
-				pendingEnd, pendingBegin = -1, -1
-			}
-			inText = true
-			blocked = state.clipMode || state.gsDirty
-		} else if inText {
-			blocked = blocked || state.clipMode || state.gsDirty
-		}
-		if op.Operator == "Tm" && len(op.Operands) == 6 && beginText >= 0 {
-			pendingEnd, pendingBegin = endText, beginText
-		}
-		if op.Operator == "BT" && endText >= 0 && len(op.Operands) == 0 {
-			beginText = int(op.Offset)
-		} else {
-			beginText = -1
-			endText = -1
-			if op.Operator == "ET" && len(op.Operands) == 0 {
-				if !blocked {
-					if pendingEnd >= 0 {
-						output.Write(data[position:pendingEnd])
-						position = pendingBegin + 2
-					}
-					endText = int(op.Offset)
-				}
-			}
-		}
-		if op.Operator == "ET" {
-			inText = false
-			blocked = false
-			pendingEnd, pendingBegin = -1, -1
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if position == 0 {
-		return nil, ctx.Err()
-	}
-	output.Write(data[position:])
-	return output.Bytes(), ctx.Err()
-}
-
-// textReplacements 按页写入标准替换文本，复制内容流以隔离共享资源
-// 入参: ctx 取消上下文, changes 页面替换区段, result 已有替换对象, deferCompress 是否延后至内容变换阶段压缩, compressLevel 流压缩级别
-// 返回: map[Reference][]byte 待变换的未压缩页面内容, bool 是否修改内容, error 参数、内容或取消错误
-func (r *Reader) textReplacements(ctx context.Context, changes map[Reference][]TextReplacement, result map[Reference]Object, deferCompress bool, compressLevel int) (map[Reference][]byte, bool, error) {
-	if len(changes) == 0 {
-		return nil, false, nil
-	}
-	number, err := r.maxRewriteObjectID(ctx, result)
-	if err != nil {
-		return nil, false, err
-	}
-	var pending map[Reference][]byte
-	if deferCompress {
-		pending = make(map[Reference][]byte, len(changes))
-	}
-	seen := make(map[Reference]bool)
-	matched := make(map[Reference]bool, len(changes))
-	changed := false
-	err = r.WalkPages(ctx, func(_ int, source *Page) error {
-		if source.Reference != (Reference{}) {
-			if seen[source.Reference] {
-				return nil
-			}
-			seen[source.Reference] = true
-		}
-		spans, exists := changes[source.Reference]
-		if !exists {
-			return nil
-		}
-		matched[source.Reference] = true
-		if len(spans) == 0 {
-			return nil
-		}
-		content, err := source.ContentContext(ctx)
-		if err != nil {
-			return err
-		}
-		data, err := r.replaceContentText(ctx, content, source.Resources, spans)
-		if err != nil {
-			return err
-		}
-		if deferCompress {
-			pending[source.Reference] = data
-			changed = true
-			return nil
-		}
-		encoded, err := compressPDFBytesLevel(ctx, data, compressLevel)
-		if err != nil {
-			return err
-		}
-		ref, err := appendRewriteObject(result, &number, &Stream{Dictionary: Dictionary{"Filter": Name("FlateDecode")}, Data: encoded, compressed: compressLevel == zlib.BestCompression})
-		if err != nil {
-			return err
-		}
-		page, err := r.rewriteDictionary(source.Reference, result)
-		if err != nil {
-			return err
-		}
-		page["Contents"] = ref
-		result[source.Reference] = page
-		changed = true
-		return nil
-	})
-	if err != nil {
-		return nil, false, err
-	}
-	if len(matched) != len(changes) {
-		return nil, false, fmt.Errorf("PDF text replacement page is not in the page tree")
-	}
-	return pending, changed, ctx.Err()
-}
-
-// replaceContentText 在完整文字区段外写入ActualText，保留原始操作字节
-// 入参: ctx 取消上下文, data 解码内容, resources 页面资源, changes 替换区段
-// 返回: []byte 更新内容, error 范围、标记或取消错误
-func (r *Reader) replaceContentText(ctx context.Context, data []byte, resources Dictionary, changes []TextReplacement) ([]byte, error) {
-	spans := slices.Clone(changes)
-	slices.SortFunc(spans, func(a, b TextReplacement) int {
-		if a.First < b.First {
-			return -1
-		}
-		if a.First > b.First {
-			return 1
-		}
-		return 0
-	})
-	texts := make([]String, len(spans))
-	for i, span := range spans {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if span.First < 0 || span.Count <= 0 || span.First+span.Count <= span.First || i > 0 && span.First < spans[i-1].First+spans[i-1].Count {
-			return nil, fmt.Errorf("invalid or overlapping PDF text replacement range")
-		}
-		var err error
-		texts[i], err = EncodeTextString(span.Text)
-		if err != nil {
-			return nil, err
-		}
-	}
-	p := pageInterpreter{reader: r, ctx: ctx, resources: resources, visitor: Visitor{MarkedContent: func(MarkedContentMark) error { return nil }}}
-	var result bytes.Buffer
-	var frames []int64
-	var gstack []int64
-	position, object, current := 0, 0, 0
-	inside, replacing := false, false
-	var frame int64 = -1
-	var gframe int64 = -1
-	depth, gdepth := 0, 0
-	err := walkOperations(ctx, data, func(op Operation) error {
-		switch op.Operator {
-		case "q":
-			if len(op.Operands) != 0 {
-				return fmt.Errorf("invalid PDF graphics state save")
-			}
-			gstack = append(gstack, op.Offset)
-		case "Q":
-			if len(op.Operands) != 0 || len(gstack) == 0 {
-				return fmt.Errorf("invalid PDF graphics state restore")
-			}
-			gstack = gstack[:len(gstack)-1]
-			if replacing && len(gstack) < gdepth {
-				return fmt.Errorf("PDF text replacement crosses graphics state boundary")
-			}
-		case "BMC", "BDC", "EMC", "MP", "DP":
-			if err := p.markedContent(op); err != nil {
-				return err
-			}
-			if replacing && p.replacement != nil {
-				return fmt.Errorf("PDF text replacement contains ActualText")
-			}
-			if op.Operator == "BMC" || op.Operator == "BDC" {
-				frames = append(frames, op.Offset)
-			} else if op.Operator == "EMC" {
-				frames = frames[:len(frames)-1]
-				if replacing && len(frames) < depth {
-					return fmt.Errorf("PDF text replacement crosses marked content boundary")
-				}
-			}
-		case "BT":
-			if inside || len(op.Operands) != 0 {
-				return fmt.Errorf("invalid PDF text object begin")
-			}
-			inside = true
-			if current < len(spans) && object == spans[current].First {
-				if p.replacement != nil {
-					return fmt.Errorf("PDF text replacement is enclosed by ActualText")
-				}
-				depth, frame = len(frames), -1
-				if depth > 0 {
-					frame = frames[depth-1]
-				}
-				gdepth, gframe = len(gstack), -1
-				if gdepth > 0 {
-					gframe = gstack[gdepth-1]
-				}
-				result.Write(data[position:int(op.Offset)])
-				result.WriteString("\n/Span << /ActualText <")
-				result.WriteString(hex.EncodeToString(texts[current]))
-				result.WriteString("> >> BDC\n")
-				position, replacing = int(op.Offset), true
-			}
-		case "ET":
-			if !inside || len(op.Operands) != 0 {
-				return fmt.Errorf("invalid PDF text object end")
-			}
-			inside = false
-			object++
-			if replacing && object == spans[current].First+spans[current].Count {
-				if len(frames) != depth || depth > 0 && frames[depth-1] != frame {
-					return fmt.Errorf("PDF text replacement crosses marked content boundary")
-				}
-				if len(gstack) != gdepth || gdepth > 0 && gstack[gdepth-1] != gframe {
-					return fmt.Errorf("PDF text replacement crosses graphics state boundary")
-				}
-				end := int(op.Offset) + len(op.Operator)
-				result.Write(data[position:end])
-				result.WriteString("\nEMC\n")
-				position, replacing = end, false
-				current++
-			}
-		}
-		return nil
-	}, func(value Object) (Object, error) { return r.resourceColorSpace(value, resources) }, nil, true)
-	if err != nil {
-		return nil, err
-	}
-	if inside || len(frames) != 0 || current != len(spans) {
-		return nil, fmt.Errorf("incomplete PDF text replacement range")
-	}
-	result.Write(data[position:])
-	return result.Bytes(), ctx.Err()
-}
-
-// transformPageContent 逐页替换内容流，独立封装共享内容并保留已有页面修改
-// 入参: ctx 取消上下文, transform 内容变换, pending 文字替换后的未压缩页面内容, result 本次替换对象, compressLevel 流压缩级别
-// 返回: error 读取、变换、写出或取消错误
-func (r *Reader) transformPageContent(ctx context.Context, transform func(context.Context, *Page, []byte) ([]byte, error), pending map[Reference][]byte, result map[Reference]Object, compressLevel int) error {
-	number, err := r.maxRewriteObjectID(ctx, result)
-	if err != nil {
-		return err
-	}
-	seen := make(map[Reference]bool)
-	return r.rewriteReader(result).WalkPages(ctx, func(_ int, page *Page) error {
-		if page.Reference != (Reference{}) {
-			if seen[page.Reference] {
-				return nil
-			}
-			seen[page.Reference] = true
-		}
-		raw, hasPending := pending[page.Reference]
-		var input []byte
-		if hasPending {
-			input = bytes.Clone(raw)
-		} else {
-			var err error
-			input, err = page.ContentContext(ctx)
-			if err != nil {
-				return err
-			}
-		}
-		data, err := transform(ctx, page, input)
-		if err != nil {
-			return err
-		}
-		if data == nil {
-			if !hasPending {
-				return ctx.Err()
-			}
-			data = raw
-		}
-		encoded, err := compressPDFBytesLevel(ctx, data, compressLevel)
-		if err != nil {
-			return err
-		}
-		stream := &Stream{Dictionary: Dictionary{"Filter": Name("FlateDecode")}, Data: encoded, compressed: compressLevel == zlib.BestCompression}
-		ref, err := appendRewriteObject(result, &number, stream)
-		if err != nil {
-			return err
-		}
-		dict, err := r.rewriteDictionary(page.Reference, result)
-		if err != nil {
-			return err
-		}
-		dict["Contents"] = ref
-		result[page.Reference] = dict
-		return ctx.Err()
-	})
 }

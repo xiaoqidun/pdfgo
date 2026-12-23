@@ -31,7 +31,7 @@ import (
 // objectStreamCacheSlots 限制单个Reader共享或本地缓存的对象流最大槽位数
 const objectStreamCacheSlots = 64
 
-// objStmCacheShards 定义共享对象流缓存分段锁与单飞分片数，必须为2的幂
+// objStmCacheShards 定义共享对象流缓存分段锁与singleflight分片数，必须为2的幂
 const objStmCacheShards = 16
 
 // objectCacheShards 定义大文档对象缓存分段锁分片数，必须为2的幂
@@ -291,7 +291,7 @@ type objStmSnapSlot struct {
 	node *objStmCacheNode
 }
 
-// objStmCacheShard 管理单个对象流缓存分片的原子只读快照、Clock环与单飞去重状态
+// objStmCacheShard 管理单个对象流缓存分片的原子只读快照、Clock环与singleflight去重状态
 type objStmCacheShard struct {
 	mu     sync.RWMutex
 	items  map[objStmKey]*objStmCacheNode
@@ -336,9 +336,10 @@ type readerSharedCache struct {
 	iccByRef          map[iccRefCacheKey]iccRefCacheEntry
 	iccCacheBytes     int64
 	iccFlight         singleFlight[[32]byte, *iccColorSpace]
+	objFlight         singleFlight[streamCacheKey, Object]
 }
 
-// objectCacheShard 管理单个对象缓存分片的读写锁、非流对象Clock环及流Clock环
+// objectCacheShard 管理单个对象缓存分片的读写锁、非流对象Clock环及流Clock环，补齐64B缓存行消除伪共享
 type objectCacheShard struct {
 	mu      sync.RWMutex
 	objects map[Reference]*objectValueEntry
@@ -348,6 +349,7 @@ type objectCacheShard struct {
 	streams map[streamCacheKey]*objectCacheEntry
 	hand    *objectCacheEntry
 	used    int64
+	_       [48]byte
 }
 
 // objectCache 使用动态分段锁与抽样Clock算法管理非流对象与流对象有界缓存，实现无写锁读命中
@@ -1044,6 +1046,13 @@ func (r *Reader) Object(ref Reference) (Object, error) {
 // 入参: ref 间接引用, embedded 是否按内嵌文件流过滤器解密
 // 返回: Object 对象, error 错误信息
 func (r *Reader) object(ref Reference, embedded bool) (Object, error) {
+	return r.readObject(ref, embedded, true)
+}
+
+// readObject 读取间接对象并按cacheResult控制是否写入对象缓存，顶层共享非压缩重对象启用无死锁singleflight合并
+// 入参: ref 间接引用, embedded 是否按内嵌文件流过滤器解密, cacheResult 是否写入对象缓存
+// 返回: Object 对象, error 错误信息
+func (r *Reader) readObject(ref Reference, embedded bool, cacheResult bool) (Object, error) {
 	if r == nil {
 		return nil, fmt.Errorf("invalid reader")
 	}
@@ -1073,6 +1082,22 @@ func (r *Reader) object(ref Reference, embedded bool) (Object, error) {
 	if !ok || entry.kind == 0 || (entry.kind == 1 && entry.generation != ref.Generation) || (entry.kind == 2 && ref.Generation != 0) {
 		return nil, nil
 	}
+	if cacheResult && r.shared != nil && entry.kind == 1 && len(r.loading) == 0 && r.warning == nil {
+		key := streamCacheKey{ref: ref, embedded: useEmbedded}
+		return r.shared.objFlight.do(nil, key, func() (Object, error) {
+			if value, hit := r.cache.get(ref, useEmbedded); hit {
+				return value, nil
+			}
+			return r.loadObjectUncached(ref, entry, useEmbedded, true)
+		})
+	}
+	return r.loadObjectUncached(ref, entry, useEmbedded, cacheResult)
+}
+
+// loadObjectUncached 解析单个未命中缓存的间接或压缩对象并按需写入缓存
+// 入参: ref 间接引用, entry 交叉引用条目, useEmbedded 是否使用内嵌流过滤器, cacheResult 是否写入对象缓存
+// 返回: Object 解析结果, error 读取或解析错误
+func (r *Reader) loadObjectUncached(ref Reference, entry xrefEntry, useEmbedded bool, cacheResult bool) (Object, error) {
 	if r.loading[ref] || len(r.loading) >= 256 {
 		return nil, fmt.Errorf("cyclic or excessive object dependency")
 	}
@@ -1138,7 +1163,9 @@ func (r *Reader) object(ref Reference, embedded bool) (Object, error) {
 			stream.hasWarning = r.ownerHasWarning
 		}
 	}
-	r.cache.set(ref, value, useEmbedded)
+	if cacheResult {
+		r.cache.set(ref, value, useEmbedded)
+	}
 	return value, nil
 }
 
@@ -1817,10 +1844,37 @@ func (r *Reader) parseAtBuffered(offset int64, streamBufio bool, parse func(*obj
 	return nil
 }
 
-// indirect 从文件偏移读取完整间接对象
+// indirect 从文件偏移零闭包解析完整间接对象，消除外层局部变量堆逃逸
 // 入参: offset 对象起始字节偏移
 // 返回: Reference 对象引用, Object 对象内容, error 读取或解析错误
 func (r *Reader) indirect(offset int64) (Reference, Object, error) {
+	if offset < 0 || offset >= r.size {
+		return Reference{}, nil, fmt.Errorf("object offset outside file")
+	}
+	remaining := min(r.size-offset, int64(readerRecoveryLimit))
+	scratch := parseAtScratchPool.Get().(*parseAtScratch)
+	p := &scratch.parser
+	*p = objectParser{final: offset+remaining == r.size}
+	initLen := int(min(remaining, int64(len(scratch.initial))))
+	if n, err := readAtFull(r.source, scratch.initial[:initLen], offset); err != nil {
+		*p = objectParser{}
+		parseAtScratchPool.Put(scratch)
+		return Reference{}, nil, &ReadError{Offset: offset + int64(n), Err: err}
+	}
+	p.data = scratch.initial[:initLen]
+	if int64(initLen) < remaining {
+		p.srcAt = r.source
+		p.srcOff = offset + int64(initLen)
+		p.srcRem = remaining - int64(initLen)
+		p.srcChunk = 1024
+	}
+	var warnings []Diagnostic
+	if r.warning != nil {
+		p.warning = func(d Diagnostic) {
+			d.Offset += offset
+			warnings = append(warnings, d)
+		}
+	}
 	var ref Reference
 	var value Object
 	var keyword string
@@ -1830,77 +1884,84 @@ func (r *Reader) indirect(offset int64) (Reference, Object, error) {
 	var streamStart bool
 	var inlineStreamData []byte
 	var inlineStreamOK bool
-	err := r.parseAt(offset, func(p *objectParser) error {
-		number, ok1 := p.parseNonNegIntToken()
-		generation, ok2 := p.parseNonNegIntToken()
-		if !ok1 || !ok2 || number <= 0 || generation < 0 || generation > 65535 || string(p.tokenBytes()) != "obj" {
-			return p.fail("invalid indirect object header")
-		}
+	var parseErr error
+	number, ok1 := p.parseNonNegIntToken()
+	generation, ok2 := p.parseNonNegIntToken()
+	if !ok1 || !ok2 || number <= 0 || generation < 0 || generation > 65535 || string(p.tokenBytes()) != "obj" {
+		parseErr = p.fail("invalid indirect object header")
+	} else {
 		ref = Reference{number, generation}
-		var err error
-		value, err = p.object()
-		if err != nil {
-			return err
-		}
-		objectEndPos := p.pos
-		objectEndOffset = p.offset()
-		keyword = p.token()
-		if keyword == "" && p.final && p.atEOF() && p.warning != nil {
-			p.warning(Diagnostic{Offset: p.offset(), Message: "indirect object terminated at source EOF; parsed value retained"})
-			keyword = "endobj"
-		}
-		boundary = false
-		if keyword != "endobj" && keyword != "stream" && r.warning != nil {
-			saved := p.pos
-			p.pos = objectEndPos
-			boundary = p.objectBoundary()
-			p.pos = saved
-		}
-		if keyword == "stream" {
-			streamStart = p.streamDataStart()
-		}
-		endOffset = p.offset()
-		if keyword == "stream" && streamStart {
-			if dict, ok := value.(Dictionary); ok {
-				if rawLen, isInt := dict["Length"].(Integer); isInt && rawLen >= 0 && rawLen <= smallStreamInlineLimit {
-					absStart := offset + endOffset
-					if int64(rawLen) < r.size-absStart {
-						relStart := p.pos
-						relEnd := relStart + int(rawLen)
-						tailWant := relEnd + 24
-						buf := p.data
-						if len(buf) < tailWant && p.hasSource() && p.srcRem > 0 {
-							need := min(int64(relEnd+32)-int64(len(buf)), p.srcRem)
-							if need > 0 {
-								grown := make([]byte, len(buf)+int(need))
-								copy(grown, buf)
-								n, rerr := p.readSource(grown[len(buf):])
-								if rerr != nil {
-									p.readOff = p.base + int64(len(buf)+n)
-									p.readErr = rerr
-									return rerr
+		value, parseErr = p.object()
+		if parseErr == nil {
+			objectEndPos := p.pos
+			objectEndOffset = p.offset()
+			keyword = p.token()
+			if keyword == "" && p.final && p.atEOF() && p.warning != nil {
+				p.warning(Diagnostic{Offset: p.offset(), Message: "indirect object terminated at source EOF; parsed value retained"})
+				keyword = "endobj"
+			}
+			if keyword != "endobj" && keyword != "stream" && r.warning != nil {
+				saved := p.pos
+				p.pos = objectEndPos
+				boundary = p.objectBoundary()
+				p.pos = saved
+			}
+			if keyword == "stream" {
+				streamStart = p.streamDataStart()
+			}
+			endOffset = p.offset()
+			if keyword == "stream" && streamStart {
+				if dict, ok := value.(Dictionary); ok {
+					if rawLen, isInt := dict["Length"].(Integer); isInt && rawLen >= 0 && rawLen <= smallStreamInlineLimit {
+						absStart := offset + endOffset
+						if int64(rawLen) < r.size-absStart {
+							relStart := p.pos
+							relEnd := relStart + int(rawLen)
+							tailWant := relEnd + 24
+							buf := p.data
+							if len(buf) < tailWant && p.hasSource() && p.srcRem > 0 {
+								need := min(int64(relEnd+32)-int64(len(buf)), p.srcRem)
+								if need > 0 {
+									grown := make([]byte, len(buf)+int(need))
+									copy(grown, buf)
+									n, rerr := p.readSource(grown[len(buf):])
+									if rerr != nil {
+										p.readOff = p.base + int64(len(buf)+n)
+										p.readErr = rerr
+										parseErr = rerr
+									} else {
+										buf = grown
+										p.data = buf
+										p.srcRem -= need
+									}
 								}
-								buf = grown
-								p.data = buf
-								p.srcRem -= need
 							}
-						}
-						if len(buf) >= relEnd {
-							tail := buf[relEnd:]
-							tp := objectParser{data: tail, final: absStart+int64(len(buf)-relStart) == r.size}
-							if tp.token() == "endstream" && tp.token() == "endobj" {
-								inlineStreamData = bytes.Clone(buf[relStart:relEnd])
-								inlineStreamOK = true
+							if parseErr == nil && len(buf) >= relEnd {
+								tail := buf[relEnd:]
+								tp := objectParser{data: tail, final: absStart+int64(len(buf)-relStart) == r.size}
+								if tp.token() == "endstream" && tp.token() == "endobj" {
+									inlineStreamData = bytes.Clone(buf[relStart:relEnd])
+									inlineStreamOK = true
+								}
 							}
 						}
 					}
 				}
 			}
 		}
-		return nil
-	})
-	if err != nil {
-		return Reference{}, nil, err
+	}
+	readErr := p.readErr
+	readOff := p.readOff
+	*p = objectParser{}
+	parseAtScratchPool.Put(scratch)
+	if readErr != nil {
+		return Reference{}, nil, &ReadError{Offset: offset + readOff, Err: readErr}
+	}
+	for _, w := range warnings {
+		r.warning(w)
+	}
+	if parseErr != nil {
+		return Reference{}, nil, wrapParseSyntaxError(offset, parseErr)
 	}
 	if keyword == "stream" {
 		dict, ok := value.(Dictionary)
@@ -2842,11 +2903,11 @@ func (r *Reader) readObjectStream(ref Reference) (*objectStream, error) {
 	return r.readObjectStreamLimit(ref, 0)
 }
 
-// readObjectStreamLimit 在重建时限制解码和索引内存，零上限沿用普通读取
+// readObjectStreamLimit 在重建时限制解码和索引内存，零上限沿用旁路读取消除原始流与解压流双份常驻缓存
 // 入参: ref 对象流引用, limit 解码及索引总字节上限
 // 返回: *objectStream 对象流数据, error 错误信息
 func (r *Reader) readObjectStreamLimit(ref Reference, limit int64) (*objectStream, error) {
-	object, err := r.Object(ref)
+	object, err := r.readObject(ref, false, false)
 	if err != nil {
 		return nil, err
 	}

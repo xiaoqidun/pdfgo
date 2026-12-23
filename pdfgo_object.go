@@ -80,28 +80,28 @@ type PageLabelRange struct {
 	First  int64
 }
 
-// pdfObject 实现Object接口
+// pdfObject 实现Object Interface
 func (Boolean) pdfObject() {}
 
-// pdfObject 实现Object接口
+// pdfObject 实现Object Interface
 func (Integer) pdfObject() {}
 
-// pdfObject 实现Object接口
+// pdfObject 实现Object Interface
 func (Real) pdfObject() {}
 
-// pdfObject 实现Object接口
+// pdfObject 实现Object Interface
 func (Name) pdfObject() {}
 
-// pdfObject 实现Object接口
+// pdfObject 实现Object Interface
 func (String) pdfObject() {}
 
-// pdfObject 实现Object接口
+// pdfObject 实现Object Interface
 func (Array) pdfObject() {}
 
-// pdfObject 实现Object接口
+// pdfObject 实现Object Interface
 func (Dictionary) pdfObject() {}
 
-// pdfObject 实现Object接口
+// pdfObject 实现Object Interface
 func (Reference) pdfObject() {}
 
 // EqualObject 按PDF值语义深度比较两个对象，流对象仅比较引用、字典与字节内容而不访问内部阅读器状态
