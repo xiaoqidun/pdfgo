@@ -16,6 +16,6 @@
 
 package font
 
-// CanLoadSystemFonts 判断当前WASM环境禁止扫描本地系统字体
-// 返回: bool 固定返回false
+// CanLoadSystemFonts 判断当前运行环境是否允许扫描系统字体
+// 返回: bool 是否允许扫描系统字体
 func CanLoadSystemFonts() bool { return false }
