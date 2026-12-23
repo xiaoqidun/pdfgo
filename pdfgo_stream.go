@@ -151,11 +151,13 @@ type CompressionLevel uint8
 // CompressionOptions 配置输出压缩，原始模式沿用现有输出策略，不额外优化
 // Quality为有损质量1至100，0按Level使用85、60或40
 // MaxDPI为图片降采样目标1至9600，0按Level使用不限、150或96，不改变页面尺寸
+// SourceJPEG提示源图像为有损JPEG，允许在有损模式下跳过强边缘阈值并与PNG择小
 type CompressionOptions struct {
-	Mode    CompressionMode  `json:"mode"`
-	Level   CompressionLevel `json:"level,omitempty"`
-	Quality int              `json:"quality,omitempty"`
-	MaxDPI  int              `json:"maxDPI,omitempty"`
+	Mode       CompressionMode  `json:"mode"`
+	Level      CompressionLevel `json:"level,omitempty"`
+	Quality    int              `json:"quality,omitempty"`
+	MaxDPI     int              `json:"maxDPI,omitempty"`
+	SourceJPEG bool             `json:"sourceJPEG,omitempty"`
 }
 
 // Stream 保存流字典、未经解码的数据及间接对象引用
@@ -226,27 +228,6 @@ type streamBuffer struct {
 // gfxZlibReader 包装gfxgo高速流式zlib解码器并统一映射标准zlib错误哨兵
 type gfxZlibReader struct {
 	zr *gfxgo.ZlibReader
-}
-
-// Read 写出标准RFC 1950两字节zlib头以供zlib.Resetter校验并断开原输入流引用
-// 入参: p 目标字节切片
-// 返回: int 写入字节数, error 恒为nil
-func (emptyZlibReader) Read(p []byte) (int, error) {
-	if len(p) >= 2 {
-		p[0], p[1] = 0x78, 0x9c
-		return 2, nil
-	}
-	if len(p) == 1 {
-		p[0] = 0x78
-		return 1, nil
-	}
-	return 0, nil
-}
-
-// ReadByte 实现io.ByteReader接口，阻止compress/zlib在Reset时分配4KiB bufio.Reader
-// 返回: byte 零值, error io.EOF
-func (emptyZlibReader) ReadByte() (byte, error) {
-	return 0, io.EOF
 }
 
 // acquireStreamBuffer 按预估容量从双层缓冲池借用流解码临时缓冲
@@ -1292,95 +1273,6 @@ func releaseExactZlibReader(reader io.ReadCloser) {
 	}
 }
 
-// Read 从底层gfxgo流式zlib解码器读取解压数据并归一化校验和错误
-// 入参: p 目标输出切片
-// 返回: int 实际读取字节数, error 读取或校验错误
-func (r *gfxZlibReader) Read(p []byte) (int, error) {
-	n, err := r.zr.Read(p)
-	if err != nil {
-		return n, normalizeGfxZlibErr(err)
-	}
-	return n, nil
-}
-
-// WriteTo 将底层gfxgo流式zlib解码器数据零中间缓冲直写至w并归一化错误
-// 入参: w 目标输出流
-// 返回: int64 写入字节数, error 写入或校验错误
-func (r *gfxZlibReader) WriteTo(w io.Writer) (int64, error) {
-	n, err := r.zr.WriteTo(w)
-	if err != nil {
-		return n, normalizeGfxZlibErr(err)
-	}
-	return n, nil
-}
-
-// Close 关闭底层gfxgo流式zlib解码器并归一化历史错误
-// 返回: error 归一化后的错误
-func (r *gfxZlibReader) Close() error {
-	if r == nil || r.zr == nil {
-		return nil
-	}
-	return normalizeGfxZlibErr(r.zr.Close())
-}
-
-// readBits 从比特流中顺序读取指定位数的无符号整数
-// 入参: n 需读取的位数
-// 返回: uint32 读取结果, bool 输入比特是否足够
-func (r *brotliBitReader) readBits(n uint) (uint32, bool) {
-	if int64(n) > r.totalBits-r.bitPos {
-		return 0, false
-	}
-	var value uint32
-	for i := range n {
-		value |= uint32((r.data[r.bitPos>>3]>>uint(r.bitPos&7))&1) << i
-		r.bitPos++
-	}
-	return value, true
-}
-
-// peekBits 预读最多指定位数而不推进位偏移
-// 入参: n 最大预读位数
-// 返回: uint32 预读值, uint 实际可读位数
-func (r *brotliBitReader) peekBits(n uint) (uint32, uint) {
-	avail := r.totalBits - r.bitPos
-	if avail <= 0 {
-		return 0, 0
-	}
-	if int64(n) > avail {
-		n = uint(avail)
-	}
-	var value uint32
-	for i := range n {
-		pos := r.bitPos + int64(i)
-		value |= uint32((r.data[pos>>3]>>uint(pos&7))&1) << i
-	}
-	return value, n
-}
-
-// readVarLenUint8 按RFC 7932规则解码0至255变长整数
-// 返回: uint32 解码值, bool 输入比特是否足够
-func (r *brotliBitReader) readVarLenUint8() (uint32, bool) {
-	b, ok := r.readBits(1)
-	if !ok {
-		return 0, false
-	}
-	if b == 0 {
-		return 0, true
-	}
-	n, ok := r.readBits(3)
-	if !ok {
-		return 0, false
-	}
-	if n == 0 {
-		return 1, true
-	}
-	v, ok := r.readBits(uint(n))
-	if !ok {
-		return 0, false
-	}
-	return (1 << n) + v, true
-}
-
 // buildBrotliHuffman 按各符号码长构造规范霍夫曼解码表
 // 入参: lengths 各符号码长切片, allowSingle 是否允许单符号零位码长
 // 返回: brotliHuffman 霍夫曼表, bool 码长分布是否合法
@@ -1436,28 +1328,6 @@ func buildBrotliHuffman(lengths []byte, allowSingle bool) (brotliHuffman, bool) 
 		}
 	}
 	return h, true
-}
-
-// decode 从比特流解码单个规范霍夫曼符号
-// 入参: r 比特读取器
-// 返回: uint32 符号值, bool 输入比特足够且码字有效, bool 是否遇到输入截断
-func (h *brotliHuffman) decode(r *brotliBitReader) (uint32, bool, bool) {
-	if h.single {
-		return uint32(h.singleSym), true, false
-	}
-	code := 0
-	for l := 1; l <= h.maxLen; l++ {
-		bit, ok := r.readBits(1)
-		if !ok {
-			return 0, false, true
-		}
-		code = (code << 1) | int(bit)
-		diff := code - h.firstCode[l]
-		if diff >= 0 && diff < h.count[l] {
-			return uint32(h.symbols[h.firstSym[l]+diff]), true, false
-		}
-	}
-	return 0, false, false
 }
 
 // readBrotliHuffman 解析简单或复杂霍夫曼前缀码表
@@ -2401,6 +2271,164 @@ func readZlibStreamPooled(ctx context.Context, zr *gfxgo.ZlibReader, maxBytes in
 	}
 }
 
+// objectContainsReference 检查过滤器和解码参数值树是否包含间接引用
+// 入参: value 待检查对象
+// 返回: bool 是否含间接引用
+func objectContainsReference(value Object) bool {
+	switch v := value.(type) {
+	case Reference:
+		return true
+	case Array:
+		for _, item := range v {
+			if objectContainsReference(item) {
+				return true
+			}
+		}
+	case Dictionary:
+		for key, item := range v {
+			if key == "JBIG2Globals" {
+				continue
+			}
+			if objectContainsReference(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Read 写出标准RFC 1950两字节zlib头以供zlib.Resetter校验并断开原输入流引用
+// 入参: p 目标字节切片
+// 返回: int 写入字节数, error 恒为nil
+func (emptyZlibReader) Read(p []byte) (int, error) {
+	if len(p) >= 2 {
+		p[0], p[1] = 0x78, 0x9c
+		return 2, nil
+	}
+	if len(p) == 1 {
+		p[0] = 0x78
+		return 1, nil
+	}
+	return 0, nil
+}
+
+// ReadByte 实现io.ByteReader接口，阻止compress/zlib在Reset时分配4KiB bufio.Reader
+// 返回: byte 零值, error io.EOF
+func (emptyZlibReader) ReadByte() (byte, error) {
+	return 0, io.EOF
+}
+
+// Read 从底层gfxgo流式zlib解码器读取解压数据并归一化校验和错误
+// 入参: p 目标输出切片
+// 返回: int 实际读取字节数, error 读取或校验错误
+func (r *gfxZlibReader) Read(p []byte) (int, error) {
+	n, err := r.zr.Read(p)
+	if err != nil {
+		return n, normalizeGfxZlibErr(err)
+	}
+	return n, nil
+}
+
+// WriteTo 将底层gfxgo流式zlib解码器数据零中间缓冲直写至w并归一化错误
+// 入参: w 目标输出流
+// 返回: int64 写入字节数, error 写入或校验错误
+func (r *gfxZlibReader) WriteTo(w io.Writer) (int64, error) {
+	n, err := r.zr.WriteTo(w)
+	if err != nil {
+		return n, normalizeGfxZlibErr(err)
+	}
+	return n, nil
+}
+
+// Close 关闭底层gfxgo流式zlib解码器并归一化历史错误
+// 返回: error 归一化后的错误
+func (r *gfxZlibReader) Close() error {
+	if r == nil || r.zr == nil {
+		return nil
+	}
+	return normalizeGfxZlibErr(r.zr.Close())
+}
+
+// readBits 从比特流中顺序读取指定位数的无符号整数
+// 入参: n 需读取的位数
+// 返回: uint32 读取结果, bool 输入比特是否足够
+func (r *brotliBitReader) readBits(n uint) (uint32, bool) {
+	if int64(n) > r.totalBits-r.bitPos {
+		return 0, false
+	}
+	var value uint32
+	for i := range n {
+		value |= uint32((r.data[r.bitPos>>3]>>uint(r.bitPos&7))&1) << i
+		r.bitPos++
+	}
+	return value, true
+}
+
+// peekBits 预读最多指定位数而不推进位偏移
+// 入参: n 最大预读位数
+// 返回: uint32 预读值, uint 实际可读位数
+func (r *brotliBitReader) peekBits(n uint) (uint32, uint) {
+	avail := r.totalBits - r.bitPos
+	if avail <= 0 {
+		return 0, 0
+	}
+	if int64(n) > avail {
+		n = uint(avail)
+	}
+	var value uint32
+	for i := range n {
+		pos := r.bitPos + int64(i)
+		value |= uint32((r.data[pos>>3]>>uint(pos&7))&1) << i
+	}
+	return value, n
+}
+
+// readVarLenUint8 按RFC 7932规则解码0至255变长整数
+// 返回: uint32 解码值, bool 输入比特是否足够
+func (r *brotliBitReader) readVarLenUint8() (uint32, bool) {
+	b, ok := r.readBits(1)
+	if !ok {
+		return 0, false
+	}
+	if b == 0 {
+		return 0, true
+	}
+	n, ok := r.readBits(3)
+	if !ok {
+		return 0, false
+	}
+	if n == 0 {
+		return 1, true
+	}
+	v, ok := r.readBits(uint(n))
+	if !ok {
+		return 0, false
+	}
+	return (1 << n) + v, true
+}
+
+// decode 从比特流解码单个规范霍夫曼符号
+// 入参: r 比特读取器
+// 返回: uint32 符号值, bool 输入比特足够且码字有效, bool 是否遇到输入截断
+func (h *brotliHuffman) decode(r *brotliBitReader) (uint32, bool, bool) {
+	if h.single {
+		return uint32(h.singleSym), true, false
+	}
+	code := 0
+	for l := 1; l <= h.maxLen; l++ {
+		bit, ok := r.readBits(1)
+		if !ok {
+			return 0, false, true
+		}
+		code = (code << 1) | int(bit)
+		diff := code - h.firstCode[l]
+		if diff >= 0 && diff < h.count[l] {
+			return uint32(h.symbols[h.firstSym[l]+diff]), true, false
+		}
+	}
+	return 0, false, false
+}
+
 // decodeStreamPooled 使用当前阅读器及诊断配置借池解码流，调用方消费完毕后须调用releaseStreamBuffer
 // 入参: ctx 取消Context, stream 数据流
 // 返回: *streamBuffer 可归还池化缓冲（可能为nil）, []byte 只读解码数据, error 解码、关闭或取消错误
@@ -2829,32 +2857,6 @@ func (s *Stream) cacheFilterRefs(reader *Reader) {
 	if len(refs) != 0 {
 		s.filterRefs = refs
 	}
-}
-
-// objectContainsReference 检查过滤器和解码参数值树是否包含间接引用
-// 入参: value 待检查对象
-// 返回: bool 是否含间接引用
-func objectContainsReference(value Object) bool {
-	switch v := value.(type) {
-	case Reference:
-		return true
-	case Array:
-		for _, item := range v {
-			if objectContainsReference(item) {
-				return true
-			}
-		}
-	case Dictionary:
-		for key, item := range v {
-			if key == "JBIG2Globals" {
-				continue
-			}
-			if objectContainsReference(item) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // filterChain 解析过滤器及解码参数的间接引用，不修改源字典

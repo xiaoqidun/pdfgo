@@ -20,7 +20,10 @@ import (
 	"cmp"
 	"compress/zlib"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
+	"hash"
 	"io"
 	"maps"
 	"math"
@@ -143,6 +146,7 @@ type StreamWriter struct {
 	scratchBuf     bytes.Buffer
 	zlibBuf        bytes.Buffer
 	zlibWriter     *gfxgo.ZlibWriter
+	dedupStreams   map[[32]byte]Reference
 }
 
 // sliceWriter 将压缩输出零拷贝追加到目标字节切片
@@ -169,6 +173,52 @@ type streamPageTreeNode struct {
 	parent Reference
 	kids   []Reference
 	count  int
+}
+
+// streamDedupKey 计算流字典（排除Length）与载荷字节的SHA-256内容去重指纹
+// 入参: dict 流字典, data 流字节, preencoded 是否已预编码
+// 返回: [32]byte 去重内容哈希
+func streamDedupKey(dict Dictionary, data []byte, preencoded bool) [32]byte {
+	h := sha256.New()
+	if preencoded {
+		_, _ = h.Write([]byte{'P'})
+	} else {
+		_, _ = h.Write([]byte{'R'})
+	}
+	hashStreamDictForDedup(h, dict)
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(data)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write(data)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+// hashStreamDictForDedup 确定性序列化流字典（忽略Length）写入SHA-256哈希器并统一写入结尾分隔符
+// 入参: h 哈希器, dict 流字典
+func hashStreamDictForDedup(h hash.Hash, dict Dictionary) {
+	var keyBuf [16]Name
+	keys := keyBuf[:0]
+	for k := range dict {
+		if k == "Length" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sortNames(keys)
+	var scratchBuf [256]byte
+	scratch := scratchBuf[:0]
+	for _, k := range keys {
+		scratch = scratch[:0]
+		scratch = AppendObject(scratch, k)
+		scratch = append(scratch, ' ')
+		scratch = AppendObject(scratch, dict[k])
+		scratch = append(scratch, '\n')
+		_, _ = h.Write(scratch)
+	}
+	var end [1]byte
+	_, _ = h.Write(end[:])
 }
 
 // NewStreamWriter 创建PDF 1.7流式写出器并预分配目录、平衡页面树及全部页面引用
@@ -873,6 +923,62 @@ func (w *StreamWriter) WritePreencodedStream(ref Reference, dict Dictionary, dat
 		return err
 	}
 	return w.writeStreamBytes(ref, dict, data, false)
+}
+
+// WriteDeduplicatedStream 按规范化字典属性与内容SHA-256去重写出PDF流对象，重复时直接复用已有对象引用
+// 入参: ctx 取消Context, dict 流字典, data 原始流字节
+// 返回: Reference 复用的或新分配的流对象引用, error 压缩、写入或取消错误
+func (w *StreamWriter) WriteDeduplicatedStream(ctx context.Context, dict Dictionary, data []byte) (Reference, error) {
+	if err := w.checkReady(); err != nil {
+		return Reference{}, err
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			w.err = err
+			return Reference{}, err
+		}
+	}
+	key := streamDedupKey(dict, data, false)
+	if ref, exists := w.dedupStreams[key]; exists {
+		return ref, nil
+	}
+	ref := w.AllocRef()
+	if err := w.WriteStream(ref, dict, data, true); err != nil {
+		return Reference{}, err
+	}
+	if w.dedupStreams == nil {
+		w.dedupStreams = make(map[[32]byte]Reference)
+	}
+	w.dedupStreams[key] = ref
+	return ref, nil
+}
+
+// WriteDeduplicatedPreencodedStream 按规范化字典属性与已编码载荷SHA-256去重写出预编码PDF流对象，重复时复用已有引用
+// 入参: ctx 取消Context, dict 流字典, data 已编码流字节
+// 返回: Reference 复用的或新分配的流对象引用, error 写入或取消错误
+func (w *StreamWriter) WriteDeduplicatedPreencodedStream(ctx context.Context, dict Dictionary, data []byte) (Reference, error) {
+	if err := w.checkReady(); err != nil {
+		return Reference{}, err
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			w.err = err
+			return Reference{}, err
+		}
+	}
+	key := streamDedupKey(dict, data, true)
+	if ref, exists := w.dedupStreams[key]; exists {
+		return ref, nil
+	}
+	ref := w.AllocRef()
+	if err := w.WritePreencodedStream(ref, dict, data); err != nil {
+		return Reference{}, err
+	}
+	if w.dedupStreams == nil {
+		w.dedupStreams = make(map[[32]byte]Reference)
+	}
+	w.dedupStreams[key] = ref
+	return ref, nil
 }
 
 // WriteStreamBatch 批量并发压缩与加密多个PDF流对象并严格按输入顺序写出到底层输出流

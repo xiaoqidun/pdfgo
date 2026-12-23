@@ -17,9 +17,12 @@ package pdfgo
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"image"
 	"image/color"
 	"io"
@@ -27,6 +30,7 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	"slices"
 	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
@@ -64,6 +68,28 @@ type Image struct {
 	effectiveColorSpace bool
 	jpxSlot             *jpxDecoderSlot
 	jxlSlot             *jxlDecoderSlot
+}
+
+// ImageRawEncodingInfo 描述图像流的原始滤镜链、编码参数、色彩空间及原始流长度摘要
+type ImageRawEncodingInfo struct {
+	Filters            []Name
+	TerminalFilter     Name
+	IsJPEG             bool
+	IsJPX              bool
+	IsCCITT            bool
+	IsJBIG2            bool
+	IsSingleFlate      bool
+	Predictor          int
+	Colors             int
+	BitsPerComponent   int
+	Columns            int
+	CCITTK             int
+	BlackIs1           bool
+	DefaultDecode      bool
+	InvertedCMYKDecode bool
+	ColorSpaceName     Name
+	ICCProfile         []byte
+	RawStreamBytes     int64
 }
 
 // jbig2GlobalsEntry 保存单个JBIG2全局字典缓存项及其LRU链表节点
@@ -3274,6 +3300,93 @@ func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, o
 	return out, true, nil
 }
 
+// hashPDFBytes 向资源指纹哈希写入带类型标签和长度前缀的字节序列
+// 入参: h 哈希器, tag 类型标签, data 字节切片
+func hashPDFBytes(h hash.Hash, tag byte, data []byte) {
+	var hdr [9]byte
+	hdr[0] = tag
+	binary.BigEndian.PutUint64(hdr[1:], uint64(len(data)))
+	_, _ = h.Write(hdr[:])
+	if len(data) > 0 {
+		_, _ = h.Write(data)
+	}
+}
+
+// hashPDFInt64 向资源指纹哈希写入带类型标签的64位整数
+// 入参: h 哈希器, tag 类型标签, v 整数值
+func hashPDFInt64(h hash.Hash, tag byte, v int64) {
+	var buf [9]byte
+	buf[0] = tag
+	binary.BigEndian.PutUint64(buf[1:], uint64(v))
+	_, _ = h.Write(buf[:])
+}
+
+// hashPDFResourceObject 递归规范化PDF对象写入资源指纹哈希，间接引用优先按对象号编码
+// 入参: h 哈希器, r 可选阅读器, obj PDF对象, depth 递归深度
+func hashPDFResourceObject(h hash.Hash, r *Reader, obj Object, depth int) {
+	if obj == nil || depth > 16 {
+		_, _ = h.Write([]byte{'0'})
+		return
+	}
+	switch v := obj.(type) {
+	case Reference:
+		if r != nil {
+			if norm, err := r.resolveIndirectReference(v); err == nil && norm != (Reference{}) {
+				v = norm
+			}
+		}
+		var buf [17]byte
+		buf[0] = 'R'
+		binary.BigEndian.PutUint64(buf[1:9], uint64(v.Number))
+		binary.BigEndian.PutUint64(buf[9:17], uint64(v.Generation))
+		_, _ = h.Write(buf[:])
+	case Boolean:
+		if v {
+			_, _ = h.Write([]byte{'T'})
+		} else {
+			_, _ = h.Write([]byte{'F'})
+		}
+	case Integer:
+		hashPDFInt64(h, 'I', int64(v))
+	case Real:
+		f := float64(v)
+		if f == 0 {
+			f = 0
+		}
+		hashPDFInt64(h, 'D', int64(math.Float64bits(f)))
+	case Name:
+		hashPDFBytes(h, 'N', []byte(v))
+	case String:
+		hashPDFBytes(h, 'S', v)
+	case Array:
+		hashPDFInt64(h, 'A', int64(len(v)))
+		for _, item := range v {
+			hashPDFResourceObject(h, r, item, depth+1)
+		}
+	case Dictionary:
+		keys := slices.Sorted(maps.Keys(v))
+		hashPDFInt64(h, 'M', int64(len(keys)))
+		for _, k := range keys {
+			hashPDFBytes(h, 'K', []byte(k))
+			hashPDFResourceObject(h, r, v[k], depth+1)
+		}
+	case *Stream:
+		if v == nil {
+			_, _ = h.Write([]byte{'0'})
+			return
+		}
+		if v.Reference != (Reference{}) {
+			hashPDFResourceObject(h, r, v.Reference, depth+1)
+			return
+		}
+		sum := sha256.Sum256(v.Data)
+		hashPDFBytes(h, 'X', sum[:])
+		hashPDFResourceObject(h, r, v.Dictionary, depth+1)
+	default:
+		_, _ = h.Write([]byte{'?'})
+	}
+}
+
 // release 幂等归还解码期间借用的流缓冲与像素表面句柄
 func (l *sampleLease) release() {
 	if l.buf != nil {
@@ -3405,6 +3518,296 @@ func (c *jbig2GlobalsCache) setParsed(ref Reference, parsed *jbig2.Globals, rawL
 	c.used += entry.size
 	c.moveToFront(entry)
 	c.evictOverBudget()
+}
+
+// RawEncodingInfo 汇总图像流的滤镜链、编码参数、色彩空间及原始流大小，不解码像素；色彩空间为ICCBased时会解码ICC配置流
+// 入参: ctx 取消Context
+// 返回: ImageRawEncodingInfo 原始编码信息, error 参数、解析或取消错误
+func (i *Image) RawEncodingInfo(ctx context.Context) (ImageRawEncodingInfo, error) {
+	if ctx == nil || i == nil || i.Stream == nil {
+		return ImageRawEncodingInfo{}, fmt.Errorf("invalid image context")
+	}
+	if err := ctx.Err(); err != nil {
+		return ImageRawEncodingInfo{}, err
+	}
+	if i.reader != nil && i.reader.isClosed() {
+		return ImageRawEncodingInfo{}, os.ErrClosed
+	}
+	rawFilters, params, err := i.Stream.filterChain(i.reader)
+	if err != nil {
+		return ImageRawEncodingInfo{}, err
+	}
+	info := ImageRawEncodingInfo{
+		BitsPerComponent: i.BitsPerComponent,
+		Columns:          i.Width,
+		RawStreamBytes:   int64(len(i.Stream.Data)),
+	}
+	if info.BitsPerComponent == 0 && i.ImageMask {
+		info.BitsPerComponent = 1
+	}
+	if len(rawFilters) > 0 {
+		info.Filters = make([]Name, len(rawFilters))
+		for idx, item := range rawFilters {
+			if name, ok := item.(Name); ok {
+				info.Filters[idx] = name
+			}
+		}
+		info.TerminalFilter = info.Filters[len(info.Filters)-1]
+		info.IsJPEG = info.TerminalFilter == "DCTDecode"
+		info.IsJPX = info.TerminalFilter == "JPXDecode"
+		info.IsCCITT = info.TerminalFilter == "CCITTFaxDecode"
+		info.IsJBIG2 = info.TerminalFilter == "JBIG2Decode"
+		info.IsSingleFlate = len(info.Filters) == 1 && info.Filters[0] == "FlateDecode"
+	}
+	cs := normalizeDeviceColorSpace(i.ColorSpace)
+	switch space := cs.(type) {
+	case Name:
+		info.ColorSpaceName = space
+	case Array:
+		if len(space) > 0 {
+			if headObj, herr := i.reader.resolveOptional(space[0]); herr == nil {
+				if name, ok := headObj.(Name); ok {
+					info.ColorSpaceName = name
+				}
+			}
+		}
+		if info.ColorSpaceName == "ICCBased" && len(space) == 2 && i.reader != nil {
+			if profStream, n, perr := i.reader.iccProfileStream(space); perr == nil && profStream != nil {
+				info.Colors = int(n)
+				if rawICC, derr := i.reader.DecodeStreamContext(ctx, profStream); derr == nil {
+					info.ICCProfile = rawICC
+				} else if ctx.Err() != nil {
+					return ImageRawEncodingInfo{}, ctx.Err()
+				}
+			}
+		}
+	}
+	if info.Colors == 0 {
+		if comps, cerr := i.rawSampleComponents(); cerr == nil {
+			info.Colors = comps
+		}
+	}
+	var lastDict Dictionary
+	if len(params) > 0 {
+		if d, ok := params[len(params)-1].(Dictionary); ok {
+			lastDict = d
+		}
+	}
+	switch info.TerminalFilter {
+	case "FlateDecode", "LZWDecode":
+		info.Predictor = 1
+		if lastDict != nil {
+			if p, perr := integerDefault(lastDict, "Predictor", 1); perr == nil {
+				info.Predictor = int(p)
+			}
+			if info.Colors == 0 && lastDict["Colors"] != nil {
+				if c, cerr := integerDefault(lastDict, "Colors", 1); cerr == nil {
+					info.Colors = int(c)
+				}
+			}
+			if info.BitsPerComponent == 0 && lastDict["BitsPerComponent"] != nil {
+				if b, berr := integerDefault(lastDict, "BitsPerComponent", 8); berr == nil {
+					info.BitsPerComponent = int(b)
+				}
+			}
+			if lastDict["Columns"] != nil {
+				if col, cerr := integerDefault(lastDict, "Columns", 1); cerr == nil {
+					info.Columns = int(col)
+				}
+			}
+		}
+	case "CCITTFaxDecode":
+		if lastDict != nil {
+			if k, kerr := integerDefault(lastDict, "K", 0); kerr == nil {
+				info.CCITTK = int(k)
+			}
+			if b1, berr := i.reader.resolveOptional(lastDict["BlackIs1"]); berr == nil {
+				info.BlackIs1 = b1 == Boolean(true)
+			}
+			if lastDict["Columns"] != nil {
+				if col, cerr := integerDefault(lastDict, "Columns", 1728); cerr == nil {
+					info.Columns = int(col)
+				}
+			}
+		}
+	}
+	info.InvertedCMYKDecode = (info.ColorSpaceName == "DeviceCMYK" || info.ColorSpaceName == "ICCBased" && info.Colors == 4) && i.isInvertedCMYKDecode()
+	decodeComps := info.Colors
+	if info.TerminalFilter == "FlateDecode" || info.TerminalFilter == "LZWDecode" {
+		if comps, cerr := i.rawSampleComponents(); cerr == nil && comps > 0 {
+			decodeComps = comps
+		}
+	}
+	info.DefaultDecode = i.isDefaultImageDecode(decodeComps)
+	return info, ctx.Err()
+}
+
+// isDefaultImageDecode 判断图像Decode数组是否为空或匹配色彩空间默认映射范围
+// 入参: components 图像有效分量数
+// 返回: bool 是否为默认Decode范围
+func (i *Image) isDefaultImageDecode(components int) bool {
+	if len(i.Decode) == 0 {
+		return true
+	}
+	if i.ImageMask {
+		return i.isDefaultDecodeRange(1)
+	}
+	cs := normalizeDeviceColorSpace(i.ColorSpace)
+	if space, ok := cs.(Array); ok && len(space) > 0 {
+		switch space[0] {
+		case Name("Indexed"):
+			bits := i.BitsPerComponent
+			if bits <= 0 {
+				return false
+			}
+			values, ok, err := i.optionalNumberArray(i.Decode, 2)
+			return err == nil && ok && values[0] == 0 && values[1] == imageSampleMaximum(bits)
+		case Name("Lab"):
+			if len(space) != 2 {
+				return false
+			}
+			dictObj, err := i.reader.resolveOptional(space[1])
+			if err != nil {
+				return false
+			}
+			dict, ok := dictObj.(Dictionary)
+			if !ok {
+				return false
+			}
+			aMin, aMax, bMin, bMax := -100.0, 100.0, -100.0, 100.0
+			if ranges, hasRange, rerr := i.optionalNumberArray(dict["Range"], 4); rerr == nil && hasRange {
+				aMin, aMax, bMin, bMax = ranges[0], ranges[1], ranges[2], ranges[3]
+			}
+			values, ok, err := i.optionalNumberArray(i.Decode, 6)
+			return err == nil && ok && values[0] == 0 && values[1] == 100 && values[2] == aMin && values[3] == aMax && values[4] == bMin && values[5] == bMax
+		}
+	}
+	if components <= 0 {
+		return false
+	}
+	return i.isDefaultDecodeRange(components)
+}
+
+// SoftMaskImageContext 分离提取显式软遮罩图像及可选Matte预混合分量，不解码主图像素
+// 无显式软遮罩或为None时返回nil, nil, nil
+// 入参: ctx 取消Context
+// 返回: *Image 独立软遮罩图像, []float64 可选Matte数组, error 参数、遮罩字典或取消错误
+func (i *Image) SoftMaskImageContext(ctx context.Context) (*Image, []float64, error) {
+	if ctx == nil || i == nil || i.Stream == nil {
+		return nil, nil, fmt.Errorf("invalid image context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if i.reader != nil && i.reader.isClosed() {
+		return nil, nil, os.ErrClosed
+	}
+	if i.SoftMask == nil {
+		return nil, nil, nil
+	}
+	object, err := i.reader.resolveOptional(i.SoftMask)
+	if err != nil || object == nil || object == Name("None") {
+		return nil, nil, err
+	}
+	if i.reader == nil {
+		return nil, nil, fmt.Errorf("missing image reader")
+	}
+	mask, err := i.reader.readImage(ctx, object, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	mask.Warning = i.Warning
+	mask.Workers = i.Workers
+	nestedMask, err := i.reader.Resolve(mask.Mask)
+	if err != nil {
+		return nil, nil, err
+	}
+	nestedSoftMask, err := i.reader.Resolve(mask.SoftMask)
+	if err != nil {
+		return nil, nil, err
+	}
+	if nestedMask != nil || (nestedSoftMask != nil && nestedSoftMask != Name("None")) || mask.ImageMask || normalizeDeviceColorSpace(mask.ColorSpace) != Name("DeviceGray") {
+		return nil, nil, fmt.Errorf("invalid image soft mask dictionary")
+	}
+	var matte []float64
+	value, err := i.reader.Resolve(mask.Stream.Dictionary["Matte"])
+	if err != nil {
+		return nil, nil, err
+	}
+	if value != nil {
+		cs := normalizeDeviceColorSpace(i.ColorSpace)
+		if space, ok := cs.(Array); ok && len(space) > 0 && space[0] == Name("Indexed") {
+			return nil, nil, fmt.Errorf("invalid Matte for Indexed image")
+		}
+		if mask.Width != i.Width || mask.Height != i.Height {
+			return nil, nil, fmt.Errorf("invalid image Matte array")
+		}
+		components, err := i.rawSampleComponents()
+		if err != nil {
+			return nil, nil, err
+		}
+		array, ok := value.(Array)
+		if !ok || len(array) != components {
+			return nil, nil, fmt.Errorf("invalid image Matte array")
+		}
+		matte = make([]float64, len(array))
+		for index, component := range array {
+			matte[index], err = i.reader.number(component)
+			if err != nil || math.IsNaN(matte[index]) || math.IsInf(matte[index], 0) {
+				return nil, nil, fmt.Errorf("invalid image Matte value")
+			}
+		}
+	}
+	return mask, matte, ctx.Err()
+}
+
+// ResourceKey 综合对象引用或流摘要、尺寸、有效色彩空间、Decode、遮罩与渲染意图返回单Reader作用域内的稳定资源复用键
+// 返回: string 64位十六进制指纹，图像为空时返回空字符串
+func (i *Image) ResourceKey() string {
+	if i == nil || i.Stream == nil {
+		return ""
+	}
+	h := sha256.New()
+	if i.Stream.Reference != (Reference{}) {
+		hashPDFResourceObject(h, i.reader, i.Stream.Reference, 0)
+	} else {
+		sum := sha256.Sum256(i.Stream.Data)
+		hashPDFBytes(h, 'L', sum[:])
+		hashPDFResourceObject(h, i.reader, i.Stream.Dictionary["Filter"], 0)
+		hashPDFResourceObject(h, i.reader, i.Stream.Dictionary["DecodeParms"], 0)
+	}
+	hashPDFInt64(h, 'W', int64(i.Width))
+	hashPDFInt64(h, 'H', int64(i.Height))
+	hashPDFInt64(h, 'B', int64(i.BitsPerComponent))
+	flags := int64(0)
+	if i.ImageMask {
+		flags |= 1
+	}
+	if i.Interpolate {
+		flags |= 2
+	}
+	if i.effectiveColorSpace {
+		flags |= 4
+	}
+	hashPDFInt64(h, 'G', flags)
+	intent := i.Intent
+	if intent == "" && i.Stream.Dictionary != nil {
+		if v, err := i.reader.resolveOptional(i.Stream.Dictionary["Intent"]); err == nil {
+			if n, ok := v.(Name); ok {
+				intent = n
+			}
+		}
+	}
+	hashPDFBytes(h, 'P', []byte(normalizeRenderingIntent(intent)))
+	hashPDFResourceObject(h, i.reader, i.ColorSpace, 0)
+	hashPDFResourceObject(h, i.reader, i.Decode, 0)
+	hashPDFResourceObject(h, i.reader, i.SoftMask, 0)
+	hashPDFResourceObject(h, i.reader, i.Mask, 0)
+	if i.Stream.Dictionary != nil {
+		hashPDFResourceObject(h, i.reader, i.Stream.Dictionary["SMaskInData"], 0)
+		hashPDFResourceObject(h, i.reader, i.Stream.Dictionary["Matte"], 0)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // HasMask 判断模板、显式、色键及JPEG2000/JXL内嵌遮罩，空引用不构成遮罩

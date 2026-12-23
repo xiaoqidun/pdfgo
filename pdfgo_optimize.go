@@ -39,6 +39,8 @@ import (
 	"unicode/utf16"
 
 	"github.com/xiaoqidun/gfxgo"
+	"github.com/xiaoqidun/jbig2"
+	baseimage "github.com/xiaoqidun/pdfgo/internal/base/image"
 )
 
 // pageTreeDegree 定义平衡页面树各内部节点的最大分支度
@@ -54,11 +56,13 @@ var embeddedFileSpecKeys = [5]Name{"UF", "F", "DOS", "Mac", "Unix"}
 // 原始模式或包含签名时保留源文件；加密文档保留原安全处理器、密码和权限
 // Creator非空时设置重写结果的制作软件；OnProgress回报scan、compress、write阶段，支持取消
 // Workers限制并行优化的工作协程数，零值自动按处理器核数选择，WASM环境恒为单线程
+// AllowVersionUpgrade为真时允许在优化模式下将低于1.5的PDF版本升级至1.5以启用对象流与交叉引用流压缩
 type OptimizeOptions struct {
-	Compression CompressionOptions
-	Creator     string
-	Workers     int
-	OnProgress  func(stage string, completed, total int) error
+	Compression         CompressionOptions
+	Creator             string
+	Workers             int
+	OnProgress          func(stage string, completed, total int) error
+	AllowVersionUpgrade bool
 }
 
 // OptimizeReport 汇总原生PDF优化结果，Preserved表示源文件原样写出
@@ -104,6 +108,7 @@ type streamOptJob struct {
 	compression      CompressionOptions
 	mode             CompressionMode
 	exactData        bool
+	allowJBIG2       bool
 	size             image.Point
 	colorResources   Dictionary
 	hasSMaskInfo     bool
@@ -259,10 +264,27 @@ func compressPDFBytesLevel(ctx context.Context, data []byte, level int) ([]byte,
 	return result.Bytes(), nil
 }
 
-// recompressPDFBytes 流式重压缩已有Flate编码，不持有完整解码副本且只采用更小结果
-// 入参: ctx 取消上下文, data 原始编码
+// optimizationFlateLevel 按压缩模式与预设等级梯度映射Flate压缩级别
+// 入参: options 压缩配置
+// 返回: int zlib压缩级别
+func optimizationFlateLevel(options CompressionOptions) int {
+	if options.Mode == CompressionUnchanged {
+		return 6
+	}
+	switch options.Level {
+	case CompressionStrong:
+		return zlib.BestCompression
+	case CompressionMedium:
+		return 6
+	default:
+		return 4
+	}
+}
+
+// recompressPDFBytesLevel 按指定zlib级别流式重压缩已有Flate编码并仅采用更小结果
+// 入参: ctx 取消Context, data 原始编码, level zlib压缩级别
 // 返回: []byte 更小编码或原文, error 取消错误
-func recompressPDFBytes(ctx context.Context, data []byte) ([]byte, error) {
+func recompressPDFBytesLevel(ctx context.Context, data []byte, level int) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -279,8 +301,8 @@ func recompressPDFBytes(ctx context.Context, data []byte) ([]byte, error) {
 	}()
 	var result bytes.Buffer
 	output := &optimizationBuffer{buffer: &result, limit: min(len(data), optimizationBufferLimit)}
-	encoder := optimizationCompressor(output)
-	defer releaseOptimizationCompressor(encoder)
+	encoder := optimizationCompressorLevel(output, level)
+	defer releaseOptimizationCompressorLevel(encoder, level)
 	n, err := io.Copy(encoder, io.LimitReader(&contextInput{ctx: ctx, reader: input}, optimizationBufferLimit+1))
 	closeErr := encoder.Close()
 	if err != nil || closeErr != nil || n > optimizationBufferLimit || result.Len() >= len(data) {
@@ -1895,6 +1917,9 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 	if options.Compression.Mode != CompressionUnchanged && len(isStream) > 0 && version < "1.2" {
 		version = "1.2"
 	}
+	if options.AllowVersionUpgrade && options.Compression.Mode != CompressionUnchanged && version < "1.5" {
+		version = "1.5"
+	}
 	version, err = replacementImageVersion(ctx, version, lazyImages)
 	if err != nil {
 		return report, err
@@ -1908,10 +1933,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 	if _, err := fmt.Fprintf(out, "%%PDF-%s\n%%\xE2\xE3\xCF\xD3\n", version); err != nil {
 		return report, err
 	}
-	streamCompressLevel := zlib.BestCompression
-	if options.Compression.Mode == CompressionUnchanged {
-		streamCompressLevel = zlib.DefaultCompression
-	}
+	streamCompressLevel := optimizationFlateLevel(options.Compression)
 	type entry struct {
 		kind       byte
 		position   int64
@@ -2054,6 +2076,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 			compression:    compression,
 			mode:           options.Compression.Mode,
 			exactData:      exactData[ref],
+			allowJBIG2:     version >= "1.4",
 			size:           imageSizes[ref],
 			colorResources: imageColorResources[ref],
 		}
@@ -2592,7 +2615,7 @@ func (r *Reader) executeStreamJob(ctx context.Context, job *streamOptJob) {
 		if hardStream, ok := hardObj.(*Stream); ok {
 			hardComp := job.compression
 			hardComp.Mode = CompressionLossless
-			optHard, optErr := r.optimizeStreamSize(ctx, hardStream, hardComp, image.Point{})
+			optHard, optErr := r.optimizeStreamSizeWithJBIG2(ctx, hardStream, hardComp, image.Point{}, nil, false, job.allowJBIG2)
 			if optErr != nil {
 				job.err = optErr
 				return
@@ -2637,9 +2660,9 @@ func (r *Reader) executeStreamJob(ctx context.Context, job *streamOptJob) {
 	var value Object = stream
 	var err error
 	if job.exactData {
-		value, err = r.optimizeDataStream(ctx, stream)
+		value, err = r.optimizeDataStreamLevel(ctx, stream, optimizationFlateLevel(job.compression))
 	} else if maskStream != nil && job.compression.Mode == CompressionLossy {
-		optMain, optSMask, dropped, optErr := r.optimizeStreamWithOwnedSMask(ctx, stream, maskStream, job.compression, job.size, job.colorResources)
+		optMain, optSMask, dropped, optErr := r.optimizeStreamWithOwnedSMaskWithJBIG2(ctx, stream, maskStream, job.compression, job.size, job.colorResources, job.allowJBIG2)
 		if optErr != nil {
 			job.err = optErr
 			return
@@ -2663,7 +2686,7 @@ func (r *Reader) executeStreamJob(ctx context.Context, job *streamOptJob) {
 			}
 		}
 		if smaskStream, ok := smaskObj.(*Stream); ok {
-			optMain, optSMask, dropped, optErr := r.optimizeStreamWithOwnedSMask(ctx, stream, smaskStream, job.compression, job.size, job.colorResources)
+			optMain, optSMask, dropped, optErr := r.optimizeStreamWithOwnedSMaskWithJBIG2(ctx, stream, smaskStream, job.compression, job.size, job.colorResources, job.allowJBIG2)
 			if optErr != nil {
 				job.err = optErr
 				return
@@ -2688,13 +2711,13 @@ func (r *Reader) executeStreamJob(ctx context.Context, job *streamOptJob) {
 			if hasEmbeddedMask {
 				losslessComp := job.compression
 				losslessComp.Mode = CompressionLossless
-				value, err = r.optimizeStreamSizeWithContext(ctx, stream, losslessComp, image.Point{}, job.colorResources, false)
+				value, err = r.optimizeStreamSizeWithJBIG2(ctx, stream, losslessComp, image.Point{}, job.colorResources, false, job.allowJBIG2)
 			} else {
 				stripped := *stream
 				stripped.Dictionary = maps.Clone(stream.Dictionary)
 				delete(stripped.Dictionary, "SMask")
 				delete(stripped.Dictionary, "Mask")
-				cand, optErr := r.optimizeStreamSizeWithContext(ctx, &stripped, job.compression, job.size, job.colorResources, false)
+				cand, optErr := r.optimizeStreamSizeWithJBIG2(ctx, &stripped, job.compression, job.size, job.colorResources, false, job.allowJBIG2)
 				if optErr != nil {
 					job.err = optErr
 					return
@@ -2703,18 +2726,18 @@ func (r *Reader) executeStreamJob(ctx context.Context, job *streamOptJob) {
 					value = cand
 					job.droppedSMask = true
 				} else {
-					value, err = r.optimizeStreamSizeWithContext(ctx, stream, job.compression, image.Point{}, job.colorResources, false)
+					value, err = r.optimizeStreamSizeWithJBIG2(ctx, stream, job.compression, image.Point{}, job.colorResources, false, job.allowJBIG2)
 				}
 			}
 		} else if job.smaskInfo.hasMatte {
 			losslessComp := job.compression
 			losslessComp.Mode = CompressionLossless
-			value, err = r.optimizeStreamSizeWithContext(ctx, stream, losslessComp, image.Point{}, job.colorResources, false)
+			value, err = r.optimizeStreamSizeWithJBIG2(ctx, stream, losslessComp, image.Point{}, job.colorResources, false, job.allowJBIG2)
 		} else {
-			value, err = r.optimizeStreamSizeWithContext(ctx, stream, job.compression, image.Point{}, job.colorResources, true)
+			value, err = r.optimizeStreamSizeWithJBIG2(ctx, stream, job.compression, image.Point{}, job.colorResources, true, job.allowJBIG2)
 		}
 	} else {
-		value, err = r.optimizeStreamSizeWithContext(ctx, stream, job.compression, job.size, job.colorResources, false)
+		value, err = r.optimizeStreamSizeWithJBIG2(ctx, stream, job.compression, job.size, job.colorResources, false, job.allowJBIG2)
 	}
 	if err != nil {
 		job.err = err
@@ -2723,7 +2746,7 @@ func (r *Reader) executeStreamJob(ctx context.Context, job *streamOptJob) {
 	if maskStream != nil {
 		maskCompression := job.compression
 		maskCompression.Mode = CompressionLossless
-		optMask, maskErr := r.optimizeStreamSize(ctx, maskStream, maskCompression, image.Point{})
+		optMask, maskErr := r.optimizeStreamSizeWithJBIG2(ctx, maskStream, maskCompression, image.Point{}, nil, false, job.allowJBIG2)
 		if maskErr != nil {
 			job.err = maskErr
 			return
@@ -2734,18 +2757,11 @@ func (r *Reader) executeStreamJob(ctx context.Context, job *streamOptJob) {
 	job.outLazyMask = maskStream
 }
 
-// optimizeStreamSize 优化流编码并按已知显示尺寸缩小图片
-// 入参: ctx 取消Context, s 原始流, options 压缩配置, size 像素上限
+// optimizeStreamSizeWithJBIG2 结合版本约束、压缩等级与像素策略优化单个流，对1-bit图支持JBIG2/CCITT G4/Predictor择小
+// 入参: ctx 取消Context, s 原始流, options 压缩配置, size 像素上限, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩, allowJBIG2 是否允许输出JBIG2Decode
 // 返回: *Stream 输出流, error 优化错误
-func (r *Reader) optimizeStreamSize(ctx context.Context, s *Stream, options CompressionOptions, size image.Point) (*Stream, error) {
-	return r.optimizeStreamSizeWithContext(ctx, s, options, size, nil, false)
-}
-
-// optimizeStreamSizeWithContext 结合默认颜色空间与软遮罩策略优化流编码并剪枝冗余的无损像素重压
-// 入参: ctx 取消Context, s 原始流, options 压缩配置, size 像素上限, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩
-// 返回: *Stream 输出流, error 优化错误
-func (r *Reader) optimizeStreamSizeWithContext(ctx context.Context, s *Stream, options CompressionOptions, size image.Point, colorResources Dictionary, ignoreSMask bool) (*Stream, error) {
-	encoded, err := r.optimizeStreamEncoding(ctx, s, options, size, colorResources, ignoreSMask)
+func (r *Reader) optimizeStreamSizeWithJBIG2(ctx context.Context, s *Stream, options CompressionOptions, size image.Point, colorResources Dictionary, ignoreSMask, allowJBIG2 bool) (*Stream, error) {
+	encoded, err := r.optimizeStreamEncoding(ctx, s, options, size, colorResources, ignoreSMask, allowJBIG2)
 	if err != nil {
 		return nil, err
 	}
@@ -2765,7 +2781,7 @@ func (r *Reader) optimizeStreamSizeWithContext(ctx context.Context, s *Stream, o
 	if options.Mode == CompressionLossy && encoded != s && len(encoded.Data)*4 <= len(s.Data)*3 {
 		return encoded, nil
 	}
-	compacted, err := r.optimizeImagePixels(ctx, s)
+	compacted, err := r.optimizeImagePixelsWithOptions(ctx, s, optimizationFlateLevel(options), allowJBIG2)
 	if err != nil {
 		return nil, err
 	}
@@ -2776,9 +2792,9 @@ func (r *Reader) optimizeStreamSizeWithContext(ctx context.Context, s *Stream, o
 }
 
 // optimizeStreamEncoding 优化通用流和有损图片编码，未变小时返回原始流以保留间接引用
-// 入参: ctx 取消Context, s 原始流, options 压缩配置, size 像素需求, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩
+// 入参: ctx 取消Context, s 原始流, options 压缩配置, size 像素需求, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩, allowJBIG2 是否允许输出JBIG2Decode
 // 返回: *Stream 输出流, error 编码错误
-func (r *Reader) optimizeStreamEncoding(ctx context.Context, s *Stream, options CompressionOptions, size image.Point, colorResources Dictionary, ignoreSMask bool) (*Stream, error) {
+func (r *Reader) optimizeStreamEncoding(ctx context.Context, s *Stream, options CompressionOptions, size image.Point, colorResources Dictionary, ignoreSMask, allowJBIG2 bool) (*Stream, error) {
 	if len(s.Data) > optimizationBufferLimit {
 		return s, ctx.Err()
 	}
@@ -2799,7 +2815,7 @@ func (r *Reader) optimizeStreamEncoding(ctx context.Context, s *Stream, options 
 			return nil, err
 		}
 		if inner != nil {
-			optimized, err := r.optimizeStreamSizeWithContext(ctx, inner, options, size, colorResources, ignoreSMask)
+			optimized, err := r.optimizeStreamSizeWithJBIG2(ctx, inner, options, size, colorResources, ignoreSMask, allowJBIG2)
 			if err != nil {
 				return nil, err
 			}
@@ -2827,13 +2843,13 @@ func (r *Reader) optimizeStreamEncoding(ctx context.Context, s *Stream, options 
 			return cand, nil
 		}
 	}
-	return r.optimizeDataStream(ctx, s)
+	return r.optimizeDataStreamLevel(ctx, s, optimizationFlateLevel(options))
 }
 
-// optimizeDataStream 优化通用流编码，支持剥离ASCII包装的Flate流并保留原始未优化流
-// 入参: ctx 取消Context, s 原始流
+// optimizeDataStreamLevel 按指定Flate级别优化通用流编码，支持剥离ASCII包装的Flate流并保留原始未优化流
+// 入参: ctx 取消Context, s 原始流, level zlib压缩级别
 // 返回: *Stream 输出流, error 取消或编码错误
-func (r *Reader) optimizeDataStream(ctx context.Context, s *Stream) (*Stream, error) {
+func (r *Reader) optimizeDataStreamLevel(ctx context.Context, s *Stream, level int) (*Stream, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -2848,7 +2864,7 @@ func (r *Reader) optimizeDataStream(ctx context.Context, s *Stream) (*Stream, er
 		if s.compressed {
 			return s, nil
 		}
-		encoded, e := recompressPDFBytes(ctx, s.Data)
+		encoded, e := recompressPDFBytesLevel(ctx, s.Data, level)
 		if e != nil {
 			return nil, e
 		}
@@ -2861,7 +2877,7 @@ func (r *Reader) optimizeDataStream(ctx context.Context, s *Stream) (*Stream, er
 		return s, nil
 	}
 	if len(filters) == 0 {
-		data, e := compressPDFBytes(ctx, s.Data)
+		data, e := compressPDFBytesLevel(ctx, s.Data, level)
 		if e != nil {
 			return nil, e
 		}
@@ -2910,7 +2926,7 @@ func (r *Reader) optimizeDataStream(ctx context.Context, s *Stream) (*Stream, er
 				return nil, ctx.Err()
 			}
 			if decodeOK {
-				encoded, e := recompressPDFBytes(ctx, data)
+				encoded, e := recompressPDFBytesLevel(ctx, data, level)
 				if e != nil {
 					return nil, e
 				}
@@ -2955,7 +2971,7 @@ func (r *Reader) optimizeDataStream(ctx context.Context, s *Stream) (*Stream, er
 	if e != nil {
 		return s, ctx.Err()
 	}
-	encoded, e := compressPDFBytes(ctx, data)
+	encoded, e := compressPDFBytesLevel(ctx, data, level)
 	if e != nil {
 		return nil, e
 	}
@@ -3123,6 +3139,13 @@ func (r *Reader) encodeLosslessPixels(ctx context.Context, source, cryptSource *
 // 入参: ctx 取消上下文, stream 原始图片流
 // 返回: *Stream 更小的流, error 取消或编码错误
 func (r *Reader) optimizeImagePixels(ctx context.Context, stream *Stream) (*Stream, error) {
+	return r.optimizeImagePixelsWithOptions(ctx, stream, zlib.BestCompression, false)
+}
+
+// optimizeImagePixelsWithOptions 对1-bit及多比特无损图像尝试PNG Predictor+Flate及JBIG2/CCITT G4择小
+// 入参: ctx 取消Context, stream 原始图片流, level Flate压缩级别, allowJBIG2 是否允许JBIG2Decode输出
+// 返回: *Stream 更小的流, error 取消或编码错误
+func (r *Reader) optimizeImagePixelsWithOptions(ctx context.Context, stream *Stream, level int, allowJBIG2 bool) (*Stream, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -3137,7 +3160,21 @@ func (r *Reader) optimizeImagePixels(ctx context.Context, stream *Stream) (*Stre
 	if err != nil {
 		return stream, ctx.Err()
 	}
-	if d["Subtype"] != Name("Image") || d["BitsPerComponent"] != Integer(8) || d["ImageMask"] == Boolean(true) || d["F"] != nil {
+	if d["Subtype"] != Name("Image") || d["F"] != nil {
+		return stream, nil
+	}
+	bpcObj := d["BitsPerComponent"]
+	isMask := d["ImageMask"] == Boolean(true)
+	bits := 0
+	if bpc, ok := bpcObj.(Integer); ok {
+		bits = int(bpc)
+	} else if isMask && bpcObj == nil {
+		bits = 1
+	}
+	if bits == 1 {
+		return r.optimizeBilevelImage(ctx, stream, d, level, allowJBIG2, limit)
+	}
+	if isMask || (bits != 2 && bits != 4 && bits != 8 && bits != 16) {
 		return stream, nil
 	}
 	space := d["ColorSpace"]
@@ -3161,22 +3198,33 @@ func (r *Reader) optimizeImagePixels(ctx context.Context, stream *Stream) (*Stre
 	}
 	w, _ := d["Width"].(Integer)
 	h, _ := d["Height"].(Integer)
-	if w > 1<<20 || h > 1<<20 || !pixelsWithinBudget(int64(w), int64(h), int64(limit)/int64(channels)) {
+	if w <= 0 || h <= 0 || w > 1<<20 || h > 1<<20 {
+		return stream, nil
+	}
+	rowBytes, expected, err := imageSampleSize(int(w), int(h), channels, bits)
+	if err != nil || expected <= 0 || expected > limit {
 		return stream, nil
 	}
 	filters, params, err := stream.filterChain(r)
-	if err != nil || len(filters) > 1 || len(filters) == 1 && filters[0] != Name("FlateDecode") {
+	if err != nil {
 		return stream, nil
 	}
-	pixels := stream.Data
-	if len(filters) == 1 {
-		br := acquireBytesReader(pixels)
+	for _, f := range filters {
+		if f != Name("FlateDecode") && f != Name("LZWDecode") && f != Name("ASCII85Decode") && f != Name("ASCIIHexDecode") && f != Name("RunLengthDecode") {
+			return stream, nil
+		}
+	}
+	var pixels []byte
+	if len(filters) == 0 {
+		pixels = stream.Data
+	} else if len(filters) == 1 && filters[0] == Name("FlateDecode") {
+		br := acquireBytesReader(stream.Data)
 		input, err := acquireZlibReader(br)
 		if err != nil {
 			releaseBytesReader(br)
 			return stream, nil
 		}
-		pixels, err = readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1), estimateFlateCapacityHint(len(pixels), int64(limit), int64(limit)))
+		pixels, err = readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1), estimateFlateCapacityHint(len(stream.Data), int64(expected), int64(limit)))
 		input.Close()
 		releaseZlibReader(input)
 		releaseBytesReader(br)
@@ -3188,30 +3236,36 @@ func (r *Reader) optimizeImagePixels(ctx context.Context, stream *Stream) (*Stre
 		if err != nil {
 			return stream, ctx.Err()
 		}
+	} else {
+		pixels, err = r.DecodeStreamContext(ctx, stream)
+		if err != nil || len(pixels) > limit {
+			return stream, ctx.Err()
+		}
 	}
-	if int64(len(pixels)) != int64(w*h)*int64(channels) {
+	if len(pixels) != expected {
 		return stream, nil
 	}
 	best := stream
-	encode := func(data []byte, row, bpp, bits, colors int, cs Object) error {
+	bestSize := pdfStreamByteSize(ctx, best)
+	encode := func(data []byte, row, bpp, outBits, colors int, cs Object) error {
 		var buffer bytes.Buffer
-		limit := &optimizationBuffer{buffer: &buffer, limit: len(best.Data)}
-		zw := optimizationCompressor(limit)
-		defer releaseOptimizationCompressor(zw)
+		limitBuf := &optimizationBuffer{buffer: &buffer, limit: min(len(best.Data)+256, optimizationBufferLimit)}
+		zw := optimizationCompressorLevel(limitBuf, level)
+		defer releaseOptimizationCompressorLevel(zw, level)
 		prior := make([]byte, row)
-		filters := [2][]byte{make([]byte, row+1), make([]byte, row+1)}
+		rowFilters := [2][]byte{make([]byte, row+1), make([]byte, row+1)}
 		for start := 0; start < len(data); start += row {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			line := data[start : start+row]
-			selected, err := pdfPredictorFilterRow(ctx, line, prior, bpp, &filters)
+			selected, err := pdfPredictorFilterRow(ctx, line, prior, bpp, &rowFilters)
 			if err != nil {
 				return err
 			}
 			if _, err := zw.Write(selected); err != nil {
 				zw.Close()
-				if limit.exceeded {
+				if limitBuf.exceeded {
 					return ctx.Err()
 				}
 				return err
@@ -3219,19 +3273,10 @@ func (r *Reader) optimizeImagePixels(ctx context.Context, stream *Stream) (*Stre
 			prior = line
 		}
 		if err := zw.Close(); err != nil {
-			if limit.exceeded {
+			if limitBuf.exceeded {
 				return ctx.Err()
 			}
 			return err
-		}
-		overhead := 100
-		if palette, ok := cs.(Array); ok {
-			if table, ok := palette[3].(String); ok {
-				overhead += len(table) * 2
-			}
-		}
-		if buffer.Len()+overhead >= len(best.Data) {
-			return nil
 		}
 		result := *stream
 		result.Dictionary = maps.Clone(stream.Dictionary)
@@ -3240,26 +3285,34 @@ func (r *Reader) optimizeImagePixels(ctx context.Context, stream *Stream) (*Stre
 			result.Dictionary["ColorSpace"] = cs
 			delete(result.Dictionary, "Decode")
 		}
-		result.Dictionary["BitsPerComponent"] = Integer(bits)
-		parameters := Dictionary{"Predictor": Integer(15), "Colors": Integer(colors), "BitsPerComponent": Integer(bits), "Columns": w}
+		result.Dictionary["BitsPerComponent"] = Integer(outBits)
+		parameters := Dictionary{"Predictor": Integer(15), "Colors": Integer(colors), "BitsPerComponent": Integer(outBits), "Columns": w}
 		result.Dictionary["Filter"] = Name("FlateDecode")
 		result.Dictionary["DecodeParms"] = parameters
 		if err := r.applyExplicitCryptFilter(stream, &result); err != nil {
 			return nil
 		}
-		best = &result
+		candSize := pdfStreamByteSize(ctx, &result)
+		if candSize < bestSize {
+			best = &result
+			bestSize = candSize
+		}
 		return nil
 	}
-	if err := encode(pixels, int(w)*channels, channels, 8, channels, nil); err != nil {
+	bpp := max(1, (channels*bits+7)/8)
+	if err := encode(pixels, rowBytes, bpp, bits, channels, nil); err != nil {
 		return nil, err
 	}
+	if bits != 8 {
+		return best, ctx.Err()
+	}
 	if channels == 1 && d["Mask"] == nil {
-		packed, bits, err := compactGrayPixels(ctx, pixels, int(w), int(h))
+		packed, outBits, err := compactGrayPixels(ctx, pixels, int(w), int(h))
 		if err != nil {
 			return nil, err
 		}
 		if packed != nil {
-			if err := encode(packed, (int(w)*bits+7)/8, 1, bits, 1, nil); err != nil {
+			if err := encode(packed, (int(w)*outBits+7)/8, 1, outBits, 1, nil); err != nil {
 				return nil, err
 			}
 		}
@@ -3283,15 +3336,15 @@ func (r *Reader) optimizeImagePixels(ctx context.Context, stream *Stream) (*Stre
 				table = append(table, pixels[i:i+3]...)
 			}
 		}
-		bits := 8
+		outBits := 8
 		if len(palette) <= 2 {
-			bits = 1
+			outBits = 1
 		} else if len(palette) <= 4 {
-			bits = 2
+			outBits = 2
 		} else if len(palette) <= 16 {
-			bits = 4
+			outBits = 4
 		}
-		row := (int(w)*bits + 7) / 8
+		row := (int(w)*outBits + 7) / 8
 		packed := make([]byte, row*int(h))
 		for y := 0; y < int(h); y++ {
 			if err := ctx.Err(); err != nil {
@@ -3300,11 +3353,134 @@ func (r *Reader) optimizeImagePixels(ctx context.Context, stream *Stream) (*Stre
 			for x := 0; x < int(w); x++ {
 				i := (y*int(w) + x) * 3
 				key := uint32(pixels[i]) | uint32(pixels[i+1])<<8 | uint32(pixels[i+2])<<16
-				packed[y*row+x*bits/8] |= palette[key] << uint(8-bits-x*bits%8)
+				packed[y*row+x*outBits/8] |= palette[key] << uint(8-outBits-x*outBits%8)
 			}
 		}
-		if err := encode(packed, row, 1, bits, 1, Array{Name("Indexed"), space, Integer(len(palette) - 1), String(table)}); err != nil {
+		if err := encode(packed, row, 1, outBits, 1, Array{Name("Indexed"), space, Integer(len(palette) - 1), String(table)}); err != nil {
 			return nil, err
+		}
+	}
+	return best, ctx.Err()
+}
+
+// optimizeBilevelImage 对1-bit二值图像流在PNG Predictor+Flate、CCITT Group 4与JBIG2之间无损择小
+// 入参: ctx 取消Context, stream 原始图像流, d 解析后的图像字典, level Flate压缩级别, allowJBIG2 是否允许JBIG2输出, limit 解码上限
+// 返回: *Stream 更小的无损流或原始流, error 取消或编码错误
+func (r *Reader) optimizeBilevelImage(ctx context.Context, stream *Stream, d Dictionary, level int, allowJBIG2 bool, limit int) (*Stream, error) {
+	isMask := d["ImageMask"] == Boolean(true)
+	if !isMask {
+		space := d["ColorSpace"]
+		if arr, ok := space.(Array); ok && len(arr) == 1 {
+			resolved, err := r.optimizationValue(arr[0])
+			if err != nil {
+				return stream, ctx.Err()
+			}
+			space = resolved
+		}
+		if space != Name("DeviceGray") {
+			return stream, nil
+		}
+	}
+	w, _ := d["Width"].(Integer)
+	h, _ := d["Height"].(Integer)
+	if w <= 0 || h <= 0 || w > 1<<20 || h > 1<<20 {
+		return stream, nil
+	}
+	rowBytes, expected, err := imageSampleSize(int(w), int(h), 1, 1)
+	if err != nil || expected <= 0 || expected > limit {
+		return stream, nil
+	}
+	filters, _, err := stream.filterChain(r)
+	if err != nil {
+		return stream, nil
+	}
+	for _, f := range filters {
+		if f != Name("FlateDecode") && f != Name("LZWDecode") && f != Name("ASCII85Decode") && f != Name("ASCIIHexDecode") && f != Name("RunLengthDecode") && f != Name("CCITTFaxDecode") {
+			return stream, nil
+		}
+	}
+	pixels, err := r.DecodeStreamContext(ctx, stream)
+	if err != nil || len(pixels) != expected {
+		return stream, ctx.Err()
+	}
+	best := stream
+	bestSize := pdfStreamByteSize(ctx, best)
+	tryCandidate := func(filter Name, parms Dictionary, encoded []byte) {
+		cand := *stream
+		cand.Dictionary = maps.Clone(stream.Dictionary)
+		cand.Data = encoded
+		cand.Dictionary["Filter"] = filter
+		if parms != nil {
+			cand.Dictionary["DecodeParms"] = parms
+		} else {
+			delete(cand.Dictionary, "DecodeParms")
+		}
+		if err := r.applyExplicitCryptFilter(stream, &cand); err != nil {
+			return
+		}
+		if sz := pdfStreamByteSize(ctx, &cand); sz < bestSize {
+			best = &cand
+			bestSize = sz
+		}
+	}
+	var predBuf bytes.Buffer
+	predLimit := &optimizationBuffer{buffer: &predBuf, limit: min(len(best.Data)+256, optimizationBufferLimit)}
+	zw := optimizationCompressorLevel(predLimit, level)
+	prior := make([]byte, rowBytes)
+	rowFilters := [2][]byte{make([]byte, rowBytes+1), make([]byte, rowBytes+1)}
+	predOK := true
+	for start := 0; start < len(pixels); start += rowBytes {
+		if err := ctx.Err(); err != nil {
+			_ = zw.Close()
+			releaseOptimizationCompressorLevel(zw, level)
+			return nil, err
+		}
+		line := pixels[start : start+rowBytes]
+		selected, ferr := pdfPredictorFilterRow(ctx, line, prior, 1, &rowFilters)
+		if ferr != nil {
+			_ = zw.Close()
+			releaseOptimizationCompressorLevel(zw, level)
+			return nil, ferr
+		}
+		if _, werr := zw.Write(selected); werr != nil {
+			predOK = false
+			break
+		}
+		prior = line
+	}
+	if cerr := zw.Close(); cerr != nil {
+		predOK = false
+	}
+	releaseOptimizationCompressorLevel(zw, level)
+	if predOK && !predLimit.exceeded {
+		tryCandidate(Name("FlateDecode"), Dictionary{"Predictor": Integer(15), "Colors": Integer(1), "BitsPerComponent": Integer(1), "Columns": w}, predBuf.Bytes())
+	}
+	if g4, gerr := baseimage.EncodeFaxGroup4(ctx, pixels, int(w), int(h)); gerr == nil && len(g4) > 0 {
+		tryCandidate(Name("CCITTFaxDecode"), Dictionary{"K": Integer(-1), "Columns": w, "Rows": h}, g4)
+	} else if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if allowJBIG2 && int64(w)*int64(h) <= 16<<20 {
+		gray := image.NewGray(image.Rect(0, 0, int(w), int(h)))
+		for y := 0; y < int(h); y++ {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			srcRow := pixels[y*rowBytes : (y+1)*rowBytes]
+			dstRow := gray.Pix[y*gray.Stride : y*gray.Stride+int(w)]
+			for x := 0; x < int(w); x++ {
+				if srcRow[x>>3]&(0x80>>uint(x&7)) != 0 {
+					dstRow[x] = 255
+				}
+			}
+		}
+		var jbBuf bytes.Buffer
+		if jerr := jbig2.EncodeEmbeddedContext(ctx, &jbBuf, gray, nil); jerr == nil && jbBuf.Len() > 0 {
+			tryCandidate(Name("JBIG2Decode"), nil, jbBuf.Bytes())
+		} else if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 	}
 	return best, ctx.Err()

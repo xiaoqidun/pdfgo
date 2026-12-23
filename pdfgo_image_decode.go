@@ -196,6 +196,19 @@ type pngPrecisionImage struct {
 	image.Image
 }
 
+// JPEGFileOptions 配置原生JPEG直通提取选项
+// AllowPositiveCMYK允许无Decode或显式正相[0 1 ...]的DeviceCMYK/4通道ICCBased图像直通原始DCT码流，开启后输出码流保持正相CMYK极性（与Adobe反相约定相反，调用方须按正相极性处理）
+// AllowICCBased允许合规灰度/RGB/CMYK ICCBased色彩空间的JPEG图像直通原始DCT码流（拦截Lab、非默认Range与损坏ICC流）
+// EmbedICC在ICCBased直通时将PDF的ICCBased配置以标准APP2 ICC_PROFILE分片注入输出JPEG
+type JPEGFileOptions struct {
+	AllowPositiveCMYK bool
+	AllowICCBased     bool
+	EmbedICC          bool
+}
+
+// pngEncodeLevelCtxKey 在Context中传递PNG流式编码压缩级别
+type pngEncodeLevelCtxKey struct{}
+
 // pngNormalizedPaletteImage 统一八位精确调色板为非预乘颜色，保留索引PNG编码路径
 type pngNormalizedPaletteImage struct {
 	image.PalettedImage
@@ -368,6 +381,83 @@ func jpegCMYKEncodingImage(ctx context.Context, src *image.CMYK) (image.Image, e
 		}
 	}
 	return dst, ctx.Err()
+}
+
+// jpegICCProfileSegments 将原始ICC配置切分为标准APP2 ICC_PROFILE标记段
+// 入参: profile 原始ICC字节
+// 返回: [][]byte APP2标记段列表, bool 是否可合法分片
+func jpegICCProfileSegments(profile []byte) ([][]byte, bool) {
+	if len(profile) == 0 {
+		return nil, false
+	}
+	const maxChunk = 65519
+	count := (len(profile)-1)/maxChunk + 1
+	if count > 255 {
+		return nil, false
+	}
+	segments := make([][]byte, 0, count)
+	for seq := 1; seq <= count; seq++ {
+		start := (seq - 1) * maxChunk
+		end := min(start+maxChunk, len(profile))
+		chunk := profile[start:end]
+		segLen := 2 + 14 + len(chunk)
+		seg := make([]byte, 2+segLen)
+		seg[0], seg[1] = 0xff, 0xe2
+		binary.BigEndian.PutUint16(seg[2:4], uint16(segLen))
+		copy(seg[4:16], "ICC_PROFILE\x00")
+		seg[16] = byte(seq)
+		seg[17] = byte(count)
+		copy(seg[18:], chunk)
+		segments = append(segments, seg)
+	}
+	return segments, true
+}
+
+// jpegInjectAfterSOI 在JPEG的SOI标记后依次插入指定标记段并返回新切片
+// 入参: data 原始JPEG字节, segments 待插入的完整标记段
+// 返回: []byte 插入标记段后的JPEG字节
+func jpegInjectAfterSOI(data []byte, segments ...[]byte) []byte {
+	if len(data) < 2 {
+		return bytes.Clone(data)
+	}
+	extra := 0
+	for _, seg := range segments {
+		extra += len(seg)
+	}
+	out := make([]byte, len(data)+extra)
+	copy(out, data[:2])
+	pos := 2
+	for _, seg := range segments {
+		copy(out[pos:], seg)
+		pos += len(seg)
+	}
+	copy(out[pos:], data[2:])
+	return out
+}
+
+// withPNGEncodeLevel 将指定的PNG压缩等级绑定到Context
+// 入参: ctx 父级Context, level 压缩等级
+// 返回: context.Context 携带PNG压缩等级的Context
+func withPNGEncodeLevel(ctx context.Context, level int) context.Context {
+	level = normalizePNGEncodeLevel(level)
+	if ctx == nil || level == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, pngEncodeLevelCtxKey{}, level)
+}
+
+// pngEncodeLevelFromContext 从Context读取PNG压缩等级，未设置时返回fallback
+// 入参: ctx Context, fallback 默认等级
+// 返回: int 生效压缩等级
+func pngEncodeLevelFromContext(ctx context.Context, fallback int) int {
+	if ctx != nil {
+		if level, ok := ctx.Value(pngEncodeLevelCtxKey{}).(int); ok {
+			if norm := normalizePNGEncodeLevel(level); norm != 0 {
+				return norm
+			}
+		}
+	}
+	return fallback
 }
 
 // jpegAdobeMarker 构建四通道CMYK或YCCK的Adobe APP14标记
@@ -1475,7 +1565,7 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 				workers = 1
 			}
 			return gfxgo.EncodePNGContext(ctx, output, src, gfxgo.PNGEncodeOptions{
-				CompressionLevel: 5,
+				CompressionLevel: pngEncodeLevelFromContext(ctx, 5),
 				Workers:          workers,
 			})
 		}
@@ -1774,6 +1864,19 @@ func pngColorTypeFromKind(kind int) (gfxgo.PNGColorType, int, bool) {
 // 入参: ctx 取消Context, writer 输出流, bounds 图像边界, depth 位深, kind 颜色类型编号, palette 可选调色板, iccp 可选ICC配置, optimized 是否启用最高压缩级别
 // 返回: *gfxgo.PNGStreamEncoder 流式PNG编码器, error 参数或写入错误
 func newGFXPNGStreamEncoder(ctx context.Context, writer io.Writer, bounds image.Rectangle, depth, kind int, palette []color.NRGBA, iccp []byte, optimized bool) (*gfxgo.PNGStreamEncoder, error) {
+	level := 5
+	if optimized {
+		level = 9
+	} else {
+		level = pngEncodeLevelFromContext(ctx, level)
+	}
+	return newGFXPNGStreamEncoderLevel(ctx, writer, bounds, depth, kind, palette, iccp, level)
+}
+
+// newGFXPNGStreamEncoderLevel 按显式压缩级别创建gfxgo流式PNG编码器
+// 入参: ctx 取消Context, writer 输出流, bounds 图像边界, depth 位深, kind 颜色类型编号, palette 可选调色板, iccp 可选ICC配置, level zlib压缩级别
+// 返回: *gfxgo.PNGStreamEncoder 流式PNG编码器, error 参数或写入错误
+func newGFXPNGStreamEncoderLevel(ctx context.Context, writer io.Writer, bounds image.Rectangle, depth, kind int, palette []color.NRGBA, iccp []byte, level int) (*gfxgo.PNGStreamEncoder, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1788,9 +1891,9 @@ func newGFXPNGStreamEncoder(ctx context.Context, writer io.Writer, bounds image.
 	if err != nil || stride >= imageBufferLimit()/4 || stride > optimizationBufferLimit/4 {
 		return nil, fmt.Errorf("PNG row exceeds platform buffer range")
 	}
-	level := 5
-	if optimized {
-		level = 9
+	level = normalizePNGEncodeLevel(level)
+	if level == 0 {
+		level = 5
 	}
 	return gfxgo.NewPNGStreamEncoder(pngContextWriter{ctx: ctx, writer: writer}, gfxgo.PNGStreamOptions{
 		Width:            bounds.Dx(),
@@ -2844,10 +2947,18 @@ func (i *Image) JPEGFile() ([]byte, error) {
 }
 
 // JPEGFileContext 返回可直接复用的JPEG，移除显示元数据期间检查取消
-// 支持灰度、RGB及符合Adobe反相约定的四通道CMYK图像直通，不重编码像素
+// 支持灰度、RGB、exact-sRGB及符合Adobe反相约定的四通道CMYK图像直通，兼容显式默认Decode数组与级联流剥离
 // 入参: ctx 取消Context
 // 返回: []byte 未重编码的JPEG或空值, error 参数、编码或取消错误
 func (i *Image) JPEGFileContext(ctx context.Context) ([]byte, error) {
+	return i.JPEGFileWithOptions(ctx, JPEGFileOptions{})
+}
+
+// JPEGFileWithOptions 按指定直通选项返回可直接复用的原生JPEG码流，不重编码像素
+// 兼容显式默认Decode数组、exact-sRGB、正相CMYK直通及ICCBased配置APP2分片注入
+// 入参: ctx 取消Context, options 直通选项
+// 返回: []byte 未重编码的JPEG或空值, error 参数、编码或取消错误
+func (i *Image) JPEGFileWithOptions(ctx context.Context, options JPEGFileOptions) ([]byte, error) {
 	if ctx == nil || i == nil || i.Stream == nil {
 		return nil, fmt.Errorf("invalid image context")
 	}
@@ -2857,9 +2968,93 @@ func (i *Image) JPEGFileContext(ctx context.Context) ([]byte, error) {
 	if i.reader != nil && i.reader.isClosed() {
 		return nil, os.ErrClosed
 	}
+	if i.ImageMask {
+		return nil, nil
+	}
 	colorSpace := normalizeDeviceColorSpace(i.ColorSpace)
-	invertedCMYK := colorSpace == Name("DeviceCMYK") && i.isInvertedCMYKDecode()
-	if i.ImageMask || !invertedCMYK && (len(i.Decode) != 0 || colorSpace != Name("DeviceGray") && colorSpace != Name("DeviceRGB")) {
+	wantComp := 0
+	var iccRaw []byte
+	switch cs := colorSpace.(type) {
+	case Name:
+		switch cs {
+		case "DeviceGray":
+			if !i.isDefaultDecodeRange(1) {
+				return nil, nil
+			}
+			wantComp = 1
+		case "DeviceRGB":
+			if !i.isDefaultDecodeRange(3) {
+				return nil, nil
+			}
+			wantComp = 3
+		case "DeviceCMYK":
+			inverted := i.isInvertedCMYKDecode()
+			positive := !inverted && options.AllowPositiveCMYK && i.isDefaultDecodeRange(4)
+			if !inverted && !positive {
+				return nil, nil
+			}
+			wantComp = 4
+		default:
+			return nil, nil
+		}
+	case Array:
+		if len(cs) != 2 || cs[0] != Name("ICCBased") || i.reader == nil {
+			return nil, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		profStream, n, err := i.reader.iccProfileStream(cs)
+		if err != nil || profStream == nil || (n != 1 && n != 3 && n != 4) {
+			return nil, nil
+		}
+		if n != 3 && !options.AllowICCBased {
+			return nil, nil
+		}
+		switch n {
+		case 1:
+			if !i.isDefaultDecodeRange(1) {
+				return nil, nil
+			}
+		case 3:
+			if !i.isDefaultDecodeRange(3) {
+				return nil, nil
+			}
+		case 4:
+			inverted := i.isInvertedCMYKDecode()
+			positive := !inverted && options.AllowPositiveCMYK && i.isDefaultDecodeRange(4)
+			if !inverted && !positive {
+				return nil, nil
+			}
+		}
+		profile, perr := i.reader.readICCSourceSpaceContext(ctx, cs, i.effectiveColorSpace)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if perr != nil || profile == nil || profile.lab || profile.ranges != nil || profile.alternate != nil {
+			return nil, nil
+		}
+		exactSRGB := false
+		if n == 3 {
+			if intent, ierr := i.renderingIntent(); ierr == nil && intent != "AbsoluteColorimetric" && profile.exactSRGB8() {
+				exactSRGB = true
+			}
+		}
+		if !exactSRGB && !options.AllowICCBased {
+			return nil, nil
+		}
+		wantComp = int(n)
+		if options.AllowICCBased && options.EmbedICC {
+			raw, derr := i.reader.DecodeStreamContext(ctx, profStream)
+			if derr != nil {
+				return nil, derr
+			}
+			if len(raw) == 0 {
+				return nil, nil
+			}
+			iccRaw = raw
+		}
+	default:
 		return nil, nil
 	}
 	masked, err := i.HasMask()
@@ -2877,8 +3072,11 @@ func (i *Image) JPEGFileContext(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if frame.components != wantComp {
+		return nil, nil
+	}
 	reader := func() io.Reader { return bytes.NewReader(data) }
-	if invertedCMYK && frame.components == 4 && !tagged {
+	if wantComp == 4 && !tagged {
 		marker := jpegAdobeMarker(transform)
 		reader = func() io.Reader {
 			return io.MultiReader(bytes.NewReader(data[:2]), bytes.NewReader(marker), bytes.NewReader(data[2:]))
@@ -2897,30 +3095,96 @@ func (i *Image) JPEGFileContext(ctx context.Context) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if frame.components == 1 && colorSpace == Name("DeviceGray") || frame.components == 3 && colorSpace == Name("DeviceRGB") && transform == (config.ColorModel == color.YCbCrModel) {
-		if frame.displayMetadata {
-			return jpegDisplayFileContext(ctx, data)
+	switch wantComp {
+	case 1:
+	case 3:
+		if transform != (config.ColorModel == color.YCbCrModel) {
+			return nil, nil
 		}
-		return bytes.Clone(data), nil
+	case 4:
+		if config.ColorModel != color.CMYKModel {
+			return nil, nil
+		}
+	default:
+		return nil, nil
 	}
-	if invertedCMYK && frame.components == 4 && config.ColorModel == color.CMYKModel {
-		if frame.displayMetadata {
-			data, err = jpegDisplayFileContext(ctx, data)
-			if err != nil {
-				return nil, err
-			}
+	cleaned := false
+	if frame.displayMetadata {
+		data, err = jpegDisplayFileContext(ctx, data)
+		if err != nil {
+			return nil, err
 		}
-		if !tagged {
-			marker := jpegAdobeMarker(transform)
-			out := make([]byte, len(data)+len(marker))
-			copy(out, data[:2])
-			copy(out[2:], marker)
-			copy(out[2+len(marker):], data[2:])
-			return out, nil
-		}
-		return bytes.Clone(data), nil
+		cleaned = true
 	}
-	return nil, nil
+	var inject [][]byte
+	if wantComp == 4 && !tagged {
+		inject = append(inject, jpegAdobeMarker(transform))
+	}
+	if len(iccRaw) > 0 {
+		segs, ok := jpegICCProfileSegments(iccRaw)
+		if !ok {
+			return nil, nil
+		}
+		inject = append(inject, segs...)
+	}
+	if len(inject) > 0 {
+		return jpegInjectAfterSOI(data, inject...), nil
+	}
+	if cleaned {
+		return data, nil
+	}
+	return bytes.Clone(data), nil
+}
+
+// JPXFileContext 剥离外层无损流直接提取原生JPEG2000码流，不执行像素解码
+// 入参: ctx 取消Context
+// 返回: []byte 原生JPEG2000码流或空值, error 参数、流解码或取消错误
+func (i *Image) JPXFileContext(ctx context.Context) ([]byte, error) {
+	if ctx == nil || i == nil || i.Stream == nil {
+		return nil, fmt.Errorf("invalid image context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if i.reader != nil && i.reader.isClosed() {
+		return nil, os.ErrClosed
+	}
+	if i.ImageMask {
+		return nil, nil
+	}
+	data, _, err := i.encodedFileContext(ctx, "JPXDecode")
+	if err != nil {
+		return nil, err
+	}
+	if data == nil {
+		return nil, nil
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("empty JPEG2000 stream")
+	}
+	return bytes.Clone(data), nil
+}
+
+// isDefaultDecodeRange 判断Decode数组为空或等于各通道默认[0 1]映射范围
+// 入参: components 分量数
+// 返回: bool 是否为默认[0 1]映射
+func (i *Image) isDefaultDecodeRange(components int) bool {
+	if len(i.Decode) == 0 {
+		return true
+	}
+	if len(i.Decode) != components*2 {
+		return false
+	}
+	values, ok, err := i.optionalNumberArray(i.Decode, components*2)
+	if err != nil || !ok {
+		return false
+	}
+	for c := range components {
+		if values[c*2] != 0 || values[c*2+1] != 1 {
+			return false
+		}
+	}
+	return true
 }
 
 // isInvertedCMYKDecode 判断解码数组是否为标准四通道反相映射

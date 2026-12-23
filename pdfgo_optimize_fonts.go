@@ -27,13 +27,15 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	basefont "github.com/xiaoqidun/pdfgo/internal/base/font"
 )
 
-// compactTrueType 裁剪静态TrueType轮廓并移除失效点阵与辅助表，保留字形依赖与提示并同步loca/head表
+// compactTrueType 裁剪静态TrueType轮廓、压缩尾部未用hmtx/loca冗余并移除失效点阵与辅助表，保留字形依赖与提示
 // 入参: ctx 取消上下文, data 字体程序, glyphs 可寻址字形
 // 返回: []byte 更小的程序或原文, error 取消错误
 func compactTrueType(ctx context.Context, data []byte, glyphs []uint16) ([]byte, error) {
-	if len(data) < 12 || binary.BigEndian.Uint32(data) != 0x10000 {
+	if len(data) < 12 || (binary.BigEndian.Uint32(data) != 0x10000 && string(data[:4]) != "true") {
 		return data, nil
 	}
 	n := int(binary.BigEndian.Uint16(data[4:]))
@@ -47,8 +49,7 @@ func compactTrueType(ctx context.Context, data []byte, glyphs []uint16) ([]byte,
 			return data, nil
 		}
 		switch tag {
-		case "cmap", "head", "hhea", "hmtx", "maxp", "OS/2", "post", "name", "glyf", "loca", "cvt ", "fpgm", "prep", "gasp", "kern", "vhea", "vmtx", "DSIG", "hdmx", "LTSH", "VDMX", "GDEF", "GPOS", "GSUB", "BASE", "MATH", "meta", "PCLT", "FFTM", "STAT", "EBDT", "EBLC", "EBSC", "JSTF", "MERG":
-		default:
+		case "CFF ", "CFF2", "SVG ", "COLR", "CPAL", "sbix", "CBDT", "CBLC", "fvar", "gvar", "avar", "cvar", "HVAR", "MVAR", "VVAR", "bloc", "bdat":
 			return data, nil
 		}
 		table, err := fontTable(data, tag)
@@ -66,7 +67,7 @@ func compactTrueType(ctx context.Context, data []byte, glyphs []uint16) ([]byte,
 	}
 	count := int(binary.BigEndian.Uint16(maxp[4:]))
 	format := binary.BigEndian.Uint16(head[50:])
-	if format > 1 || len(loca) < (count+1)*(2+int(format)*2) {
+	if count == 0 || format > 1 || len(loca) < (count+1)*(2+int(format)*2) {
 		return data, nil
 	}
 	offsets := make([]int, count+1)
@@ -86,6 +87,7 @@ func compactTrueType(ctx context.Context, data []byte, glyphs []uint16) ([]byte,
 	}
 	keep := make([]bool, count)
 	queue := append([]uint16{0}, glyphs...)
+	maxKeep := 0
 	for len(queue) > 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -99,6 +101,9 @@ func compactTrueType(ctx context.Context, data []byte, glyphs []uint16) ([]byte,
 			continue
 		}
 		keep[id] = true
+		if id > maxKeep {
+			maxKeep = id
+		}
 		g := glyf[offsets[id]:offsets[id+1]]
 		if len(g) == 0 {
 			continue
@@ -139,11 +144,33 @@ func compactTrueType(ctx context.Context, data []byte, glyphs []uint16) ([]byte,
 			}
 		}
 	}
+	canTruncateTail := maxKeep+1 < count
+	if canTruncateTail {
+		for tag, table := range tables {
+			switch tag {
+			case "head", "hhea", "hmtx", "maxp", "loca", "glyf", "cvt ", "fpgm", "prep", "gasp", "name", "OS/2",
+				"DSIG", "EBDT", "EBLC", "EBSC", "hdmx", "LTSH", "VDMX", "JSTF", "MERG", "PCLT", "FFTM":
+			case "post":
+				if len(table) > 0 && (len(table) < 4 || binary.BigEndian.Uint32(table) != 0x00030000) {
+					canTruncateTail = false
+				}
+			default:
+				canTruncateTail = false
+			}
+			if !canTruncateTail {
+				break
+			}
+		}
+	}
+	outCount := count
+	if canTruncateTail {
+		outCount = maxKeep + 1
+	}
 	var compact []byte
-	newOffsets := make([]int, count+1)
-	for id := 0; id <= count; id++ {
+	newOffsets := make([]int, outCount+1)
+	for id := 0; id <= outCount; id++ {
 		newOffsets[id] = len(compact)
-		if id < count && keep[id] {
+		if id < outCount && keep[id] {
 			compact = append(compact, glyf[offsets[id]:offsets[id+1]]...)
 			if len(compact)%2 != 0 {
 				compact = append(compact, 0)
@@ -157,7 +184,7 @@ func compactTrueType(ctx context.Context, data []byte, glyphs []uint16) ([]byte,
 	if len(compact) <= 0x1fffe {
 		newFormat = 0
 	}
-	locations := make([]byte, 0, (count+1)*(2+int(newFormat)*2))
+	locations := make([]byte, 0, (outCount+1)*(2+int(newFormat)*2))
 	for _, off := range newOffsets {
 		if newFormat == 0 {
 			locations = binary.BigEndian.AppendUint16(locations, uint16(off/2))
@@ -166,10 +193,55 @@ func compactTrueType(ctx context.Context, data []byte, glyphs []uint16) ([]byte,
 		}
 	}
 	tables["glyf"], tables["loca"] = compact, locations
+	if outCount != count {
+		tables["maxp"] = bytes.Clone(maxp)
+		binary.BigEndian.PutUint16(tables["maxp"][4:], uint16(outCount))
+	}
+	if hhea, hmtx := tables["hhea"], tables["hmtx"]; len(hhea) >= 36 && len(hmtx) > 0 {
+		origMetrics := int(binary.BigEndian.Uint16(hhea[34:]))
+		if origMetrics > 0 && origMetrics <= count && len(hmtx) >= origMetrics*4+(count-origMetrics)*2 {
+			adv := make([]uint16, outCount)
+			lsb := make([]int16, outCount)
+			lastAdv := binary.BigEndian.Uint16(hmtx[(origMetrics-1)*4:])
+			for id := 0; id < outCount; id++ {
+				if id < origMetrics {
+					adv[id] = binary.BigEndian.Uint16(hmtx[id*4:])
+					lsb[id] = int16(binary.BigEndian.Uint16(hmtx[id*4+2:]))
+				} else {
+					adv[id] = lastAdv
+					lsb[id] = int16(binary.BigEndian.Uint16(hmtx[origMetrics*4+(id-origMetrics)*2:]))
+				}
+				if !keep[id] {
+					lsb[id] = 0
+				}
+			}
+			tailAdv := adv[maxKeep]
+			for id := maxKeep + 1; id < outCount; id++ {
+				adv[id] = tailAdv
+			}
+			newMetrics := outCount
+			for newMetrics > 1 && adv[newMetrics-1] == adv[newMetrics-2] {
+				newMetrics--
+			}
+			newHMTX := make([]byte, newMetrics*4+(outCount-newMetrics)*2)
+			for id := 0; id < newMetrics; id++ {
+				binary.BigEndian.PutUint16(newHMTX[id*4:], adv[id])
+				binary.BigEndian.PutUint16(newHMTX[id*4+2:], uint16(lsb[id]))
+			}
+			for id := newMetrics; id < outCount; id++ {
+				binary.BigEndian.PutUint16(newHMTX[newMetrics*4+(id-newMetrics)*2:], uint16(lsb[id]))
+			}
+			if len(newHMTX) < len(hmtx) || outCount != count {
+				tables["hmtx"] = newHMTX
+				tables["hhea"] = bytes.Clone(hhea)
+				binary.BigEndian.PutUint16(tables["hhea"][34:], uint16(newMetrics))
+			}
+		}
+	}
 	tables["head"] = bytes.Clone(head)
 	binary.BigEndian.PutUint16(tables["head"][50:], newFormat)
 	clear(tables["head"][8:12])
-	for _, tag := range []string{"DSIG", "EBDT", "EBLC", "EBSC", "hdmx", "LTSH", "VDMX", "JSTF", "MERG"} {
+	for _, tag := range []string{"DSIG", "EBDT", "EBLC", "EBSC", "hdmx", "LTSH", "VDMX", "JSTF", "MERG", "PCLT", "FFTM"} {
 		delete(tables, tag)
 	}
 	tableCount := len(tables)
@@ -180,7 +252,7 @@ func compactTrueType(ctx context.Context, data []byte, glyphs []uint16) ([]byte,
 	searchRange := 1 << (entrySelector + 4)
 	rangeShift := tableCount*16 - searchRange
 	out := make([]byte, 12+tableCount*16)
-	binary.BigEndian.PutUint32(out, 0x10000)
+	copy(out[:4], data[:4])
 	binary.BigEndian.PutUint16(out[4:], uint16(tableCount))
 	binary.BigEndian.PutUint16(out[6:], uint16(searchRange))
 	binary.BigEndian.PutUint16(out[8:], uint16(entrySelector))
@@ -207,6 +279,78 @@ func compactTrueType(ctx context.Context, data []byte, glyphs []uint16) ([]byte,
 		return data, ctx.Err()
 	}
 	return out, ctx.Err()
+}
+
+// compactCFF 调用basefont.SubsetCFF对裸CFF或OpenType CFF字体执行字形与子程序子集化
+// 对于CID-keyed CFF自动经Charset将CID转换为CharStrings GID后裁剪，保持原GID不变
+// 入参: ctx 取消Context, data 源CFF或OTF字节, glyphs 已使用的CID或GID列表, isCID 是否按CID寻址
+// 返回: []byte 更小的子集程序或原文, error 取消错误
+func compactCFF(ctx context.Context, data []byte, glyphs []uint16, isCID bool) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(data) < 4 {
+		return data, nil
+	}
+	var cffBytes []byte
+	if data[0] == 1 {
+		cffBytes = data
+	} else if len(data) >= 12 && string(data[:4]) == "OTTO" {
+		n := int(binary.BigEndian.Uint16(data[4:]))
+		if n == 0 || n > (len(data)-12)/16 {
+			return data, nil
+		}
+		for i := 0; i < n; i++ {
+			tag := string(data[12+i*16 : 16+i*16])
+			switch tag {
+			case "COLR", "CPAL", "SVG ", "fvar", "CFF2", "sbix", "CBDT", "CBLC", "gvar", "avar", "cvar", "HVAR", "MVAR", "VVAR", "bloc", "bdat":
+				return data, nil
+			}
+		}
+		table, err := fontTable(data, "CFF ")
+		if err != nil || len(table) < 4 {
+			return data, nil
+		}
+		cffBytes = table
+	} else {
+		return data, nil
+	}
+	gids := glyphs
+	if isCID {
+		dict, _, chars, err := cffFontData(ctx, cffBytes)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return data, nil
+		}
+		if _, hasROS := dict[1230]; hasROS {
+			charset, err := cffCharset(ctx, cffBytes, dict, len(chars))
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return data, nil
+			}
+			cidToGID := make(map[uint16]uint16, len(charset))
+			for gid, cid := range charset {
+				cidToGID[cid] = uint16(gid)
+			}
+			mapped := make([]uint16, 0, len(glyphs)+1)
+			mapped = append(mapped, 0)
+			for _, cid := range glyphs {
+				if gid, ok := cidToGID[cid]; ok {
+					mapped = append(mapped, gid)
+				}
+			}
+			gids = mapped
+		}
+	}
+	sub, err := basefont.SubsetCFF(data, 0, gids)
+	if err != nil || len(sub) >= len(data) {
+		return data, ctx.Err()
+	}
+	return sub, ctx.Err()
 }
 
 // fontChecksum 计算四字节对齐的SFNT校验和
@@ -420,7 +564,10 @@ func (r *Reader) optimizedFontNamesCOW(value Object, tags map[Reference]string, 
 					}
 				}
 			}
-			ref, _ := descriptor["FontFile2"].(Reference)
+			ref, ok := descriptor["FontFile2"].(Reference)
+			if !ok {
+				ref, _ = descriptor["FontFile3"].(Reference)
+			}
 			if canonical, ok := aliases[ref]; ok {
 				ref = canonical
 			}
@@ -490,12 +637,12 @@ func (r *Reader) resolveOptimizationObject(value Object, metadata map[Reference]
 	}
 }
 
-// classifyType0Font 判断Type0字体及其后代是否为Identity收集目标或Stream映射字体
+// classifyType0Font 判断Type0字体及其后代是否为Identity收集目标或Stream映射字体，支持CIDFontType2与CIDFontType0(CFF/OpenType)
 // 入参: type0 Type0字体字典, desc 后代CIDFont字典, metadata 对象属性, cached 原有缓存
 // 返回: isIdentity 是否按Identity收集, isStream 是否为CIDToGIDMap流, ok 结构及引用是否有效
 func (r *Reader) classifyType0Font(type0, desc Dictionary, metadata map[Reference]Object, cached map[Reference]bool) (isIdentity, isStream, ok bool) {
 	subtype, _, err := r.resolveOptimizationObject(desc["Subtype"], metadata, cached)
-	if err != nil || subtype != Name("CIDFontType2") {
+	if err != nil || (subtype != Name("CIDFontType2") && subtype != Name("CIDFontType0")) {
 		return false, false, false
 	}
 	encoding, _, err := r.resolveOptimizationObject(type0["Encoding"], metadata, cached)
@@ -504,6 +651,12 @@ func (r *Reader) classifyType0Font(type0, desc Dictionary, metadata map[Referenc
 	}
 	mapping, _, err := r.resolveOptimizationObject(desc["CIDToGIDMap"], nil, cached)
 	if err != nil {
+		return false, false, false
+	}
+	if subtype == Name("CIDFontType0") {
+		if (mapping == nil || mapping == Name("Identity")) && (encoding == Name("Identity-H") || encoding == Name("Identity-V")) {
+			return true, false, true
+		}
 		return false, false, false
 	}
 	if _, ok := mapping.(*Stream); ok {
@@ -515,7 +668,146 @@ func (r *Reader) classifyType0Font(type0, desc Dictionary, metadata map[Referenc
 	return false, false, false
 }
 
-// optimizationFontGlyphs 收集CID字体可寻址及Identity内容流用字，合并共享程序，异常时保守跳过
+// fontDescriptorProgramRef 返回字体描述符中可子集化的内嵌程序引用（FontFile2或合规CFF/OpenType FontFile3）
+// 入参: dict 字体字典, metadata 对象属性, cached 原有缓存
+// 返回: Reference 程序流引用, Name 字段名, Name 流子类型, bool 是否匹配
+func (r *Reader) fontDescriptorProgramRef(dict Dictionary, metadata map[Reference]Object, cached map[Reference]bool) (Reference, Name, Name, bool) {
+	descriptor, _, err := r.resolveOptimizationObject(dict["FontDescriptor"], metadata, cached)
+	if err != nil {
+		return Reference{}, "", "", false
+	}
+	descDict, ok := descriptor.(Dictionary)
+	if !ok {
+		return Reference{}, "", "", false
+	}
+	if ref, ok := descDict["FontFile2"].(Reference); ok {
+		return ref, "FontFile2", "", true
+	}
+	if ref, ok := descDict["FontFile3"].(Reference); ok {
+		subObj, _, serr := r.resolveOptimizationObject(ref, metadata, cached)
+		if serr != nil {
+			return Reference{}, "", "", false
+		}
+		var subDict Dictionary
+		switch v := subObj.(type) {
+		case Dictionary:
+			subDict = v
+		case *Stream:
+			if v != nil {
+				subDict = v.Dictionary
+			}
+		}
+		if subDict == nil {
+			return Reference{}, "", "", false
+		}
+		subVal, _, serr := r.resolveOptimizationObject(subDict["Subtype"], metadata, cached)
+		if serr != nil {
+			return Reference{}, "", "", false
+		}
+		subName, ok := subVal.(Name)
+		if ok && (subName == "CIDFontType0C" || subName == "OpenType" || subName == "Type1C") {
+			return ref, "FontFile3", subName, true
+		}
+	}
+	return Reference{}, "", "", false
+}
+
+// type1CCodeToGID 解析Type1C字体字典的Encoding/Differences与内嵌CFF表建立单字节字符码到GID映射
+// 入参: ctx 取消Context, dict Type1字体字典, fontRef FontFile3流引用, metadata 对象属性, cached 原有缓存
+// 返回: [256]uint16 字符码到GID映射, [256]bool 有效位图, bool 是否成功解析
+func (r *Reader) type1CCodeToGID(ctx context.Context, dict Dictionary, fontRef Reference, metadata map[Reference]Object, cached map[Reference]bool) ([256]uint16, [256]bool, bool) {
+	var codeGID [256]uint16
+	var valid [256]bool
+	var encName Name
+	var diffs map[uint32]string
+	if dict["Encoding"] != nil {
+		encVal, _, err := r.resolveOptimizationObject(dict["Encoding"], metadata, cached)
+		if err != nil {
+			return codeGID, valid, false
+		}
+		switch v := encVal.(type) {
+		case Name:
+			encName = v
+		case Dictionary:
+			if v["BaseEncoding"] != nil {
+				baseVal, _, err := r.resolveOptimizationObject(v["BaseEncoding"], metadata, cached)
+				if err != nil {
+					return codeGID, valid, false
+				}
+				if bn, ok := baseVal.(Name); ok {
+					encName = bn
+				} else if baseVal != nil {
+					return codeGID, valid, false
+				}
+			}
+			if v["Differences"] != nil {
+				arrVal, _, err := r.resolveOptimizationObject(v["Differences"], metadata, cached)
+				if err != nil {
+					return codeGID, valid, false
+				}
+				arr, ok := arrVal.(Array)
+				if !ok {
+					return codeGID, valid, false
+				}
+				diffs = make(map[uint32]string)
+				code := 256
+				for _, item := range arr {
+					resolved, _, err := r.resolveOptimizationObject(item, metadata, cached)
+					if err != nil {
+						return codeGID, valid, false
+					}
+					switch entry := resolved.(type) {
+					case Integer:
+						if entry < 0 || entry > 255 {
+							return codeGID, valid, false
+						}
+						code = int(entry)
+					case Name:
+						if code > 255 {
+							return codeGID, valid, false
+						}
+						diffs[uint32(code)] = string(entry)
+						code++
+					default:
+						return codeGID, valid, false
+					}
+				}
+			}
+		default:
+			if encVal != nil {
+				return codeGID, valid, false
+			}
+		}
+	}
+	obj, err := r.Object(fontRef)
+	if !cached[fontRef] {
+		r.cache.delete(fontRef)
+	}
+	if err != nil {
+		return codeGID, valid, false
+	}
+	stream, ok := obj.(*Stream)
+	if !ok {
+		return codeGID, valid, false
+	}
+	raw, err := r.optimizationFontData(ctx, stream, optimizationBufferLimit)
+	if err != nil {
+		return codeGID, valid, false
+	}
+	mapping, _, err := cffFontMappingWithGlyphMap(ctx, raw, false, encName, diffs, Name("Type1C"), nil)
+	if err != nil {
+		return codeGID, valid, false
+	}
+	for code, gid := range mapping {
+		if code < 256 {
+			codeGID[code] = gid
+			valid[code] = true
+		}
+	}
+	return codeGID, valid, true
+}
+
+// optimizationFontGlyphs 收集CID字体(TrueType/CFF/OpenType)与Type1C字体的可寻址及内容流用字，合并共享程序，异常时保守跳过
 // 入参: ctx 取消上下文, metadata 对象属性, cached 原有缓存
 // 返回: map[Reference][]uint16 字体程序用字, error 读取或取消错误
 func (r *Reader) optimizationFontGlyphs(ctx context.Context, metadata map[Reference]Object, cached map[Reference]bool) (map[Reference][]uint16, error) {
@@ -523,6 +815,7 @@ func (r *Reader) optimizationFontGlyphs(ctx context.Context, metadata map[Refere
 	unsafe := make(map[Reference]bool)
 	other := make(map[Reference]bool)
 	identityFonts := make(map[Reference]bool)
+	type1CFonts := make(map[Reference]bool)
 	claimedCID := make(map[Reference]bool)
 	needAppearances := false
 	resolve := func(value Object, stream bool) (Object, error) {
@@ -534,15 +827,7 @@ func (r *Reader) optimizationFontGlyphs(ctx context.Context, metadata map[Refere
 		return obj, err
 	}
 	fontFileRef := func(dict Dictionary) (Reference, bool) {
-		descriptor, err := resolve(dict["FontDescriptor"], false)
-		if err != nil {
-			return Reference{}, false
-		}
-		descDict, ok := descriptor.(Dictionary)
-		if !ok {
-			return Reference{}, false
-		}
-		ref, ok := descDict["FontFile2"].(Reference)
+		ref, _, _, ok := r.fontDescriptorProgramRef(dict, metadata, cached)
 		return ref, ok
 	}
 	var scanType0 func(Object, int)
@@ -570,30 +855,43 @@ func (r *Reader) optimizationFontGlyphs(ctx context.Context, metadata map[Refere
 					}
 				}
 			}
-			if subtype, err := resolve(v["Subtype"], false); err == nil && subtype == Name("Type0") {
-				if arrVal, err := resolve(v["DescendantFonts"], false); err == nil {
-					if arr, ok := arrVal.(Array); ok && len(arr) == 1 {
-						descRef, isRef := arr[0].(Reference)
-						if descVal, err := resolve(arr[0], false); err == nil {
-							if descDict, ok := descVal.(Dictionary); ok {
-								if fontRef, ok := fontFileRef(descDict); ok {
-									if used[fontRef] == nil {
-										used[fontRef] = map[uint16]bool{0: true}
-									}
-									isIdentity, isStream, valid := r.classifyType0Font(v, descDict, metadata, cached)
-									if !valid {
-										unsafe[fontRef] = true
-									} else if isIdentity {
-										identityFonts[fontRef] = true
-										if isRef {
-											claimedCID[descRef] = true
+			if subtype, err := resolve(v["Subtype"], false); err == nil {
+				if subtype == Name("Type0") {
+					if arrVal, err := resolve(v["DescendantFonts"], false); err == nil {
+						if arr, ok := arrVal.(Array); ok && len(arr) == 1 {
+							descRef, isRef := arr[0].(Reference)
+							if descVal, err := resolve(arr[0], false); err == nil {
+								if descDict, ok := descVal.(Dictionary); ok {
+									if fontRef, keyName, fileSub, ok := r.fontDescriptorProgramRef(descDict, metadata, cached); ok {
+										if used[fontRef] == nil {
+											used[fontRef] = map[uint16]bool{0: true}
 										}
-									} else if !isStream {
-										unsafe[fontRef] = true
+										if keyName == "FontFile3" && fileSub == "Type1C" {
+											unsafe[fontRef] = true
+										} else {
+											isIdentity, isStream, valid := r.classifyType0Font(v, descDict, metadata, cached)
+											if !valid {
+												unsafe[fontRef] = true
+											} else if isIdentity {
+												identityFonts[fontRef] = true
+												if isRef {
+													claimedCID[descRef] = true
+												}
+											} else if !isStream {
+												unsafe[fontRef] = true
+											}
+										}
 									}
 								}
 							}
 						}
+					}
+				} else if subtype == Name("Type1") {
+					if fontRef, keyName, fileSub, ok := r.fontDescriptorProgramRef(v, metadata, cached); ok && keyName == "FontFile3" && fileSub == "Type1C" {
+						if used[fontRef] == nil {
+							used[fontRef] = map[uint16]bool{0: true}
+						}
+						type1CFonts[fontRef] = true
 					}
 				}
 			}
@@ -607,6 +905,11 @@ func (r *Reader) optimizationFontGlyphs(ctx context.Context, metadata map[Refere
 			return nil, err
 		}
 		scanType0(value, 0)
+	}
+	for ref := range type1CFonts {
+		if identityFonts[ref] {
+			unsafe[ref] = true
+		}
 	}
 	var walk func(Object, int, bool)
 	walk = func(value Object, depth int, skipClaimed bool) {
@@ -624,22 +927,25 @@ func (r *Reader) optimizationFontGlyphs(ctx context.Context, metadata map[Refere
 			walk(v.Dictionary, depth+1, false)
 		case Dictionary:
 			if !skipClaimed {
-				if ref, ok := fontFileRef(v); ok {
+				if ref, keyName, fileSub, ok := r.fontDescriptorProgramRef(v, metadata, cached); ok {
 					if used[ref] == nil {
 						used[ref] = map[uint16]bool{0: true}
 					}
 					subtype, subErr := resolve(v["Subtype"], false)
-					mapping, err := resolve(v["CIDToGIDMap"], true)
-					stream, ok := mapping.(*Stream)
-					if subErr != nil || subtype != Name("CIDFontType2") || err != nil || !ok {
-						unsafe[ref] = true
+					if subErr == nil && subtype == Name("Type1") && keyName == "FontFile3" && fileSub == "Type1C" && type1CFonts[ref] {
 					} else {
-						data, err := r.optimizationFontData(ctx, stream, 131072)
-						if err != nil || len(data)%2 != 0 {
+						mapping, err := resolve(v["CIDToGIDMap"], true)
+						stream, ok := mapping.(*Stream)
+						if subErr != nil || subtype != Name("CIDFontType2") || keyName != "FontFile2" || err != nil || !ok {
 							unsafe[ref] = true
 						} else {
-							for i := 0; i < len(data); i += 2 {
-								used[ref][binary.BigEndian.Uint16(data[i:])] = true
+							data, err := r.optimizationFontData(ctx, stream, 131072)
+							if err != nil || len(data)%2 != 0 {
+								unsafe[ref] = true
+							} else {
+								for i := 0; i < len(data); i += 2 {
+									used[ref][binary.BigEndian.Uint16(data[i:])] = true
+								}
 							}
 						}
 					}
@@ -648,7 +954,7 @@ func (r *Reader) optimizationFontGlyphs(ctx context.Context, metadata map[Refere
 			subVal, subErr := resolve(v["Subtype"], false)
 			inlineType0 := subErr == nil && subVal == Name("Type0")
 			for key, item := range v {
-				if key == "FontFile2" {
+				if key == "FontFile2" || key == "FontFile3" {
 					continue
 				}
 				if inlineType0 && key == "DescendantFonts" {
@@ -679,13 +985,16 @@ func (r *Reader) optimizationFontGlyphs(ctx context.Context, metadata map[Refere
 		for ref := range identityFonts {
 			unsafe[ref] = true
 		}
+		for ref := range type1CFonts {
+			unsafe[ref] = true
+		}
 	}
 	targets := make(map[Reference]bool)
 	hasCandidate := false
 	for ref := range used {
 		if !unsafe[ref] && !other[ref] {
 			hasCandidate = true
-			if identityFonts[ref] {
+			if identityFonts[ref] || type1CFonts[ref] {
 				targets[ref] = true
 			}
 		}
@@ -708,7 +1017,7 @@ func (r *Reader) optimizationFontGlyphs(ctx context.Context, metadata map[Refere
 	return result, ctx.Err()
 }
 
-// markFontDescriptorUnsafe 将字体字典描述符中的FontFile2流引用标为不可裁剪
+// markFontDescriptorUnsafe 将字体字典描述符中的FontFile2与FontFile3流引用标为不可裁剪
 // 入参: dict 字体字典, metadata 对象属性, cached 原有缓存, unsafe 不安全集合
 // 返回: error 描述符解析或引用结构异常错误
 func (r *Reader) markFontDescriptorUnsafe(dict Dictionary, metadata map[Reference]Object, cached map[Reference]bool, unsafe map[Reference]bool) error {
@@ -726,12 +1035,14 @@ func (r *Reader) markFontDescriptorUnsafe(dict Dictionary, metadata map[Referenc
 	if !ok {
 		return fmt.Errorf("invalid font descriptor")
 	}
-	if fdDict["FontFile2"] != nil {
-		ref, ok := fdDict["FontFile2"].(Reference)
-		if !ok {
-			return fmt.Errorf("invalid font program reference")
+	for _, key := range []Name{"FontFile2", "FontFile3"} {
+		if fdDict[key] != nil {
+			ref, ok := fdDict[key].(Reference)
+			if !ok {
+				return fmt.Errorf("invalid font program reference")
+			}
+			unsafe[ref] = true
 		}
-		unsafe[ref] = true
 	}
 	return nil
 }
@@ -1027,65 +1338,82 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 		obj, _, err := r.resolveOptimizationObject(value, metadata, cached)
 		return obj, err
 	}
-	resolveFontTarget := func(fontObj Object) (Reference, bool, bool) {
+	type type1CMapCache struct {
+		gid   [256]uint16
+		valid [256]bool
+		ok    bool
+	}
+	type1CCache := make(map[uintptr]*type1CMapCache)
+	type fontState struct {
+		ref     Reference
+		type1C  *type1CMapCache
+		unknown bool
+	}
+	resolveFontTarget := func(fontObj Object) (fontState, bool) {
 		val, err := resolveMeta(fontObj)
 		if err != nil {
-			return Reference{}, false, false
+			return fontState{}, false
 		}
 		dict, ok := val.(Dictionary)
 		if !ok {
-			return Reference{}, false, false
+			return fontState{}, false
 		}
 		subtype, err := resolveMeta(dict["Subtype"])
 		if err != nil {
-			return Reference{}, false, false
+			return fontState{}, false
+		}
+		if subtype == Name("Type1") {
+			ref, keyName, fileSub, found := r.fontDescriptorProgramRef(dict, metadata, cached)
+			if !found || keyName != "FontFile3" || fileSub != "Type1C" || !targets[ref] {
+				return fontState{}, true
+			}
+			ptr := reflect.ValueOf(dict).Pointer()
+			entry, cachedOK := type1CCache[ptr]
+			if !cachedOK {
+				g, v, ok := r.type1CCodeToGID(ctx, dict, ref, metadata, cached)
+				entry = &type1CMapCache{gid: g, valid: v, ok: ok}
+				type1CCache[ptr] = entry
+			}
+			if !entry.ok {
+				unsafe[ref] = true
+				return fontState{}, true
+			}
+			return fontState{ref: ref, type1C: entry}, true
 		}
 		if subtype != Name("Type0") {
-			return Reference{}, false, true
+			return fontState{}, true
 		}
 		arrVal, err := resolveMeta(dict["DescendantFonts"])
 		if err != nil {
-			return Reference{}, false, false
+			return fontState{}, false
 		}
 		arr, ok := arrVal.(Array)
 		if !ok || len(arr) != 1 {
-			return Reference{}, false, true
+			return fontState{}, true
 		}
 		descVal, err := resolveMeta(arr[0])
 		if err != nil {
-			return Reference{}, false, false
+			return fontState{}, false
 		}
 		descDict, ok := descVal.(Dictionary)
 		if !ok {
-			return Reference{}, false, true
+			return fontState{}, true
 		}
-		fdVal, err := resolveMeta(descDict["FontDescriptor"])
-		if err != nil {
-			return Reference{}, false, false
-		}
-		fdDict, ok := fdVal.(Dictionary)
-		if !ok {
-			return Reference{}, false, true
-		}
-		ref, ok := fdDict["FontFile2"].(Reference)
-		if !ok || !targets[ref] {
-			return Reference{}, false, true
+		ref, _, _, found := r.fontDescriptorProgramRef(descDict, metadata, cached)
+		if !found || !targets[ref] {
+			return fontState{}, true
 		}
 		isIdentity, isStream, valid := r.classifyType0Font(dict, descDict, metadata, cached)
 		if !valid {
-			return Reference{}, false, false
+			return fontState{}, false
 		}
 		if isIdentity {
-			return ref, true, true
+			return fontState{ref: ref}, true
 		}
 		if isStream {
-			return Reference{}, false, true
+			return fontState{}, true
 		}
-		return Reference{}, false, false
-	}
-	type fontState struct {
-		ref     Reference
-		unknown bool
+		return fontState{}, false
 	}
 	type formVisitKey struct {
 		form  Reference
@@ -1297,11 +1625,19 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 			if state.ref.Number == 0 {
 				return nil
 			}
+			glyphs := used[state.ref]
+			if state.type1C != nil {
+				for _, b := range raw {
+					if state.type1C.valid[b] {
+						glyphs[state.type1C.gid[b]] = true
+					}
+				}
+				return nil
+			}
 			if len(raw)%2 != 0 {
 				unsafe[state.ref] = true
 				return nil
 			}
-			glyphs := used[state.ref]
 			for i := 0; i < len(raw); i += 2 {
 				glyphs[uint16(raw[i])<<8|uint16(raw[i+1])] = true
 			}
@@ -1343,16 +1679,12 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 					state = fontState{unknown: true}
 					return nil
 				}
-				ref, isTarget, valid := resolveFontTarget(fontObj)
+				nextState, valid := resolveFontTarget(fontObj)
 				if !valid {
 					state = fontState{unknown: true}
 					return nil
 				}
-				if isTarget {
-					state = fontState{ref: ref}
-				} else {
-					state = fontState{}
-				}
+				state = nextState
 			case "gs":
 				if len(op.Operands) != 1 || resources == nil {
 					state = fontState{unknown: true}
@@ -1398,16 +1730,12 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 					state = fontState{unknown: true}
 					return nil
 				}
-				ref, isTarget, valid := resolveFontTarget(fontArr[0])
+				nextState, valid := resolveFontTarget(fontArr[0])
 				if !valid {
 					state = fontState{unknown: true}
 					return nil
 				}
-				if isTarget {
-					state = fontState{ref: ref}
-				} else {
-					state = fontState{}
-				}
+				state = nextState
 			case "Tj", "'":
 				if len(op.Operands) < 1 {
 					return nil
@@ -1917,7 +2245,7 @@ func (r *Reader) optimizationFontData(ctx context.Context, stream *Stream, limit
 	return data, ctx.Err()
 }
 
-// optimizeFontStream 裁剪可完整确认映射的字体，保留原流加密策略及其他属性
+// optimizeFontStream 裁剪可完整确认映射的TrueType或CFF/OpenType字体，保留原流加密策略及其他属性
 // 入参: ctx 取消上下文, stream 字体流, glyphs 可寻址字形
 // 返回: *Stream 更小的字体流, error 取消错误
 func (r *Reader) optimizeFontStream(ctx context.Context, stream *Stream, glyphs []uint16) (*Stream, error) {
@@ -1925,7 +2253,15 @@ func (r *Reader) optimizeFontStream(ctx context.Context, stream *Stream, glyphs 
 	if err != nil {
 		return stream, ctx.Err()
 	}
-	compact, err := compactTrueType(ctx, data, glyphs)
+	subtype, _ := r.Resolve(stream.Dictionary["Subtype"])
+	isCFFStream := subtype == Name("CIDFontType0C") || subtype == Name("Type1C") || subtype == Name("OpenType") && len(data) >= 4 && string(data[:4]) == "OTTO" || len(data) >= 4 && (data[0] == 1 || string(data[:4]) == "OTTO")
+	var compact []byte
+	if isCFFStream {
+		isCID := subtype != Name("Type1C")
+		compact, err = compactCFF(ctx, data, glyphs, isCID)
+	} else {
+		compact, err = compactTrueType(ctx, data, glyphs)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1943,7 +2279,11 @@ func (r *Reader) optimizeFontStream(ctx context.Context, stream *Stream, glyphs 
 	result.Dictionary = maps.Clone(stream.Dictionary)
 	result.Data = encoded
 	result.compressed = true
-	result.Dictionary["Length1"] = Integer(len(compact))
+	if !isCFFStream {
+		result.Dictionary["Length1"] = Integer(len(compact))
+	} else {
+		delete(result.Dictionary, "Length1")
+	}
 	result.Dictionary["Filter"] = Name("FlateDecode")
 	delete(result.Dictionary, "DecodeParms")
 	if err := r.applyExplicitCryptFilter(stream, &result); err != nil {

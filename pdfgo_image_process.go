@@ -233,9 +233,29 @@ type imageUnwrapper interface {
 	Unwrap() image.Image
 }
 
+// PNGEncodeOptions 配置PDF图像直出PNG时的压缩等级、广色域ICC保留与色键tRNS透明块策略
+// CompressionLevel为0或-1时使用默认压缩等级并允许零重压IDAT直通，1至9为压缩等级，-2表示无压缩
+// PreserveICC为真时对合规灰度/RGB ICCBased图像保留原始分量并嵌入PNG iCCP块，避免色域裁剪
+// AllowTRNS为真时对色键Mask图像优先写出PNG tRNS透明块而非展开为32位RGBA
+type PNGEncodeOptions struct {
+	CompressionLevel int
+	PreserveICC      bool
+	AllowTRNS        bool
+}
+
 // pngDirectReader 包装bytes.Reader并实现io.ByteReader，确保zlib精确计数消耗字节不超读
 type pngDirectReader struct {
 	r *bytes.Reader
+}
+
+// pngTRNSInjectWriter 在首个IDAT块之前流式插入灰度或真彩色tRNS块，随后零拷贝透传底层写入
+type pngTRNSInjectWriter struct {
+	dst  io.Writer
+	trns []byte
+	buf  []byte
+	pos  int
+	done bool
+	err  error
 }
 
 // pngDirectSpec 描述满足零重压IDAT直通或无预测器流式直喂的PDF图像格式参数
@@ -247,6 +267,7 @@ type pngDirectSpec struct {
 	plte       []byte
 	palette    []color.NRGBA
 	iccp       []byte
+	trns       []byte
 }
 
 // imageResampleRowReader 为8位1/3/4通道重采样源提供2行滚动缓存与预计算水平映射的零虚调用整行读取器
@@ -601,6 +622,200 @@ func validateFlateRawImageStream(ctx context.Context, raw []byte, expectedBytes,
 		return false, nil
 	}
 	return true, nil
+}
+
+// normalizePNGEncodeLevel 归一化PNG编码压缩级别，0与-1均视为默认（0），-2为无压缩，其余映射至1至9
+// 入参: level 原始压缩级别
+// 返回: int 归一化压缩级别
+func normalizePNGEncodeLevel(level int) int {
+	if level == gfxgo.PNGNoCompression {
+		return gfxgo.PNGNoCompression
+	}
+	if level <= 0 {
+		return 0
+	}
+	if level > 9 {
+		return 9
+	}
+	return level
+}
+
+// packDirectPNGRow 将已解码的原始颜色样本行打包为PNG扫描线字节布局，支持灰度、真彩与索引样本
+// 入参: dst 目标扫描线缓冲, samples 原始样本图像, y 行号, width 图像宽度, bits 位深, kind PNG颜色类型
+// 返回: bool 是否成功打包该样本类型
+func packDirectPNGRow(dst []byte, samples image.Image, y, width, bits, kind int) bool {
+	b := samples.Bounds()
+	if b.Dx() != width || y < 0 || y >= b.Dy() {
+		return false
+	}
+	sy := b.Min.Y + y
+	switch kind {
+	case 0, 3:
+		switch s := samples.(type) {
+		case *packedGrayImage:
+			if s.depth != bits {
+				return false
+			}
+			off := y * s.stride
+			if off+len(dst) > len(s.data) {
+				return false
+			}
+			copy(dst, s.data[off:off+len(dst)])
+			return true
+		case *image.Gray:
+			if bits != 8 {
+				return false
+			}
+			off := s.PixOffset(b.Min.X, sy)
+			copy(dst, s.Pix[off:off+width])
+			return true
+		case *image.Gray16:
+			if bits != 16 || kind != 0 {
+				return false
+			}
+			off := s.PixOffset(b.Min.X, sy)
+			copy(dst, s.Pix[off:off+width*2])
+			return true
+		case *jbig2.Image:
+			if s == nil || bits != 1 || kind != 0 || s.ColorModel() != color.GrayModel {
+				return false
+			}
+			clear(dst)
+			for x := range width {
+				if s.GrayAt(b.Min.X+x, sy).Y >= 128 {
+					dst[x>>3] |= 0x80 >> uint(x&7)
+				}
+			}
+			return true
+		case *jpxSampleImage:
+			if s == nil || s.cmyk || s.ycc || s.alpha >= 0 || s.rows != nil || len(s.channels) != 1 {
+				return false
+			}
+			ch := s.channels[0]
+			if kind == 3 {
+				if len(s.mapping) != 0 || s.precision(ch) != bits || (ch < len(s.chCache) && s.chCache[ch].palette != nil) {
+					return false
+				}
+			}
+			switch bits {
+			case 1, 2, 4:
+				clear(dst)
+				maxVal := uint32((1 << bits) - 1)
+				for x := range width {
+					v := s.sample(ch, b.Min.X+x, sy)
+					setPackedSample(dst, int64(x), bits, uint16((uint32(v)*maxVal+32767)/65535))
+				}
+				return true
+			case 8:
+				for x := range width {
+					v := s.sample(ch, b.Min.X+x, sy)
+					dst[x] = byte((uint32(v) + 128) / 257)
+				}
+				return true
+			case 16:
+				if kind != 0 {
+					return false
+				}
+				for x := range width {
+					binary.BigEndian.PutUint16(dst[x*2:], s.sample(ch, b.Min.X+x, sy))
+				}
+				return true
+			}
+		}
+	case 2:
+		switch s := samples.(type) {
+		case *packedRGB8Image:
+			if bits != 8 {
+				return false
+			}
+			off := y * s.stride
+			if off+len(dst) > len(s.data) {
+				return false
+			}
+			copy(dst, s.data[off:off+len(dst)])
+			return true
+		case *image.RGBA:
+			if bits != 8 {
+				return false
+			}
+			off := s.PixOffset(b.Min.X, sy)
+			row := s.Pix[off : off+width*4]
+			for x := range width {
+				si, di := x*4, x*3
+				dst[di], dst[di+1], dst[di+2] = row[si], row[si+1], row[si+2]
+			}
+			return true
+		case *image.NRGBA:
+			if bits != 8 {
+				return false
+			}
+			off := s.PixOffset(b.Min.X, sy)
+			row := s.Pix[off : off+width*4]
+			for x := range width {
+				si, di := x*4, x*3
+				dst[di], dst[di+1], dst[di+2] = row[si], row[si+1], row[si+2]
+			}
+			return true
+		case *image.YCbCr:
+			if bits != 8 {
+				return false
+			}
+			for x := range width {
+				c := s.YCbCrAt(b.Min.X+x, sy)
+				r, g, bl := color.YCbCrToRGB(c.Y, c.Cb, c.Cr)
+				di := x * 3
+				dst[di], dst[di+1], dst[di+2] = r, g, bl
+			}
+			return true
+		case *image.NRGBA64:
+			if bits != 16 {
+				return false
+			}
+			off := s.PixOffset(b.Min.X, sy)
+			row := s.Pix[off : off+width*8]
+			for x := range width {
+				si, di := x*8, x*6
+				copy(dst[di:di+6], row[si:si+6])
+			}
+			return true
+		case *image.RGBA64:
+			if bits != 16 {
+				return false
+			}
+			off := s.PixOffset(b.Min.X, sy)
+			row := s.Pix[off : off+width*8]
+			for x := range width {
+				si, di := x*8, x*6
+				copy(dst[di:di+6], row[si:si+6])
+			}
+			return true
+		case *jpxSampleImage:
+			if s == nil || s.cmyk || s.alpha >= 0 || s.rows != nil || len(s.channels) != 3 {
+				return false
+			}
+			switch bits {
+			case 8:
+				for x := range width {
+					p := s.pixel(b.Min.X+x, sy)
+					di := x * 3
+					dst[di] = byte((uint32(p.values[0]) + 128) / 257)
+					dst[di+1] = byte((uint32(p.values[1]) + 128) / 257)
+					dst[di+2] = byte((uint32(p.values[2]) + 128) / 257)
+				}
+				return true
+			case 16:
+				for x := range width {
+					p := s.pixel(b.Min.X+x, sy)
+					di := x * 6
+					binary.BigEndian.PutUint16(dst[di:], p.values[0])
+					binary.BigEndian.PutUint16(dst[di+2:], p.values[1])
+					binary.BigEndian.PutUint16(dst[di+4:], p.values[2])
+				}
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // writePNGICCPChunkWithZlib 将原始ICC配置压缩并写出标准RFC 2083 iCCP辅助块
@@ -2937,14 +3152,26 @@ func (i *Image) DecodeComponentsViewContext(ctx context.Context) (*ImageComponen
 // 入参: ctx 取消Context, writer PNG输出流
 // 返回: error 参数、解码、颜色或写入错误
 func (i *Image) EncodePNG(ctx context.Context, writer io.Writer) error {
+	return i.EncodePNGWithOptions(ctx, writer, PNGEncodeOptions{})
+}
+
+// EncodePNGWithOptions 按指定PNG编码选项将PDF图像流式编码为标准PNG
+// 支持配置压缩等级、保留广色域ICCBased到iCCP块以及对色键Mask写出tRNS透明块避免展开RGBA
+// 入参: ctx 取消Context, writer PNG输出流, opts PNG编码选项
+// 返回: error 参数、解码、颜色或写入错误
+func (i *Image) EncodePNGWithOptions(ctx context.Context, writer io.Writer, opts PNGEncodeOptions) error {
 	if ctx == nil || writer == nil || i == nil || i.Stream == nil || i.reader == nil {
 		return fmt.Errorf("missing image export context, writer or source")
 	}
 	if i.reader.isClosed() {
 		return os.ErrClosed
 	}
-	if handled, err := i.tryEncodePNGDirect(ctx, writer); err != nil || handled {
+	opts.CompressionLevel = normalizePNGEncodeLevel(opts.CompressionLevel)
+	if handled, err := i.tryEncodePNGDirectWithOptions(ctx, writer, opts); err != nil || handled {
 		return err
+	}
+	if opts.CompressionLevel != 0 {
+		ctx = withPNGEncodeLevel(ctx, opts.CompressionLevel)
 	}
 	_, err := i.decodeImageOutput(ctx, nil, false, image.Point{}, writer)
 	return err
@@ -2978,14 +3205,100 @@ func (i *Image) isDefaultPNGDecode(decode Array, components int, upper float64) 
 	return true
 }
 
+// resolvePNGColorKeyTRNS 校验色键Mask并构造对应PNG tRNS载荷，不适配时返回false
+// 入参: kind PNG颜色类型, bits 位深, palette 索引调色板（索引色时就地更新透明度）
+// 返回: []byte tRNS载荷, bool 是否可无损表达为PNG tRNS
+func (i *Image) resolvePNGColorKeyTRNS(kind, bits int, palette []color.NRGBA) ([]byte, bool) {
+	maskObj, err := i.reader.resolveOptional(i.Mask)
+	if err != nil || maskObj == nil {
+		return nil, false
+	}
+	arr, ok := maskObj.(Array)
+	if !ok {
+		return nil, false
+	}
+	maxVal := int64((1 << bits) - 1)
+	readInt := func(item Object) (int64, bool) {
+		resolved, rerr := i.reader.resolveOptional(item)
+		if rerr != nil {
+			return 0, false
+		}
+		n, ok := resolved.(Integer)
+		if !ok || int64(n) < 0 || int64(n) > maxVal {
+			return 0, false
+		}
+		return int64(n), true
+	}
+	switch kind {
+	case 0:
+		if len(arr) != 2 {
+			return nil, false
+		}
+		lo, ok1 := readInt(arr[0])
+		hi, ok2 := readInt(arr[1])
+		if !ok1 || !ok2 || lo != hi {
+			return nil, false
+		}
+		var trns [2]byte
+		binary.BigEndian.PutUint16(trns[:], uint16(lo))
+		return trns[:], true
+	case 2:
+		if len(arr) != 6 {
+			return nil, false
+		}
+		r0, ok1 := readInt(arr[0])
+		r1, ok2 := readInt(arr[1])
+		g0, ok3 := readInt(arr[2])
+		g1, ok4 := readInt(arr[3])
+		b0, ok5 := readInt(arr[4])
+		b1, ok6 := readInt(arr[5])
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || r0 != r1 || g0 != g1 || b0 != b1 {
+			return nil, false
+		}
+		var trns [6]byte
+		binary.BigEndian.PutUint16(trns[0:2], uint16(r0))
+		binary.BigEndian.PutUint16(trns[2:4], uint16(g0))
+		binary.BigEndian.PutUint16(trns[4:6], uint16(b0))
+		return trns[:], true
+	case 3:
+		if len(arr) != 2 || len(palette) == 0 {
+			return nil, false
+		}
+		lo, ok1 := readInt(arr[0])
+		hi, ok2 := readInt(arr[1])
+		if !ok1 || !ok2 || lo > hi || hi >= int64(len(palette)) {
+			return nil, false
+		}
+		last := -1
+		for idx := range palette {
+			if int64(idx) >= lo && int64(idx) <= hi {
+				palette[idx].A = 0
+				last = idx
+			}
+		}
+		if last < 0 {
+			return nil, true
+		}
+		trns := make([]byte, last+1)
+		for idx := 0; idx <= last; idx++ {
+			trns[idx] = palette[idx].A
+		}
+		return trns, true
+	}
+	return nil, false
+}
+
 // resolvePNGDirectSpec 校验图像是否满足标准PNG直通/流式直喂色彩与位深组合并解析辅助块数据
-// 入参: ctx 取消Context, bits 有效位深
+// 入参: ctx 取消Context, bits 有效位深, opts PNG编码选项
 // 返回: pngDirectSpec 格式规格, bool 是否满足直通条件
-func (i *Image) resolvePNGDirectSpec(ctx context.Context, bits int) (pngDirectSpec, bool) {
+func (i *Image) resolvePNGDirectSpec(ctx context.Context, bits int, opts PNGEncodeOptions) (pngDirectSpec, bool) {
 	if i.ImageMask || i.Width <= 0 || i.Height <= 0 || int64(i.Width) > 1<<31-1 || int64(i.Height) > 1<<31-1 {
 		return pngDirectSpec{}, false
 	}
-	if i.Mask != nil || i.SoftMask != nil || i.Stream.Dictionary["SMaskInData"] != nil || i.Stream.Dictionary["Matte"] != nil {
+	if i.SoftMask != nil || i.Stream.Dictionary["SMaskInData"] != nil || i.Stream.Dictionary["Matte"] != nil {
+		return pngDirectSpec{}, false
+	}
+	if i.Mask != nil && !opts.AllowTRNS {
 		return pngDirectSpec{}, false
 	}
 	devProfileN := int64(0)
@@ -2995,6 +3308,8 @@ func (i *Image) resolvePNGDirectSpec(ctx context.Context, bits int) (pngDirectSp
 		}
 	}
 	cs := normalizeDeviceColorSpace(i.ColorSpace)
+	var spec pngDirectSpec
+	matched := false
 	switch space := cs.(type) {
 	case Name:
 		switch space {
@@ -3009,7 +3324,7 @@ func (i *Image) resolvePNGDirectSpec(ctx context.Context, bits int) (pngDirectSp
 			if err != nil {
 				return pngDirectSpec{}, false
 			}
-			return pngDirectSpec{kind: 0, components: 1, bits: bits, rowBytes: rowBytes}, true
+			spec, matched = pngDirectSpec{kind: 0, components: 1, bits: bits, rowBytes: rowBytes}, true
 		case "DeviceRGB":
 			if devProfileN == 3 || (bits != 8 && bits != 16) {
 				return pngDirectSpec{}, false
@@ -3021,7 +3336,7 @@ func (i *Image) resolvePNGDirectSpec(ctx context.Context, bits int) (pngDirectSp
 			if err != nil {
 				return pngDirectSpec{}, false
 			}
-			return pngDirectSpec{kind: 2, components: 3, bits: bits, rowBytes: rowBytes}, true
+			spec, matched = pngDirectSpec{kind: 2, components: 3, bits: bits, rowBytes: rowBytes}, true
 		}
 	case Array:
 		if len(space) == 4 && space[0] == Name("Indexed") {
@@ -3076,59 +3391,173 @@ func (i *Image) resolvePNGDirectSpec(ctx context.Context, bits int) (pngDirectSp
 			if err != nil {
 				return pngDirectSpec{}, false
 			}
-			return pngDirectSpec{kind: 3, components: 1, bits: bits, rowBytes: rowBytes, plte: plte, palette: pal}, true
+			spec, matched = pngDirectSpec{kind: 3, components: 1, bits: bits, rowBytes: rowBytes, plte: plte, palette: pal}, true
 		}
 		if len(space) == 2 && space[0] == Name("ICCBased") {
 			profStream, n, err := i.reader.iccProfileStream(space)
-			if err != nil || profStream == nil || n != 3 || bits != 8 {
+			if err != nil || profStream == nil {
 				return pngDirectSpec{}, false
 			}
-			if !i.isDefaultPNGDecode(i.Decode, 3, 1) {
-				return pngDirectSpec{}, false
+			if opts.PreserveICC {
+				kind := 2
+				if n == 1 {
+					kind = 0
+					if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 {
+						return pngDirectSpec{}, false
+					}
+				} else if n == 3 {
+					if bits != 8 && bits != 16 {
+						return pngDirectSpec{}, false
+					}
+				} else {
+					return pngDirectSpec{}, false
+				}
+				if !i.isDefaultPNGDecode(i.Decode, int(n), 1) {
+					return pngDirectSpec{}, false
+				}
+				profile, err := i.reader.readICCSourceSpaceContext(ctx, space, i.effectiveColorSpace)
+				if err != nil || profile == nil || profile.lab || profile.ranges != nil || profile.alternate != nil {
+					return pngDirectSpec{}, false
+				}
+				rawICC, err := i.reader.DecodeStreamContext(ctx, profStream)
+				if err != nil || len(rawICC) == 0 {
+					return pngDirectSpec{}, false
+				}
+				rowBytes, _, err := imageSampleSize(i.Width, 1, int(n), bits)
+				if err != nil {
+					return pngDirectSpec{}, false
+				}
+				spec, matched = pngDirectSpec{kind: kind, components: int(n), bits: bits, rowBytes: rowBytes, iccp: rawICC}, true
+			} else if n == 3 && bits == 8 {
+				if !i.isDefaultPNGDecode(i.Decode, 3, 1) {
+					return pngDirectSpec{}, false
+				}
+				intent, err := i.renderingIntent()
+				if err != nil || intent == "AbsoluteColorimetric" {
+					return pngDirectSpec{}, false
+				}
+				profile, err := i.reader.readICCSourceSpaceContext(ctx, space, i.effectiveColorSpace)
+				if err != nil || profile == nil || profile.lab || profile.ranges != nil || profile.alternate != nil || !profile.exactSRGB8() {
+					return pngDirectSpec{}, false
+				}
+				rawICC, err := i.reader.DecodeStreamContext(ctx, profStream)
+				if err != nil || len(rawICC) == 0 {
+					return pngDirectSpec{}, false
+				}
+				rowBytes, _, err := imageSampleSize(i.Width, 1, 3, bits)
+				if err != nil {
+					return pngDirectSpec{}, false
+				}
+				spec, matched = pngDirectSpec{kind: 2, components: 3, bits: bits, rowBytes: rowBytes, iccp: rawICC}, true
 			}
-			intent, err := i.renderingIntent()
-			if err != nil || intent == "AbsoluteColorimetric" {
-				return pngDirectSpec{}, false
-			}
-			profile, err := i.reader.readICCSourceSpaceContext(ctx, space, i.effectiveColorSpace)
-			if err != nil || profile == nil || profile.lab || profile.ranges != nil || profile.alternate != nil || !profile.exactSRGB8() {
-				return pngDirectSpec{}, false
-			}
-			rawICC, err := i.reader.DecodeStreamContext(ctx, profStream)
-			if err != nil || len(rawICC) == 0 {
-				return pngDirectSpec{}, false
-			}
-			rowBytes, _, err := imageSampleSize(i.Width, 1, 3, bits)
-			if err != nil {
-				return pngDirectSpec{}, false
-			}
-			return pngDirectSpec{kind: 2, components: 3, bits: bits, rowBytes: rowBytes, iccp: rawICC}, true
 		}
 	}
-	return pngDirectSpec{}, false
+	if !matched {
+		return pngDirectSpec{}, false
+	}
+	if i.Mask != nil {
+		trns, ok := i.resolvePNGColorKeyTRNS(spec.kind, spec.bits, spec.palette)
+		if !ok {
+			return pngDirectSpec{}, false
+		}
+		spec.trns = trns
+	}
+	return spec, true
 }
 
-// tryEncodePNGDirect 尝试对合规FlateDecode+PNG Predictor图像执行零重压IDAT直通，或对无预测器图像执行逐行流式直喂
-// 入参: ctx 取消Context, writer PNG输出流
+// inferJPXPNGDirectBits 在JPX图像省略BitsPerComponent时从码流头推导统一PNG位深
+// 入参: ctx 取消Context
+// 返回: int 推导位深, bool 是否可用作PNG直喂位深, error 取消错误
+func (i *Image) inferJPXPNGDirectBits(ctx context.Context) (int, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	cs := normalizeDeviceColorSpace(i.ColorSpace)
+	comps, indexed := 0, false
+	switch space := cs.(type) {
+	case Name:
+		switch space {
+		case "DeviceGray":
+			comps = 1
+		case "DeviceRGB":
+			comps = 3
+		default:
+			return 0, false, nil
+		}
+	case Array:
+		if len(space) == 4 && space[0] == Name("Indexed") {
+			comps, indexed = 1, true
+		} else if len(space) == 2 && space[0] == Name("ICCBased") {
+			_, n, err := i.reader.iccProfileStream(space)
+			if err != nil || (n != 1 && n != 3) {
+				return 0, false, nil
+			}
+			comps = int(n)
+		} else {
+			return 0, false, nil
+		}
+	default:
+		return 0, false, nil
+	}
+	depths, err := i.jpxChannelDepths(ctx, comps, indexed)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, false, ctx.Err()
+		}
+		return 0, false, nil
+	}
+	if len(depths) != comps || comps == 0 {
+		return 0, false, nil
+	}
+	bits := depths[0]
+	for _, d := range depths[1:] {
+		if d != bits {
+			return 0, false, nil
+		}
+	}
+	if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 {
+		return 0, false, nil
+	}
+	return bits, true, nil
+}
+
+// tryEncodePNGDirectWithOptions 尝试对合规图像执行零重压IDAT直通、逐行流式直喂或原始样本直喂，支持tRNS/iCCP与压缩级别
+// 入参: ctx 取消Context, writer PNG输出流, opts PNG编码选项
 // 返回: bool 是否已完成PNG写出, error 校验预算或写入错误
-func (i *Image) tryEncodePNGDirect(ctx context.Context, writer io.Writer) (bool, error) {
+func (i *Image) tryEncodePNGDirectWithOptions(ctx context.Context, writer io.Writer, opts PNGEncodeOptions) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	opts.CompressionLevel = normalizePNGEncodeLevel(opts.CompressionLevel)
 	filters, params, err := i.Stream.filterChain(i.reader)
-	if err != nil || len(filters) > 1 {
-		return false, nil
-	}
-	isFlate := len(filters) == 1
-	if isFlate && filters[0] != Name("FlateDecode") {
+	if err != nil {
 		return false, nil
 	}
 	bits, err := i.effectiveBitsPerComponent(false)
 	if err != nil {
+		if len(filters) > 0 && filters[len(filters)-1] == Name("JPXDecode") && i.BitsPerComponent == 0 {
+			jpxBits, ok, jerr := i.inferJPXPNGDirectBits(ctx)
+			if jerr != nil {
+				return false, jerr
+			}
+			if !ok {
+				return false, nil
+			}
+			bits = jpxBits
+		} else {
+			return false, nil
+		}
+	}
+	spec, ok := i.resolvePNGDirectSpec(ctx, bits, opts)
+	if !ok {
 		return false, nil
 	}
-	spec, ok := i.resolvePNGDirectSpec(ctx, bits)
-	if !ok {
+	isFlate := len(filters) == 1 && filters[0] == Name("FlateDecode")
+	isRaw := len(filters) == 0
+	if !isFlate && !isRaw {
+		if len(spec.trns) > 0 || (opts.PreserveICC && len(spec.iccp) > 0) || opts.CompressionLevel != 0 {
+			return i.tryEncodePNGSamplesWithOptions(ctx, writer, spec, opts)
+		}
 		return false, nil
 	}
 	predictor := int64(1)
@@ -3149,6 +3578,9 @@ func (i *Image) tryEncodePNGDirect(ctx context.Context, writer io.Writer) (bool,
 				return false, nil
 			}
 		} else if predictor != 1 {
+			if len(spec.trns) > 0 || (opts.PreserveICC && len(spec.iccp) > 0) || opts.CompressionLevel != 0 {
+				return i.tryEncodePNGSamplesWithOptions(ctx, writer, spec, opts)
+			}
 			return false, nil
 		}
 	}
@@ -3179,7 +3611,7 @@ func (i *Image) tryEncodePNGDirect(ctx context.Context, writer io.Writer) (bool,
 		return true, fmt.Errorf("Flate %w", ErrStreamLimitExceeded)
 	}
 	raw := i.Stream.Data
-	if isFlate && predictor >= 10 && predictor <= 15 {
+	if isFlate && predictor >= 10 && predictor <= 15 && opts.CompressionLevel == 0 {
 		if spec.kind == 3 && len(spec.palette) < 1<<spec.bits {
 			return false, nil
 		}
@@ -3243,6 +3675,11 @@ func (i *Image) tryEncodePNGDirect(ctx context.Context, writer io.Writer) (bool,
 				return true, err
 			}
 		}
+		if len(spec.trns) > 0 {
+			if err := writePNGChunk(output, "tRNS", spec.trns); err != nil {
+				return true, err
+			}
+		}
 		payload := raw[:consumed]
 		for len(payload) > 0 {
 			n := min(len(payload), 65536)
@@ -3256,7 +3693,10 @@ func (i *Image) tryEncodePNGDirect(ctx context.Context, writer io.Writer) (bool,
 		}
 		return true, nil
 	}
-	if i.Warning != nil || predictor != 1 {
+	if predictor != 1 {
+		if len(spec.trns) > 0 || (opts.PreserveICC && len(spec.iccp) > 0) || opts.CompressionLevel != 0 {
+			return i.tryEncodePNGSamplesWithOptions(ctx, writer, spec, opts)
+		}
 		return false, nil
 	}
 	expectedBytes := int64(spec.rowBytes) * int64(i.Height)
@@ -3290,7 +3730,11 @@ func (i *Image) tryEncodePNGDirect(ctx context.Context, writer io.Writer) (bool,
 		}
 		srcReader = bytes.NewReader(raw)
 	}
-	streamEnc, err := newGFXPNGStreamEncoder(ctx, writer, image.Rect(0, 0, i.Width, i.Height), spec.bits, spec.kind, spec.palette, spec.iccp, false)
+	targetWriter := writer
+	if len(spec.trns) > 0 && spec.kind != 3 {
+		targetWriter = &pngTRNSInjectWriter{dst: writer, trns: spec.trns, pos: 8}
+	}
+	streamEnc, err := newGFXPNGStreamEncoderLevel(ctx, targetWriter, image.Rect(0, 0, i.Width, i.Height), spec.bits, spec.kind, spec.palette, spec.iccp, opts.CompressionLevel)
 	if err != nil {
 		return true, err
 	}
@@ -3310,6 +3754,60 @@ func (i *Image) tryEncodePNGDirect(ctx context.Context, writer io.Writer) (bool,
 		if _, err := io.ReadFull(srcReader, rowBuf); err != nil {
 			_ = streamEnc.Close()
 			return true, fmt.Errorf("image sample size mismatch")
+		}
+		if needClamp {
+			clampIndexedPNGRow(rowBuf, i.Width, spec.bits, maxIdx)
+		}
+		if err := streamEnc.WritePackedRow(rowBuf); err != nil {
+			_ = streamEnc.Close()
+			return true, err
+		}
+	}
+	return true, streamEnc.Close()
+}
+
+// tryEncodePNGSamplesWithOptions 解码原始颜色样本并按指定PNG规格流式直喂编码器，支持任意滤镜的iCCP与tRNS输出
+// 入参: ctx 取消Context, writer PNG输出流, spec 目标PNG规格, opts PNG编码选项
+// 返回: bool 是否已完成写出, error 预算、解码或写入错误
+func (i *Image) tryEncodePNGSamplesWithOptions(ctx context.Context, writer io.Writer, spec pngDirectSpec, opts PNGEncodeOptions) (bool, error) {
+	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
+	samples, lease, err := i.decodeSamplesRowsOwnedContext(ctx, image.Point{}, nil, maxBytes, true)
+	if err != nil {
+		return true, err
+	}
+	defer lease.release()
+	if samples == nil || samples.Bounds().Dx() != i.Width || samples.Bounds().Dy() != i.Height {
+		return false, nil
+	}
+	rowBuf := make([]byte, spec.rowBytes)
+	if !packDirectPNGRow(rowBuf, samples, 0, i.Width, spec.bits, spec.kind) {
+		return false, nil
+	}
+	targetWriter := writer
+	if len(spec.trns) > 0 && spec.kind != 3 {
+		targetWriter = &pngTRNSInjectWriter{dst: writer, trns: spec.trns, pos: 8}
+	}
+	streamEnc, err := newGFXPNGStreamEncoderLevel(ctx, targetWriter, image.Rect(0, 0, i.Width, i.Height), spec.bits, spec.kind, spec.palette, spec.iccp, opts.CompressionLevel)
+	if err != nil {
+		return true, err
+	}
+	needClamp := spec.kind == 3 && len(spec.palette) < 1<<spec.bits
+	maxIdx := byte(0)
+	if needClamp {
+		maxIdx = byte(len(spec.palette) - 1)
+	}
+	for y := range i.Height {
+		if y > 0 {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					_ = streamEnc.Close()
+					return true, err
+				}
+			}
+			if !packDirectPNGRow(rowBuf, samples, y, i.Width, spec.bits, spec.kind) {
+				_ = streamEnc.Close()
+				return true, fmt.Errorf("image sample row mismatch")
+			}
 		}
 		if needClamp {
 			clampIndexedPNGRow(rowBuf, i.Width, spec.bits, maxIdx)
@@ -4167,6 +4665,50 @@ func (d pngDirectReader) Read(p []byte) (int, error) {
 // 返回: byte 读取字节, error 错误信息
 func (d pngDirectReader) ReadByte() (byte, error) {
 	return d.r.ReadByte()
+}
+
+// Write 识别首个IDAT块前自动注入tRNS透明块，随后直接透传底层流
+// 入参: p 待写入PNG字节
+// 返回: int 已写字节数, error 写入错误
+func (w *pngTRNSInjectWriter) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	if w.done {
+		return w.dst.Write(p)
+	}
+	w.buf = append(w.buf, p...)
+	for w.pos >= 0 && uint64(len(w.buf)) >= uint64(w.pos)+8 {
+		chunkLen := uint64(binary.BigEndian.Uint32(w.buf[w.pos : w.pos+4]))
+		kind := string(w.buf[w.pos+4 : w.pos+8])
+		if kind == "IDAT" {
+			var trnsBuf bytes.Buffer
+			_ = writePNGChunk(&trnsBuf, "tRNS", w.trns)
+			combined := make([]byte, 0, len(w.buf)+trnsBuf.Len())
+			combined = append(combined, w.buf[:w.pos]...)
+			combined = append(combined, trnsBuf.Bytes()...)
+			combined = append(combined, w.buf[w.pos:]...)
+			if _, err := w.dst.Write(combined); err != nil {
+				w.err = err
+				w.buf = nil
+				return 0, err
+			}
+			w.buf = nil
+			w.done = true
+			return len(p), nil
+		}
+		if chunkLen > math.MaxInt32 {
+			w.err = fmt.Errorf("invalid PNG chunk length")
+			w.buf = nil
+			return 0, w.err
+		}
+		next := uint64(w.pos) + 12 + chunkLen
+		if next > uint64(len(w.buf)) {
+			break
+		}
+		w.pos = int(next)
+	}
+	return len(p), nil
 }
 
 // ColorModel 返回映射结果可无损表达的灰度模型

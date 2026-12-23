@@ -261,11 +261,11 @@ func encodeImage(ctx context.Context, source image.Image, options CompressionOpt
 	}
 	var jpegBest []byte
 	if resource && options.Mode == CompressionLossy {
-		photo, allGray, grayKnown, err := photographicImageInfo(ctx, source)
+		tryJPEG, allGray, grayKnown, err := lossyJPEGCandidateInfo(ctx, source, options.SourceJPEG)
 		if err != nil {
 			return nil, err
 		}
-		if photo {
+		if tryJPEG {
 			encoded, err := encodePhotoJPEGWithGray(ctx, source, options.ImageQuality(), optimizationBufferLimit, allGray, grayKnown)
 			if err != nil {
 				return nil, err
@@ -827,17 +827,44 @@ func photographicImage(ctx context.Context, img image.Image) (bool, error) {
 // 入参: ctx 取消Context, img 图片
 // 返回: bool 是否适合JPEG, bool 是否全灰, bool 全灰结果是否已确定, error 取消错误
 func photographicImageInfo(ctx context.Context, img image.Image) (bool, bool, bool, error) {
+	photo, _, allGray, grayKnown, err := photographicImageProbe(ctx, img)
+	return photo, allGray, grayKnown, err
+}
+
+// lossyJPEGCandidateInfo 判断有损模式下不透明图像是否应生成JPEG候选并与PNG实际大小择小
+// 仅SourceJPEG为真时跳过强边缘阈值，非JPEG源保留强边缘保护避免锐利图表与文字产生振铃伪影
+// 入参: ctx 取消Context, img 源图像, sourceJPEG 源图是否来自JPEG
+// 返回: bool 是否尝试JPEG候选, bool 是否全灰, bool 全灰是否已确定, error 取消错误
+func lossyJPEGCandidateInfo(ctx context.Context, img image.Image, sourceJPEG bool) (bool, bool, bool, error) {
+	if sourceJPEG {
+		opaque, err := imageOpaqueContext(ctx, img)
+		if err != nil || !opaque {
+			return false, false, false, err
+		}
+		return true, false, false, nil
+	}
+	photo, _, allGray, grayKnown, err := photographicImageProbe(ctx, img)
+	if err != nil {
+		return false, false, false, err
+	}
+	return photo, allGray, grayKnown, nil
+}
+
+// photographicImageProbe 抽样扫描不透明图像的色彩丰富度与边缘密度，同时输出全灰判定
+// 入参: ctx 取消Context, img 图片
+// 返回: photo 是否经典连续色调照片, richColor 是否富色不透明图, allGray 是否全灰, grayKnown 全灰是否确定, err 取消错误
+func photographicImageProbe(ctx context.Context, img image.Image) (photo, richColor, allGray, grayKnown bool, err error) {
 	if _, ok := img.(interface{ Opaque() bool }); !ok {
-		return false, false, false, ctx.Err()
+		return false, false, false, false, ctx.Err()
 	}
 	opaque, err := imageOpaqueContext(ctx, img)
 	if err != nil || !opaque {
-		return false, false, false, err
+		return false, false, false, false, err
 	}
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if b.Empty() || w <= 0 || h <= 0 {
-		return false, false, false, ctx.Err()
+		return false, false, false, false, ctx.Err()
 	}
 	stepX, stepY := max(1, w/128), max(1, h/128)
 	colors := make(map[color.NRGBA]bool, 64)
@@ -847,7 +874,7 @@ func photographicImageInfo(ctx context.Context, img image.Image) (bool, bool, bo
 	hasLast := false
 	for dy := 0; ; {
 		if err := ctx.Err(); err != nil {
-			return false, false, false, err
+			return false, false, false, false, err
 		}
 		y := b.Min.Y + dy
 		for dx := 0; ; {
@@ -891,17 +918,15 @@ func photographicImageInfo(ctx context.Context, img image.Image) (bool, bool, bo
 		}
 		dy += stepY
 	}
-	if edges*20 >= count {
-		return false, false, !gray, ctx.Err()
-	}
+	edgeOK := edges*20 < count
 	if len(colors) > 256 {
-		return true, false, !gray, ctx.Err()
+		return edgeOK, true, false, !gray, ctx.Err()
 	}
 	if gray && len(colors) > 32 {
-		allGray, err := imageAllGray(ctx, img)
-		return allGray, allGray, err == nil, err
+		ag, err := imageAllGray(ctx, img)
+		return edgeOK && ag, ag, ag, err == nil, err
 	}
-	return false, false, !gray, ctx.Err()
+	return false, false, false, !gray, ctx.Err()
 }
 
 // compactPNG 共用一次解码和降采样，优先比较JPEG、索引色和灰度候选
@@ -947,7 +972,7 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 	allGray := false
 	grayKnown := false
 	if resource && options.Mode == CompressionLossy {
-		photo, allGray, grayKnown, err = photographicImageInfo(ctx, img)
+		photo, allGray, grayKnown, err = lossyJPEGCandidateInfo(ctx, img, options.SourceJPEG)
 		if err != nil {
 			return nil, err
 		}
@@ -3937,7 +3962,7 @@ func optimizePNGSource(ctx context.Context, data []byte, options CompressionOpti
 		}
 		before := image.Pt(config.Width, config.Height)
 		if resource && !hdrColor && !hasMetadata {
-			photo, allGray, grayKnown, err := photographicImageInfo(ctx, img)
+			photo, allGray, grayKnown, err := lossyJPEGCandidateInfo(ctx, img, options.SourceJPEG)
 			if err != nil {
 				return nil, err
 			}

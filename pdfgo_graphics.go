@@ -202,6 +202,7 @@ type PathMark struct {
 
 // TextMark 保存文字字形及相对文字矩阵的基线位置，Positions始终使用横排原点（竖排已扣除竖排原点向量）
 // StrokeMatrix保留图形状态变换且描边参数不受文字矩阵与字号影响；Mode为有效模式，Type3非模式3按0交付且不产裁剪
+// RawMode保留PDF原始Tr渲染模式以区分OCR隐藏层与透明画刷；CharSpacing、WordSpacing、TextRise、Leading保留对应排版参数
 // Object由同一BT/ET内共享（不同文字对象独立）；Resources为所在页只读资源，供未声明资源的Type3字形查找
 // Replacement指向所属替换文本区段且同区段共享实例，不改变Glyphs原始字符映射
 type TextMark struct {
@@ -217,6 +218,11 @@ type TextMark struct {
 	Size, HorizontalScale float64
 	Style                 Style
 	Mode                  int
+	RawMode               int
+	CharSpacing           float64
+	WordSpacing           float64
+	TextRise              float64
+	Leading               float64
 	Clip                  *TextClip
 	page                  *Page
 	depth                 int
@@ -1039,6 +1045,99 @@ func formOperandSize(operand Object) (int, bool) {
 		return 0, false
 	}
 	return size, size <= formCacheLimit
+}
+
+// EffectiveSize 返回经文字矩阵与当前变换矩阵合成后的页面空间有效字号
+// 返回: float64 非负有效字号
+func (t TextMark) EffectiveSize() float64 {
+	if t.Size == 0 || math.IsNaN(t.Size) || math.IsInf(t.Size, 0) {
+		return 0
+	}
+	scale := math.Hypot(t.Matrix[2], t.Matrix[3])
+	if scale == 0 {
+		scale = math.Hypot(t.Matrix[0], t.Matrix[1])
+	}
+	size := math.Abs(t.Size) * scale
+	if math.IsNaN(size) || math.IsInf(size, 0) {
+		return 0
+	}
+	return size
+}
+
+// GlyphBounds 计算指定字形在页面用户空间中的轴对齐外接矩形
+// 入参: index 字形下标
+// 返回: Rectangle 页面用户空间外接矩形, bool 下标与几何是否有效
+func (t TextMark) GlyphBounds(index int) (Rectangle, bool) {
+	if index < 0 || index >= len(t.Glyphs) || index >= len(t.Positions) {
+		return Rectangle{}, false
+	}
+	g := t.Glyphs[index]
+	pos := t.Positions[index]
+	ascent, descent := 800.0, -200.0
+	if t.Font != nil {
+		if t.Font.Descriptor != nil && (t.Font.Descriptor.Ascent != 0 || t.Font.Descriptor.Descent != 0) && t.Font.Descriptor.Ascent > t.Font.Descriptor.Descent {
+			ascent, descent = t.Font.Descriptor.Ascent, t.Font.Descriptor.Descent
+		} else if t.Font.BoundingBox != nil && t.Font.BoundingBox.YMax > t.Font.BoundingBox.YMin {
+			ascent, descent = t.Font.BoundingBox.YMax, t.Font.BoundingBox.YMin
+		} else if t.Font.FallbackBoundingBox != nil && t.Font.FallbackBoundingBox.YMax > t.Font.FallbackBoundingBox.YMin {
+			ascent, descent = t.Font.FallbackBoundingBox.YMax, t.Font.FallbackBoundingBox.YMin
+		} else if t.Font.type3Bounds != nil && t.Font.type3Bounds.YMax > t.Font.type3Bounds.YMin {
+			b := t.Font.type3Bounds
+			p0 := t.Font.type3Matrix.Apply(Point{b.XMin, b.YMin})
+			p1 := t.Font.type3Matrix.Apply(Point{b.XMax, b.YMin})
+			p2 := t.Font.type3Matrix.Apply(Point{b.XMin, b.YMax})
+			p3 := t.Font.type3Matrix.Apply(Point{b.XMax, b.YMax})
+			lo := min(min(p0.Y, p1.Y), min(p2.Y, p3.Y)) * 1000
+			hi := max(max(p0.Y, p1.Y), max(p2.Y, p3.Y)) * 1000
+			if hi > lo {
+				ascent, descent = hi, lo
+			}
+		}
+	}
+	hscale := t.HorizontalScale
+	if hscale == 0 {
+		hscale = 1
+	}
+	scale := t.Size / 1000
+	w := g.Width * scale * hscale
+	if t.Font != nil && t.Font.Vertical && w == 0 {
+		w = t.Size * hscale
+	}
+	y0 := pos.Y + descent*scale
+	y1 := pos.Y + ascent*scale
+	if y0 > y1 {
+		y0, y1 = y1, y0
+	}
+	x0, x1 := pos.X, pos.X+w
+	if x0 > x1 {
+		x0, x1 = x1, x0
+	}
+	corners := [4]Point{
+		t.Matrix.Apply(Point{x0, y0}),
+		t.Matrix.Apply(Point{x1, y0}),
+		t.Matrix.Apply(Point{x0, y1}),
+		t.Matrix.Apply(Point{x1, y1}),
+	}
+	rect := Rectangle{XMin: corners[0].X, YMin: corners[0].Y, XMax: corners[0].X, YMax: corners[0].Y}
+	for _, pt := range corners[1:] {
+		if !pointFinite(pt) {
+			return Rectangle{}, false
+		}
+		rect.XMin = min(rect.XMin, pt.X)
+		rect.YMin = min(rect.YMin, pt.Y)
+		rect.XMax = max(rect.XMax, pt.X)
+		rect.YMax = max(rect.YMax, pt.Y)
+	}
+	if !rectFinite(rect) {
+		return Rectangle{}, false
+	}
+	return rect, true
+}
+
+// InheritHash 返回表单在独立资源作用域下继承外层图形状态的稳定哈希，不可独立缓存时返回0
+// 返回: uint64 继承状态哈希
+func (f FormMark) InheritHash() uint64 {
+	return f.inheritHash
 }
 
 // Empty 判断路径是否不包含任何矢量段和文本裁剪
@@ -3428,6 +3527,11 @@ func (p *pageInterpreter) deliverTextMark(glyphs []Glyph, positions []Point, bas
 		HorizontalScale: ex.hscale,
 		Style:           p.currentStyle(),
 		Mode:            mode,
+		RawMode:         int(p.state.mode),
+		CharSpacing:     ex.spacing,
+		WordSpacing:     ex.wordSpacing,
+		TextRise:        ex.rise,
+		Leading:         ex.leading,
 		depth:           p.depth,
 		glyphStreams:    p.glyphStreams,
 		formStreams:     p.formStreams,

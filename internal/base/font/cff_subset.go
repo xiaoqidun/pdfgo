@@ -66,7 +66,7 @@ func SubsetCFF(data []byte, faceIndex int, gids []uint16) ([]byte, error) {
 	if vhea, okVhea := tables["vhea"]; okVhea && len(vhea) > 0 {
 		if vmtx, okVmtx := tables["vmtx"]; okVmtx && len(vmtx) > 0 {
 			if useSubset {
-				outTables["vhea"], outTables["vmtx"] = subsetVerticalMetricsTables(vhea, vmtx, numGlyphs, &keep)
+				outTables["vhea"], outTables["vmtx"] = subsetVerticalMetricsTables(vhea, vmtx, numGlyphs, keep)
 			} else {
 				outTables["vhea"], outTables["vmtx"] = vhea, vmtx
 			}
@@ -78,7 +78,7 @@ func SubsetCFF(data []byte, faceIndex int, gids []uint16) ([]byte, error) {
 	}
 	if vorg, ok := tables["VORG"]; ok && len(vorg) > 0 {
 		if useSubset {
-			outTables["VORG"] = subsetVORGTable(vorg, &keep)
+			outTables["VORG"] = subsetVORGTable(vorg, keep)
 		} else {
 			outTables["VORG"] = vorg
 		}
@@ -92,45 +92,44 @@ func SubsetCFF(data []byte, faceIndex int, gids []uint16) ([]byte, error) {
 
 // subsetCFFTable 对CFF 1.0表执行合规Type2字形与子程序子集化并重新布局偏移
 // 入参: data 源CFF字节, gids 需要保留的字形编号集合
-// 返回: []byte 子集化后的CFF字节, [1024]uint64 保留字形位图, int 字形总数, error 格式或编码错误
-func subsetCFFTable(data []byte, gids []uint16) ([]byte, [1024]uint64, int, error) {
-	var emptyKeep [1024]uint64
+// 返回: []byte 子集化后的CFF字节, []uint64 保留字形位图, int 字形总数, error 格式或编码错误
+func subsetCFFTable(data []byte, gids []uint16) ([]byte, []uint64, int, error) {
 	if len(data) < 4 || data[0] != 1 {
-		return nil, emptyKeep, 0, fmt.Errorf("invalid CFF header")
+		return nil, nil, 0, fmt.Errorf("invalid CFF header")
 	}
 	hdrSize := int(data[2])
 	if hdrSize < 4 || hdrSize > len(data) {
-		return nil, emptyKeep, 0, fmt.Errorf("invalid CFF header size")
+		return nil, nil, 0, fmt.Errorf("invalid CFF header size")
 	}
 	names, pos, err := readCFFIndex(data, hdrSize)
 	if err != nil || len(names) != 1 {
-		return nil, emptyKeep, 0, fmt.Errorf("unsupported CFF font count")
+		return nil, nil, 0, fmt.Errorf("unsupported CFF font count")
 	}
 	tops, pos, err := readCFFIndex(data, pos)
 	if err != nil || len(tops) != 1 {
-		return nil, emptyKeep, 0, fmt.Errorf("invalid CFF Top DICT")
+		return nil, nil, 0, fmt.Errorf("invalid CFF Top DICT")
 	}
 	stringsIdx, pos, err := readCFFIndex(data, pos)
 	if err != nil {
-		return nil, emptyKeep, 0, err
+		return nil, nil, 0, err
 	}
 	globalSubrs, _, err := readCFFIndex(data, pos)
 	if err != nil {
-		return nil, emptyKeep, 0, err
+		return nil, nil, 0, err
 	}
 	topDict, err := parseCFFDict(tops[0])
 	if err != nil {
-		return nil, emptyKeep, 0, err
+		return nil, nil, 0, err
 	}
 	prog, err := parseCFFProgram(data)
 	if err != nil {
-		return nil, emptyKeep, 0, err
+		return nil, nil, 0, err
 	}
 	numGlyphs := len(prog.charStrings)
 	if numGlyphs == 0 {
-		return nil, emptyKeep, 0, fmt.Errorf("empty CFF CharStrings")
+		return nil, nil, 0, fmt.Errorf("empty CFF CharStrings")
 	}
-	var keep [1024]uint64
+	keep := make([]uint64, (numGlyphs+63)/64)
 	keep[0] = 1
 	queue := make([]uint16, 1, len(gids)+1)
 	addGID := func(g uint16) {
@@ -203,7 +202,7 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, [1024]uint64, int, erro
 	if v, ok := cffDictInt(topDict, 15); ok && v > 2 {
 		raw, err := sliceCFFCharset(data, v, numGlyphs)
 		if err != nil {
-			return nil, emptyKeep, 0, err
+			return nil, nil, 0, err
 		}
 		charsetRaw = raw
 		hasCustomCharset = true
@@ -214,7 +213,7 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, [1024]uint64, int, erro
 		if v, ok := cffDictInt(topDict, 16); ok && v > 1 {
 			raw, err := sliceCFFEncoding(data, v)
 			if err != nil {
-				return nil, emptyKeep, 0, err
+				return nil, nil, 0, err
 			}
 			encodingRaw = raw
 			hasCustomEncoding = true
@@ -231,7 +230,7 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, [1024]uint64, int, erro
 		if v, ok := cffDictInt(topDict, 1237); ok && v > 0 {
 			raw, err := sliceCFFFDSelect(data, v, numGlyphs)
 			if err != nil {
-				return nil, emptyKeep, 0, err
+				return nil, nil, 0, err
 			}
 			fdSelectRaw = raw
 			hasFDSelect = true
@@ -239,7 +238,7 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, [1024]uint64, int, erro
 		if v, ok := cffDictInt(topDict, 1236); ok && v > 0 {
 			items, _, err := readCFFIndex(data, v)
 			if err != nil {
-				return nil, emptyKeep, 0, err
+				return nil, nil, 0, err
 			}
 			fdRaw = items
 			hasFDArray = true
@@ -248,12 +247,12 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, [1024]uint64, int, erro
 			for i, entry := range fdRaw {
 				base, err := stripCFFDictOps(entry, func(op int) bool { return op == 18 })
 				if err != nil {
-					return nil, emptyKeep, 0, err
+					return nil, nil, 0, err
 				}
 				fdBases[i] = base
 				fdict, err := parseCFFDict(entry)
 				if err != nil {
-					return nil, emptyKeep, 0, err
+					return nil, nil, 0, err
 				}
 				var usedLocal []bool
 				if i < len(usedFDLocal) {
@@ -261,7 +260,7 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, [1024]uint64, int, erro
 				}
 				priv, err := buildSubsetCFFPrivate(data, fdict, usedLocal, true)
 				if err != nil {
-					return nil, emptyKeep, 0, err
+					return nil, nil, 0, err
 				}
 				fdPrivs[i] = priv
 			}
@@ -269,7 +268,7 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, [1024]uint64, int, erro
 	} else {
 		priv, err := buildSubsetCFFPrivate(data, topDict, usedTopLocal, false)
 		if err != nil {
-			return nil, emptyKeep, 0, err
+			return nil, nil, 0, err
 		}
 		topPriv = priv
 	}
@@ -285,7 +284,7 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, [1024]uint64, int, erro
 		return false
 	})
 	if err != nil {
-		return nil, emptyKeep, 0, err
+		return nil, nil, 0, err
 	}
 	topDictLen := len(topBase) + 6
 	if hasCustomCharset {
@@ -305,23 +304,23 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, [1024]uint64, int, erro
 	}
 	nameIdx, err := encodeCFFIndex(names)
 	if err != nil {
-		return nil, emptyKeep, 0, err
+		return nil, nil, 0, err
 	}
 	topDictIdxLen, err := encodedCFFIndexSize([]int{topDictLen})
 	if err != nil {
-		return nil, emptyKeep, 0, err
+		return nil, nil, 0, err
 	}
 	strIdx, err := encodeCFFIndex(stringsIdx)
 	if err != nil {
-		return nil, emptyKeep, 0, err
+		return nil, nil, 0, err
 	}
 	gsubrIdx, err := encodeCFFIndex(newGlobalSubrs)
 	if err != nil {
-		return nil, emptyKeep, 0, err
+		return nil, nil, 0, err
 	}
 	charStringsIdx, err := encodeCFFIndex(newCharStrings)
 	if err != nil {
-		return nil, emptyKeep, 0, err
+		return nil, nil, 0, err
 	}
 	cursor := 4 + len(nameIdx) + topDictIdxLen + len(strIdx) + len(gsubrIdx)
 	newCharsetOff := 0
@@ -358,7 +357,7 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, [1024]uint64, int, erro
 		}
 		fdIdxLen, err := encodedCFFIndexSize(fdLens)
 		if err != nil {
-			return nil, emptyKeep, 0, err
+			return nil, nil, 0, err
 		}
 		cursor += fdIdxLen
 		for i := range fdPrivs {
@@ -380,7 +379,7 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, [1024]uint64, int, erro
 		}
 		fdArrayIdx, err = encodeCFFIndex(fdEntries)
 		if err != nil {
-			return nil, emptyKeep, 0, err
+			return nil, nil, 0, err
 		}
 	}
 	topDictBytes := make([]byte, 0, topDictLen)
@@ -410,10 +409,10 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, [1024]uint64, int, erro
 	}
 	topDictIdx, err := encodeCFFIndex([][]byte{topDictBytes})
 	if err != nil {
-		return nil, emptyKeep, 0, err
+		return nil, nil, 0, err
 	}
 	if len(topDictIdx) != topDictIdxLen {
-		return nil, emptyKeep, 0, fmt.Errorf("CFF Top DICT size mismatch")
+		return nil, nil, 0, fmt.Errorf("CFF Top DICT size mismatch")
 	}
 	out := make([]byte, 0, cursor)
 	out = append(out, 1, 0, 4, 4)
@@ -450,7 +449,7 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, [1024]uint64, int, erro
 // subsetVerticalMetricsTables 按保留字形位图裁剪vhea与vmtx表，完整保留子集字形的垂直度量
 // 入参: vhea 原始vhea表, vmtx 原始vmtx表, numGlyphs 字形总数, keep 保留字形位图
 // 返回: []byte 裁剪后vhea表, []byte 裁剪后vmtx表
-func subsetVerticalMetricsTables(vhea, vmtx []byte, numGlyphs int, keep *[1024]uint64) ([]byte, []byte) {
+func subsetVerticalMetricsTables(vhea, vmtx []byte, numGlyphs int, keep []uint64) ([]byte, []byte) {
 	if len(vhea) < 36 || len(vmtx) == 0 || numGlyphs <= 0 {
 		return vhea, vmtx
 	}
@@ -460,7 +459,8 @@ func subsetVerticalMetricsTables(vhea, vmtx []byte, numGlyphs int, keep *[1024]u
 	}
 	maxKeep := 0
 	for g := numGlyphs - 1; g > 0; g-- {
-		if keep[g>>6]&(uint64(1)<<(uint(g)&63)) != 0 {
+		word := g >> 6
+		if word < len(keep) && keep[word]&(uint64(1)<<(uint(g)&63)) != 0 {
 			maxKeep = g
 			break
 		}
@@ -482,7 +482,7 @@ func subsetVerticalMetricsTables(vhea, vmtx []byte, numGlyphs int, keep *[1024]u
 // subsetVORGTable 按保留字形位图裁剪OpenType CFF的VORG竖排原点表，保留默认原点及子集字形记录
 // 入参: raw 原始VORG表, keep 保留字形位图
 // 返回: []byte 裁剪后VORG表
-func subsetVORGTable(raw []byte, keep *[1024]uint64) []byte {
+func subsetVORGTable(raw []byte, keep []uint64) []byte {
 	if len(raw) < 8 {
 		return raw
 	}
@@ -495,7 +495,8 @@ func subsetVORGTable(raw []byte, keep *[1024]uint64) []byte {
 	kept := 0
 	for i := range count {
 		gid := binary.BigEndian.Uint16(raw[8+i*4:])
-		if keep[gid>>6]&(uint64(1)<<(gid&63)) != 0 {
+		word := int(gid >> 6)
+		if word < len(keep) && keep[word]&(uint64(1)<<(gid&63)) != 0 {
 			kept++
 		}
 	}
@@ -509,7 +510,8 @@ func subsetVORGTable(raw []byte, keep *[1024]uint64) []byte {
 	for i := range count {
 		off := 8 + i*4
 		gid := binary.BigEndian.Uint16(raw[off:])
-		if keep[gid>>6]&(uint64(1)<<(gid&63)) != 0 {
+		word := int(gid >> 6)
+		if word < len(keep) && keep[word]&(uint64(1)<<(gid&63)) != 0 {
 			copy(out[pos:pos+4], raw[off:off+4])
 			pos += 4
 		}

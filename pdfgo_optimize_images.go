@@ -333,6 +333,26 @@ func pdfObjectsEqual(a, b Object, depth int) bool {
 	}
 }
 
+// defaultColorConflict 检查裸设备色输出是否会被当前资源字典中的Default色空间劫持
+// 入参: space 待输出的设备颜色空间, colorResources 可选默认颜色空间资源
+// 返回: bool 是否存在Default色空间冲突
+func defaultColorConflict(space Name, colorResources Dictionary) bool {
+	if len(colorResources) == 0 {
+		return false
+	}
+	return space == Name("DeviceRGB") && colorResources["DefaultRGB"] != nil || space == Name("DeviceGray") && colorResources["DefaultGray"] != nil
+}
+
+// lossyColorConflict 判断有损重编的目标设备色空间是否会与当前Default色空间冲突
+// 入参: space 源颜色空间, targetSpace 目标设备色空间, colorResources 可选默认颜色空间资源
+// 返回: bool 是否存在Default色空间冲突
+func lossyColorConflict(space Object, targetSpace Name, colorResources Dictionary) bool {
+	if targetSpace == Name("DeviceRGB") {
+		return defaultColorConflict("DeviceRGB", colorResources)
+	}
+	return targetSpace == Name("DeviceGray") && defaultColorConflict("DeviceGray", colorResources) && (space == Name("DeviceGray") || defaultColorConflict("DeviceRGB", colorResources))
+}
+
 // optimizeJPXImage 在有损模式下优化JPEG2000图片，支持设备色、校准色与索引色转sRGB或灰度
 // 入参: ctx 取消上下文, stream 原始流, options 有损配置, size 两轴像素需求, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩
 // 返回: *Stream 更小输出或原始流, error 取消或编码错误
@@ -619,26 +639,6 @@ func (r *Reader) isInvertedCMYKDecodeValue(value Object) bool {
 		return false
 	}
 	return values[0] == 1 && values[1] == 0 && values[2] == 1 && values[3] == 0 && values[4] == 1 && values[5] == 0 && values[6] == 1 && values[7] == 0
-}
-
-// defaultColorConflict 检查裸设备色输出是否会被当前资源字典中的Default色空间劫持
-// 入参: space 待输出的设备颜色空间, colorResources 可选默认颜色空间资源
-// 返回: bool 是否存在Default色空间冲突
-func defaultColorConflict(space Name, colorResources Dictionary) bool {
-	if len(colorResources) == 0 {
-		return false
-	}
-	return space == Name("DeviceRGB") && colorResources["DefaultRGB"] != nil || space == Name("DeviceGray") && colorResources["DefaultGray"] != nil
-}
-
-// lossyColorConflict 判断有损重编的目标设备色空间是否会与当前Default色空间冲突
-// 入参: space 源颜色空间, targetSpace 目标设备色空间, colorResources 可选默认颜色空间资源
-// 返回: bool 是否存在Default色空间冲突
-func lossyColorConflict(space Object, targetSpace Name, colorResources Dictionary) bool {
-	if targetSpace == Name("DeviceRGB") {
-		return defaultColorConflict("DeviceRGB", colorResources)
-	}
-	return targetSpace == Name("DeviceGray") && defaultColorConflict("DeviceGray", colorResources) && (space == Name("DeviceGray") || defaultColorConflict("DeviceRGB", colorResources))
 }
 
 // encodePDFImageLossy 结合默认颜色空间资源编码8位目标图像，目标裸设备色与Default色空间冲突时返回空值
@@ -2513,292 +2513,6 @@ func (r *Reader) resolveAnnotationPageResources(ctx context.Context, anObj Objec
 	return nil, ctx.Err()
 }
 
-// walkMediaClip 递归展开媒体片段字典链并回调底层流对象
-// 入参: clipObj 媒体片段或流对象, pageRes 宿主页面资源, visited 已访问引用集合, depth 递归深度
-// 返回: error 回调、致命读取或取消错误
-func (w mediaActionWalker) walkMediaClip(clipObj Object, pageRes Dictionary, visited map[Reference]bool, depth int) error {
-	if clipObj == nil || depth > 32 {
-		return nil
-	}
-	if err := w.ctx.Err(); err != nil {
-		return err
-	}
-	obj, ref, err := w.resolveObjectRef(clipObj)
-	if err != nil {
-		if isFatalOptimizationReadError(w.ctx, err) {
-			return err
-		}
-		return nil
-	}
-	if visited == nil {
-		visited = map[Reference]bool{}
-	}
-	if ref.Number > 0 {
-		if visited[ref] {
-			return nil
-		}
-		visited[ref] = true
-	}
-	switch v := obj.(type) {
-	case *Stream:
-		return w.onStream(v, ref, pageRes)
-	case Dictionary:
-		return w.walkMediaClip(v["D"], pageRes, visited, depth+1)
-	}
-	return nil
-}
-
-// walkRendition 递归展开渲染方案及其子渲染数组，遍历关联媒体片段
-// 入参: rendObj 渲染对象, pageRes 宿主页面资源, visited 已访问引用集合, depth 递归深度
-// 返回: error 回调、致命读取或取消错误
-func (w mediaActionWalker) walkRendition(rendObj Object, pageRes Dictionary, visited map[Reference]bool, depth int) error {
-	if rendObj == nil || depth > 32 {
-		return nil
-	}
-	if err := w.ctx.Err(); err != nil {
-		return err
-	}
-	obj, ref, err := w.resolveObjectRef(rendObj)
-	if err != nil {
-		if isFatalOptimizationReadError(w.ctx, err) {
-			return err
-		}
-		return nil
-	}
-	if ref.Number > 0 {
-		if visited[ref] {
-			return nil
-		}
-		visited[ref] = true
-	}
-	dict, ok := obj.(Dictionary)
-	if !ok {
-		return nil
-	}
-	if err := w.walkMediaClip(dict["C"], pageRes, nil, 0); err != nil {
-		return err
-	}
-	if dict["R"] != nil {
-		arrVal, err := w.reader.Resolve(dict["R"])
-		if err != nil {
-			if isFatalOptimizationReadError(w.ctx, err) {
-				return err
-			}
-			return nil
-		}
-		if arr, ok := arrVal.(Array); ok {
-			for _, item := range arr {
-				if err := w.walkRendition(item, pageRes, visited, depth+1); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
-}
-
-// walkAction 遍历动作及Next链，提取Rendition动作关联的媒体片段并回溯注解页面资源
-// 入参: actionObj 动作对象或数组, pageRes 宿主页面资源, visited 已访问引用集合, depth 递归深度
-// 返回: error 回调、致命读取或取消错误
-func (w mediaActionWalker) walkAction(actionObj Object, pageRes Dictionary, visited map[Reference]bool, depth int) error {
-	if actionObj == nil || depth > 32 {
-		return nil
-	}
-	if err := w.ctx.Err(); err != nil {
-		return err
-	}
-	obj, ref, err := w.resolveObjectRef(actionObj)
-	if err != nil {
-		if isFatalOptimizationReadError(w.ctx, err) {
-			return err
-		}
-		return nil
-	}
-	if ref.Number > 0 {
-		if visited[ref] {
-			return nil
-		}
-		visited[ref] = true
-	}
-	switch v := obj.(type) {
-	case Array:
-		for _, item := range v {
-			if err := w.walkAction(item, pageRes, visited, depth+1); err != nil {
-				return err
-			}
-		}
-	case Dictionary:
-		s, err := w.reader.Resolve(v["S"])
-		if err != nil {
-			if isFatalOptimizationReadError(w.ctx, err) {
-				return err
-			}
-			return nil
-		}
-		if s == Name("Rendition") && v["R"] != nil {
-			fallbackRes := pageRes
-			if fallbackRes == nil && v["AN"] != nil {
-				var resErr error
-				fallbackRes, resErr = w.reader.resolveAnnotationPageResources(w.ctx, v["AN"])
-				if resErr != nil {
-					return resErr
-				}
-			}
-			if err := w.walkRendition(v["R"], fallbackRes, map[Reference]bool{}, 0); err != nil {
-				return err
-			}
-		}
-		if v["Next"] != nil {
-			if err := w.walkAction(v["Next"], pageRes, visited, depth+1); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// walkAdditionalActions 遍历附加动作字典中的全部触发动作
-// 入参: aaObj 附加动作字典或引用, pageRes 宿主页面资源
-// 返回: error 回调、致命读取或取消错误
-func (w mediaActionWalker) walkAdditionalActions(aaObj Object, pageRes Dictionary) error {
-	if aaObj == nil {
-		return nil
-	}
-	aaVal, err := w.reader.Resolve(aaObj)
-	if err != nil {
-		if isFatalOptimizationReadError(w.ctx, err) {
-			return err
-		}
-		return nil
-	}
-	aaDict, ok := aaVal.(Dictionary)
-	if !ok {
-		return nil
-	}
-	for _, entry := range aaDict {
-		if err := w.walkAction(entry, pageRes, map[Reference]bool{}, 0); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// walkCatalog 遍历目录字典中的OpenAction、AA、Names/Renditions名称树及Outlines书签动作
-// 入参: catalog 文档目录字典
-// 返回: error 回调、致命读取或取消错误
-func (w mediaActionWalker) walkCatalog(catalog Dictionary) error {
-	if catalog["OpenAction"] != nil {
-		if err := w.walkAction(catalog["OpenAction"], nil, map[Reference]bool{}, 0); err != nil {
-			return err
-		}
-	}
-	if err := w.walkAdditionalActions(catalog["AA"], nil); err != nil {
-		return err
-	}
-	if catalog["Names"] != nil {
-		if namesVal, namesErr := w.reader.Resolve(catalog["Names"]); namesErr != nil {
-			if isFatalOptimizationReadError(w.ctx, namesErr) {
-				return namesErr
-			}
-		} else if namesDict, ok := namesVal.(Dictionary); ok && namesDict["Renditions"] != nil {
-			var walkRenditionTree func(Object, map[Reference]bool, int) error
-			walkRenditionTree = func(nodeObj Object, seen map[Reference]bool, depth int) error {
-				if nodeObj == nil || depth > 32 {
-					return nil
-				}
-				if err := w.ctx.Err(); err != nil {
-					return err
-				}
-				obj, ref, nodeErr := w.resolveObjectRef(nodeObj)
-				if nodeErr != nil {
-					if isFatalOptimizationReadError(w.ctx, nodeErr) {
-						return nodeErr
-					}
-					return nil
-				}
-				if ref.Number > 0 {
-					if seen[ref] {
-						return nil
-					}
-					seen[ref] = true
-				}
-				dict, ok := obj.(Dictionary)
-				if !ok {
-					return nil
-				}
-				if dict["Names"] != nil {
-					if pairsVal, pairErr := w.reader.Resolve(dict["Names"]); pairErr != nil {
-						if isFatalOptimizationReadError(w.ctx, pairErr) {
-							return pairErr
-						}
-					} else if pairs, ok := pairsVal.(Array); ok {
-						for i := 1; i < len(pairs); i += 2 {
-							if rErr := w.walkRendition(pairs[i], nil, map[Reference]bool{}, 0); rErr != nil {
-								return rErr
-							}
-						}
-					}
-				}
-				if dict["Kids"] != nil {
-					if kidsVal, kidErr := w.reader.Resolve(dict["Kids"]); kidErr != nil {
-						if isFatalOptimizationReadError(w.ctx, kidErr) {
-							return kidErr
-						}
-					} else if kids, ok := kidsVal.(Array); ok {
-						for _, kid := range kids {
-							if kErr := walkRenditionTree(kid, seen, depth+1); kErr != nil {
-								return kErr
-							}
-						}
-					}
-				}
-				return nil
-			}
-			if err := walkRenditionTree(namesDict["Renditions"], map[Reference]bool{}, 0); err != nil {
-				return err
-			}
-		}
-	}
-	if catalog["Outlines"] != nil {
-		outlineSeen := map[Reference]bool{}
-		outlineQueue := []Object{catalog["Outlines"]}
-		for i := 0; i < len(outlineQueue) && i < 100000; i++ {
-			if cErr := w.ctx.Err(); cErr != nil {
-				return cErr
-			}
-			obj, ref, oErr := w.resolveObjectRef(outlineQueue[i])
-			if oErr != nil {
-				if isFatalOptimizationReadError(w.ctx, oErr) {
-					return oErr
-				}
-				continue
-			}
-			if ref.Number > 0 {
-				if outlineSeen[ref] {
-					continue
-				}
-				outlineSeen[ref] = true
-			}
-			dict, ok := obj.(Dictionary)
-			if !ok {
-				continue
-			}
-			if dict["A"] != nil {
-				if aErr := w.walkAction(dict["A"], nil, map[Reference]bool{}, 0); aErr != nil {
-					return aErr
-				}
-			}
-			if dict["First"] != nil {
-				outlineQueue = append(outlineQueue, dict["First"])
-			}
-			if dict["Next"] != nil {
-				outlineQueue = append(outlineQueue, dict["Next"])
-			}
-		}
-	}
-	return nil
-}
-
 // imageDefaultColorResources 在文档存在Default设备色资源时映射各图像引用的默认色空间，多页冲突时拒绝转换
 // 入参: ctx 取消上下文, refs 可达对象, metadata 对象元数据快照, aliases 对象别名映射
 // 返回: map[Reference]Dictionary 图像到默认色空间资源的映射, map[Reference]bool 存在默认色空间冲突的图像集合, error 取消或致命读取错误
@@ -3631,9 +3345,16 @@ func (r *Reader) hasNonZeroSMaskInData(ctx context.Context, dict Dictionary) (bo
 }
 
 // optimizeStreamWithOwnedSMask 优化带独享软遮罩的主图，全不透明直接剔除，半透明支持同比例同步降采样
-// 入参: ctx 取消上下文, mainStream 主图像流, smaskStream 独享软遮罩流, options 压缩配置, size 主图显示像素需求, colorResources 可选默认颜色空间资源
+// 入参: ctx 取消Context, mainStream 主图像流, smaskStream 独享软遮罩流, options 压缩配置, size 主图显示像素需求, colorResources 可选默认颜色空间资源
 // 返回: *Stream 主图输出流, *Stream 软遮罩输出流，被剔除时为空, bool 是否已剔除软遮罩, error 取消或编码错误
 func (r *Reader) optimizeStreamWithOwnedSMask(ctx context.Context, mainStream, smaskStream *Stream, options CompressionOptions, size image.Point, colorResources Dictionary) (*Stream, *Stream, bool, error) {
+	return r.optimizeStreamWithOwnedSMaskWithJBIG2(ctx, mainStream, smaskStream, options, size, colorResources, r.Version >= "1.4")
+}
+
+// optimizeStreamWithOwnedSMaskWithJBIG2 按指定JBIG2版本开关优化带独享软遮罩的主图及遮罩流
+// 入参: ctx 取消Context, mainStream 主图像流, smaskStream 独享软遮罩流, options 压缩配置, size 主图显示像素需求, colorResources 可选默认颜色空间资源, allowJBIG2 是否允许输出JBIG2Decode
+// 返回: *Stream 主图输出流, *Stream 软遮罩输出流，被剔除时为空, bool 是否已剔除软遮罩, error 取消或编码错误
+func (r *Reader) optimizeStreamWithOwnedSMaskWithJBIG2(ctx context.Context, mainStream, smaskStream *Stream, options CompressionOptions, size image.Point, colorResources Dictionary, allowJBIG2 bool) (*Stream, *Stream, bool, error) {
 	finish := func(mainOut, smaskOut *Stream, dropped bool) (*Stream, *Stream, bool, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, false, err
@@ -3658,11 +3379,11 @@ func (r *Reader) optimizeStreamWithOwnedSMask(ctx context.Context, mainStream, s
 		if hasEmbeddedMask {
 			losslessOpts := options
 			losslessOpts.Mode = CompressionLossless
-			baseSMask, err := r.optimizeStreamSize(ctx, smaskStream, losslessOpts, image.Point{})
+			baseSMask, err := r.optimizeStreamSizeWithJBIG2(ctx, smaskStream, losslessOpts, image.Point{}, nil, false, allowJBIG2)
 			if err != nil {
 				return nil, nil, false, err
 			}
-			baseMain, err := r.optimizeStreamSizeWithContext(ctx, mainStream, losslessOpts, image.Point{}, colorResources, false)
+			baseMain, err := r.optimizeStreamSizeWithJBIG2(ctx, mainStream, losslessOpts, image.Point{}, colorResources, false, allowJBIG2)
 			if err != nil {
 				return nil, nil, false, err
 			}
@@ -3672,7 +3393,7 @@ func (r *Reader) optimizeStreamWithOwnedSMask(ctx context.Context, mainStream, s
 		stripped.Dictionary = maps.Clone(mainStream.Dictionary)
 		delete(stripped.Dictionary, "SMask")
 		delete(stripped.Dictionary, "Mask")
-		optMain, err := r.optimizeStreamSizeWithContext(ctx, &stripped, options, size, colorResources, false)
+		optMain, err := r.optimizeStreamSizeWithJBIG2(ctx, &stripped, options, size, colorResources, false, allowJBIG2)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -3682,7 +3403,7 @@ func (r *Reader) optimizeStreamWithOwnedSMask(ctx context.Context, mainStream, s
 	}
 	losslessOpts := options
 	losslessOpts.Mode = CompressionLossless
-	baseSMask, err := r.optimizeStreamSize(ctx, smaskStream, losslessOpts, image.Point{})
+	baseSMask, err := r.optimizeStreamSizeWithJBIG2(ctx, smaskStream, losslessOpts, image.Point{}, nil, false, allowJBIG2)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -3712,14 +3433,14 @@ func (r *Reader) optimizeStreamWithOwnedSMask(ctx context.Context, mainStream, s
 		if isFatalOptimizationReadError(ctx, matteErr) {
 			return nil, nil, false, matteErr
 		}
-		baseMain, err := r.optimizeStreamSizeWithContext(ctx, mainStream, losslessOpts, image.Point{}, colorResources, false)
+		baseMain, err := r.optimizeStreamSizeWithJBIG2(ctx, mainStream, losslessOpts, image.Point{}, colorResources, false, allowJBIG2)
 		if err != nil {
 			return nil, nil, false, err
 		}
 		return finish(baseMain, baseSMask, false)
 	}
 	if matteVal != nil {
-		baseMain, err := r.optimizeStreamSizeWithContext(ctx, mainStream, losslessOpts, image.Point{}, colorResources, false)
+		baseMain, err := r.optimizeStreamSizeWithJBIG2(ctx, mainStream, losslessOpts, image.Point{}, colorResources, false, allowJBIG2)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -3801,7 +3522,7 @@ func (r *Reader) optimizeStreamWithOwnedSMask(ctx context.Context, mainStream, s
 		return finish(baseMain, baseSMask, false)
 	}
 	if downscale && pixelsWithinBudget(int64(sw), int64(sh), optimizationBufferLimit/4) {
-		scaledMain, err := r.optimizeStreamSizeWithContext(ctx, mainStream, options, size, colorResources, true)
+		scaledMain, err := r.optimizeStreamSizeWithJBIG2(ctx, mainStream, options, size, colorResources, true, allowJBIG2)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -3840,9 +3561,295 @@ func (r *Reader) optimizeStreamWithOwnedSMask(ctx context.Context, mainStream, s
 			}
 		}
 	}
-	sameSizeMain, err := r.optimizeStreamSizeWithContext(ctx, mainStream, options, image.Point{}, colorResources, true)
+	sameSizeMain, err := r.optimizeStreamSizeWithJBIG2(ctx, mainStream, options, image.Point{}, colorResources, true, allowJBIG2)
 	if err != nil {
 		return nil, nil, false, err
 	}
 	return finish(sameSizeMain, baseSMask, false)
+}
+
+// walkMediaClip 递归展开媒体片段字典链并回调底层流对象
+// 入参: clipObj 媒体片段或流对象, pageRes 宿主页面资源, visited 已访问引用集合, depth 递归深度
+// 返回: error 回调、致命读取或取消错误
+func (w mediaActionWalker) walkMediaClip(clipObj Object, pageRes Dictionary, visited map[Reference]bool, depth int) error {
+	if clipObj == nil || depth > 32 {
+		return nil
+	}
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
+	obj, ref, err := w.resolveObjectRef(clipObj)
+	if err != nil {
+		if isFatalOptimizationReadError(w.ctx, err) {
+			return err
+		}
+		return nil
+	}
+	if visited == nil {
+		visited = map[Reference]bool{}
+	}
+	if ref.Number > 0 {
+		if visited[ref] {
+			return nil
+		}
+		visited[ref] = true
+	}
+	switch v := obj.(type) {
+	case *Stream:
+		return w.onStream(v, ref, pageRes)
+	case Dictionary:
+		return w.walkMediaClip(v["D"], pageRes, visited, depth+1)
+	}
+	return nil
+}
+
+// walkRendition 递归展开渲染方案及其子渲染数组，遍历关联媒体片段
+// 入参: rendObj 渲染对象, pageRes 宿主页面资源, visited 已访问引用集合, depth 递归深度
+// 返回: error 回调、致命读取或取消错误
+func (w mediaActionWalker) walkRendition(rendObj Object, pageRes Dictionary, visited map[Reference]bool, depth int) error {
+	if rendObj == nil || depth > 32 {
+		return nil
+	}
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
+	obj, ref, err := w.resolveObjectRef(rendObj)
+	if err != nil {
+		if isFatalOptimizationReadError(w.ctx, err) {
+			return err
+		}
+		return nil
+	}
+	if ref.Number > 0 {
+		if visited[ref] {
+			return nil
+		}
+		visited[ref] = true
+	}
+	dict, ok := obj.(Dictionary)
+	if !ok {
+		return nil
+	}
+	if err := w.walkMediaClip(dict["C"], pageRes, nil, 0); err != nil {
+		return err
+	}
+	if dict["R"] != nil {
+		arrVal, err := w.reader.Resolve(dict["R"])
+		if err != nil {
+			if isFatalOptimizationReadError(w.ctx, err) {
+				return err
+			}
+			return nil
+		}
+		if arr, ok := arrVal.(Array); ok {
+			for _, item := range arr {
+				if err := w.walkRendition(item, pageRes, visited, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// walkAction 遍历动作及Next链，提取Rendition动作关联的媒体片段并回溯注解页面资源
+// 入参: actionObj 动作对象或数组, pageRes 宿主页面资源, visited 已访问引用集合, depth 递归深度
+// 返回: error 回调、致命读取或取消错误
+func (w mediaActionWalker) walkAction(actionObj Object, pageRes Dictionary, visited map[Reference]bool, depth int) error {
+	if actionObj == nil || depth > 32 {
+		return nil
+	}
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
+	obj, ref, err := w.resolveObjectRef(actionObj)
+	if err != nil {
+		if isFatalOptimizationReadError(w.ctx, err) {
+			return err
+		}
+		return nil
+	}
+	if ref.Number > 0 {
+		if visited[ref] {
+			return nil
+		}
+		visited[ref] = true
+	}
+	switch v := obj.(type) {
+	case Array:
+		for _, item := range v {
+			if err := w.walkAction(item, pageRes, visited, depth+1); err != nil {
+				return err
+			}
+		}
+	case Dictionary:
+		s, err := w.reader.Resolve(v["S"])
+		if err != nil {
+			if isFatalOptimizationReadError(w.ctx, err) {
+				return err
+			}
+			return nil
+		}
+		if s == Name("Rendition") && v["R"] != nil {
+			fallbackRes := pageRes
+			if fallbackRes == nil && v["AN"] != nil {
+				var resErr error
+				fallbackRes, resErr = w.reader.resolveAnnotationPageResources(w.ctx, v["AN"])
+				if resErr != nil {
+					return resErr
+				}
+			}
+			if err := w.walkRendition(v["R"], fallbackRes, map[Reference]bool{}, 0); err != nil {
+				return err
+			}
+		}
+		if v["Next"] != nil {
+			if err := w.walkAction(v["Next"], pageRes, visited, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// walkAdditionalActions 遍历附加动作字典中的全部触发动作
+// 入参: aaObj 附加动作字典或引用, pageRes 宿主页面资源
+// 返回: error 回调、致命读取或取消错误
+func (w mediaActionWalker) walkAdditionalActions(aaObj Object, pageRes Dictionary) error {
+	if aaObj == nil {
+		return nil
+	}
+	aaVal, err := w.reader.Resolve(aaObj)
+	if err != nil {
+		if isFatalOptimizationReadError(w.ctx, err) {
+			return err
+		}
+		return nil
+	}
+	aaDict, ok := aaVal.(Dictionary)
+	if !ok {
+		return nil
+	}
+	for _, entry := range aaDict {
+		if err := w.walkAction(entry, pageRes, map[Reference]bool{}, 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// walkCatalog 遍历目录字典中的OpenAction、AA、Names/Renditions名称树及Outlines书签动作
+// 入参: catalog 文档目录字典
+// 返回: error 回调、致命读取或取消错误
+func (w mediaActionWalker) walkCatalog(catalog Dictionary) error {
+	if catalog["OpenAction"] != nil {
+		if err := w.walkAction(catalog["OpenAction"], nil, map[Reference]bool{}, 0); err != nil {
+			return err
+		}
+	}
+	if err := w.walkAdditionalActions(catalog["AA"], nil); err != nil {
+		return err
+	}
+	if catalog["Names"] != nil {
+		if namesVal, namesErr := w.reader.Resolve(catalog["Names"]); namesErr != nil {
+			if isFatalOptimizationReadError(w.ctx, namesErr) {
+				return namesErr
+			}
+		} else if namesDict, ok := namesVal.(Dictionary); ok && namesDict["Renditions"] != nil {
+			var walkRenditionTree func(Object, map[Reference]bool, int) error
+			walkRenditionTree = func(nodeObj Object, seen map[Reference]bool, depth int) error {
+				if nodeObj == nil || depth > 32 {
+					return nil
+				}
+				if err := w.ctx.Err(); err != nil {
+					return err
+				}
+				obj, ref, nodeErr := w.resolveObjectRef(nodeObj)
+				if nodeErr != nil {
+					if isFatalOptimizationReadError(w.ctx, nodeErr) {
+						return nodeErr
+					}
+					return nil
+				}
+				if ref.Number > 0 {
+					if seen[ref] {
+						return nil
+					}
+					seen[ref] = true
+				}
+				dict, ok := obj.(Dictionary)
+				if !ok {
+					return nil
+				}
+				if dict["Names"] != nil {
+					if pairsVal, pairErr := w.reader.Resolve(dict["Names"]); pairErr != nil {
+						if isFatalOptimizationReadError(w.ctx, pairErr) {
+							return pairErr
+						}
+					} else if pairs, ok := pairsVal.(Array); ok {
+						for i := 1; i < len(pairs); i += 2 {
+							if rErr := w.walkRendition(pairs[i], nil, map[Reference]bool{}, 0); rErr != nil {
+								return rErr
+							}
+						}
+					}
+				}
+				if dict["Kids"] != nil {
+					if kidsVal, kidErr := w.reader.Resolve(dict["Kids"]); kidErr != nil {
+						if isFatalOptimizationReadError(w.ctx, kidErr) {
+							return kidErr
+						}
+					} else if kids, ok := kidsVal.(Array); ok {
+						for _, kid := range kids {
+							if kErr := walkRenditionTree(kid, seen, depth+1); kErr != nil {
+								return kErr
+							}
+						}
+					}
+				}
+				return nil
+			}
+			if err := walkRenditionTree(namesDict["Renditions"], map[Reference]bool{}, 0); err != nil {
+				return err
+			}
+		}
+	}
+	if catalog["Outlines"] != nil {
+		outlineSeen := map[Reference]bool{}
+		outlineQueue := []Object{catalog["Outlines"]}
+		for i := 0; i < len(outlineQueue) && i < 100000; i++ {
+			if cErr := w.ctx.Err(); cErr != nil {
+				return cErr
+			}
+			obj, ref, oErr := w.resolveObjectRef(outlineQueue[i])
+			if oErr != nil {
+				if isFatalOptimizationReadError(w.ctx, oErr) {
+					return oErr
+				}
+				continue
+			}
+			if ref.Number > 0 {
+				if outlineSeen[ref] {
+					continue
+				}
+				outlineSeen[ref] = true
+			}
+			dict, ok := obj.(Dictionary)
+			if !ok {
+				continue
+			}
+			if dict["A"] != nil {
+				if aErr := w.walkAction(dict["A"], nil, map[Reference]bool{}, 0); aErr != nil {
+					return aErr
+				}
+			}
+			if dict["First"] != nil {
+				outlineQueue = append(outlineQueue, dict["First"])
+			}
+			if dict["Next"] != nil {
+				outlineQueue = append(outlineQueue, dict["Next"])
+			}
+		}
+	}
+	return nil
 }

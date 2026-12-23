@@ -116,6 +116,25 @@ var macPostNames = sync.OnceValue(func() [258]string {
 	return names
 })
 
+// FontDescriptor 保存PDF字体描述符中的字体族、字重、标志位与垂直度量信息
+type FontDescriptor struct {
+	FontFamily  string
+	FontName    string
+	FontWeight  float64
+	Flags       int64
+	ItalicAngle float64
+	Ascent      float64
+	Descent     float64
+	CapHeight   float64
+	XHeight     float64
+	StemV       float64
+	FixedPitch  bool
+	Serif       bool
+	Italic      bool
+	ForceBold   bool
+	Symbolic    bool
+}
+
 // Font 保存PDF字体程序、字符映射及字宽（不依赖渲染后端），可由阅读器缓存共享，所有字段及切片均只读
 // Vertical为true时采用竖排度量（字形仍以横排原点描述）；Recovered表示已诊断恢复，Dictionary仍保留原始声明
 // MissingWidths表示非复合未内嵌且非标准核心字体缺失Widths与默认字宽并在诊断模式按标准回退；BoundingBox为非Type3描述符边界，FallbackBoundingBox为未内嵌标准字体AFM保守边界（千分之一文字空间，不用于排版）
@@ -125,6 +144,7 @@ type Font struct {
 	Program              []byte
 	ProgramType          Name
 	Dictionary           Dictionary
+	Descriptor           *FontDescriptor
 	BoundingBox          *Rectangle
 	FallbackBoundingBox  *Rectangle
 	Unicode              UnicodeMap
@@ -136,6 +156,7 @@ type Font struct {
 	widthCount           uint16
 	defaultWidth         float64
 	defaultWidthDeclared bool
+	descriptorRef        Reference
 	programRef           Reference
 	toUnicodeObject      Object
 	programMetrics       *fontProgramMetrics
@@ -1889,6 +1910,7 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbedd
 		font.Name = string(name)
 	}
 	var descriptor Object
+	var descriptorFlags int64
 	boundsDeclared := false
 	ignoreEncoding := false
 	if subtype == "TrueType" {
@@ -1901,11 +1923,11 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbedd
 			if !ok {
 				return nil, fmt.Errorf("invalid font descriptor")
 			}
-			flags, err := r.fontFlags(d)
+			descriptorFlags, err = r.fontFlags(d)
 			if err != nil {
 				return nil, err
 			}
-			font.symbolic = flags&4 != 0
+			font.symbolic = descriptorFlags&4 != 0
 			if font.symbolic {
 				for _, key := range []Name{"FontFile2", "FontFile3", "FontFile"} {
 					value, err := r.Resolve(d[key])
@@ -2227,13 +2249,19 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbedd
 		if !ok {
 			return nil, fmt.Errorf("invalid font descriptor")
 		}
+		if _, isRef := metrics["FontDescriptor"].(Reference); isRef {
+			if normRef, nerr := r.resolveIndirectReference(metrics["FontDescriptor"]); nerr == nil {
+				font.descriptorRef = normRef
+			}
+		}
 		if subtype != "TrueType" {
-			flags, err := r.fontFlags(d)
+			descriptorFlags, err = r.fontFlags(d)
 			if err != nil {
 				return nil, err
 			}
-			font.symbolic = flags&4 != 0
+			font.symbolic = descriptorFlags&4 != 0
 		}
+		font.Descriptor = r.parseFontDescriptor(d, descriptorFlags)
 		boxObject := d["FontBBox"]
 		if subtype == "Type3" {
 			boxObject = nil
@@ -2743,6 +2771,80 @@ func (r *Reader) fontFlags(descriptor Dictionary) (int64, error) {
 		return 0, fmt.Errorf("Flags is not an integer")
 	}
 	return int64(flags), nil
+}
+
+// parseFontDescriptor 解析PDF字体描述符中的字体族、字重、斜体角与垂直度量并拆解标志位
+// 入参: descriptor 字体描述符字典, flags 已解析的Flags位掩码
+// 返回: *FontDescriptor 字体描述符快照
+func (r *Reader) parseFontDescriptor(descriptor Dictionary, flags int64) *FontDescriptor {
+	fd := &FontDescriptor{
+		Flags:      flags,
+		FixedPitch: flags&1 != 0,
+		Serif:      flags&2 != 0,
+		Symbolic:   flags&4 != 0,
+		Italic:     flags&64 != 0,
+		ForceBold:  flags&(1<<18) != 0,
+	}
+	if v, err := r.Resolve(descriptor["FontFamily"]); err == nil && v != nil {
+		switch s := v.(type) {
+		case String:
+			if decoded, derr := DecodeTextString(s); derr == nil {
+				fd.FontFamily = decoded
+			} else {
+				fd.FontFamily = string(s)
+			}
+		case Name:
+			fd.FontFamily = string(s)
+		}
+	}
+	if v, err := r.Resolve(descriptor["FontName"]); err == nil && v != nil {
+		switch s := v.(type) {
+		case Name:
+			fd.FontName = string(s)
+		case String:
+			if decoded, derr := DecodeTextString(s); derr == nil {
+				fd.FontName = decoded
+			} else {
+				fd.FontName = string(s)
+			}
+		}
+	}
+	readOptNum := func(key Name) float64 {
+		if descriptor[key] == nil {
+			return 0
+		}
+		n, err := r.number(descriptor[key])
+		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+			return 0
+		}
+		return n
+	}
+	fd.FontWeight = readOptNum("FontWeight")
+	fd.ItalicAngle = readOptNum("ItalicAngle")
+	fd.Ascent = readOptNum("Ascent")
+	fd.Descent = readOptNum("Descent")
+	fd.CapHeight = readOptNum("CapHeight")
+	fd.XHeight = readOptNum("XHeight")
+	fd.StemV = readOptNum("StemV")
+	return fd
+}
+
+// DescriptorRef 返回字体描述符的规范化间接对象引用，未声明或为直接字典时返回零值
+// 返回: Reference 描述符对象引用
+func (f *Font) DescriptorRef() Reference {
+	if f == nil {
+		return Reference{}
+	}
+	return f.descriptorRef
+}
+
+// ProgramRef 返回内嵌字体程序流的间接对象引用，未内嵌或为直接流时返回零值
+// 返回: Reference 字体程序流引用
+func (f *Font) ProgramRef() Reference {
+	if f == nil {
+		return Reference{}
+	}
+	return f.programRef
 }
 
 // getType3Cache 无锁按需初始化并返回Type3字形内容流缓存

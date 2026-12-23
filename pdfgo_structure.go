@@ -17,12 +17,30 @@ package pdfgo
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"reflect"
 )
 
 // maxStructureAttributes 限制单个结构元素属性展开的最大数量与迭代步数
 const maxStructureAttributes = 65536
+
+// maxOptionalContentSteps 限制单次可选内容可见性求值的最大步数
+const maxOptionalContentSteps = 65536
+
+// standardStructureRoles 保存PDF 1.7与PDF 2.0标准逻辑结构角色名称集合
+var standardStructureRoles = map[Name]bool{
+	"Document": true, "DocumentFragment": true, "Part": true, "Art": true, "Sect": true,
+	"Div": true, "Aside": true, "NonStruct": true, "Title": true, "FENote": true,
+	"Sub": true, "H": true, "H1": true, "H2": true, "H3": true, "H4": true, "H5": true, "H6": true,
+	"P": true, "L": true, "LI": true, "Lbl": true, "LBody": true,
+	"Table": true, "TR": true, "TH": true, "TD": true, "THead": true, "TBody": true, "TFoot": true,
+	"Caption": true, "Figure": true, "Formula": true, "Form": true, "BlockQuote": true,
+	"Index": true, "TOC": true, "TOCI": true, "Private": true, "Quote": true, "Note": true,
+	"Reference": true, "BibEntry": true, "Code": true, "Link": true, "Annot": true,
+	"Ruby": true, "RB": true, "RT": true, "RP": true, "Warichu": true, "WT": true, "WP": true,
+	"Span": true, "Artifact": true, "Em": true, "Strong": true,
+}
 
 // StructureTree 保存逻辑结构根、角色映射和属性类，树索引及扩展信息保留在原始字典中
 type StructureTree struct {
@@ -77,8 +95,78 @@ type StructureParent struct {
 	MCID    int64
 }
 
-// maxOptionalContentSteps 限制单次可选内容可见性求值的最大步数
-const maxOptionalContentSteps = 65536
+// TableAttributes 保存标准Table结构属性集中的单元格合并、表头作用域与表摘要信息
+type TableAttributes struct {
+	ColSpan int
+	RowSpan int
+	Scope   Name
+	Headers []string
+	Summary string
+}
+
+// ListAttributes 保存标准List结构属性集中的列表编号样式信息
+type ListAttributes struct {
+	ListNumbering Name
+}
+
+// LayoutAttributes 保存标准Layout结构属性集中的版面边界、书写方向与段落间距信息
+type LayoutAttributes struct {
+	BBox        *Rectangle
+	Placement   Name
+	WritingMode Name
+	TextAlign   Name
+	LineHeight  *float64
+	StartIndent *float64
+	SpaceBefore *float64
+	SpaceAfter  *float64
+}
+
+// ArtifactInfo 保存标记内容序列中Artifact装饰或分页元素的类型、边界与附着位置
+type ArtifactInfo struct {
+	Type     Name
+	Subtype  Name
+	BBox     *Rectangle
+	Attached []Name
+}
+
+// SemanticNode 保存经角色映射展开后的Tagged PDF逻辑结构节点、语义文本、属性及关联内容索引
+type SemanticNode struct {
+	Reference   Reference
+	Role        Name
+	OriginalTag Name
+	Namespace   string
+	Page        Reference
+	MCIDs       []int64
+	Objects     []Reference
+	ActualText  string
+	Alt         string
+	Lang        string
+	Expansion   string
+	Title       string
+	Table       *TableAttributes
+	List        *ListAttributes
+	Layout      *LayoutAttributes
+	Children    []*SemanticNode
+	Dictionary  Dictionary
+}
+
+// SemanticTree 保存完整Tagged PDF语义化结构树以及按页面与MCID、对象引用快速反查的索引
+type SemanticTree struct {
+	Reference Reference
+	Roots     []*SemanticNode
+	ByPage    map[Reference]map[int64]*SemanticNode
+	ByObject  map[Reference]*SemanticNode
+	ByRef     map[Reference]*SemanticNode
+	RoleMap   Dictionary
+}
+
+// semanticNamespaceKey 标识PDF 2.0角色映射环路检测中的命名空间与角色对
+type semanticNamespaceKey struct {
+	nsRef Reference
+	nsPtr uintptr
+	nsURI string
+	role  Name
+}
 
 // optionalContentKey 标识可选内容求值缓存与环路检测中的唯一对象
 type optionalContentKey struct {
@@ -117,6 +205,80 @@ type optionalContentEvaluator struct {
 	groupStates     map[Reference]bool
 	dictReady       bool
 	dictStates      map[uintptr]optionalContentDictState
+}
+
+// ParseArtifact 从内容序列及外层祖先链解析Artifact标记及其Type、Subtype、BBox与Attached属性
+// 入参: seq 绘制图元所属的内容序列
+// 返回: ArtifactInfo 解析后的Artifact属性, bool 是否位于Artifact序列内
+func ParseArtifact(seq *ContentSequence) (ArtifactInfo, bool) {
+	for cur := seq; cur != nil; cur = cur.Parent {
+		if cur.Tag != "Artifact" {
+			continue
+		}
+		var info ArtifactInfo
+		props := cur.Properties
+		if props == nil {
+			return info, true
+		}
+		resolve := func(obj Object) Object {
+			if cur.Reader == nil || obj == nil {
+				return obj
+			}
+			v, err := cur.Reader.Resolve(obj)
+			if err != nil {
+				return nil
+			}
+			return v
+		}
+		if v, ok := resolve(props["Type"]).(Name); ok {
+			info.Type = v
+		}
+		if v, ok := resolve(props["Subtype"]).(Name); ok {
+			info.Subtype = v
+		}
+		if arr, ok := resolve(props["BBox"]).(Array); ok && len(arr) == 4 {
+			var nums [4]float64
+			valid := true
+			for idx, item := range arr {
+				n, ok := numberValue(resolve(item))
+				if !ok || math.IsNaN(n) || math.IsInf(n, 0) {
+					valid = false
+					break
+				}
+				nums[idx] = n
+			}
+			if valid {
+				rect := Rectangle{min(nums[0], nums[2]), min(nums[1], nums[3]), max(nums[0], nums[2]), max(nums[1], nums[3])}
+				info.BBox = &rect
+			}
+		}
+		switch att := resolve(props["Attached"]).(type) {
+		case Name:
+			info.Attached = []Name{att}
+		case Array:
+			for _, item := range att {
+				if name, ok := resolve(item).(Name); ok {
+					info.Attached = append(info.Attached, name)
+				}
+			}
+		}
+		return info, true
+	}
+	return ArtifactInfo{}, false
+}
+
+// isStandardStructureRole 判断结构角色名称是否属于PDF标准逻辑结构类型集合
+// 入参: tag 角色名称
+// 返回: bool 是否为标准结构角色
+func isStandardStructureRole(tag Name) bool {
+	return standardStructureRoles[tag]
+}
+
+// isStandardStructureNamespace 判断命名空间URI是否属于默认、PDF 1.7或PDF 2.0标准结构命名空间
+// 入参: uri 命名空间URI字符串
+// 返回: bool 是否为标准结构命名空间
+func isStandardStructureNamespace(uri string) bool {
+	return uri == "" || uri == "http://iso.org/pdf/ssn" || uri == "http://iso.org/pdf2/ssn"
 }
 
 // StructureContent 解析MCR或OBJR的内容容器及父树键，不展开父树或解码流
@@ -856,6 +1018,351 @@ func (r *Reader) optionalContentVisibleContext(ctx context.Context, object Objec
 	return evaluator.eval(object, 0)
 }
 
+// ReadSemanticTree 解析文档Tagged PDF逻辑结构树并展开RoleMap、PDF 2.0命名空间、标准属性及页/MCID映射
+// 文档未声明StructTreeRoot时返回nil, nil
+// 入参: ctx 取消Context
+// 返回: *SemanticTree 语义化结构树, error 解析、结构或取消错误
+func (r *Reader) ReadSemanticTree(ctx context.Context) (*SemanticTree, error) {
+	if r == nil {
+		return nil, fmt.Errorf("invalid structure context")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r.isClosed() {
+		return nil, os.ErrClosed
+	}
+	rawTree, err := r.StructureTree()
+	if err != nil || rawTree == nil {
+		return nil, err
+	}
+	sem := &SemanticTree{
+		Reference: rawTree.Reference,
+		ByPage:    make(map[Reference]map[int64]*SemanticNode),
+		ByObject:  make(map[Reference]*SemanticNode),
+		ByRef:     make(map[Reference]*SemanticNode),
+		RoleMap:   rawTree.RoleMap,
+	}
+	var stack []*SemanticNode
+	err = r.WalkStructure(ctx, func(depth int, item StructureItem) error {
+		if depth < len(stack) {
+			stack = stack[:depth]
+		}
+		switch item.Type {
+		case "StructElem":
+			nsRef, nsPtr, nsURI, nsRoleMap, err := r.structureNamespace(item.Dictionary["NS"])
+			if err != nil {
+				return err
+			}
+			role, err := r.resolveSemanticRole(ctx, item.Tag, nsRef, nsPtr, nsURI, nsRoleMap, rawTree.RoleMap)
+			if err != nil {
+				return err
+			}
+			node := &SemanticNode{
+				Reference:   item.Reference,
+				Role:        role,
+				OriginalTag: item.Tag,
+				Namespace:   nsURI,
+				Page:        item.Page,
+				ActualText:  r.structureTextField(item.Dictionary["ActualText"]),
+				Alt:         r.structureTextField(item.Dictionary["Alt"]),
+				Lang:        r.structureTextField(item.Dictionary["Lang"]),
+				Expansion:   r.structureTextField(item.Dictionary["E"]),
+				Title:       r.structureTextField(item.Dictionary["T"]),
+				Dictionary:  item.Dictionary,
+			}
+			if item.Dictionary["A"] != nil || item.Dictionary["C"] != nil {
+				attrs, aerr := r.StructureAttributes(ctx, item)
+				if aerr != nil {
+					return aerr
+				}
+				r.applySemanticAttributes(node, attrs)
+			}
+			if item.Reference != (Reference{}) {
+				sem.ByRef[item.Reference] = node
+			}
+			if len(stack) == 0 {
+				sem.Roots = append(sem.Roots, node)
+			} else {
+				parent := stack[len(stack)-1]
+				parent.Children = append(parent.Children, node)
+			}
+			stack = append(stack, node)
+		case "MCR":
+			if len(stack) > 0 {
+				parent := stack[len(stack)-1]
+				parent.MCIDs = append(parent.MCIDs, item.MCID)
+				if item.Stream == (Reference{}) {
+					pageRef := item.Page
+					if pageRef == (Reference{}) {
+						pageRef = parent.Page
+					}
+					if pageRef != (Reference{}) {
+						byMCID := sem.ByPage[pageRef]
+						if byMCID == nil {
+							byMCID = make(map[int64]*SemanticNode)
+							sem.ByPage[pageRef] = byMCID
+						}
+						byMCID[item.MCID] = parent
+					}
+				}
+			}
+		case "OBJR":
+			if len(stack) > 0 && item.Target != (Reference{}) {
+				parent := stack[len(stack)-1]
+				parent.Objects = append(parent.Objects, item.Target)
+				sem.ByObject[item.Target] = parent
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return sem, ctx.Err()
+}
+
+// structureNamespace 读取PDF 2.0命名空间对象的引用标识、URI与局部RoleMapNS字典
+// 入参: nsObj 命名空间字典或其间接引用
+// 返回: Reference 规范化间接引用, uintptr 内联字典指针, string 命名空间URI, Dictionary 局部RoleMapNS字典, error 引用解析错误
+func (r *Reader) structureNamespace(nsObj Object) (Reference, uintptr, string, Dictionary, error) {
+	if nsObj == nil {
+		return Reference{}, 0, "", nil, nil
+	}
+	ref, val, err := r.resolveIndirect(nsObj)
+	if err != nil || val == nil {
+		return Reference{}, 0, "", nil, err
+	}
+	nsDict, ok := val.(Dictionary)
+	if !ok {
+		return Reference{}, 0, "", nil, nil
+	}
+	uri := r.structureTextField(nsDict["NS"])
+	var ptr uintptr
+	if ref == (Reference{}) {
+		ptr = reflect.ValueOf(nsDict).Pointer()
+	}
+	var roleMap Dictionary
+	if nsDict["RoleMapNS"] != nil {
+		rmVal, err := r.Resolve(nsDict["RoleMapNS"])
+		if err != nil {
+			return Reference{}, 0, "", nil, err
+		}
+		roleMap, _ = rmVal.(Dictionary)
+	}
+	return ref, ptr, uri, roleMap, nil
+}
+
+// resolveSemanticRole 沿PDF 2.0跨命名空间RoleMapNS与根RoleMap展开结构角色直至标准角色或链尾，防跨命名空间循环死锁
+// 入参: ctx 取消Context, tag 原始角色, nsRef 命名空间间接引用, nsPtr 内联命名空间指针, nsURI 命名空间URI, nsRoles 局部角色映射, rootRoles 根角色映射
+// 返回: Name 规范化角色名, error 解析或取消错误
+func (r *Reader) resolveSemanticRole(ctx context.Context, tag Name, nsRef Reference, nsPtr uintptr, nsURI string, nsRoles, rootRoles Dictionary) (Name, error) {
+	current := tag
+	curRef, curPtr, curURI, curRoles := nsRef, nsPtr, nsURI, nsRoles
+	seen := make(map[semanticNamespaceKey]bool)
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		key := semanticNamespaceKey{nsRef: curRef, nsPtr: curPtr, nsURI: curURI, role: current}
+		if seen[key] {
+			return current, nil
+		}
+		seen[key] = true
+		if curRoles != nil && curRoles[current] != nil {
+			next, err := r.Resolve(curRoles[current])
+			if err != nil {
+				return "", err
+			}
+			if arr, ok := next.(Array); ok && len(arr) > 0 {
+				roleObj, err := r.Resolve(arr[0])
+				if err != nil {
+					return "", err
+				}
+				mapped, ok := roleObj.(Name)
+				if !ok {
+					return current, nil
+				}
+				current = mapped
+				if len(arr) >= 2 && arr[1] != nil {
+					nextRef, nextPtr, nextURI, nextRoles, err := r.structureNamespace(arr[1])
+					if err != nil {
+						return "", err
+					}
+					curRef, curPtr, curURI, curRoles = nextRef, nextPtr, nextURI, nextRoles
+				} else {
+					curRef, curPtr, curURI, curRoles = Reference{}, 0, "", nil
+				}
+				if isStandardStructureNamespace(curURI) && isStandardStructureRole(current) {
+					return current, nil
+				}
+				continue
+			}
+			mapped, ok := next.(Name)
+			if !ok {
+				return current, nil
+			}
+			current = mapped
+			curRef, curPtr, curURI, curRoles = Reference{}, 0, "", nil
+			if isStandardStructureRole(current) {
+				return current, nil
+			}
+			continue
+		}
+		if rootRoles != nil && rootRoles[current] != nil {
+			next, err := r.Resolve(rootRoles[current])
+			if err != nil {
+				return "", err
+			}
+			mapped, ok := next.(Name)
+			if !ok {
+				return current, nil
+			}
+			current = mapped
+			curRef, curPtr, curURI, curRoles = Reference{}, 0, "", nil
+			if isStandardStructureRole(current) {
+				return current, nil
+			}
+			continue
+		}
+		return current, nil
+	}
+}
+
+// structureTextField 解析结构元素中的PDF文本字符串属性为UTF-8文本
+// 入参: obj 原始属性对象
+// 返回: string UTF-8文本或空串
+func (r *Reader) structureTextField(obj Object) string {
+	if obj == nil {
+		return ""
+	}
+	v, err := r.Resolve(obj)
+	if err != nil || v == nil {
+		return ""
+	}
+	switch s := v.(type) {
+	case String:
+		if decoded, derr := DecodeTextString(s); derr == nil {
+			return decoded
+		}
+		return string(s)
+	case Name:
+		return string(s)
+	default:
+		return ""
+	}
+}
+
+// applySemanticAttributes 按类属性在前、直接属性在后的覆盖顺序提取Table、List与Layout标准属性
+// 入参: node 目标语义节点, attrs 已展开的属性列表
+func (r *Reader) applySemanticAttributes(node *SemanticNode, attrs []StructureAttribute) {
+	readFloat := func(dict Dictionary, key Name) (*float64, bool) {
+		if dict[key] == nil {
+			return nil, false
+		}
+		n, err := r.number(dict[key])
+		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+			return nil, false
+		}
+		return &n, true
+	}
+	readName := func(dict Dictionary, key Name) (Name, bool) {
+		if dict[key] == nil {
+			return "", false
+		}
+		v, err := r.Resolve(dict[key])
+		if err != nil {
+			return "", false
+		}
+		n, ok := v.(Name)
+		return n, ok
+	}
+	for _, attr := range attrs {
+		d := attr.Dictionary
+		if d == nil {
+			continue
+		}
+		switch attr.Owner {
+		case "Table":
+			if node.Table == nil {
+				node.Table = &TableAttributes{ColSpan: 1, RowSpan: 1}
+			}
+			if v, err := r.Resolve(d["ColSpan"]); err == nil {
+				if n, ok := v.(Integer); ok && n > 0 && int64(n) <= int64(math.MaxInt) {
+					node.Table.ColSpan = int(n)
+				}
+			}
+			if v, err := r.Resolve(d["RowSpan"]); err == nil {
+				if n, ok := v.(Integer); ok && n > 0 && int64(n) <= int64(math.MaxInt) {
+					node.Table.RowSpan = int(n)
+				}
+			}
+			if scope, ok := readName(d, "Scope"); ok {
+				node.Table.Scope = scope
+			}
+			if v, err := r.Resolve(d["Headers"]); err == nil {
+				if arr, ok := v.(Array); ok {
+					headers := make([]string, 0, len(arr))
+					for _, item := range arr {
+						if text := r.structureTextField(item); text != "" {
+							headers = append(headers, text)
+						}
+					}
+					node.Table.Headers = headers
+				}
+			}
+			if summary := r.structureTextField(d["Summary"]); summary != "" {
+				node.Table.Summary = summary
+			}
+		case "List":
+			if num, ok := readName(d, "ListNumbering"); ok {
+				if node.List == nil {
+					node.List = &ListAttributes{}
+				}
+				node.List.ListNumbering = num
+			}
+		case "Layout":
+			var lay *LayoutAttributes
+			ensureLayout := func() *LayoutAttributes {
+				if node.Layout == nil {
+					node.Layout = &LayoutAttributes{}
+				}
+				lay = node.Layout
+				return lay
+			}
+			if d["BBox"] != nil {
+				if rect, rerr := r.rectangle(d["BBox"]); rerr == nil {
+					ensureLayout().BBox = &rect
+				}
+			}
+			if v, ok := readName(d, "Placement"); ok {
+				ensureLayout().Placement = v
+			}
+			if v, ok := readName(d, "WritingMode"); ok {
+				ensureLayout().WritingMode = v
+			}
+			if v, ok := readName(d, "TextAlign"); ok {
+				ensureLayout().TextAlign = v
+			}
+			if v, ok := readFloat(d, "LineHeight"); ok {
+				ensureLayout().LineHeight = v
+			}
+			if v, ok := readFloat(d, "StartIndent"); ok {
+				ensureLayout().StartIndent = v
+			}
+			if v, ok := readFloat(d, "SpaceBefore"); ok {
+				ensureLayout().SpaceBefore = v
+			}
+			if v, ok := readFloat(d, "SpaceAfter"); ok {
+				ensureLayout().SpaceAfter = v
+			}
+		}
+	}
+}
+
 // optionalDictionary 解析可缺省的可选内容字典
 // 入参: object 字典或引用
 // 返回: Dictionary 字典, error 类型错误
@@ -869,6 +1376,20 @@ func (r *Reader) optionalDictionary(object Object) (Dictionary, error) {
 		return nil, fmt.Errorf("invalid optional content dictionary")
 	}
 	return dict, nil
+}
+
+// Lookup 按页面引用与MCID快速查找对应的语义结构节点
+// 入参: page 页面间接引用, mcid 标记内容标识
+// 返回: *SemanticNode 语义节点，未命中时为nil
+func (t *SemanticTree) Lookup(page Reference, mcid int64) *SemanticNode {
+	if t == nil || t.ByPage == nil {
+		return nil
+	}
+	byMCID := t.ByPage[page]
+	if byMCID == nil {
+		return nil
+	}
+	return byMCID[mcid]
 }
 
 // eval 递归求解成员策略、组状态及可见性表达式，带记忆化、步数上限与环路检测

@@ -32,8 +32,10 @@ import (
 
 // ImageWriteOptions 保存图像创建与替换参数
 // PreblendBinary对二值透明图像采用标准Matte预混合，保留可见颜色，透明像素的隐藏颜色不保留
+// SourceJPEG提示源图像来自JPEG，便于后续有损重编码与PNG择小
 type ImageWriteOptions struct {
 	PreblendBinary bool
+	SourceJPEG     bool
 }
 
 // lazyReplacementImage 保存延迟编码替换图像所需的元信息与像素源
@@ -948,6 +950,19 @@ func encodePDFImagePass(ctx context.Context, img image.Image, bounds image.Recta
 	return stream, mask, false, false, nil
 }
 
+// imageCompressor 从gfxgo无锁池取得默认级别zlib压缩器，每次使用后须归还
+// 入参: writer 压缩数据输出
+// 返回: *gfxgo.ZlibWriter 默认级别压缩器
+func imageCompressor(writer io.Writer) *gfxgo.ZlibWriter {
+	return gfxgo.AcquireZlibWriter(writer, 6)
+}
+
+// releaseImageCompressor 解除输出引用并归还压缩器至gfxgo无锁池，允许编码错误后复用
+// 入参: writer 本次独占的压缩器
+func releaseImageCompressor(writer *gfxgo.ZlibWriter) {
+	gfxgo.ReleaseZlibWriter(writer)
+}
+
 // CreateImage 从像素创建独立PDF图像及软遮罩，不修改文档或分配间接对象编号
 // 入参: ctx 取消上下文, source 像素图像, options 编码参数
 // 返回: *Image 图像描述及独立编码数据, error 参数、编码或关闭错误
@@ -1024,17 +1039,4 @@ func (r *Reader) prepareImageReplacements(ctx context.Context, images map[Refere
 		lazy[ref] = &lazyReplacementImage{image: source, baseDict: dict, interpolate: original.Interpolate, options: settings}
 	}
 	return lazy, nil
-}
-
-// imageCompressor 从gfxgo无锁池取得默认级别zlib压缩器，每次使用后须归还
-// 入参: writer 压缩数据输出
-// 返回: *gfxgo.ZlibWriter 默认级别压缩器
-func imageCompressor(writer io.Writer) *gfxgo.ZlibWriter {
-	return gfxgo.AcquireZlibWriter(writer, 6)
-}
-
-// releaseImageCompressor 解除输出引用并归还压缩器至gfxgo无锁池，允许编码错误后复用
-// 入参: writer 本次独占的压缩器
-func releaseImageCompressor(writer *gfxgo.ZlibWriter) {
-	gfxgo.ReleaseZlibWriter(writer)
 }

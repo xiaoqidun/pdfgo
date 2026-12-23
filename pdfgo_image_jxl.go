@@ -41,270 +41,6 @@ type jxlDecoderSlot struct {
 	maxBits       int
 }
 
-// JXLLossless 查询JXL图像流的无损编码标志及最大分量位深，仅解析头部与帧头不解码像素
-// 非JXLDecode图像返回false、0和nil错误
-// 返回: bool 是否无损编码, int 最大分量位深, error 容器或码流错误
-func (i *Image) JXLLossless() (bool, int, error) {
-	return i.JXLLosslessContext(context.Background())
-}
-
-// JXLLosslessContext 查询JXL图像流的无损编码标志及最大分量位深，仅解析头部与帧头不解码像素
-// 非JXLDecode图像返回false、0和nil错误
-// 入参: ctx 取消上下文
-// 返回: bool 是否无损编码, int 最大分量位深, error 容器、码流或取消错误
-func (i *Image) JXLLosslessContext(ctx context.Context) (bool, int, error) {
-	if ctx == nil {
-		return false, 0, fmt.Errorf("invalid image context")
-	}
-	if err := ctx.Err(); err != nil {
-		return false, 0, err
-	}
-	if i == nil || i.Stream == nil {
-		return false, 0, nil
-	}
-	if i.reader != nil && i.reader.isClosed() {
-		return false, 0, os.ErrClosed
-	}
-	data, _, err := i.encodedFileContext(ctx, "JXLDecode")
-	if err != nil || data == nil {
-		return false, 0, err
-	}
-	if cachedLossless, cachedBits, ok := i.jxlSlot.cachedLossless(data); ok {
-		return cachedLossless, cachedBits, ctx.Err()
-	}
-	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
-	options := i.jxlDecodeOptions(false, maxBytes)
-	decoder := i.jxlSlot.cachedDecoder(data, maxBytes, options.Workers)
-	owned := false
-	if decoder == nil {
-		decoder, err = jxlgo.NewDecoderBytes(ctx, data, options)
-		if err != nil {
-			return false, 0, wrapJXLError(err)
-		}
-		owned = true
-	}
-	retained := false
-	defer func() {
-		if owned && !retained {
-			_ = decoder.Close()
-		}
-	}()
-	info := decoder.Info()
-	maxBitDepth := jxlInfoMaxBitDepth(info)
-	lossless, err := decoder.Lossless(ctx)
-	if err != nil {
-		return false, 0, wrapJXLError(err)
-	}
-	if err := ctx.Err(); err != nil {
-		return false, 0, err
-	}
-	if owned {
-		retained = i.jxlSlot.storeLossless(data, maxBytes, options.Workers, decoder, info, lossless, maxBitDepth)
-	} else {
-		i.jxlSlot.storeLossless(data, maxBytes, options.Workers, decoder, info, lossless, maxBitDepth)
-	}
-	return lossless, maxBitDepth, nil
-}
-
-// JXLFile 返回可脱离PDF字典直接显示的静态JXL数据，不适合直接复用时返回nil
-// 返回: []byte 未重编码的JXL数据或空值, error 参数或编码错误
-func (i *Image) JXLFile() ([]byte, error) {
-	return i.JXLFileContext(context.Background())
-}
-
-// JXLFileContext 返回可直接复用的静态JXL数据，解码前置过滤器期间检查取消
-// 入参: ctx 取消上下文
-// 返回: []byte 未重编码的JXL数据或空值, error 参数、编码或取消错误
-func (i *Image) JXLFileContext(ctx context.Context) ([]byte, error) {
-	if ctx == nil || i == nil || i.Stream == nil {
-		return nil, fmt.Errorf("invalid image context")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if i.reader != nil && i.reader.isClosed() {
-		return nil, os.ErrClosed
-	}
-	if i.ImageMask || len(i.Decode) != 0 {
-		return nil, nil
-	}
-	maskObj, _, err := i.maskObject()
-	if err != nil || maskObj != nil {
-		return nil, err
-	}
-	data, _, err := i.encodedFileContext(ctx, "JXLDecode")
-	if err != nil || data == nil {
-		return nil, err
-	}
-	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
-	info, err := i.jxlInfoContext(ctx, data, maxBytes)
-	if err != nil {
-		return nil, err
-	}
-	if info.Width != i.Width || info.Height != i.Height {
-		if i.Warning == nil {
-			return nil, fmt.Errorf("JXL dimensions differ from image dictionary")
-		}
-		if info.Width <= 0 || info.Height <= 0 || info.Width > jpegRecoveryPixelLimit/info.Height {
-			return nil, fmt.Errorf("JXL dimension recovery exceeds sample budget")
-		}
-		i.Warning(Diagnostic{Message: fmt.Sprintf("JXL dimensions differ from image dictionary; using image data dimensions %dx%d", info.Width, info.Height)})
-	}
-	if info.HaveAnimation {
-		return nil, nil
-	}
-	smaskVal, err := i.reader.resolveOptional(i.Stream.Dictionary["SMaskInData"])
-	if err != nil {
-		return nil, err
-	}
-	if smaskVal != nil {
-		mode, ok := smaskVal.(Integer)
-		if !ok || mode < 0 || mode > 2 {
-			return nil, fmt.Errorf("invalid JXL SMaskInData")
-		}
-		if mode == 2 || (mode == 0 && jxlInfoAlphaIndex(info) >= 0) {
-			return nil, nil
-		}
-	}
-	if i.Stream.Dictionary["ColorSpace"] != nil {
-		cs := normalizeDeviceColorSpace(i.ColorSpace)
-		hasBlack := jxlInfoHasBlack(info)
-		switch cs {
-		case Name("DeviceGray"):
-			if hasBlack || info.ColorEncoding.ColorSpace != jxlgo.ColorSpaceGray || !jxlIsStandardSRGB(info.ColorEncoding) {
-				return nil, nil
-			}
-		case Name("DeviceRGB"):
-			if hasBlack || info.ColorEncoding.ColorSpace != jxlgo.ColorSpaceRGB || !jxlIsStandardSRGB(info.ColorEncoding) {
-				return nil, nil
-			}
-		case Name("DeviceCMYK"):
-			if !hasBlack || info.ColorEncoding.WantICC {
-				return nil, nil
-			}
-		default:
-			return nil, nil
-		}
-	}
-	return bytes.Clone(data), ctx.Err()
-}
-
-// matchStream 判断缓存槽是否对应同一段底层JXL码流字节切片
-// 入参: stream 码流切片
-// 返回: bool 是否匹配
-func (s *jxlDecoderSlot) matchStream(stream []byte) bool {
-	if len(stream) == 0 || len(s.stream) != len(stream) {
-		return false
-	}
-	return &s.stream[0] == &stream[0] || bytes.Equal(s.stream, stream)
-}
-
-// cachedInfo 返回同码流已缓存的JXL元信息
-// 入参: stream 码流切片
-// 返回: jxlgo.Info 元信息, bool 是否命中缓存
-func (s *jxlDecoderSlot) cachedInfo(stream []byte) (jxlgo.Info, bool) {
-	if s == nil || len(stream) == 0 {
-		return jxlgo.Info{}, false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.infoKnown || !s.matchStream(stream) {
-		return jxlgo.Info{}, false
-	}
-	return s.info, true
-}
-
-// cachedDecoder 返回匹配当前码流与预算配置的可复用并发安全JXL解码器
-// 入参: stream 码流切片, maxBytes 预算上限, workers 解码并发度
-// 返回: *jxlgo.Decoder 解码器，未命中时返回nil
-func (s *jxlDecoderSlot) cachedDecoder(stream []byte, maxBytes int64, workers int) *jxlgo.Decoder {
-	if s == nil || len(stream) == 0 {
-		return nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.decoder == nil || !s.matchStream(stream) || s.maxBytes != maxBytes || s.workers != workers {
-		return nil
-	}
-	return s.decoder
-}
-
-// storeDecoder 缓存已解析头部的JXL解码器及元信息，同配置时保留旧实例避免并发关闭竞态
-// 入参: stream 码流切片, maxBytes 预算上限, workers 解码并发度, decoder 已打开解码器, info 元信息
-// 返回: bool 是否已接管解码器所有权
-func (s *jxlDecoderSlot) storeDecoder(stream []byte, maxBytes int64, workers int, decoder *jxlgo.Decoder, info jxlgo.Info) bool {
-	if s == nil || len(stream) == 0 {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.decoder != nil && s.matchStream(stream) && s.maxBytes == maxBytes && s.workers == workers {
-		if !s.infoKnown {
-			s.infoKnown = true
-			s.info = info
-		}
-		return s.decoder == decoder
-	}
-	if !s.matchStream(stream) {
-		s.losslessKnown = false
-		s.lossless = false
-		s.maxBits = 0
-	}
-	s.stream = stream
-	s.maxBytes = maxBytes
-	s.workers = workers
-	s.infoKnown = true
-	s.info = info
-	s.decoder = decoder
-	return decoder != nil
-}
-
-// cachedLossless 返回同码流已缓存的无损标志与最大分量位深
-// 入参: stream 码流切片
-// 返回: bool 是否无损, int 最大位深, bool 是否命中缓存
-func (s *jxlDecoderSlot) cachedLossless(stream []byte) (bool, int, bool) {
-	if s == nil || len(stream) == 0 {
-		return false, 0, false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.losslessKnown || !s.matchStream(stream) {
-		return false, 0, false
-	}
-	return s.lossless, s.maxBits, true
-}
-
-// storeLossless 缓存无损检测结果并保留已解析解码器供复用，同配置时保留旧实例避免并发关闭竞态
-// 入参: stream 码流切片, maxBytes 预算上限, workers 解码并发度, decoder 已打开解码器, info 元信息, lossless 是否无损, maxBits 最大位深
-// 返回: bool 是否已接管解码器所有权
-func (s *jxlDecoderSlot) storeLossless(stream []byte, maxBytes int64, workers int, decoder *jxlgo.Decoder, info jxlgo.Info, lossless bool, maxBits int) bool {
-	if s == nil || len(stream) == 0 {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.decoder != nil && s.matchStream(stream) && s.maxBytes == maxBytes && s.workers == workers {
-		if !s.infoKnown {
-			s.infoKnown = true
-			s.info = info
-		}
-		s.losslessKnown = true
-		s.lossless = lossless
-		s.maxBits = maxBits
-		return s.decoder == decoder
-	}
-	s.stream = stream
-	s.maxBytes = maxBytes
-	s.workers = workers
-	s.infoKnown = true
-	s.info = info
-	s.losslessKnown = true
-	s.lossless = lossless
-	s.maxBits = maxBits
-	s.decoder = decoder
-	return decoder != nil
-}
-
 // wrapJXLError 将jxlgo资源上限错误统一映射为包装ErrStreamLimitExceeded的错误
 // 入参: err 原始错误
 // 返回: error 映射后的错误
@@ -334,25 +70,6 @@ func jxlLimits(maxBytes int64) jxlgo.Limits {
 		MaxPixels:      maxPixels,
 		MaxMemoryBytes: maxMemory,
 	}
-}
-
-// jxlDecodeOptions 构造JXL解码选项并透传并发、预览跳过、告警及流内存预算上限
-// 入参: withWarning 是否附带诊断回调, maxBytes 流解压字节上限
-// 返回: *jxlgo.DecodeOptions 解码选项
-func (i *Image) jxlDecodeOptions(withWarning bool, maxBytes int64) *jxlgo.DecodeOptions {
-	workers := i.Workers
-	if workers <= 0 && i.reader != nil {
-		workers = i.reader.decodeWorkers
-	}
-	options := &jxlgo.DecodeOptions{
-		Workers:     workers,
-		Limits:      jxlLimits(maxBytes),
-		SkipPreview: true,
-	}
-	if withWarning && i.Warning != nil {
-		options.Warning = func(d jxlgo.Diagnostic) { i.Warning(Diagnostic{Offset: d.Offset, Message: d.Message}) }
-	}
-	return options
 }
 
 // jxlBitDepth 将JXL位深映射为PDF兼容的分量位深
@@ -432,7 +149,7 @@ func jxlIsHDRTransfer(ce jxlgo.ColorEncoding) bool {
 }
 
 // jxlEncodedDimensions 仅读取单层JXL图像头返回显示宽高，不解码像素
-// 入参: ctx 取消上下文, data JXL编码字节, maxBytes 流解压字节上限
+// 入参: ctx 取消Context, data JXL编码字节, maxBytes 流解压字节上限
 // 返回: int 显示宽度, int 显示高度, error 解析、预算或取消错误
 func jxlEncodedDimensions(ctx context.Context, data []byte, maxBytes int64) (int, int, error) {
 	if err := ctx.Err(); err != nil {
@@ -448,245 +165,8 @@ func jxlEncodedDimensions(ctx context.Context, data []byte, maxBytes int64) (int
 	return info.Width, info.Height, ctx.Err()
 }
 
-// jxlDefaults 在取消上下文内读取JXL图像默认位深、色彩空间及初始化解码器缓存槽
-// 入参: ctx 取消上下文, stream 图像流, explicitSpace 已解析的显式颜色空间
-// 返回: int 默认位深, Object 推导颜色空间, *jxlDecoderSlot 缓存槽, error 解析或取消错误
-func (r *Reader) jxlDefaults(ctx context.Context, stream *Stream, explicitSpace Object) (int, Object, *jxlDecoderSlot, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, nil, nil, err
-	}
-	filters, parameters, err := stream.filterChain(r)
-	if err != nil || len(filters) == 0 || filters[len(filters)-1] != Name("JXLDecode") {
-		return 0, nil, nil, err
-	}
-	data := stream.Data
-	if len(filters) > 1 {
-		data, err = r.DecodeStreamContext(ctx, &Stream{Dictionary: Dictionary{"Filter": filters[:len(filters)-1], "DecodeParms": parameters[:len(parameters)-1]}, Data: data, maxStreamBytes: stream.maxStreamBytes, maxFilterChain: stream.maxFilterChain})
-		if err != nil {
-			return 0, nil, nil, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, nil, nil, err
-	}
-	maxBytes, _ := effectiveStreamLimits(r, stream)
-	workers := 0
-	if r != nil {
-		workers = r.decodeWorkers
-	}
-	options := &jxlgo.DecodeOptions{
-		Workers:     workers,
-		Limits:      jxlLimits(maxBytes),
-		SkipPreview: true,
-	}
-	decoder, err := jxlgo.NewDecoderBytes(ctx, data, options)
-	if err != nil {
-		return 0, nil, nil, wrapJXLError(err)
-	}
-	info := decoder.Info()
-	slot := &jxlDecoderSlot{}
-	slot.storeDecoder(data, maxBytes, workers, decoder, info)
-	var space Object
-	if explicitSpace == nil {
-		space, err = r.jxlColorSpace(ctx, info)
-		if err != nil {
-			return 0, nil, nil, err
-		}
-	}
-	return jxlBitDepth(info.BitDepth), space, slot, ctx.Err()
-}
-
-// jxlColorSpace 从JXL元信息推导等效PDF颜色空间，优先保留有效内嵌ICC或枚举色域ICC
-// 入参: ctx 取消上下文, info JXL元信息
-// 返回: Object PDF颜色空间对象, error 致命读取或取消错误
-func (r *Reader) jxlColorSpace(ctx context.Context, info jxlgo.Info) (Object, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	isCMYK := jxlInfoHasBlack(info) || (info.ColorEncoding.WantICC && len(info.ICCProfile) >= 20 && string(info.ICCProfile[16:20]) == "CMYK")
-	if info.ColorEncoding.WantICC && len(info.ICCProfile) >= 128 && r != nil {
-		model := string(info.ICCProfile[16:20])
-		components := map[string]Integer{"GRAY": 1, "RGB ": 3, "CMYK": 4, "Lab ": 3}[model]
-		if components != 0 {
-			profile := bytes.Clone(info.ICCProfile)
-			parsed, err := r.readICCProfileData(profile, int(components))
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				if isFatalReaderError(err) {
-					return nil, err
-				}
-			} else if parsed != nil {
-				streamDict := Dictionary{"N": components}
-				if model == "Lab " {
-					streamDict["Range"] = Array{Integer(0), Integer(100), Integer(-128), Integer(127), Integer(-128), Integer(127)}
-				}
-				return Array{Name("ICCBased"), &Stream{Dictionary: streamDict, Data: profile, reader: r, cache: r.cache, hasWarning: r.warning != nil}}, nil
-			}
-		}
-	}
-	if !info.ColorEncoding.WantICC && !isCMYK && !jxlIsStandardSRGB(info.ColorEncoding) && !jxlIsHDRTransfer(info.ColorEncoding) && info.ColorEncoding.ColorSpace != jxlgo.ColorSpaceXYB && info.ColorEncoding.ColorSpace != jxlgo.ColorSpaceUnknown && r != nil {
-		if profile, err := jxlgo.CreateICCProfile(info.ColorEncoding); err == nil && len(profile) >= 128 {
-			components := Integer(3)
-			if info.ColorEncoding.ColorSpace == jxlgo.ColorSpaceGray {
-				components = Integer(1)
-			}
-			parsed, parseErr := r.readICCProfileData(profile, int(components))
-			if parseErr != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				if isFatalReaderError(parseErr) {
-					return nil, parseErr
-				}
-			} else if parsed != nil {
-				return Array{Name("ICCBased"), &Stream{Dictionary: Dictionary{"N": components}, Data: profile, reader: r, cache: r.cache, hasWarning: r.warning != nil}}, nil
-			}
-		}
-	}
-	if isCMYK {
-		return Name("DeviceCMYK"), nil
-	}
-	if info.ColorEncoding.ColorSpace == jxlgo.ColorSpaceGray {
-		return Name("DeviceGray"), nil
-	}
-	return Name("DeviceRGB"), nil
-}
-
-// jxlInfoContext 读取并缓存JXL图像流元信息，不解码像素
-// 入参: ctx 取消上下文, data JXL编码字节, maxBytes 流解压字节上限
-// 返回: jxlgo.Info 元信息, error 解析或取消错误
-func (i *Image) jxlInfoContext(ctx context.Context, data []byte, maxBytes int64) (jxlgo.Info, error) {
-	if info, ok := i.jxlSlot.cachedInfo(data); ok {
-		return info, ctx.Err()
-	}
-	options := i.jxlDecodeOptions(false, maxBytes)
-	decoder, err := jxlgo.NewDecoderBytes(ctx, data, options)
-	if err != nil {
-		return jxlgo.Info{}, wrapJXLError(err)
-	}
-	info := decoder.Info()
-	if !i.jxlSlot.storeDecoder(data, maxBytes, options.Workers, decoder, info) {
-		_ = decoder.Close()
-	}
-	return info, ctx.Err()
-}
-
-// embeddedMaskMode 在取消上下文内读取JPXDecode或JXLDecode图像的内嵌软遮罩模式
-// 入参: ctx 取消上下文
-// 返回: int 遮罩模式（0无内嵌遮罩、1非预乘软遮罩、2预乘软遮罩）, error 参数或取消错误
-func (i *Image) embeddedMaskMode(ctx context.Context) (int, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	filters, _, err := i.Stream.filterChain(i.reader)
-	if err != nil || len(filters) == 0 {
-		return 0, err
-	}
-	switch filters[len(filters)-1] {
-	case Name("JPXDecode"):
-		return i.jpxMaskMode(ctx)
-	case Name("JXLDecode"):
-		return i.jxlMaskMode(ctx)
-	}
-	return 0, nil
-}
-
-// jxlMaskMode 按PDF字典与JXL码流Alpha通道确定生效的内嵌软遮罩模式
-// 入参: ctx 取消上下文
-// 返回: int 遮罩模式（0忽略或使用外置遮罩、1应用内嵌Alpha、2按Matte预乘应用内嵌Alpha）, error 参数或取消错误
-func (i *Image) jxlMaskMode(ctx context.Context) (int, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	if i.ImageMask {
-		return 0, nil
-	}
-	filters, _, err := i.Stream.filterChain(i.reader)
-	if err != nil || len(filters) == 0 || filters[len(filters)-1] != Name("JXLDecode") {
-		return 0, err
-	}
-	value, err := i.reader.resolveOptional(i.Stream.Dictionary["SMaskInData"])
-	if err != nil {
-		return 0, err
-	}
-	if value != nil {
-		mode, ok := value.(Integer)
-		if !ok || mode < 0 || mode > 2 {
-			return 0, fmt.Errorf("invalid JXL SMaskInData")
-		}
-		return int(mode), ctx.Err()
-	}
-	maskObj, _, err := i.maskObject()
-	if err != nil || maskObj != nil {
-		return 0, err
-	}
-	data, _, err := i.encodedFileContext(ctx, "JXLDecode")
-	if err != nil || data == nil {
-		return 0, err
-	}
-	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
-	info, err := i.jxlInfoContext(ctx, data, maxBytes)
-	if err != nil {
-		return 0, err
-	}
-	if jxlInfoAlphaIndex(info) >= 0 {
-		return 1, ctx.Err()
-	}
-	return 0, ctx.Err()
-}
-
-// jxlStreamHasAlpha 仅解析JXL流头判断是否携带Alpha扩展通道
-// 入参: ctx 取消上下文, stream 图像流
-// 返回: bool 是否含Alpha通道, error 致命读取或取消错误
-func (r *Reader) jxlStreamHasAlpha(ctx context.Context, stream *Stream) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	filters, params, err := stream.filterChain(r)
-	if err != nil || len(filters) == 0 || filters[len(filters)-1] != Name("JXLDecode") {
-		return false, nil
-	}
-	data := stream.Data
-	if len(filters) > 1 {
-		data, err = r.DecodeStreamContext(ctx, &Stream{Dictionary: Dictionary{"Filter": filters[:len(filters)-1], "DecodeParms": params[:len(params)-1]}, Data: data, maxStreamBytes: stream.maxStreamBytes, maxFilterChain: stream.maxFilterChain})
-		if err != nil {
-			return false, ctx.Err()
-		}
-	}
-	maxBytes, _ := effectiveStreamLimits(r, stream)
-	info, err := jxlgo.DecodeInfoBytes(ctx, data, &jxlgo.DecodeOptions{Limits: jxlLimits(maxBytes), SkipPreview: true})
-	if err != nil {
-		return false, ctx.Err()
-	}
-	return jxlInfoAlphaIndex(info) >= 0, ctx.Err()
-}
-
-// jxlSameICCProfile 判断PDF显式ICCBased空间字节是否与JXL内嵌ICC配置一致
-// 入参: ctx 取消上下文, icc JXL内嵌ICC配置字节
-// 返回: bool 是否为同一ICC配置
-func (i *Image) jxlSameICCProfile(ctx context.Context, icc []byte) bool {
-	if len(icc) == 0 || i.reader == nil {
-		return false
-	}
-	space, ok := normalizeDeviceColorSpace(i.ColorSpace).(Array)
-	if !ok || len(space) != 2 || space[0] != Name("ICCBased") {
-		return false
-	}
-	profileStream, _, err := i.reader.iccProfileStream(space)
-	if err != nil || profileStream == nil {
-		return false
-	}
-	raw, err := i.reader.DecodeStreamContext(ctx, profileStream)
-	if err != nil {
-		return false
-	}
-	return bytes.Equal(raw, icc)
-}
-
 // jxlReduction 计算满足期望像素尺寸的JXL最大降采样倍率，仅解析头部不解码像素
-// 入参: ctx 取消上下文, data JXL编码数据, size 目标像素尺寸, maxBytes 流解压字节上限
+// 入参: ctx 取消Context, data JXL编码数据, size 目标像素尺寸, maxBytes 流解压字节上限
 // 返回: int 推荐降采样倍率（1表示原尺寸）, error 解析或取消错误
 func jxlReduction(ctx context.Context, data []byte, size image.Point, maxBytes int64) (int, error) {
 	if err := ctx.Err(); err != nil {
@@ -707,169 +187,6 @@ func jxlReduction(ctx context.Context, data []byte, size image.Point, maxBytes i
 	return ds, nil
 }
 
-// jxlSamplesContext 解码JXL原始分量并按PDF颜色通道与透明度语义生成标准紧凑样本图像
-// 入参: ctx 取消上下文, data JXL编码数据, size 可选目标像素尺寸, maxBytes 流解压字节上限
-// 返回: image.Image 原始样本图像, error 解码、超限或取消错误
-func (i *Image) jxlSamplesContext(ctx context.Context, data []byte, size image.Point, maxBytes int64) (image.Image, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	streamMax, _ := effectiveStreamLimits(i.reader, i.Stream)
-	if maxBytes <= 0 || streamMax > 0 && streamMax < maxBytes {
-		maxBytes = streamMax
-	}
-	colorSpace := normalizeDeviceColorSpace(i.ColorSpace)
-	count := 3
-	indexed := false
-	isICCBased := false
-	wantCMYK := colorSpace == Name("DeviceCMYK")
-	if wantCMYK {
-		count = 4
-	} else if colorSpace == Name("DeviceGray") || i.ImageMask {
-		count = 1
-	} else if space, ok := colorSpace.(Array); ok && len(space) > 0 {
-		switch space[0] {
-		case Name("CalGray"), Name("Separation"):
-			count = 1
-		case Name("Indexed"):
-			count = 1
-			indexed = true
-		case Name("DeviceN"):
-			definition, err := i.reader.readDeviceNSpaceContext(ctx, space, i.effectiveColorSpace, 0)
-			if err != nil {
-				return nil, err
-			}
-			count = definition.components
-		case Name("ICCBased"):
-			_, n, err := i.reader.iccProfileStream(space)
-			if err != nil {
-				return nil, err
-			}
-			count = int(n)
-			isICCBased = true
-		}
-	}
-	mode, err := i.jxlMaskMode(ctx)
-	if err != nil {
-		return nil, err
-	}
-	info, err := i.jxlInfoContext(ctx, data, maxBytes)
-	if err != nil {
-		return nil, err
-	}
-	width, height := info.Width, info.Height
-	if width <= 0 || height <= 0 {
-		return nil, fmt.Errorf("invalid JXL dimensions")
-	}
-	if width != i.Width || height != i.Height {
-		if i.Warning == nil {
-			return nil, fmt.Errorf("JXL dimensions differ from image dictionary")
-		}
-		if width > jpegRecoveryPixelLimit/height {
-			return nil, fmt.Errorf("JXL dimension recovery exceeds sample budget")
-		}
-		i.Warning(Diagnostic{Message: fmt.Sprintf("JXL dimensions differ from image dictionary; using image data dimensions %dx%d", width, height)})
-	}
-	if i.ImageMask {
-		if info.ColorEncoding.ColorSpace != jxlgo.ColorSpaceGray || info.BitDepth.FloatSample || info.BitDepth.BitsPerSample != 1 {
-			return nil, fmt.Errorf("JXL stencil requires one one-bit channel")
-		}
-	}
-	options := i.jxlDecodeOptions(true, maxBytes)
-	alphaIdx := jxlInfoAlphaIndex(info)
-	if mode == 1 && alphaIdx >= 0 && info.ExtraChannels[alphaIdx].AlphaAssociated {
-		options.UnpremultiplyAlpha = true
-	}
-	explicitSpace := i.Stream.Dictionary["ColorSpace"] != nil
-	if !indexed && !i.ImageMask && count <= 4 {
-		if info.XYBEncoded && info.ColorEncoding.WantICC {
-			if isICCBased && len(info.ICCProfile) > 0 && (!explicitSpace || i.jxlSameICCProfile(ctx, info.ICCProfile)) {
-				options.OutputICCProfile = info.ICCProfile
-				options.CMS = jxlgo.NewBuiltinCMS()
-			} else if count == 1 {
-				ce := jxlgo.ColorEncodingGraySRGB()
-				options.OutputColorEncoding = &ce
-				options.CMS = jxlgo.NewBuiltinCMS()
-			} else if count == 3 {
-				ce := jxlgo.ColorEncodingSRGB()
-				options.OutputColorEncoding = &ce
-				options.CMS = jxlgo.NewBuiltinCMS()
-			} else if count == 4 && len(info.ICCProfile) > 0 {
-				options.OutputICCProfile = info.ICCProfile
-				options.CMS = jxlgo.NewBuiltinCMS()
-			}
-		} else if !explicitSpace {
-			if colorSpace == Name("DeviceRGB") || colorSpace == Name("DeviceGray") {
-				if info.ColorEncoding.WantICC || jxlIsHDRTransfer(info.ColorEncoding) || info.ColorEncoding.ColorSpace == jxlgo.ColorSpaceXYB || !jxlIsStandardSRGB(info.ColorEncoding) {
-					if count == 1 {
-						ce := jxlgo.ColorEncodingGraySRGB()
-						options.OutputColorEncoding = &ce
-						options.CMS = jxlgo.NewBuiltinCMS()
-					} else if count == 3 {
-						ce := jxlgo.ColorEncodingSRGB()
-						options.OutputColorEncoding = &ce
-						options.CMS = jxlgo.NewBuiltinCMS()
-					}
-				}
-			}
-		} else if colorSpace == Name("DeviceRGB") || colorSpace == Name("DeviceGray") {
-			if jxlIsHDRTransfer(info.ColorEncoding) || info.ColorEncoding.ColorSpace == jxlgo.ColorSpaceXYB || (count == 1 && info.ColorEncoding.ColorSpace != jxlgo.ColorSpaceGray) {
-				if count == 1 {
-					ce := jxlgo.ColorEncodingGraySRGB()
-					options.OutputColorEncoding = &ce
-					options.CMS = jxlgo.NewBuiltinCMS()
-				} else {
-					ce := jxlgo.ColorEncodingSRGB()
-					options.OutputColorEncoding = &ce
-					options.CMS = jxlgo.NewBuiltinCMS()
-				}
-			}
-		}
-	}
-	defaultOpts := !options.UnpremultiplyAlpha && options.OutputColorEncoding == nil && len(options.OutputICCProfile) == 0 && options.CMS == nil && options.Warning == nil
-	var decoder *jxlgo.Decoder
-	owned := false
-	if defaultOpts {
-		decoder = i.jxlSlot.cachedDecoder(data, maxBytes, options.Workers)
-	}
-	if decoder == nil {
-		decoder, err = jxlgo.NewDecoderBytes(ctx, data, options)
-		if err != nil {
-			return nil, wrapJXLError(err)
-		}
-		owned = true
-	}
-	defer func() {
-		if owned {
-			_ = decoder.Close()
-		}
-	}()
-	var raster *jxlgo.Raster
-	if size.X > 0 && size.Y > 0 {
-		ds, rerr := decoder.Reduction(size)
-		if rerr != nil {
-			return nil, wrapJXLError(rerr)
-		}
-		raster, err = decoder.DecodeReduced(ctx, ds)
-		for err != nil && errors.Is(err, jxlgo.ErrLimit) && ds < 4096 {
-			ds = max(2, ds*2)
-			raster, err = decoder.DecodeReduced(ctx, ds)
-			if err == nil && i.Warning != nil {
-				i.Warning(Diagnostic{Message: fmt.Sprintf("JXL target size reduced to %dx%d to stay within memory budget", raster.Width, raster.Height)})
-			}
-		}
-	} else {
-		raster, err = decoder.Decode(ctx)
-	}
-	if err != nil {
-		return nil, wrapJXLError(err)
-	}
-	if indexed && raster.ColorChannels != 1 {
-		return nil, fmt.Errorf("JXL Indexed image requires one color channel")
-	}
-	return jxlRasterToImage(ctx, raster, count, mode != 0, wantCMYK, maxBytes)
-}
-
 // jxlFloatToUint8 将归一化浮点样本钳位并舍入为8位无符号整数
 // 入参: v 浮点样本值
 // 返回: uint8 8位样本
@@ -880,7 +197,7 @@ func jxlFloatToUint8(v float32) uint8 {
 	if v >= 1 {
 		return 255
 	}
-	return uint8(v*255 + 0.5)
+	return uint8(float64(v)*255 + 0.5)
 }
 
 // jxlFloatToUint16 将归一化浮点样本钳位并舍入为16位无符号整数
@@ -913,7 +230,7 @@ func jxlIntToUint8(v, maxVal int32) uint8 {
 }
 
 // jxlRasterIntFast 对无损整型JXL光栅直出标准8位Gray/NRGBA图像，避免物化float32平面
-// 入参: ctx 取消上下文, r JXL光栅, count PDF期望颜色通道数, useAlpha 是否保留内嵌Alpha通道, maxBytes 流解压字节上限
+// 入参: ctx 取消Context, r JXL光栅, count PDF期望颜色通道数, useAlpha 是否保留内嵌Alpha通道, maxBytes 流解压字节上限
 // 返回: image.Image 紧凑8位图像（不适用返回nil）, error 预算或取消错误
 func jxlRasterIntFast(ctx context.Context, r *jxlgo.Raster, count int, useAlpha bool, maxBytes int64) (image.Image, error) {
 	if r == nil || r.ColorChannels <= 0 || r.Width <= 0 || r.Height <= 0 || len(r.Planes) > 0 || len(r.IntPlanes) < r.ColorChannels || r.BitDepth.FloatSample || r.BitDepth.BitsPerSample == 0 || r.BitDepth.BitsPerSample > 8 {
@@ -1025,7 +342,7 @@ func jxlRasterIntFast(ctx context.Context, r *jxlgo.Raster, count int, useAlpha 
 }
 
 // jxlRasterToImage 将JXL高精度光栅转换为PDF标准紧凑样本图像，支持8/16位、灰度、RGB、CMYK、DeviceN及内嵌Alpha
-// 入参: ctx 取消上下文, r JXL光栅, count PDF期望颜色通道数, useAlpha 是否保留内嵌Alpha通道, wantCMYK 是否目标为CMYK空间, maxBytes 流解压字节上限
+// 入参: ctx 取消Context, r JXL光栅, count PDF期望颜色通道数, useAlpha 是否保留内嵌Alpha通道, wantCMYK 是否目标为CMYK空间, maxBytes 流解压字节上限
 // 返回: image.Image 紧凑样本图像, error 通道、预算或取消错误
 func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha, wantCMYK bool, maxBytes int64) (image.Image, error) {
 	if r == nil || r.Width <= 0 || r.Height <= 0 || (r.ColorChannels != 1 && r.ColorChannels != 3) {
@@ -1392,4 +709,687 @@ func jxlColorPlanes(r *jxlgo.Raster, planes [][]float32, nPix, alphaIdx int) [][
 		}
 	}
 	return out
+}
+
+// jxlDefaults 在取消Context内读取JXL图像默认位深、色彩空间及初始化解码器缓存槽
+// 入参: ctx 取消Context, stream 图像流, explicitSpace 已解析的显式颜色空间
+// 返回: int 默认位深, Object 推导颜色空间, *jxlDecoderSlot 缓存槽, error 解析或取消错误
+func (r *Reader) jxlDefaults(ctx context.Context, stream *Stream, explicitSpace Object) (int, Object, *jxlDecoderSlot, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, nil, err
+	}
+	filters, parameters, err := stream.filterChain(r)
+	if err != nil || len(filters) == 0 || filters[len(filters)-1] != Name("JXLDecode") {
+		return 0, nil, nil, err
+	}
+	data := stream.Data
+	if len(filters) > 1 {
+		data, err = r.DecodeStreamContext(ctx, &Stream{Dictionary: Dictionary{"Filter": filters[:len(filters)-1], "DecodeParms": parameters[:len(parameters)-1]}, Data: data, maxStreamBytes: stream.maxStreamBytes, maxFilterChain: stream.maxFilterChain})
+		if err != nil {
+			return 0, nil, nil, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, nil, nil, err
+	}
+	maxBytes, _ := effectiveStreamLimits(r, stream)
+	workers := 0
+	if r != nil {
+		workers = r.decodeWorkers
+	}
+	options := &jxlgo.DecodeOptions{
+		Workers:     workers,
+		Limits:      jxlLimits(maxBytes),
+		SkipPreview: true,
+	}
+	decoder, err := jxlgo.NewDecoderBytes(ctx, data, options)
+	if err != nil {
+		return 0, nil, nil, wrapJXLError(err)
+	}
+	info := decoder.Info()
+	slot := &jxlDecoderSlot{}
+	slot.storeDecoder(data, maxBytes, workers, decoder, info)
+	var space Object
+	if explicitSpace == nil {
+		space, err = r.jxlColorSpace(ctx, info)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+	}
+	return jxlBitDepth(info.BitDepth), space, slot, ctx.Err()
+}
+
+// jxlColorSpace 从JXL元信息推导等效PDF颜色空间，优先保留有效内嵌ICC或枚举色域ICC
+// 入参: ctx 取消Context, info JXL元信息
+// 返回: Object PDF颜色空间对象, error 致命读取或取消错误
+func (r *Reader) jxlColorSpace(ctx context.Context, info jxlgo.Info) (Object, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	isCMYK := jxlInfoHasBlack(info) || (info.ColorEncoding.WantICC && len(info.ICCProfile) >= 20 && string(info.ICCProfile[16:20]) == "CMYK")
+	if info.ColorEncoding.WantICC && len(info.ICCProfile) >= 128 && r != nil {
+		model := string(info.ICCProfile[16:20])
+		components := map[string]Integer{"GRAY": 1, "RGB ": 3, "CMYK": 4, "Lab ": 3}[model]
+		if components != 0 {
+			profile := bytes.Clone(info.ICCProfile)
+			parsed, err := r.readICCProfileData(profile, int(components))
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if isFatalReaderError(err) {
+					return nil, err
+				}
+			} else if parsed != nil {
+				streamDict := Dictionary{"N": components}
+				if model == "Lab " {
+					streamDict["Range"] = Array{Integer(0), Integer(100), Integer(-128), Integer(127), Integer(-128), Integer(127)}
+				}
+				return Array{Name("ICCBased"), &Stream{Dictionary: streamDict, Data: profile, reader: r, cache: r.cache, hasWarning: r.warning != nil}}, nil
+			}
+		}
+	}
+	if !info.ColorEncoding.WantICC && !isCMYK && !jxlIsStandardSRGB(info.ColorEncoding) && !jxlIsHDRTransfer(info.ColorEncoding) && info.ColorEncoding.ColorSpace != jxlgo.ColorSpaceXYB && info.ColorEncoding.ColorSpace != jxlgo.ColorSpaceUnknown && r != nil {
+		if profile, err := jxlgo.CreateICCProfile(info.ColorEncoding); err == nil && len(profile) >= 128 {
+			components := Integer(3)
+			if info.ColorEncoding.ColorSpace == jxlgo.ColorSpaceGray {
+				components = Integer(1)
+			}
+			parsed, parseErr := r.readICCProfileData(profile, int(components))
+			if parseErr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if isFatalReaderError(parseErr) {
+					return nil, parseErr
+				}
+			} else if parsed != nil {
+				return Array{Name("ICCBased"), &Stream{Dictionary: Dictionary{"N": components}, Data: profile, reader: r, cache: r.cache, hasWarning: r.warning != nil}}, nil
+			}
+		}
+	}
+	if isCMYK {
+		return Name("DeviceCMYK"), nil
+	}
+	if info.ColorEncoding.ColorSpace == jxlgo.ColorSpaceGray {
+		return Name("DeviceGray"), nil
+	}
+	return Name("DeviceRGB"), nil
+}
+
+// jxlStreamHasAlpha 仅解析JXL流头判断是否携带Alpha扩展通道
+// 入参: ctx 取消Context, stream 图像流
+// 返回: bool 是否含Alpha通道, error 致命读取或取消错误
+func (r *Reader) jxlStreamHasAlpha(ctx context.Context, stream *Stream) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	filters, params, err := stream.filterChain(r)
+	if err != nil || len(filters) == 0 || filters[len(filters)-1] != Name("JXLDecode") {
+		return false, nil
+	}
+	data := stream.Data
+	if len(filters) > 1 {
+		data, err = r.DecodeStreamContext(ctx, &Stream{Dictionary: Dictionary{"Filter": filters[:len(filters)-1], "DecodeParms": params[:len(params)-1]}, Data: data, maxStreamBytes: stream.maxStreamBytes, maxFilterChain: stream.maxFilterChain})
+		if err != nil {
+			return false, ctx.Err()
+		}
+	}
+	maxBytes, _ := effectiveStreamLimits(r, stream)
+	info, err := jxlgo.DecodeInfoBytes(ctx, data, &jxlgo.DecodeOptions{Limits: jxlLimits(maxBytes), SkipPreview: true})
+	if err != nil {
+		return false, ctx.Err()
+	}
+	return jxlInfoAlphaIndex(info) >= 0, ctx.Err()
+}
+
+// JXLLossless 查询JXL图像流的无损编码标志及最大分量位深，仅解析头部与帧头不解码像素
+// 非JXLDecode图像返回false、0和nil错误
+// 返回: bool 是否无损编码, int 最大分量位深, error 容器或码流错误
+func (i *Image) JXLLossless() (bool, int, error) {
+	return i.JXLLosslessContext(context.Background())
+}
+
+// JXLLosslessContext 查询JXL图像流的无损编码标志及最大分量位深，仅解析头部与帧头不解码像素
+// 非JXLDecode图像返回false、0和nil错误
+// 入参: ctx 取消Context
+// 返回: bool 是否无损编码, int 最大分量位深, error 容器、码流或取消错误
+func (i *Image) JXLLosslessContext(ctx context.Context) (bool, int, error) {
+	if ctx == nil {
+		return false, 0, fmt.Errorf("invalid image context")
+	}
+	if err := ctx.Err(); err != nil {
+		return false, 0, err
+	}
+	if i == nil || i.Stream == nil {
+		return false, 0, nil
+	}
+	if i.reader != nil && i.reader.isClosed() {
+		return false, 0, os.ErrClosed
+	}
+	data, _, err := i.encodedFileContext(ctx, "JXLDecode")
+	if err != nil || data == nil {
+		return false, 0, err
+	}
+	if cachedLossless, cachedBits, ok := i.jxlSlot.cachedLossless(data); ok {
+		return cachedLossless, cachedBits, ctx.Err()
+	}
+	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
+	options := i.jxlDecodeOptions(false, maxBytes)
+	decoder := i.jxlSlot.cachedDecoder(data, maxBytes, options.Workers)
+	owned := false
+	if decoder == nil {
+		decoder, err = jxlgo.NewDecoderBytes(ctx, data, options)
+		if err != nil {
+			return false, 0, wrapJXLError(err)
+		}
+		owned = true
+	}
+	retained := false
+	defer func() {
+		if owned && !retained {
+			_ = decoder.Close()
+		}
+	}()
+	info := decoder.Info()
+	maxBitDepth := jxlInfoMaxBitDepth(info)
+	lossless, err := decoder.Lossless(ctx)
+	if err != nil {
+		return false, 0, wrapJXLError(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, 0, err
+	}
+	if owned {
+		retained = i.jxlSlot.storeLossless(data, maxBytes, options.Workers, decoder, info, lossless, maxBitDepth)
+	} else {
+		i.jxlSlot.storeLossless(data, maxBytes, options.Workers, decoder, info, lossless, maxBitDepth)
+	}
+	return lossless, maxBitDepth, nil
+}
+
+// JXLFile 返回可脱离PDF字典直接显示的静态JXL数据，不适合直接复用时返回nil
+// 返回: []byte 未重编码的JXL数据或空值, error 参数或编码错误
+func (i *Image) JXLFile() ([]byte, error) {
+	return i.JXLFileContext(context.Background())
+}
+
+// JXLFileContext 返回可直接复用的静态JXL数据，解码前置过滤器期间检查取消
+// 入参: ctx 取消Context
+// 返回: []byte 未重编码的JXL数据或空值, error 参数、编码或取消错误
+func (i *Image) JXLFileContext(ctx context.Context) ([]byte, error) {
+	if ctx == nil || i == nil || i.Stream == nil {
+		return nil, fmt.Errorf("invalid image context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if i.reader != nil && i.reader.isClosed() {
+		return nil, os.ErrClosed
+	}
+	if i.ImageMask || len(i.Decode) != 0 {
+		return nil, nil
+	}
+	maskObj, _, err := i.maskObject()
+	if err != nil || maskObj != nil {
+		return nil, err
+	}
+	data, _, err := i.encodedFileContext(ctx, "JXLDecode")
+	if err != nil || data == nil {
+		return nil, err
+	}
+	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
+	info, err := i.jxlInfoContext(ctx, data, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	if info.Width != i.Width || info.Height != i.Height {
+		if i.Warning == nil {
+			return nil, fmt.Errorf("JXL dimensions differ from image dictionary")
+		}
+		if info.Width <= 0 || info.Height <= 0 || info.Width > jpegRecoveryPixelLimit/info.Height {
+			return nil, fmt.Errorf("JXL dimension recovery exceeds sample budget")
+		}
+		i.Warning(Diagnostic{Message: fmt.Sprintf("JXL dimensions differ from image dictionary; using image data dimensions %dx%d", info.Width, info.Height)})
+	}
+	if info.HaveAnimation {
+		return nil, nil
+	}
+	smaskVal, err := i.reader.resolveOptional(i.Stream.Dictionary["SMaskInData"])
+	if err != nil {
+		return nil, err
+	}
+	if smaskVal != nil {
+		mode, ok := smaskVal.(Integer)
+		if !ok || mode < 0 || mode > 2 {
+			return nil, fmt.Errorf("invalid JXL SMaskInData")
+		}
+		if mode == 2 || (mode == 0 && jxlInfoAlphaIndex(info) >= 0) {
+			return nil, nil
+		}
+	}
+	if i.Stream.Dictionary["ColorSpace"] != nil {
+		cs := normalizeDeviceColorSpace(i.ColorSpace)
+		hasBlack := jxlInfoHasBlack(info)
+		switch cs {
+		case Name("DeviceGray"):
+			if hasBlack || info.ColorEncoding.ColorSpace != jxlgo.ColorSpaceGray || !jxlIsStandardSRGB(info.ColorEncoding) {
+				return nil, nil
+			}
+		case Name("DeviceRGB"):
+			if hasBlack || info.ColorEncoding.ColorSpace != jxlgo.ColorSpaceRGB || !jxlIsStandardSRGB(info.ColorEncoding) {
+				return nil, nil
+			}
+		case Name("DeviceCMYK"):
+			if !hasBlack || info.ColorEncoding.WantICC {
+				return nil, nil
+			}
+		default:
+			return nil, nil
+		}
+	}
+	return bytes.Clone(data), ctx.Err()
+}
+
+// jxlDecodeOptions 构造JXL解码选项并透传并发、预览跳过、告警及流内存预算上限
+// 入参: withWarning 是否附带诊断回调, maxBytes 流解压字节上限
+// 返回: *jxlgo.DecodeOptions 解码选项
+func (i *Image) jxlDecodeOptions(withWarning bool, maxBytes int64) *jxlgo.DecodeOptions {
+	workers := i.Workers
+	if workers <= 0 && i.reader != nil {
+		workers = i.reader.decodeWorkers
+	}
+	options := &jxlgo.DecodeOptions{
+		Workers:     workers,
+		Limits:      jxlLimits(maxBytes),
+		SkipPreview: true,
+	}
+	if withWarning && i.Warning != nil {
+		options.Warning = func(d jxlgo.Diagnostic) { i.Warning(Diagnostic{Offset: d.Offset, Message: d.Message}) }
+	}
+	return options
+}
+
+// jxlInfoContext 读取并缓存JXL图像流元信息，不解码像素
+// 入参: ctx 取消Context, data JXL编码字节, maxBytes 流解压字节上限
+// 返回: jxlgo.Info 元信息, error 解析或取消错误
+func (i *Image) jxlInfoContext(ctx context.Context, data []byte, maxBytes int64) (jxlgo.Info, error) {
+	if info, ok := i.jxlSlot.cachedInfo(data); ok {
+		return info, ctx.Err()
+	}
+	options := i.jxlDecodeOptions(false, maxBytes)
+	decoder, err := jxlgo.NewDecoderBytes(ctx, data, options)
+	if err != nil {
+		return jxlgo.Info{}, wrapJXLError(err)
+	}
+	info := decoder.Info()
+	if !i.jxlSlot.storeDecoder(data, maxBytes, options.Workers, decoder, info) {
+		_ = decoder.Close()
+	}
+	return info, ctx.Err()
+}
+
+// embeddedMaskMode 在取消Context内读取JPXDecode或JXLDecode图像的内嵌软遮罩模式
+// 入参: ctx 取消Context
+// 返回: int 遮罩模式（0无内嵌遮罩、1非预乘软遮罩、2预乘软遮罩）, error 参数或取消错误
+func (i *Image) embeddedMaskMode(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	filters, _, err := i.Stream.filterChain(i.reader)
+	if err != nil || len(filters) == 0 {
+		return 0, err
+	}
+	switch filters[len(filters)-1] {
+	case Name("JPXDecode"):
+		return i.jpxMaskMode(ctx)
+	case Name("JXLDecode"):
+		return i.jxlMaskMode(ctx)
+	}
+	return 0, nil
+}
+
+// jxlMaskMode 按PDF字典与JXL码流Alpha通道确定生效的内嵌软遮罩模式
+// 入参: ctx 取消Context
+// 返回: int 遮罩模式（0忽略或使用外置遮罩、1应用内嵌Alpha、2按Matte预乘应用内嵌Alpha）, error 参数或取消错误
+func (i *Image) jxlMaskMode(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if i.ImageMask {
+		return 0, nil
+	}
+	filters, _, err := i.Stream.filterChain(i.reader)
+	if err != nil || len(filters) == 0 || filters[len(filters)-1] != Name("JXLDecode") {
+		return 0, err
+	}
+	value, err := i.reader.resolveOptional(i.Stream.Dictionary["SMaskInData"])
+	if err != nil {
+		return 0, err
+	}
+	if value != nil {
+		mode, ok := value.(Integer)
+		if !ok || mode < 0 || mode > 2 {
+			return 0, fmt.Errorf("invalid JXL SMaskInData")
+		}
+		return int(mode), ctx.Err()
+	}
+	maskObj, _, err := i.maskObject()
+	if err != nil || maskObj != nil {
+		return 0, err
+	}
+	data, _, err := i.encodedFileContext(ctx, "JXLDecode")
+	if err != nil || data == nil {
+		return 0, err
+	}
+	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
+	info, err := i.jxlInfoContext(ctx, data, maxBytes)
+	if err != nil {
+		return 0, err
+	}
+	if jxlInfoAlphaIndex(info) >= 0 {
+		return 1, ctx.Err()
+	}
+	return 0, ctx.Err()
+}
+
+// jxlSameICCProfile 判断PDF显式ICCBased空间字节是否与JXL内嵌ICC配置一致
+// 入参: ctx 取消Context, icc JXL内嵌ICC配置字节
+// 返回: bool 是否为同一ICC配置
+func (i *Image) jxlSameICCProfile(ctx context.Context, icc []byte) bool {
+	if len(icc) == 0 || i.reader == nil {
+		return false
+	}
+	space, ok := normalizeDeviceColorSpace(i.ColorSpace).(Array)
+	if !ok || len(space) != 2 || space[0] != Name("ICCBased") {
+		return false
+	}
+	profileStream, _, err := i.reader.iccProfileStream(space)
+	if err != nil || profileStream == nil {
+		return false
+	}
+	raw, err := i.reader.DecodeStreamContext(ctx, profileStream)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(raw, icc)
+}
+
+// jxlSamplesContext 解码JXL原始分量并按PDF颜色通道与透明度语义生成标准紧凑样本图像
+// 入参: ctx 取消Context, data JXL编码数据, size 可选目标像素尺寸, maxBytes 流解压字节上限
+// 返回: image.Image 原始样本图像, error 解码、超限或取消错误
+func (i *Image) jxlSamplesContext(ctx context.Context, data []byte, size image.Point, maxBytes int64) (image.Image, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	streamMax, _ := effectiveStreamLimits(i.reader, i.Stream)
+	if maxBytes <= 0 || streamMax > 0 && streamMax < maxBytes {
+		maxBytes = streamMax
+	}
+	colorSpace := normalizeDeviceColorSpace(i.ColorSpace)
+	count := 3
+	indexed := false
+	isICCBased := false
+	wantCMYK := colorSpace == Name("DeviceCMYK")
+	if wantCMYK {
+		count = 4
+	} else if colorSpace == Name("DeviceGray") || i.ImageMask {
+		count = 1
+	} else if space, ok := colorSpace.(Array); ok && len(space) > 0 {
+		switch space[0] {
+		case Name("CalGray"), Name("Separation"):
+			count = 1
+		case Name("Indexed"):
+			count = 1
+			indexed = true
+		case Name("DeviceN"):
+			definition, err := i.reader.readDeviceNSpaceContext(ctx, space, i.effectiveColorSpace, 0)
+			if err != nil {
+				return nil, err
+			}
+			count = definition.components
+		case Name("ICCBased"):
+			_, n, err := i.reader.iccProfileStream(space)
+			if err != nil {
+				return nil, err
+			}
+			count = int(n)
+			isICCBased = true
+		}
+	}
+	mode, err := i.jxlMaskMode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	info, err := i.jxlInfoContext(ctx, data, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	width, height := info.Width, info.Height
+	if width <= 0 || height <= 0 {
+		return nil, fmt.Errorf("invalid JXL dimensions")
+	}
+	if width != i.Width || height != i.Height {
+		if i.Warning == nil {
+			return nil, fmt.Errorf("JXL dimensions differ from image dictionary")
+		}
+		if width > jpegRecoveryPixelLimit/height {
+			return nil, fmt.Errorf("JXL dimension recovery exceeds sample budget")
+		}
+		i.Warning(Diagnostic{Message: fmt.Sprintf("JXL dimensions differ from image dictionary; using image data dimensions %dx%d", width, height)})
+	}
+	if i.ImageMask {
+		if info.ColorEncoding.ColorSpace != jxlgo.ColorSpaceGray || info.BitDepth.FloatSample || info.BitDepth.BitsPerSample != 1 {
+			return nil, fmt.Errorf("JXL stencil requires one one-bit channel")
+		}
+	}
+	options := i.jxlDecodeOptions(true, maxBytes)
+	alphaIdx := jxlInfoAlphaIndex(info)
+	if mode == 1 && alphaIdx >= 0 && info.ExtraChannels[alphaIdx].AlphaAssociated {
+		options.UnpremultiplyAlpha = true
+	}
+	explicitSpace := i.Stream.Dictionary["ColorSpace"] != nil
+	if !indexed && !i.ImageMask && count <= 4 {
+		if info.XYBEncoded && info.ColorEncoding.WantICC {
+			if isICCBased && len(info.ICCProfile) > 0 && (!explicitSpace || i.jxlSameICCProfile(ctx, info.ICCProfile)) {
+				options.OutputICCProfile = info.ICCProfile
+				options.CMS = jxlgo.NewBuiltinCMS()
+			} else if count == 1 {
+				ce := jxlgo.ColorEncodingGraySRGB()
+				options.OutputColorEncoding = &ce
+				options.CMS = jxlgo.NewBuiltinCMS()
+			} else if count == 3 {
+				ce := jxlgo.ColorEncodingSRGB()
+				options.OutputColorEncoding = &ce
+				options.CMS = jxlgo.NewBuiltinCMS()
+			} else if count == 4 && len(info.ICCProfile) > 0 {
+				options.OutputICCProfile = info.ICCProfile
+				options.CMS = jxlgo.NewBuiltinCMS()
+			}
+		} else if !explicitSpace {
+			if colorSpace == Name("DeviceRGB") || colorSpace == Name("DeviceGray") {
+				if info.ColorEncoding.WantICC || jxlIsHDRTransfer(info.ColorEncoding) || info.ColorEncoding.ColorSpace == jxlgo.ColorSpaceXYB || !jxlIsStandardSRGB(info.ColorEncoding) {
+					if count == 1 {
+						ce := jxlgo.ColorEncodingGraySRGB()
+						options.OutputColorEncoding = &ce
+						options.CMS = jxlgo.NewBuiltinCMS()
+					} else if count == 3 {
+						ce := jxlgo.ColorEncodingSRGB()
+						options.OutputColorEncoding = &ce
+						options.CMS = jxlgo.NewBuiltinCMS()
+					}
+				}
+			}
+		} else if colorSpace == Name("DeviceRGB") || colorSpace == Name("DeviceGray") {
+			if jxlIsHDRTransfer(info.ColorEncoding) || info.ColorEncoding.ColorSpace == jxlgo.ColorSpaceXYB || (count == 1 && info.ColorEncoding.ColorSpace != jxlgo.ColorSpaceGray) {
+				if count == 1 {
+					ce := jxlgo.ColorEncodingGraySRGB()
+					options.OutputColorEncoding = &ce
+					options.CMS = jxlgo.NewBuiltinCMS()
+				} else {
+					ce := jxlgo.ColorEncodingSRGB()
+					options.OutputColorEncoding = &ce
+					options.CMS = jxlgo.NewBuiltinCMS()
+				}
+			}
+		}
+	}
+	defaultOpts := !options.UnpremultiplyAlpha && options.OutputColorEncoding == nil && len(options.OutputICCProfile) == 0 && options.CMS == nil && options.Warning == nil
+	var decoder *jxlgo.Decoder
+	owned := false
+	if defaultOpts {
+		decoder = i.jxlSlot.cachedDecoder(data, maxBytes, options.Workers)
+	}
+	if decoder == nil {
+		decoder, err = jxlgo.NewDecoderBytes(ctx, data, options)
+		if err != nil {
+			return nil, wrapJXLError(err)
+		}
+		owned = true
+	}
+	defer func() {
+		if owned {
+			_ = decoder.Close()
+		}
+	}()
+	var raster *jxlgo.Raster
+	if size.X > 0 && size.Y > 0 {
+		ds, rerr := decoder.Reduction(size)
+		if rerr != nil {
+			return nil, wrapJXLError(rerr)
+		}
+		raster, err = decoder.DecodeReduced(ctx, ds)
+		for err != nil && errors.Is(err, jxlgo.ErrLimit) && ds < 4096 {
+			ds = max(2, ds*2)
+			raster, err = decoder.DecodeReduced(ctx, ds)
+			if err == nil && i.Warning != nil {
+				i.Warning(Diagnostic{Message: fmt.Sprintf("JXL target size reduced to %dx%d to stay within memory budget", raster.Width, raster.Height)})
+			}
+		}
+	} else {
+		raster, err = decoder.Decode(ctx)
+	}
+	if err != nil {
+		return nil, wrapJXLError(err)
+	}
+	if indexed && raster.ColorChannels != 1 {
+		return nil, fmt.Errorf("JXL Indexed image requires one color channel")
+	}
+	return jxlRasterToImage(ctx, raster, count, mode != 0, wantCMYK, maxBytes)
+}
+
+// matchStream 判断缓存槽是否对应同一段底层JXL码流字节切片
+// 入参: stream 码流切片
+// 返回: bool 是否匹配
+func (s *jxlDecoderSlot) matchStream(stream []byte) bool {
+	if len(stream) == 0 || len(s.stream) != len(stream) {
+		return false
+	}
+	return &s.stream[0] == &stream[0] || bytes.Equal(s.stream, stream)
+}
+
+// cachedInfo 返回同码流已缓存的JXL元信息
+// 入参: stream 码流切片
+// 返回: jxlgo.Info 元信息, bool 是否命中缓存
+func (s *jxlDecoderSlot) cachedInfo(stream []byte) (jxlgo.Info, bool) {
+	if s == nil || len(stream) == 0 {
+		return jxlgo.Info{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.infoKnown || !s.matchStream(stream) {
+		return jxlgo.Info{}, false
+	}
+	return s.info, true
+}
+
+// cachedDecoder 返回匹配当前码流与预算配置的可复用并发安全JXL解码器
+// 入参: stream 码流切片, maxBytes 预算上限, workers 解码并发度
+// 返回: *jxlgo.Decoder 解码器，未命中时返回nil
+func (s *jxlDecoderSlot) cachedDecoder(stream []byte, maxBytes int64, workers int) *jxlgo.Decoder {
+	if s == nil || len(stream) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.decoder == nil || !s.matchStream(stream) || s.maxBytes != maxBytes || s.workers != workers {
+		return nil
+	}
+	return s.decoder
+}
+
+// storeDecoder 缓存已解析头部的JXL解码器及元信息，同配置时保留旧实例避免并发关闭竞态
+// 入参: stream 码流切片, maxBytes 预算上限, workers 解码并发度, decoder 已打开解码器, info 元信息
+// 返回: bool 是否已接管解码器所有权
+func (s *jxlDecoderSlot) storeDecoder(stream []byte, maxBytes int64, workers int, decoder *jxlgo.Decoder, info jxlgo.Info) bool {
+	if s == nil || len(stream) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.decoder != nil && s.matchStream(stream) && s.maxBytes == maxBytes && s.workers == workers {
+		if !s.infoKnown {
+			s.infoKnown = true
+			s.info = info
+		}
+		return s.decoder == decoder
+	}
+	if !s.matchStream(stream) {
+		s.losslessKnown = false
+		s.lossless = false
+		s.maxBits = 0
+	}
+	s.stream = stream
+	s.maxBytes = maxBytes
+	s.workers = workers
+	s.infoKnown = true
+	s.info = info
+	s.decoder = decoder
+	return decoder != nil
+}
+
+// cachedLossless 返回同码流已缓存的无损标志与最大分量位深
+// 入参: stream 码流切片
+// 返回: bool 是否无损, int 最大位深, bool 是否命中缓存
+func (s *jxlDecoderSlot) cachedLossless(stream []byte) (bool, int, bool) {
+	if s == nil || len(stream) == 0 {
+		return false, 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.losslessKnown || !s.matchStream(stream) {
+		return false, 0, false
+	}
+	return s.lossless, s.maxBits, true
+}
+
+// storeLossless 缓存无损检测结果并保留已解析解码器供复用，同配置时保留旧实例避免并发关闭竞态
+// 入参: stream 码流切片, maxBytes 预算上限, workers 解码并发度, decoder 已打开解码器, info 元信息, lossless 是否无损, maxBits 最大位深
+// 返回: bool 是否已接管解码器所有权
+func (s *jxlDecoderSlot) storeLossless(stream []byte, maxBytes int64, workers int, decoder *jxlgo.Decoder, info jxlgo.Info, lossless bool, maxBits int) bool {
+	if s == nil || len(stream) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.decoder != nil && s.matchStream(stream) && s.maxBytes == maxBytes && s.workers == workers {
+		if !s.infoKnown {
+			s.infoKnown = true
+			s.info = info
+		}
+		s.losslessKnown = true
+		s.lossless = lossless
+		s.maxBits = maxBits
+		return s.decoder == decoder
+	}
+	s.stream = stream
+	s.maxBytes = maxBytes
+	s.workers = workers
+	s.infoKnown = true
+	s.info = info
+	s.losslessKnown = true
+	s.lossless = lossless
+	s.maxBits = maxBits
+	s.decoder = decoder
+	return decoder != nil
 }
