@@ -1312,7 +1312,7 @@ func (r *Reader) loadCrossReferences() error {
 		r.warning(Diagnostic{Offset: p.base + int64(p.pos), Message: "missing final EOF marker or trailing data after EOF"})
 	}
 	visited := map[int64]bool{}
-	merged := map[int64]xrefEntry{}
+	var merged map[int64]xrefEntry
 	sections := 0
 	var totalEntries int64
 	var rebaseBase int64
@@ -1376,9 +1376,13 @@ func (r *Reader) loadCrossReferences() error {
 				}
 			}
 		}
-		for id, entry := range entries {
-			if _, exists := merged[id]; !exists {
-				merged[id] = entry
+		if merged == nil {
+			merged = entries
+		} else {
+			for id, entry := range entries {
+				if _, exists := merged[id]; !exists {
+					merged[id] = entry
+				}
 			}
 		}
 		if r.Trailer == nil {
@@ -2447,7 +2451,7 @@ func (r *Reader) readXrefAt(offset int64, limit int64) (Dictionary, map[int64]xr
 // 返回: Dictionary 尾字典, map[int64]xrefEntry 交叉引用条目, error 语法错误
 func (r *Reader) classicXref(p *objectParser, limit int64) (Dictionary, map[int64]xrefEntry, error) {
 	p.tokenBytes()
-	entries := map[int64]xrefEntry{}
+	var entries map[int64]xrefEntry
 	for {
 		if p.pos >= 8192 {
 			p.compact()
@@ -2462,6 +2466,9 @@ func (r *Reader) classicXref(p *objectParser, limit int64) (Dictionary, map[int6
 			if !ok {
 				return nil, nil, p.fail("invalid trailer")
 			}
+			if entries == nil {
+				entries = map[int64]xrefEntry{}
+			}
 			return dict, entries, nil
 		}
 		first, ok1 := parseNonNegIntBytes(tokenRaw)
@@ -2471,6 +2478,19 @@ func (r *Reader) classicXref(p *objectParser, limit int64) (Dictionary, map[int6
 		}
 		if limit < 0 || count > limit-int64(len(entries)) {
 			return nil, nil, fmt.Errorf("%w: cross-reference entry limit exceeded", ErrStreamLimitExceeded)
+		}
+		if entries == nil && count > 0 {
+			remBytes := r.size - p.baseOffset(p.pos)
+			if p.hasSource() {
+				remBytes = min(remBytes, int64(len(p.data)-p.pos)+p.srcRem)
+			} else {
+				remBytes = min(remBytes, int64(len(p.data)-p.pos))
+			}
+			if remBytes < 0 {
+				remBytes = 0
+			}
+			hint := min(count, remBytes/18)
+			entries = make(map[int64]xrefEntry, int(hint))
 		}
 		for i := int64(0); i < count; i++ {
 			if p.pos >= 8192 {
@@ -2566,7 +2586,10 @@ func (r *Reader) readXrefStream(offset int64, limit int64) (Dictionary, map[int6
 		return nil, nil, err
 	}
 	defer releaseStreamBuffer(pooled)
-	entries := map[int64]xrefEntry{}
+	if total > int64(len(data)/stride) {
+		return nil, nil, fmt.Errorf("invalid cross-reference range")
+	}
+	entries := make(map[int64]xrefEntry, int(total))
 	pos := 0
 	for i := 0; i < len(index); i += 2 {
 		first := index[i].(Integer)

@@ -134,6 +134,18 @@ type cffProgram struct {
 	cidToGID    map[uint16]uint16
 }
 
+// cffParsedTable 保存单遍解析后的CFF表结构，供渲染与子集化共享复用
+type cffParsedTable struct {
+	names       [][]byte
+	tops        [][]byte
+	stringsIdx  [][]byte
+	globalSubrs [][]byte
+	topDict     map[int][]float64
+	fdRaw       [][]byte
+	fdDicts     []map[int][]float64
+	prog        *cffProgram
+}
+
 // type2VM 执行CFF Type2字形字节码并构建gfxgo.Path
 type type2VM struct {
 	prog        *cffProgram
@@ -197,6 +209,17 @@ func parseBareCFFFace(data []byte) (*Face, error) {
 // 入参: data CFF字节流
 // 返回: *cffProgram 解析结果, error 格式错误
 func parseCFFProgram(data []byte) (*cffProgram, error) {
+	parsed, err := parseCFFTable(data, false)
+	if err != nil {
+		return nil, err
+	}
+	return parsed.prog, nil
+}
+
+// parseCFFTable 单遍解析CFF 1.0核心表与字形程序，subsetMode为真时按单字体严格校验并复用字典及FDArray避免重复解析
+// 入参: data CFF字节流, subsetMode 是否为子集化模式
+// 返回: *cffParsedTable 单遍解析结果, error 格式错误
+func parseCFFTable(data []byte, subsetMode bool) (*cffParsedTable, error) {
 	if len(data) < 4 || data[0] != 1 {
 		return nil, fmt.Errorf("invalid CFF header")
 	}
@@ -208,8 +231,11 @@ func parseCFFProgram(data []byte) (*cffProgram, error) {
 	if err != nil {
 		return nil, err
 	}
+	if subsetMode && len(names) != 1 {
+		return nil, fmt.Errorf("unsupported CFF font count")
+	}
 	tops, pos, err := readCFFIndex(data, pos)
-	if err != nil || len(tops) == 0 {
+	if err != nil || len(tops) == 0 || (subsetMode && len(tops) != 1) {
 		return nil, fmt.Errorf("invalid CFF Top DICT")
 	}
 	stringsIdx, pos, err := readCFFIndex(data, pos)
@@ -237,8 +263,6 @@ func parseCFFProgram(data []byte) (*cffProgram, error) {
 		bbox:        [4]float64{0, -200, 1000, 800},
 		charStrings: charStrings,
 		globalSubrs: globalSubrs,
-		nameToGID:   make(map[string]uint16),
-		cidToGID:    make(map[uint16]uint16),
 	}
 	if len(names) > 0 {
 		prog.name = string(names[0])
@@ -254,23 +278,42 @@ func parseCFFProgram(data []byte) (*cffProgram, error) {
 		}
 	}
 	_, prog.cid = topDict[1230]
-	charsetOff := 0
-	if v, ok := cffDictInt(topDict, 15); ok {
-		charsetOff = v
-	}
-	sids := parseCFFCharset(data, charsetOff, len(charStrings))
+	var fdRaw [][]byte
+	var fdDicts []map[int][]float64
 	if prog.cid {
-		for gid, cid := range sids {
-			prog.cidToGID[cid] = uint16(gid)
+		if !subsetMode {
+			charsetOff := 0
+			if v, ok := cffDictInt(topDict, 15); ok {
+				charsetOff = v
+			}
+			sids := parseCFFCharset(data, charsetOff, len(charStrings))
+			prog.cidToGID = make(map[uint16]uint16, len(sids))
+			for gid, cid := range sids {
+				prog.cidToGID[cid] = uint16(gid)
+			}
 		}
 		if fdArrOff, ok := cffDictInt(topDict, 1236); ok && fdArrOff > 0 && fdArrOff < len(data) {
-			fdRaw, _, err := readCFFIndex(data, fdArrOff)
-			if err == nil {
+			items, _, rerr := readCFFIndex(data, fdArrOff)
+			if rerr != nil {
+				if subsetMode {
+					return nil, rerr
+				}
+			} else {
+				fdRaw = items
+				if subsetMode {
+					fdDicts = make([]map[int][]float64, len(fdRaw))
+				}
 				prog.fontDicts = make([]cffFontDictEntry, len(fdRaw))
 				for i, entry := range fdRaw {
 					fdDict, derr := parseCFFDict(entry)
 					if derr != nil {
+						if subsetMode {
+							return nil, derr
+						}
 						continue
+					}
+					if subsetMode {
+						fdDicts[i] = fdDict
 					}
 					if m := fdDict[1207]; len(m) == 6 {
 						for k := 0; k < 6; k++ {
@@ -286,6 +329,12 @@ func parseCFFProgram(data []byte) (*cffProgram, error) {
 			prog.fdSelect = parseCFFFDSelect(data, fdSelOff, len(charStrings))
 		}
 	} else {
+		charsetOff := 0
+		if v, ok := cffDictInt(topDict, 15); ok {
+			charsetOff = v
+		}
+		sids := parseCFFCharset(data, charsetOff, len(charStrings))
+		prog.nameToGID = make(map[string]uint16, len(sids))
 		for gid, sid := range sids {
 			name := cffSIDString(sid, stringsIdx)
 			if name != "" {
@@ -296,7 +345,16 @@ func parseCFFProgram(data []byte) (*cffProgram, error) {
 		}
 		prog.private = loadCFFPrivate(data, topDict)
 	}
-	return prog, nil
+	return &cffParsedTable{
+		names:       names,
+		tops:        tops,
+		stringsIdx:  stringsIdx,
+		globalSubrs: globalSubrs,
+		topDict:     topDict,
+		fdRaw:       fdRaw,
+		fdDicts:     fdDicts,
+		prog:        prog,
+	}, nil
 }
 
 // loadCFFPrivate 从字典的Private(18)项加载局部子程序与默认字宽

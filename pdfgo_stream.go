@@ -874,189 +874,7 @@ func integerDefault(dict Dictionary, key Name, fallback int64) (int64, error) {
 	return int64(n), nil
 }
 
-// unfilterPNGSub 还原PNG Sub滤波行，按bpp=1/3/4特化消除内层分支
-// 入参: line 当前行切片, bpp 每像素字节数
-func unfilterPNGSub(line []byte, bpp int) {
-	n := len(line)
-	if bpp >= n {
-		return
-	}
-	switch bpp {
-	case 1:
-		a := line[0]
-		for x := 1; x < n; x++ {
-			a += line[x]
-			line[x] = a
-		}
-	case 3:
-		a0, a1, a2 := line[0], line[1], line[2]
-		x := 3
-		for ; x+2 < n; x += 3 {
-			a0 += line[x]
-			a1 += line[x+1]
-			a2 += line[x+2]
-			line[x], line[x+1], line[x+2] = a0, a1, a2
-		}
-		for ; x < n; x++ {
-			line[x] += line[x-3]
-		}
-	case 4:
-		a0, a1, a2, a3 := line[0], line[1], line[2], line[3]
-		x := 4
-		for ; x+3 < n; x += 4 {
-			a0 += line[x]
-			a1 += line[x+1]
-			a2 += line[x+2]
-			a3 += line[x+3]
-			line[x], line[x+1], line[x+2], line[x+3] = a0, a1, a2, a3
-		}
-		for ; x < n; x++ {
-			line[x] += line[x-4]
-		}
-	default:
-		for x := bpp; x < n; x++ {
-			line[x] += line[x-bpp]
-		}
-	}
-}
-
-// unfilterPNGUp 还原PNG Up滤波行，展开4字节步进减少边界检查
-// 入参: line 当前行切片, previous 上一行还原结果
-func unfilterPNGUp(line, previous []byte) {
-	n := len(line)
-	if n == 0 {
-		return
-	}
-	_ = previous[n-1]
-	x := 0
-	for ; x+3 < n; x += 4 {
-		line[x] += previous[x]
-		line[x+1] += previous[x+1]
-		line[x+2] += previous[x+2]
-		line[x+3] += previous[x+3]
-	}
-	for ; x < n; x++ {
-		line[x] += previous[x]
-	}
-}
-
-// unfilterPNGAverage 还原PNG Average滤波行，按bpp=1/3/4特化消除内层分支
-// 入参: line 当前行切片, previous 上一行还原结果, bpp 每像素字节数
-func unfilterPNGAverage(line, previous []byte, bpp int) {
-	n := len(line)
-	if n == 0 {
-		return
-	}
-	_ = previous[n-1]
-	first := min(bpp, n)
-	for x := 0; x < first; x++ {
-		line[x] += previous[x] >> 1
-	}
-	if first >= n {
-		return
-	}
-	switch bpp {
-	case 1:
-		a := line[0]
-		for x := 1; x < n; x++ {
-			a = line[x] + byte((int(a)+int(previous[x]))>>1)
-			line[x] = a
-		}
-	case 3:
-		a0, a1, a2 := line[0], line[1], line[2]
-		x := 3
-		for ; x+2 < n; x += 3 {
-			a0 = line[x] + byte((int(a0)+int(previous[x]))>>1)
-			a1 = line[x+1] + byte((int(a1)+int(previous[x+1]))>>1)
-			a2 = line[x+2] + byte((int(a2)+int(previous[x+2]))>>1)
-			line[x], line[x+1], line[x+2] = a0, a1, a2
-		}
-		for ; x < n; x++ {
-			line[x] += byte((int(line[x-3]) + int(previous[x])) >> 1)
-		}
-	case 4:
-		a0, a1, a2, a3 := line[0], line[1], line[2], line[3]
-		x := 4
-		for ; x+3 < n; x += 4 {
-			a0 = line[x] + byte((int(a0)+int(previous[x]))>>1)
-			a1 = line[x+1] + byte((int(a1)+int(previous[x+1]))>>1)
-			a2 = line[x+2] + byte((int(a2)+int(previous[x+2]))>>1)
-			a3 = line[x+3] + byte((int(a3)+int(previous[x+3]))>>1)
-			line[x], line[x+1], line[x+2], line[x+3] = a0, a1, a2, a3
-		}
-		for ; x < n; x++ {
-			line[x] += byte((int(line[x-4]) + int(previous[x])) >> 1)
-		}
-	default:
-		for x := bpp; x < n; x++ {
-			line[x] += byte((int(line[x-bpp]) + int(previous[x])) >> 1)
-		}
-	}
-}
-
-// unfilterPNGPaeth 还原PNG Paeth滤波行，按bpp=1/3/4特化寄存器缓存左邻与左上邻
-// 入参: line 当前行切片, previous 上一行还原结果, bpp 每像素字节数
-func unfilterPNGPaeth(line, previous []byte, bpp int) {
-	n := len(line)
-	if n == 0 {
-		return
-	}
-	_ = previous[n-1]
-	first := min(bpp, n)
-	for x := 0; x < first; x++ {
-		line[x] += previous[x]
-	}
-	if first >= n {
-		return
-	}
-	switch bpp {
-	case 1:
-		a, c := line[0], previous[0]
-		for x := 1; x < n; x++ {
-			b := previous[x]
-			a = line[x] + paeth(a, b, c)
-			line[x] = a
-			c = b
-		}
-	case 3:
-		a0, a1, a2 := line[0], line[1], line[2]
-		c0, c1, c2 := previous[0], previous[1], previous[2]
-		x := 3
-		for ; x+2 < n; x += 3 {
-			b0, b1, b2 := previous[x], previous[x+1], previous[x+2]
-			a0 = line[x] + paeth(a0, b0, c0)
-			a1 = line[x+1] + paeth(a1, b1, c1)
-			a2 = line[x+2] + paeth(a2, b2, c2)
-			line[x], line[x+1], line[x+2] = a0, a1, a2
-			c0, c1, c2 = b0, b1, b2
-		}
-		for ; x < n; x++ {
-			line[x] += paeth(line[x-3], previous[x], previous[x-3])
-		}
-	case 4:
-		a0, a1, a2, a3 := line[0], line[1], line[2], line[3]
-		c0, c1, c2, c3 := previous[0], previous[1], previous[2], previous[3]
-		x := 4
-		for ; x+3 < n; x += 4 {
-			b0, b1, b2, b3 := previous[x], previous[x+1], previous[x+2], previous[x+3]
-			a0 = line[x] + paeth(a0, b0, c0)
-			a1 = line[x+1] + paeth(a1, b1, c1)
-			a2 = line[x+2] + paeth(a2, b2, c2)
-			a3 = line[x+3] + paeth(a3, b3, c3)
-			line[x], line[x+1], line[x+2], line[x+3] = a0, a1, a2, a3
-			c0, c1, c2, c3 = b0, b1, b2, b3
-		}
-		for ; x < n; x++ {
-			line[x] += paeth(line[x-4], previous[x], previous[x-4])
-		}
-	default:
-		for x := bpp; x < n; x++ {
-			line[x] += paeth(line[x-bpp], previous[x], previous[x-bpp])
-		}
-	}
-}
-
-// restorePredictorContext 在独占缓冲中还原TIFF及PNG预测样本，原位移除PNG滤波字节并按像素宽度特化
+// restorePredictorContext 在独占缓冲中还原TIFF及PNG预测样本，原位移除PNG滤波字节并调用gfxgo SIMD逆滤波内核
 // 入参: ctx 取消上下文, data 本次解压所得的可写缓冲, params 预测参数
 // 返回: []byte 引用原缓冲的还原数据, error 参数或取消错误
 func restorePredictorContext(ctx context.Context, data []byte, params Dictionary) ([]byte, error) {
@@ -1098,13 +916,17 @@ func restorePredictorContext(ctx context.Context, data []byte, params Dictionary
 			return nil, io.ErrUnexpectedEOF
 		}
 		out := data
+		rowIdx := int64(0)
 		for start := int64(0); start < int64(len(out)); start += row {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+			if rowIdx&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 			}
+			rowIdx++
 			line := out[start : start+row]
 			if bits == 8 {
-				unfilterPNGSub(line, int(colors))
+				gfxgo.UnfilterPNGRow(1, line, nil, int(colors))
 				continue
 			}
 			for x := colors; x < columns*colors; x++ {
@@ -1126,8 +948,10 @@ func restorePredictorContext(ctx context.Context, data []byte, params Dictionary
 	out := data[: rows*row : rows*row]
 	var previous []byte
 	for y := int64(0); y < rows; y++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		if y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		filter := data[y*(row+1)]
 		if filter > 4 {
@@ -1135,28 +959,8 @@ func restorePredictorContext(ctx context.Context, data []byte, params Dictionary
 		}
 		line := out[y*row : (y+1)*row]
 		copy(line, data[y*(row+1)+1:(y+1)*(row+1)])
-		if y == 0 {
-			switch filter {
-			case 2:
-				filter = 0
-			case 3:
-				for x := bpp; x < len(line); x++ {
-					line[x] += line[x-bpp] >> 1
-				}
-				filter = 0
-			case 4:
-				filter = 1
-			}
-		}
-		switch filter {
-		case 1:
-			unfilterPNGSub(line, bpp)
-		case 2:
-			unfilterPNGUp(line, previous)
-		case 3:
-			unfilterPNGAverage(line, previous, bpp)
-		case 4:
-			unfilterPNGPaeth(line, previous, bpp)
+		if filter != 0 {
+			gfxgo.UnfilterPNGRow(filter, line, previous, bpp)
 		}
 		previous = line
 	}

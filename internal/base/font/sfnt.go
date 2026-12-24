@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"unicode/utf16"
@@ -188,14 +189,13 @@ func SubsetTTF(data []byte, faceIndex int, gids []uint16) ([]byte, error) {
 	loca := parseLoca(locaRaw, numGlyphs, locaFmt, len(glyf))
 	var keep [1024]uint64
 	keep[0] = 1
-	var queue []uint16
+	queue := make([]uint16, 1, len(gids)+1)
 	addGID := func(g uint16) {
 		if int(g) < numGlyphs && keep[g>>6]&(uint64(1)<<(g&63)) == 0 {
 			keep[g>>6] |= uint64(1) << (g & 63)
 			queue = append(queue, g)
 		}
 	}
-	queue = append(queue, 0)
 	for _, g := range gids {
 		addGID(g)
 	}
@@ -236,24 +236,36 @@ func SubsetTTF(data []byte, faceIndex int, gids []uint16) ([]byte, error) {
 			}
 		}
 	}
-	var newGlyf bytes.Buffer
-	newOffsets := make([]uint32, numGlyphs+1)
+	var totalLen uint64
 	for g := 0; g < numGlyphs; g++ {
-		newOffsets[g] = uint32(newGlyf.Len())
 		if keep[g>>6]&(uint64(1)<<(uint(g)&63)) != 0 && g+1 < len(loca) {
 			st, ed := loca[g], loca[g+1]
 			if ed > st && uint64(ed) <= uint64(len(glyf)) {
-				newGlyf.Write(glyf[st:ed])
-				for newGlyf.Len()%4 != 0 {
-					newGlyf.WriteByte(0)
-				}
+				totalLen += (uint64(ed-st) + 3) &^ 3
 			}
 		}
 	}
-	newOffsets[numGlyphs] = uint32(newGlyf.Len())
-	if newGlyf.Len() == 0 {
-		newGlyf.Write([]byte{0, 0, 0, 0})
+	bufLen := totalLen
+	if bufLen == 0 {
+		bufLen = 4
 	}
+	if bufLen > math.MaxUint32 || bufLen > uint64(math.MaxInt) {
+		return nil, fmt.Errorf("TrueType subset glyf table size overflow")
+	}
+	newGlyf := make([]byte, bufLen)
+	newOffsets := make([]uint32, numGlyphs+1)
+	glyfPos := uint32(0)
+	for g := 0; g < numGlyphs; g++ {
+		newOffsets[g] = glyfPos
+		if keep[g>>6]&(uint64(1)<<(uint(g)&63)) != 0 && g+1 < len(loca) {
+			st, ed := loca[g], loca[g+1]
+			if ed > st && uint64(ed) <= uint64(len(glyf)) {
+				n := copy(newGlyf[glyfPos:], glyf[st:ed])
+				glyfPos += uint32((n + 3) &^ 3)
+			}
+		}
+	}
+	newOffsets[numGlyphs] = glyfPos
 	newHead := bytes.Clone(head)
 	var newLoca []byte
 	if newOffsets[numGlyphs] <= 0x1FFFE {
@@ -269,7 +281,7 @@ func SubsetTTF(data []byte, faceIndex int, gids []uint16) ([]byte, error) {
 		}
 		binary.BigEndian.PutUint16(newHead[50:], 1)
 	}
-	outTables := make(map[string][]byte)
+	outTables := make(map[string][]byte, 13)
 	for _, tag := range []string{"cvt ", "fpgm", "prep", "hhea", "hmtx", "maxp", "OS/2", "name", "post", "cmap"} {
 		if t, ok := tables[tag]; ok && len(t) > 0 {
 			outTables[tag] = t
@@ -277,7 +289,7 @@ func SubsetTTF(data []byte, faceIndex int, gids []uint16) ([]byte, error) {
 	}
 	outTables["head"] = newHead
 	outTables["loca"] = newLoca
-	outTables["glyf"] = newGlyf.Bytes()
+	outTables["glyf"] = newGlyf
 	return assembleSFNT(outTables, 0x00010000), nil
 }
 

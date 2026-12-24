@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !amd64 || purego
+//go:build (!amd64 && !arm64) || purego
 
 package pdfgo
 
@@ -20,8 +20,8 @@ import (
 	"unsafe"
 )
 
-// cpuHasAVX2FMA 在非amd64或purego构建下恒为false
-const cpuHasAVX2FMA = false
+// cpuHasICCSIMD 在非amd64/arm64或purego构建下恒为false
+const cpuHasICCSIMD = false
 
 // iccLUTAsmParams 占位类型，保持非amd64与purego构建编译一致
 type iccLUTAsmParams struct {
@@ -109,10 +109,10 @@ func iccMatrixRowNRGBAToRGB8(dst, src *byte, n int, f *iccRGBFastLUT, srcXOR uin
 	}
 }
 
-// iccLUT4DRowCMYKAVX2 非amd64或purego构建占位实现，不会在cpuHasAVX2FMA为false时被调用
-func iccLUT4DRowCMYKAVX2(dst, src *byte, n int, p *iccLUTAsmParams, srcXOR uint64, dstBytes, isXYZ int) {
+// iccLUT4DRowCMYK 非amd64/arm64或purego构建占位实现，不会在cpuHasICCSIMD为false时被调用
+func iccLUT4DRowCMYK(dst, src *byte, n int, p *iccLUTAsmParams, srcXOR uint64, dstBytes, isXYZ int) {
 }
 
-// iccLUT3DRowAVX2 非amd64或purego构建占位实现，不会在cpuHasAVX2FMA为false时被调用
-func iccLUT3DRowAVX2(dst, src *byte, n int, p *iccLUTAsmParams, srcXOR uint64, srcBytes, dstBytes, isXYZ int) {
+// iccLUT3DRow 非amd64/arm64或purego构建占位实现，不会在cpuHasICCSIMD为false时被调用
+func iccLUT3DRow(dst, src *byte, n int, p *iccLUTAsmParams, srcXOR uint64, srcBytes, dstBytes, isXYZ int) {
 }

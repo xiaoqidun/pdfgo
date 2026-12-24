@@ -3561,7 +3561,7 @@ func OptimizeImage(ctx context.Context, data []byte, options CompressionOptions,
 	if err != nil {
 		return nil, err
 	}
-	if !cmykSource && frame.components == 3 && tagged && adobe == 0 || cmykSource && !iccValid || len(metadata) >= optimizationBufferLimit {
+	if !cmykSource && frame.components == 3 && tagged && adobe == 0 || (cmykSource || frame.components == 4) && (!iccValid || !tagged || adobe != 0 && adobe != 2) || len(metadata) >= optimizationBufferLimit {
 		return best, nil
 	}
 	if !cmykSource && (size.X <= 0 || size.Y <= 0 || size.X >= config.Width || size.Y >= config.Height) {
@@ -3582,13 +3582,27 @@ func OptimizeImage(ctx context.Context, data []byte, options CompressionOptions,
 	}
 	var img image.Image
 	var jpegSurf *gfxgo.Surface
+	var jpegCMYK *gfxgo.CMYKImage
 	defer func() {
 		if jpegSurf != nil {
 			jpegSurf.Release()
 		}
+		if jpegCMYK != nil {
+			jpegCMYK.Release()
+		}
 	}()
-	if !cmykSource && (frame.components == 1 || (frame.components == 3 && config.ColorModel == color.YCbCrModel)) {
-		jpegSurf, err = gfxgo.DecodeJPEGToSurfacePooledContext(ctx, data, gfxgo.JPEGDecodeOptions{})
+	decodeWorkers := innerWorkersFromContext(ctx)
+	if cmykSource {
+		ct := gfxgo.JPEGColorTransformNone
+		if adobe == 2 {
+			ct = gfxgo.JPEGColorTransformYCbCr
+		}
+		jpegCMYK, err = gfxgo.DecodeJPEGCMYKPooledContext(ctx, data, gfxgo.JPEGDecodeOptions{Workers: decodeWorkers, ColorTransform: ct})
+		if err == nil {
+			img = jpegCMYK.AsCMYK()
+		}
+	} else if frame.components == 1 || frame.components == 3 {
+		jpegSurf, err = gfxgo.DecodeJPEGToSurfacePooledContext(ctx, data, gfxgo.JPEGDecodeOptions{Workers: decodeWorkers, ColorTransform: gfxgo.JPEGColorTransformAuto})
 		if err == nil {
 			img, jpegSurf = imageFromDecodedSurface(jpegSurf)
 		}
@@ -3678,23 +3692,41 @@ func insertJPEGSegments(data, segment []byte) []byte {
 // 入参: ctx 取消上下文, src 四色像素, profileData 可选内嵌ICC配置
 // 返回: *image.RGBA 转换结果, bool 配置是否可用, error 取消错误
 func convertCMYKJPEGToRGBA(ctx context.Context, src *image.CMYK, profileData []byte) (*image.RGBA, bool, error) {
+	return convertCMYKJPEGToRGBAXOR(ctx, src, profileData, 0)
+}
+
+// convertCMYKJPEGToRGBAXOR 按内嵌CMYK配置或内置印刷配置将四色JPEG像素经可选反相掩码转为不透明RGBA
+// 入参: ctx 取消Context, src 四色像素, profileData 可选内嵌ICC配置, srcXOR 源反相掩码
+// 返回: *image.RGBA 转换结果, bool 配置是否可用, error 取消错误
+func convertCMYKJPEGToRGBAXOR(ctx context.Context, src *image.CMYK, profileData []byte, srcXOR byte) (*image.RGBA, bool, error) {
 	var space *ColorSpace
 	var intent Name
+	var fastLUT *iccLUTFast
 	if len(profileData) != 0 {
 		parsed, err := NewICCColorSpace(profileData)
 		if err != nil || parsed.Model != "DeviceCMYK" {
 			return nil, false, ctx.Err()
 		}
 		space, intent = parsed, parsed.DefaultIntent()
+		if parsed.profile != nil {
+			if lut, ok := parsed.profile.cachedLUTFast(intent); ok && lut != nil && lut.channels == 4 {
+				fastLUT = lut
+			}
+		}
+	} else if prof := defaultCMYKSpace(); prof != nil {
+		if lut, ok := prof.cachedLUTFast("Perceptual"); ok && lut != nil && lut.channels == 4 {
+			fastLUT = lut
+		}
 	}
 	bounds := src.Bounds()
-	dst := image.NewRGBA(bounds)
-	type cmykCacheEntry struct {
-		key   uint32
-		rgb   color.RGBA
-		valid bool
+	if fastLUT != nil && !bounds.Empty() {
+		dst, err := convertCMYKRGBAFastRows(ctx, src, fastLUT, srcXOR, bounds)
+		if err != nil {
+			return nil, false, err
+		}
+		return dst, true, nil
 	}
-	var cache [4096]cmykCacheEntry
+	dst := image.NewRGBA(bounds)
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		if y&15 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -3705,34 +3737,22 @@ func convertCMYKJPEGToRGBA(ctx context.Context, src *image.CMYK, profileData []b
 		dstRow := dst.Pix[dst.PixOffset(bounds.Min.X, y):]
 		for x := 0; x < bounds.Dx(); x++ {
 			off := x * 4
-			c, m, yv, k := srcRow[off], srcRow[off+1], srcRow[off+2], srcRow[off+3]
-			key := uint32(c) | uint32(m)<<8 | uint32(yv)<<16 | uint32(k)<<24
-			slot := (key * 2654435761) >> 20
-			entry := &cache[slot]
-			var out color.RGBA
-			if entry.valid && entry.key == key {
-				out = entry.rgb
+			c, m, yv, k := srcRow[off]^srcXOR, srcRow[off+1]^srcXOR, srcRow[off+2]^srcXOR, srcRow[off+3]^srcXOR
+			var rgb [3]float64
+			if space != nil {
+				values := [4]float64{float64(c) / 255, float64(m) / 255, float64(yv) / 255, float64(k) / 255}
+				var err error
+				rgb, err = space.SRGB(values[:], intent)
+				if err != nil {
+					return nil, false, ctx.Err()
+				}
 			} else {
-				var rgb [3]float64
-				if space != nil {
-					values := [4]float64{float64(c) / 255, float64(m) / 255, float64(yv) / 255, float64(k) / 255}
-					var err error
-					rgb, err = space.SRGB(values[:], intent)
-					if err != nil {
-						return nil, false, ctx.Err()
-					}
-				} else {
-					rgb = DeviceCMYKToSRGB(float64(c)/255, float64(m)/255, float64(yv)/255, float64(k)/255)
-				}
-				out = color.RGBA{
-					R: uint8(math.Round(math.Max(0, math.Min(1, rgb[0])) * 255)),
-					G: uint8(math.Round(math.Max(0, math.Min(1, rgb[1])) * 255)),
-					B: uint8(math.Round(math.Max(0, math.Min(1, rgb[2])) * 255)),
-					A: 255,
-				}
-				entry.key, entry.rgb, entry.valid = key, out, true
+				rgb = DeviceCMYKToSRGB(float64(c)/255, float64(m)/255, float64(yv)/255, float64(k)/255)
 			}
-			dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = out.R, out.G, out.B, 255
+			dstRow[off] = uint8(math.Round(math.Max(0, math.Min(1, rgb[0])) * 255))
+			dstRow[off+1] = uint8(math.Round(math.Max(0, math.Min(1, rgb[1])) * 255))
+			dstRow[off+2] = uint8(math.Round(math.Max(0, math.Min(1, rgb[2])) * 255))
+			dstRow[off+3] = 255
 		}
 	}
 	return dst, true, ctx.Err()

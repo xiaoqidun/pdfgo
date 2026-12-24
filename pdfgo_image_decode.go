@@ -26,6 +26,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"runtime"
 	"sort"
 	"sync"
 
@@ -323,6 +324,65 @@ func jpegEncodingImage(ctx context.Context, source image.Image) (image.Image, er
 	}
 }
 
+// convertCMYKRGBAFastRows 使用预计算4D CLUT批量行并发将CMYK像素转换为不透明RGBA图像，支持可选反相掩码与原点对齐
+// 入参: ctx 取消Context, src 四色像素图像, fastLUT 4通道快速查找表, srcXOR 源反相掩码, dstRect 目标图像矩形
+// 返回: *image.RGBA 转换结果, error 取消错误
+func convertCMYKRGBAFastRows(ctx context.Context, src *image.CMYK, fastLUT *iccLUTFast, srcXOR byte, dstRect image.Rectangle) (*image.RGBA, error) {
+	bounds := src.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	dst := image.NewRGBA(dstRect)
+	workers := innerWorkersFromContext(ctx)
+	if workers <= 0 {
+		workers = min(8, runtime.GOMAXPROCS(0))
+	}
+	if workers > 1 && int64(w)*int64(h) >= 16384 && h >= 16 {
+		if workers > h/8 {
+			workers = max(1, h/8)
+		}
+	} else {
+		workers = 1
+	}
+	if workers <= 1 {
+		for y := 0; y < h; y++ {
+			if y&15 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			srcRow := src.Pix[src.PixOffset(bounds.Min.X, bounds.Min.Y+y):]
+			dstRow := dst.Pix[y*dst.Stride:]
+			fastLUT.convertRowCMYKToNRGBA8(dstRow, srcRow, w, srcXOR)
+		}
+		return dst, ctx.Err()
+	}
+	var wg sync.WaitGroup
+	rowsPerWorker := (h + workers - 1) / workers
+	for wi := range workers {
+		y0 := wi * rowsPerWorker
+		if y0 >= h {
+			break
+		}
+		y1 := min(y0+rowsPerWorker, h)
+		wg.Add(1)
+		go func(startY, endY int) {
+			defer wg.Done()
+			for y := startY; y < endY; y++ {
+				if (y-startY)&15 == 0 && ctx.Err() != nil {
+					return
+				}
+				srcRow := src.Pix[src.PixOffset(bounds.Min.X, bounds.Min.Y+y):]
+				dstRow := dst.Pix[y*dst.Stride:]
+				fastLUT.convertRowCMYKToNRGBA8(dstRow, srcRow, w, srcXOR)
+			}
+		}(y0, y1)
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
 // jpegCMYKEncodingImage 按内置印刷配置将CMYK图像转换为原点对齐的不透明RGBA，超预算时退回零拷贝视图
 // 入参: ctx 取消上下文, src 四色像素图像
 // 返回: image.Image sRGB编码视图, error 缓冲或取消错误
@@ -341,43 +401,27 @@ func jpegCMYKEncodingImage(ctx context.Context, src *image.CMYK) (image.Image, e
 	if !pixelsWithinBudget(int64(w), int64(h), optimizationBufferLimit/4) {
 		return &jpegCMYKImage{source: src, origin: bounds.Min, bounds: image.Rect(0, 0, w, h)}, nil
 	}
-	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	type cmykCacheEntry struct {
-		key   uint32
-		rgb   [3]uint8
-		valid bool
+	if prof := defaultCMYKSpace(); prof != nil {
+		if fastLUT, ok := prof.cachedLUTFast("Perceptual"); ok && fastLUT != nil && fastLUT.channels == 4 {
+			return convertCMYKRGBAFastRows(ctx, src, fastLUT, 0, image.Rect(0, 0, w, h))
+		}
 	}
-	var cache [4096]cmykCacheEntry
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		if y&15 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		srcRow := src.Pix[src.PixOffset(bounds.Min.X, bounds.Min.Y+y):]
 		dstRow := dst.Pix[y*dst.Stride:]
 		for x := 0; x < w; x++ {
-			if x&4095 == 4095 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
 			off := x * 4
-			c, m, yv, k := srcRow[off], srcRow[off+1], srcRow[off+2], srcRow[off+3]
-			key := uint32(c) | uint32(m)<<8 | uint32(yv)<<16 | uint32(k)<<24
-			slot := (key * 2654435761) >> 20
-			entry := &cache[slot]
-			var rgb [3]uint8
-			if entry.valid && entry.key == key {
-				rgb = entry.rgb
-			} else {
-				pixel := imageNRGBASample(color.CMYK{C: c, M: m, Y: yv, K: k})
-				rgb = [3]uint8{
-					uint8((uint32(pixel.R) + 128) / 257),
-					uint8((uint32(pixel.G) + 128) / 257),
-					uint8((uint32(pixel.B) + 128) / 257),
-				}
-				entry.key, entry.rgb, entry.valid = key, rgb, true
-			}
-			dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = rgb[0], rgb[1], rgb[2], 255
+			pixel := imageNRGBASample(color.CMYK{C: srcRow[off], M: srcRow[off+1], Y: srcRow[off+2], K: srcRow[off+3]})
+			dstRow[off] = uint8((uint32(pixel.R) + 128) / 257)
+			dstRow[off+1] = uint8((uint32(pixel.G) + 128) / 257)
+			dstRow[off+2] = uint8((uint32(pixel.B) + 128) / 257)
+			dstRow[off+3] = 255
 		}
 	}
 	return dst, ctx.Err()
@@ -3228,54 +3272,93 @@ func (i *Image) jpegTransformContext(ctx context.Context, data []byte, params Di
 	return frame, transform, tagged, nil
 }
 
-// jpegSamplesSizeOwnedContext 按PDF的DCT颜色规则解码，通过池化表面消除整图分配并将池化句柄交由调用方管理
+// jpegSamplesSizeOwnedContext 按PDF的DCT颜色规则解码，通过池化表面与池化CMYK图像消除整图分配并将句柄交由调用方管理
 // 入参: ctx 取消Context, data JPEG数据, params DCT解码参数, size 目标尺寸限制
-// 返回: image.Image 原始或降采样后的颜色样本, *gfxgo.Surface 可归还池化的表面句柄, error 参数、解码或取消错误
-func (i *Image) jpegSamplesSizeOwnedContext(ctx context.Context, data []byte, params Dictionary, size image.Point) (image.Image, *gfxgo.Surface, error) {
+// 返回: image.Image 原始或降采样后的颜色样本, *gfxgo.Surface 可归还池化的表面句柄, *gfxgo.CMYKImage 可归还池化的CMYK句柄, error 参数、解码或取消错误
+func (i *Image) jpegSamplesSizeOwnedContext(ctx context.Context, data []byte, params Dictionary, size image.Point) (image.Image, *gfxgo.Surface, *gfxgo.CMYKImage, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	data, frame, transform, tagged, err := i.jpegReadTransformContext(ctx, data, params)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	components := frame.components
 	if frame.width <= 0 || frame.height <= 0 || (components != 1 && components != 3 && components != 4) {
-		return nil, nil, fmt.Errorf("invalid JPEG frame header")
+		return nil, nil, nil, fmt.Errorf("invalid JPEG frame header")
 	}
 	if frame.width != i.Width || frame.height != i.Height {
 		if i.Warning == nil || !jpegDimensionRecoveryAllowed(i.Width, i.Height, frame.width, frame.height) {
-			return nil, nil, fmt.Errorf("JPEG dimensions differ from image dictionary")
+			return nil, nil, nil, fmt.Errorf("JPEG dimensions differ from image dictionary")
 		}
 		i.Warning(Diagnostic{Message: fmt.Sprintf("JPEG dimensions differ from image dictionary; using image data dimensions %dx%d", frame.width, frame.height)})
 	}
 	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
 	if err := frame.sampleSize(maxBytes); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	dst := boundedSampleSize(frame.width, frame.height, size)
 	downscale := size.X > 0 && size.Y > 0 && (dst.X < frame.width || dst.Y < frame.height)
+	workers := i.Workers
+	if workers <= 0 && i.reader != nil {
+		workers = i.reader.decodeWorkers
+	}
+	if components == 4 {
+		if !downscale {
+			if _, _, err := imageCompositeBufferSize(frame.width, frame.height, 4, maxBytes); err != nil {
+				return nil, nil, nil, err
+			}
+		}
+		ct := gfxgo.JPEGColorTransformAuto
+		if !tagged {
+			if transform {
+				ct = gfxgo.JPEGColorTransformYCbCr
+			} else {
+				ct = gfxgo.JPEGColorTransformNone
+			}
+		}
+		cmyk, err := gfxgo.DecodeJPEGCMYKPooledContext(ctx, data, gfxgo.JPEGDecodeOptions{Workers: workers, ColorTransform: ct})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		out := &packedCMYKImage{data: cmyk.Data, rect: image.Rect(0, 0, cmyk.Width, cmyk.Height), stride: cmyk.Stride, depth: 8, inverted: true}
+		if downscale {
+			scaled, derr := downsampleDecodedImage(ctx, out, dst, maxBytes)
+			cmyk.Release()
+			if derr != nil {
+				return nil, nil, nil, derr
+			}
+			return scaled, nil, nil, nil
+		}
+		return out, nil, cmyk, nil
+	}
 	isYCbCr := frame.isYCbCr()
-	if components == 1 || (components == 3 && transform && isYCbCr) {
+	rgbCompIDs := frame.compIDs[0] == 'R' && frame.compIDs[1] == 'G' && frame.compIDs[2] == 'B'
+	canFastSurface := components == 1 || (components == 3 && (transform == isYCbCr || (!tagged && !frame.hasJFIF && !rgbCompIDs)))
+	if canFastSurface {
 		pixelBytes := 4
 		if components == 1 {
 			pixelBytes = 1
 		}
 		if _, _, budgetErr := imageCompositeBufferSize(frame.width, frame.height, pixelBytes, maxBytes); budgetErr == nil {
-			workers := i.Workers
-			if workers <= 0 && i.reader != nil {
-				workers = i.reader.decodeWorkers
+			ct := gfxgo.JPEGColorTransformAuto
+			if components == 3 && !tagged {
+				if transform {
+					ct = gfxgo.JPEGColorTransformYCbCr
+				} else {
+					ct = gfxgo.JPEGColorTransformNone
+				}
 			}
-			surf, err := gfxgo.DecodeJPEGToSurfacePooledContext(ctx, data, gfxgo.JPEGDecodeOptions{Workers: workers})
+			surf, err := gfxgo.DecodeJPEGToSurfacePooledContext(ctx, data, gfxgo.JPEGDecodeOptions{Workers: workers, ColorTransform: ct})
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if downscale {
 				if surf.Format == gfxgo.PixelRGBA8Premul && dst.X >= 32 && dst.Y >= 32 {
 					scaled, serr := gfxgo.ScaleSurfacePooledContext(ctx, surf, dst.X, dst.Y, gfxgo.FilterAuto)
 					surf.Release()
 					if serr != nil {
-						return nil, nil, serr
+						return nil, nil, nil, serr
 					}
 					surf = scaled
 				} else {
@@ -3284,67 +3367,51 @@ func (i *Image) jpegSamplesSizeOwnedContext(ctx context.Context, data []byte, pa
 					if ownSurf != nil {
 						ownSurf.Release()
 					}
-					return scaled, nil, derr
+					return scaled, nil, nil, derr
 				}
 			}
 			img, ownSurf := imageFromDecodedSurface(surf)
-			return img, ownSurf, nil
+			return img, ownSurf, nil, nil
 		}
 	}
-	if !downscale && (components == 4 || components == 3 && (!isYCbCr || !transform)) {
+	if !downscale && components == 3 && (!isYCbCr || !transform) {
 		if _, _, err := imageCompositeBufferSize(frame.width, frame.height, 4, maxBytes); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
-	var srcReader io.Reader = bytes.NewReader(data)
-	if components == 4 && !tagged {
-		marker := jpegAdobeMarker(transform)
-		srcReader = io.MultiReader(bytes.NewReader(data[:2]), bytes.NewReader(marker), bytes.NewReader(data[2:]))
-	}
-	result, err := jpeg.Decode(&contextInput{ctx: ctx, reader: srcReader})
+	result, err := jpeg.Decode(&contextInput{ctx: ctx, reader: bytes.NewReader(data)})
 	if err != nil {
-		return nil, nil, err
-	}
-	if cmyk, ok := result.(*image.CMYK); ok {
-		out := &packedCMYKImage{data: cmyk.Pix, rect: cmyk.Rect, stride: cmyk.Stride, depth: 8, inverted: true}
-		if downscale {
-			scaled, err := downsampleDecodedImage(ctx, out, dst, maxBytes)
-			if err != nil {
-				return nil, nil, err
-			}
-			out = scaled.(*packedCMYKImage)
-		}
-		return out, nil, nil
+		return nil, nil, nil, err
 	}
 	if components != 3 {
 		if downscale {
 			scaled, err := downsampleDecodedImage(ctx, result, dst, maxBytes)
-			return scaled, nil, err
+			return scaled, nil, nil, err
 		}
-		return result, nil, nil
+		return result, nil, nil, nil
 	}
 	ycbcr, rawYCbCr := result.(*image.YCbCr)
 	if downscale && rawYCbCr {
 		scaled, err := downsampleYCbCr(ctx, ycbcr, dst, transform, maxBytes)
-		return scaled, nil, err
+		return scaled, nil, nil, err
 	}
 	if transform == rawYCbCr {
 		if downscale {
 			scaled, err := downsampleDecodedImage(ctx, result, dst, maxBytes)
-			return scaled, nil, err
+			return scaled, nil, nil, err
 		}
-		return result, nil, nil
+		return result, nil, nil, nil
 	}
 	if downscale {
 		result, err = downsampleDecodedImage(ctx, result, dst, maxBytes)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	out := image.NewRGBA(result.Bounds())
 	for y := out.Rect.Min.Y; y < out.Rect.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		for x := out.Rect.Min.X; x < out.Rect.Max.X; x++ {
 			var red, green, blue uint8
@@ -3358,7 +3425,7 @@ func (i *Image) jpegSamplesSizeOwnedContext(ctx context.Context, data []byte, pa
 			out.SetRGBA(x, y, color.RGBA{R: red, G: green, B: blue, A: 255})
 		}
 	}
-	return out, nil, nil
+	return out, nil, nil, nil
 }
 
 // jpegReadTransformContext 仅在完整样本可严格解码时恢复结束标记及扫描外冗余数据
@@ -3419,9 +3486,12 @@ func (i *Image) jpegReadTransformContext(ctx context.Context, data []byte, param
 	}
 	validation := *i
 	validation.Width, validation.Height, validation.Warning = frame.width, frame.height, nil
-	_, valSurf, err := validation.jpegSamplesSizeOwnedContext(ctx, candidate, params, image.Point{})
+	_, valSurf, valCMYK, err := validation.jpegSamplesSizeOwnedContext(ctx, candidate, params, image.Point{})
 	if valSurf != nil {
 		valSurf.Release()
+	}
+	if valCMYK != nil {
+		valCMYK.Release()
 	}
 	if err != nil {
 		return nil, jpegFrame{}, false, false, err
@@ -3447,9 +3517,12 @@ func (i *Image) jpegDimensionFileContext(ctx context.Context, data []byte, frame
 		}
 		validation := *i
 		validation.Width, validation.Height, validation.Warning = width, height, nil
-		_, valSurf, err := validation.jpegSamplesSizeOwnedContext(ctx, encoded, params, image.Point{})
+		_, valSurf, valCMYK, err := validation.jpegSamplesSizeOwnedContext(ctx, encoded, params, image.Point{})
 		if valSurf != nil {
 			valSurf.Release()
+		}
+		if valCMYK != nil {
+			valCMYK.Release()
 		}
 		return err
 	}

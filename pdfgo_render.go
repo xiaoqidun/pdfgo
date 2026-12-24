@@ -613,11 +613,17 @@ func deviceSampleToSurface(ctx context.Context, ds *deviceSampleImage) (*gfxgo.S
 	return surf, true, nil
 }
 
-// packed1ToSurface 将1位打包灰度图直接展开为gfxgo PixelRGBA8Premul表面
+// packed1ToSurface 将1位打包灰度图转为gfxgo表面，纯黑白直接零拷贝封装为PixelGray1，其余灰度对展开为PixelRGBA8Premul
 // 入参: ctx 取消Context, s 1位打包图像, g0 位0灰度值, g1 位1灰度值
 // 返回: *gfxgo.Surface 像素表面, error 错误信息
 func packed1ToSurface(ctx context.Context, s *packedGrayImage, g0, g1 uint8) (*gfxgo.Surface, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	w, h := s.rect.Dx(), s.rect.Dy()
+	if (g0 == 0 && g1 == 255) || (g0 == 255 && g1 == 0) {
+		return gfxgo.SurfaceFromGray1(w, h, s.stride, s.data, g0 == 255, gfxgo.SRGB())
+	}
 	surf, err := gfxgo.NewSurface(w, h, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
 	if err != nil {
 		return nil, err

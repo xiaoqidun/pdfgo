@@ -1711,7 +1711,7 @@ func (f *iccRGBFastLUT) convertRowRGB8XOR(dst, src []byte, w int, srcXOR byte) {
 		return
 	}
 	rCol, gCol, bCol, enc := &f.rCol, &f.gCol, &f.bCol, f.enc
-	if !cpuHasAVX2FMA && (f.decoupled[0] || f.decoupled[1] || f.decoupled[2]) {
+	if !cpuHasICCSIMD && (f.decoupled[0] || f.decoupled[1] || f.decoupled[2]) {
 		d0, d1, d2 := f.decoupled[0], f.decoupled[1], f.decoupled[2]
 		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
 		for i := 0; i < n; i += 3 {
@@ -1791,7 +1791,7 @@ func (f *iccRGBFastLUT) convertRowNRGBA8(dst, src []byte, w int, srcXOR byte) {
 		return
 	}
 	rCol, gCol, bCol, enc := &f.rCol, &f.gCol, &f.bCol, f.enc
-	if !cpuHasAVX2FMA && (f.decoupled[0] || f.decoupled[1] || f.decoupled[2]) {
+	if !cpuHasICCSIMD && (f.decoupled[0] || f.decoupled[1] || f.decoupled[2]) {
 		d0, d1, d2 := f.decoupled[0], f.decoupled[1], f.decoupled[2]
 		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
 		for i := 0; i < n; i += 4 {
@@ -1853,7 +1853,7 @@ func (f *iccRGBFastLUT) convertRowNRGBAToRGB8(dst, src []byte, w int, srcXOR byt
 		return
 	}
 	rCol, gCol, bCol, enc := &f.rCol, &f.gCol, &f.bCol, f.enc
-	if !cpuHasAVX2FMA && (f.decoupled[0] || f.decoupled[1] || f.decoupled[2]) {
+	if !cpuHasICCSIMD && (f.decoupled[0] || f.decoupled[1] || f.decoupled[2]) {
 		d0, d1, d2 := f.decoupled[0], f.decoupled[1], f.decoupled[2]
 		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
 		for si, di := 0, 0; si < len(src); si, di = si+4, di+3 {
@@ -1914,7 +1914,7 @@ func (f *iccRGBFastLUT) convertRowRGBToNRGBA8(dst, src []byte, w int, srcXOR byt
 		return
 	}
 	rCol, gCol, bCol, enc := &f.rCol, &f.gCol, &f.bCol, f.enc
-	if !cpuHasAVX2FMA && (f.decoupled[0] || f.decoupled[1] || f.decoupled[2]) {
+	if !cpuHasICCSIMD && (f.decoupled[0] || f.decoupled[1] || f.decoupled[2]) {
 		d0, d1, d2 := f.decoupled[0], f.decoupled[1], f.decoupled[2]
 		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
 		for si, di := 0, 0; si < len(src); si, di = si+3, di+4 {
@@ -2556,9 +2556,9 @@ func (f *iccLUTFast) convertRowCMYKToNRGBA8(dst, src []byte, w int, srcXOR byte)
 	}
 	dst = dst[:w*4]
 	src = src[:w*4]
-	if cpuHasAVX2FMA && (f.simpleLab || f.simpleXYZ) && len(f.values) > 0 {
+	if cpuHasICCSIMD && (f.simpleLab || f.simpleXYZ) && len(f.values) > 0 {
 		p, isXYZ := f.buildAsmParams()
-		iccLUT4DRowCMYKAVX2(&dst[0], &src[0], w, &p, uint64(srcXOR), 4, isXYZ)
+		iccLUT4DRowCMYK(&dst[0], &src[0], w, &p, uint64(srcXOR), 4, isXYZ)
 		return
 	}
 	c0, m0, y0, k0 := src[0]^srcXOR, src[1]^srcXOR, src[2]^srcXOR, src[3]^srcXOR
@@ -2595,9 +2595,9 @@ func (f *iccLUTFast) convertRowCMYKToRGB8(dst, src []byte, w int, srcXOR byte) {
 	}
 	dst = dst[:w*3]
 	src = src[:w*4]
-	if cpuHasAVX2FMA && (f.simpleLab || f.simpleXYZ) && len(f.values) > 0 {
+	if cpuHasICCSIMD && (f.simpleLab || f.simpleXYZ) && len(f.values) > 0 {
 		p, isXYZ := f.buildAsmParams()
-		iccLUT4DRowCMYKAVX2(&dst[0], &src[0], w, &p, uint64(srcXOR), 3, isXYZ)
+		iccLUT4DRowCMYK(&dst[0], &src[0], w, &p, uint64(srcXOR), 3, isXYZ)
 		return
 	}
 	c0, m0, y0, k0 := src[0]^srcXOR, src[1]^srcXOR, src[2]^srcXOR, src[3]^srcXOR
@@ -2623,9 +2623,9 @@ func (f *iccLUTFast) convertRowRGB8XOR(dst, src []byte, w int, srcXOR byte) {
 	}
 	dst = dst[:w*3]
 	src = src[:w*3]
-	if cpuHasAVX2FMA && (f.simpleLab || f.simpleXYZ) && len(f.values) > 0 {
+	if cpuHasICCSIMD && (f.simpleLab || f.simpleXYZ) && len(f.values) > 0 {
 		p, isXYZ := f.buildAsmParams()
-		iccLUT3DRowAVX2(&dst[0], &src[0], w, &p, uint64(srcXOR), 3, 3, isXYZ)
+		iccLUT3DRow(&dst[0], &src[0], w, &p, uint64(srcXOR), 3, 3, isXYZ)
 		return
 	}
 	r0, g0, b0 := src[0]^srcXOR, src[1]^srcXOR, src[2]^srcXOR
@@ -2651,9 +2651,9 @@ func (f *iccLUTFast) convertRowRGBToNRGBA8(dst, src []byte, w int, srcXOR byte) 
 	}
 	dst = dst[:w*4]
 	src = src[:w*3]
-	if cpuHasAVX2FMA && (f.simpleLab || f.simpleXYZ) && len(f.values) > 0 {
+	if cpuHasICCSIMD && (f.simpleLab || f.simpleXYZ) && len(f.values) > 0 {
 		p, isXYZ := f.buildAsmParams()
-		iccLUT3DRowAVX2(&dst[0], &src[0], w, &p, uint64(srcXOR), 3, 4, isXYZ)
+		iccLUT3DRow(&dst[0], &src[0], w, &p, uint64(srcXOR), 3, 4, isXYZ)
 		return
 	}
 	r0, g0, b0 := src[0]^srcXOR, src[1]^srcXOR, src[2]^srcXOR
@@ -2679,9 +2679,9 @@ func (f *iccLUTFast) convertRowNRGBA8(dst, src []byte, w int, srcXOR byte) {
 	}
 	dst = dst[:w*4]
 	src = src[:w*4]
-	if cpuHasAVX2FMA && (f.simpleLab || f.simpleXYZ) && len(f.values) > 0 {
+	if cpuHasICCSIMD && (f.simpleLab || f.simpleXYZ) && len(f.values) > 0 {
 		p, isXYZ := f.buildAsmParams()
-		iccLUT3DRowAVX2(&dst[0], &src[0], w, &p, uint64(srcXOR), 4, 4, isXYZ)
+		iccLUT3DRow(&dst[0], &src[0], w, &p, uint64(srcXOR), 4, 4, isXYZ)
 		return
 	}
 	r0, g0, b0 := src[0]^srcXOR, src[1]^srcXOR, src[2]^srcXOR
@@ -2707,9 +2707,9 @@ func (f *iccLUTFast) convertRowNRGBAToRGB8(dst, src []byte, w int, srcXOR byte) 
 	}
 	dst = dst[:w*3]
 	src = src[:w*4]
-	if cpuHasAVX2FMA && (f.simpleLab || f.simpleXYZ) && len(f.values) > 0 {
+	if cpuHasICCSIMD && (f.simpleLab || f.simpleXYZ) && len(f.values) > 0 {
 		p, isXYZ := f.buildAsmParams()
-		iccLUT3DRowAVX2(&dst[0], &src[0], w, &p, uint64(srcXOR), 4, 3, isXYZ)
+		iccLUT3DRow(&dst[0], &src[0], w, &p, uint64(srcXOR), 4, 3, isXYZ)
 		return
 	}
 	r0, g0, b0 := src[0]^srcXOR, src[1]^srcXOR, src[2]^srcXOR

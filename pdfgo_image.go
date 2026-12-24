@@ -168,10 +168,11 @@ type fastColor8Scratch struct {
 	jpxScratch jpxRowScratch
 }
 
-// sampleLease 托管图像解码期间借用的池化解压流缓冲与gfxgo像素表面句柄
+// sampleLease 托管图像解码期间借用的池化解压流缓冲、gfxgo像素表面与CMYK图像句柄
 type sampleLease struct {
 	buf    *streamBuffer
 	surf   *gfxgo.Surface
+	cmyk   *gfxgo.CMYKImage
 	opaque bool
 }
 
@@ -786,6 +787,9 @@ func detachSampleLease(img image.Image, lease *sampleLease) {
 	if lease.surf != nil {
 		lease.surf = nil
 		lease.opaque = false
+	}
+	if lease.cmyk != nil {
+		lease.cmyk = nil
 	}
 }
 
@@ -3387,7 +3391,7 @@ func hashPDFResourceObject(h hash.Hash, r *Reader, obj Object, depth int) {
 	}
 }
 
-// release 幂等归还解码期间借用的流缓冲与像素表面句柄
+// release 幂等归还解码期间借用的流缓冲、像素表面与CMYK图像句柄
 func (l *sampleLease) release() {
 	if l.buf != nil {
 		releaseStreamBuffer(l.buf)
@@ -3396,6 +3400,10 @@ func (l *sampleLease) release() {
 	if l.surf != nil {
 		l.surf.Release()
 		l.surf = nil
+	}
+	if l.cmyk != nil {
+		l.cmyk.Release()
+		l.cmyk = nil
 	}
 	l.opaque = false
 }
@@ -4260,15 +4268,20 @@ func (i *Image) decodeSamplesRowsOwnedContext(ctx context.Context, size image.Po
 	data := i.Stream.Data
 	var pooled *streamBuffer
 	var surf *gfxgo.Surface
+	var cmykImg *gfxgo.CMYKImage
 	sharedSrc := true
 	keepPooled := false
 	keepSurf := false
+	keepCMYK := false
 	defer func() {
 		if !keepPooled {
 			releaseStreamBuffer(pooled)
 		}
 		if !keepSurf && surf != nil {
 			surf.Release()
+		}
+		if !keepCMYK && cmykImg != nil {
+			cmykImg.Release()
 		}
 	}()
 	if terminal == "" || len(filters) != 0 {
@@ -4311,11 +4324,12 @@ func (i *Image) decodeSamplesRowsOwnedContext(ctx context.Context, size image.Po
 	case "CCITTFaxDecode":
 		result, err = i.ccittSamplesContext(ctx, data, terminalParams)
 	case "DCTDecode":
-		result, surf, err = i.jpegSamplesSizeOwnedContext(ctx, data, terminalParams, target)
+		result, surf, cmykImg, err = i.jpegSamplesSizeOwnedContext(ctx, data, terminalParams, target)
 		if err != nil {
 			return nil, sampleLease{}, err
 		}
 		keepSurf = surf != nil
+		keepCMYK = cmykImg != nil
 		downsampled = target != (image.Point{})
 	case "JBIG2Decode":
 		if i.BitsPerComponent != 1 {
@@ -4420,16 +4434,19 @@ func (i *Image) decodeSamplesRowsOwnedContext(ctx context.Context, size image.Po
 	if canceled := ctx.Err(); canceled != nil {
 		keepPooled = false
 		keepSurf = false
+		keepCMYK = false
 		return nil, sampleLease{}, canceled
 	}
 	if err != nil {
 		keepPooled = false
 		keepSurf = false
+		keepCMYK = false
 		return nil, sampleLease{}, err
 	}
 	if !dimensionsRecovered && !downsampled && (result.Bounds().Dx() != i.Width || result.Bounds().Dy() != i.Height) && (i.Warning == nil || terminal != "DCTDecode" && terminal != "JPXDecode" && terminal != "JXLDecode") {
 		keepPooled = false
 		keepSurf = false
+		keepCMYK = false
 		return nil, sampleLease{}, fmt.Errorf("decoded image dimensions differ from dictionary")
 	}
 	if !downsampled && target != (image.Point{}) {
@@ -4439,10 +4456,12 @@ func (i *Image) decodeSamplesRowsOwnedContext(ctx context.Context, size image.Po
 			if err != nil {
 				keepPooled = false
 				keepSurf = false
+				keepCMYK = false
 				return nil, sampleLease{}, err
 			}
 			keepPooled = false
 			keepSurf = false
+			keepCMYK = false
 		}
 	}
 	var lease sampleLease
@@ -4452,6 +4471,9 @@ func (i *Image) decodeSamplesRowsOwnedContext(ctx context.Context, size image.Po
 	if keepSurf && surf != nil {
 		lease.surf = surf
 		lease.opaque = surf.Opaque
+	}
+	if keepCMYK && cmykImg != nil {
+		lease.cmyk = cmykImg
 	}
 	return result, lease, nil
 }

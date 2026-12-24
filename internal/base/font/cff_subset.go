@@ -94,37 +94,11 @@ func SubsetCFF(data []byte, faceIndex int, gids []uint16) ([]byte, error) {
 // 入参: data 源CFF字节, gids 需要保留的字形编号集合
 // 返回: []byte 子集化后的CFF字节, []uint64 保留字形位图, int 字形总数, error 格式或编码错误
 func subsetCFFTable(data []byte, gids []uint16) ([]byte, []uint64, int, error) {
-	if len(data) < 4 || data[0] != 1 {
-		return nil, nil, 0, fmt.Errorf("invalid CFF header")
-	}
-	hdrSize := int(data[2])
-	if hdrSize < 4 || hdrSize > len(data) {
-		return nil, nil, 0, fmt.Errorf("invalid CFF header size")
-	}
-	names, pos, err := readCFFIndex(data, hdrSize)
-	if err != nil || len(names) != 1 {
-		return nil, nil, 0, fmt.Errorf("unsupported CFF font count")
-	}
-	tops, pos, err := readCFFIndex(data, pos)
-	if err != nil || len(tops) != 1 {
-		return nil, nil, 0, fmt.Errorf("invalid CFF Top DICT")
-	}
-	stringsIdx, pos, err := readCFFIndex(data, pos)
+	parsed, err := parseCFFTable(data, true)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	globalSubrs, _, err := readCFFIndex(data, pos)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	topDict, err := parseCFFDict(tops[0])
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	prog, err := parseCFFProgram(data)
-	if err != nil {
-		return nil, nil, 0, err
-	}
+	names, tops, stringsIdx, globalSubrs, topDict, prog := parsed.names, parsed.tops, parsed.stringsIdx, parsed.globalSubrs, parsed.topDict, parsed.prog
 	numGlyphs := len(prog.charStrings)
 	if numGlyphs == 0 {
 		return nil, nil, 0, fmt.Errorf("empty CFF CharStrings")
@@ -236,11 +210,15 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, []uint64, int, error) {
 			hasFDSelect = true
 		}
 		if v, ok := cffDictInt(topDict, 1236); ok && v > 0 {
-			items, _, err := readCFFIndex(data, v)
-			if err != nil {
-				return nil, nil, 0, err
+			if parsed.fdRaw != nil {
+				fdRaw = parsed.fdRaw
+			} else {
+				items, _, err := readCFFIndex(data, v)
+				if err != nil {
+					return nil, nil, 0, err
+				}
+				fdRaw = items
 			}
-			fdRaw = items
 			hasFDArray = true
 			fdBases = make([][]byte, len(fdRaw))
 			fdPrivs = make([]cffSubsetPrivate, len(fdRaw))
@@ -250,15 +228,24 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, []uint64, int, error) {
 					return nil, nil, 0, err
 				}
 				fdBases[i] = base
-				fdict, err := parseCFFDict(entry)
-				if err != nil {
-					return nil, nil, 0, err
+				var fdict map[int][]float64
+				if i < len(parsed.fdDicts) && parsed.fdDicts[i] != nil {
+					fdict = parsed.fdDicts[i]
+				} else {
+					fdict, err = parseCFFDict(entry)
+					if err != nil {
+						return nil, nil, 0, err
+					}
 				}
 				var usedLocal []bool
+				var localSubrs [][]byte
 				if i < len(usedFDLocal) {
 					usedLocal = usedFDLocal[i]
 				}
-				priv, err := buildSubsetCFFPrivate(data, fdict, usedLocal, true)
+				if i < len(prog.fontDicts) {
+					localSubrs = prog.fontDicts[i].private.localSubrs
+				}
+				priv, err := buildSubsetCFFPrivate(data, fdict, localSubrs, usedLocal, true)
 				if err != nil {
 					return nil, nil, 0, err
 				}
@@ -266,7 +253,7 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, []uint64, int, error) {
 			}
 		}
 	} else {
-		priv, err := buildSubsetCFFPrivate(data, topDict, usedTopLocal, false)
+		priv, err := buildSubsetCFFPrivate(data, topDict, prog.private.localSubrs, usedTopLocal, false)
 		if err != nil {
 			return nil, nil, 0, err
 		}
@@ -519,10 +506,10 @@ func subsetVORGTable(raw []byte, keep []uint64) []byte {
 	return out
 }
 
-// buildSubsetCFFPrivate 提取并重写单个Private字典及其裁剪后的局部子程序索引
-// 入参: data 完整CFF字节, ownerDict 持有Private(18)项的字典, usedLocal 局部子程序使用标记, requirePrivate 是否须强制保留Private项（CIDFont必选）
+// buildSubsetCFFPrivate 提取并重写单个Private字典及其裁剪后的局部子程序索引，复用已解析局部子程序消除重复读表
+// 入参: data 完整CFF字节, ownerDict 持有Private(18)项的字典, parsedLocal 已解析的局部子程序切片, usedLocal 局部子程序使用标记, requirePrivate 是否须强制保留Private项（CIDFont必选）
 // 返回: cffSubsetPrivate 构造结果, error 格式错误
-func buildSubsetCFFPrivate(data []byte, ownerDict map[int][]float64, usedLocal []bool, requirePrivate bool) (cffSubsetPrivate, error) {
+func buildSubsetCFFPrivate(data []byte, ownerDict map[int][]float64, parsedLocal [][]byte, usedLocal []bool, requirePrivate bool) (cffSubsetPrivate, error) {
 	vals := ownerDict[18]
 	if len(vals) < 2 {
 		if requirePrivate {
@@ -539,21 +526,23 @@ func buildSubsetCFFPrivate(data []byte, ownerDict map[int][]float64, usedLocal [
 		return cffSubsetPrivate{}, nil
 	}
 	privRaw := data[off : off+size]
-	pdict, err := parseCFFDict(privRaw)
-	if err != nil {
-		return cffSubsetPrivate{}, err
-	}
 	base, err := stripCFFDictOps(privRaw, func(op int) bool { return op == 19 })
 	if err != nil {
 		return cffSubsetPrivate{}, err
 	}
-	var localSubrs [][]byte
-	if subrOff, ok := cffDictInt(pdict, 19); ok && subrOff > 0 && subrOff < len(data)-off {
-		items, _, err := readCFFIndex(data, off+subrOff)
+	localSubrs := parsedLocal
+	if localSubrs == nil {
+		pdict, err := parseCFFDict(privRaw)
 		if err != nil {
 			return cffSubsetPrivate{}, err
 		}
-		localSubrs = items
+		if subrOff, ok := cffDictInt(pdict, 19); ok && subrOff > 0 && subrOff < len(data)-off {
+			items, _, err := readCFFIndex(data, off+subrOff)
+			if err != nil {
+				return cffSubsetPrivate{}, err
+			}
+			localSubrs = items
+		}
 	}
 	trimmed := trimCFFSubrs(localSubrs, usedLocal)
 	if len(trimmed) == 0 {

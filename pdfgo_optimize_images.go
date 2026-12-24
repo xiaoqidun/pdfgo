@@ -3175,41 +3175,37 @@ func (r *Reader) optimizePDFDCTImage(ctx context.Context, orig *Stream, dict, dc
 			if source, err := r.ReadImage(orig); err == nil {
 				jpegData, frame, transform, tagged, err := source.jpegReadTransformContext(ctx, bestData, dctParams)
 				if err == nil && frame.components == 4 && pixelsWithinBudget(int64(frame.width), int64(frame.height), optimizationBufferLimit/4) {
-					var reader io.Reader = bytes.NewReader(jpegData)
+					ct := gfxgo.JPEGColorTransformAuto
 					if !tagged {
-						marker := jpegAdobeMarker(transform)
-						reader = io.MultiReader(bytes.NewReader(jpegData[:2]), bytes.NewReader(marker), bytes.NewReader(jpegData[2:]))
+						if transform {
+							ct = gfxgo.JPEGColorTransformYCbCr
+						} else {
+							ct = gfxgo.JPEGColorTransformNone
+						}
 					}
-					if decoded, err := jpeg.Decode(&contextInput{ctx: ctx, reader: reader}); err == nil {
-						if cmykImg, ok := decoded.(*image.CMYK); ok {
-							if !invertedCMYK {
-								for n := range cmykImg.Pix {
-									if n&4095 == 0 {
-										if err := ctx.Err(); err != nil {
-											return nil, err
-										}
-									}
-									cmykImg.Pix[n] = 255 - cmykImg.Pix[n]
-								}
-							}
-							rgba, ok, err := convertCMYKJPEGToRGBA(ctx, cmykImg, nil)
+					if cmykDecoded, err := gfxgo.DecodeJPEGCMYKPooledContext(ctx, jpegData, gfxgo.JPEGDecodeOptions{Workers: r.decodeWorkers, ColorTransform: ct}); err == nil {
+						srcXOR := byte(0)
+						if !invertedCMYK {
+							srcXOR = 0xFF
+						}
+						rgba, ok, err := convertCMYKJPEGToRGBAXOR(ctx, cmykDecoded.AsCMYK(), nil, srcXOR)
+						cmykDecoded.Release()
+						if err != nil {
+							return nil, err
+						}
+						if ok {
+							resized, err := ResizeImage(ctx, rgba, size)
 							if err != nil {
 								return nil, err
 							}
-							if ok {
-								resized, err := ResizeImage(ctx, rgba, size)
-								if err != nil {
-									return nil, err
-								}
-								cand, err := r.encodePDFImageLossy(ctx, orig, resized, false, options, true, colorResources)
-								if err != nil {
-									return nil, err
-								}
-								if cand != nil && pdfStreamByteSize(ctx, cand) < pdfStreamByteSize(ctx, losslessResult) {
-									return cand, ctx.Err()
-								}
-								return losslessResult, ctx.Err()
+							cand, err := r.encodePDFImageLossy(ctx, orig, resized, false, options, true, colorResources)
+							if err != nil {
+								return nil, err
 							}
+							if cand != nil && pdfStreamByteSize(ctx, cand) < pdfStreamByteSize(ctx, losslessResult) {
+								return cand, ctx.Err()
+							}
+							return losslessResult, ctx.Err()
 						}
 					}
 				}
