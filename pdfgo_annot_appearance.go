@@ -40,6 +40,12 @@ const annotationCaptionLeading = annotationCaptionSize * 1.2
 // annotationShapeCacheLimit 按字符与字形总数限制临时缓存，单个超限结果仅保留最近一次
 const annotationShapeCacheLimit = 1 << 16
 
+// annotationButtonCaptionReplacer 将按钮标题中的回车与换行规整为空格
+var annotationButtonCaptionReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+
+// annotationLineCaptionReplacer 将直线标题中的换行符统一规整为LF
+var annotationLineCaptionReplacer = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
 // annotationBorder 保存注解边框和笔画的公共样式
 type annotationBorder struct {
 	width, rx, ry float64
@@ -1512,7 +1518,7 @@ func (r *Reader) writeAnnotationButtonCaption(ctx context.Context, annotation An
 					return err
 				}
 			}
-			caption = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(caption)
+			caption = annotationButtonCaptionReplacer.Replace(caption)
 			encoded, err := r.annotationCaptionFont(ctx, resources, caption)
 			if err != nil {
 				return err
@@ -2204,7 +2210,7 @@ func (r *Reader) readLineCaption(ctx context.Context, page *Page, annotation Ann
 	if err != nil || text == "" {
 		return nil, err
 	}
-	text = strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(text)
+	text = annotationLineCaptionReplacer.Replace(text)
 	encoded, err := r.annotationCaptionFont(ctx, page.Resources, text)
 	if err != nil {
 		return nil, err

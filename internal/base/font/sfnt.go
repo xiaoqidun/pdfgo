@@ -686,11 +686,11 @@ func (s *sfntFace) lookupRune(r rune) (uint16, bool) {
 	if len(s.cmap) < 4 || r < 0 {
 		return 0, false
 	}
-	if gid, ok := lookupCmapSubtable(s.cmap, uint32(r)); ok && gid != 0 {
+	if gid, ok := lookupCmapSubtable(s.cmap, uint32(r)); ok && gid != 0 && (s.numGlyphs <= 0 || int(gid) < s.numGlyphs) {
 		return gid, true
 	}
 	if s.cmapSymbolic && r <= 0xFF {
-		if gid, ok := lookupCmapSubtable(s.cmap, 0xF000+uint32(r)); ok && gid != 0 {
+		if gid, ok := lookupCmapSubtable(s.cmap, 0xF000+uint32(r)); ok && gid != 0 && (s.numGlyphs <= 0 || int(gid) < s.numGlyphs) {
 			return gid, true
 		}
 	}
@@ -783,7 +783,11 @@ func lookupCmapSubtable(sub []byte, code uint32) (uint16, bool) {
 				lo = mid + 1
 			} else {
 				startGID := binary.BigEndian.Uint32(sub[off+8:])
-				return uint16(startGID + (code - start)), true
+				delta := code - start
+				if delta > 0xFFFF || startGID > 0xFFFF-delta {
+					return 0, false
+				}
+				return uint16(startGID + delta), true
 			}
 		}
 	}

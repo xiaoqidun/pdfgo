@@ -24,6 +24,12 @@ import (
 	"sync/atomic"
 )
 
+// maxICCProcessElements 限制ICC多阶段处理变换的最大元素数
+const maxICCProcessElements = 64
+
+// maxICCProcessBudget 限制单次ICC多阶段处理变换求值的最大运算预算，防止高维CLUT或重复阶段耗尽CPU
+const maxICCProcessBudget = 4096
+
 // ColorantGroup 保存只读组混合空间和输出设备，过程色转换不改变原生专色身份
 type ColorantGroup struct {
 	Space  *ColorSpace
@@ -47,12 +53,6 @@ type ColorantPixel struct {
 	Shape  float64
 	Effect float64
 }
-
-// maxICCProcessElements 限制ICC多阶段处理变换的最大元素数
-const maxICCProcessElements = 64
-
-// maxICCProcessBudget 限制单次ICC多阶段处理变换求值的最大运算预算，防止高维CLUT或重复阶段耗尽CPU
-const maxICCProcessBudget = 4096
 
 // iccProcessElements 保存ICC浮点多阶段变换
 type iccProcessElements struct {

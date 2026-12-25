@@ -67,7 +67,7 @@ func pixelsWithinBudget(width, height, limit int64) bool {
 
 // isFatalOptimizationReadError 判断错误是否属于必须向上传播的取消、关闭、认证、读取或安全错误
 // 入参: ctx 取消上下文, err 待检查错误
-// 返回: bool 是否为不可吞噬的致命读取错误
+// 返回: bool 是否为不可忽略的致命读取错误
 func isFatalOptimizationReadError(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
@@ -333,7 +333,7 @@ func pdfObjectsEqual(a, b Object, depth int) bool {
 	}
 }
 
-// defaultColorConflict 检查裸设备色输出是否会被当前资源字典中的Default色空间劫持
+// defaultColorConflict 检查裸设备色输出是否会被当前资源字典中的Default色空间覆盖
 // 入参: space 待输出的设备颜色空间, colorResources 可选默认颜色空间资源
 // 返回: bool 是否存在Default色空间冲突
 func defaultColorConflict(space Name, colorResources Dictionary) bool {
@@ -516,7 +516,7 @@ func (r *Reader) optimizeJXLImage(ctx context.Context, stream *Stream, options C
 	return stream, ctx.Err()
 }
 
-// readOptimizationImage 读取图像描述并仅应用文档自带的默认颜色空间资源，不将查看器设备配置文件烘焙进输出
+// readOptimizationImage 读取图像描述并仅应用文档自带的默认颜色空间资源，不将查看器设备配置文件写入输出
 // 入参: stream 图像流, colorResources 可选颜色空间资源字典
 // 返回: *Image 图像描述, error 解析错误
 func (r *Reader) readOptimizationImage(stream *Stream, colorResources Dictionary) (*Image, error) {
@@ -868,23 +868,11 @@ func (r *Reader) unwrapImageStream(ctx context.Context, stream *Stream, filters,
 				data, err = restorePredictorContext(ctx, data, dict)
 			}
 		case Name("ASCIIHexDecode"):
-			_, size, e := asciiHexSize(ctx, data, nil)
-			if e != nil || size > limit {
-				return nil, ctx.Err()
-			}
-			data, err = decodeASCIIHexContext(ctx, data, nil)
+			data, err = decodeASCIIHexLimitContext(ctx, data, nil, int64(limit))
 		case Name("ASCII85Decode"):
-			_, size, e := ascii85Size(ctx, data, nil)
-			if e != nil || size > limit {
-				return nil, ctx.Err()
-			}
-			data, err = decodeASCII85Context(ctx, data, nil)
+			data, err = decodeASCII85LimitContext(ctx, data, nil, int64(limit))
 		case Name("RunLengthDecode"):
-			size, e := runLengthSize(ctx, data, nil)
-			if e != nil || size > limit {
-				return nil, ctx.Err()
-			}
-			data, err = decodeRunLength(ctx, data, nil)
+			data, err = decodeRunLengthLimit(ctx, data, nil, int64(limit))
 		default:
 			return nil, nil
 		}

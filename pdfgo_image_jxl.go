@@ -229,7 +229,7 @@ func jxlIntToUint8(v, maxVal int32) uint8 {
 	return uint8((int64(v)*255 + int64(maxVal)/2) / int64(maxVal))
 }
 
-// jxlRasterIntFast 对无损整型JXL光栅直出标准8位Gray/NRGBA图像，避免物化float32平面
+// jxlRasterIntFast 对无损整型JXL光栅直出标准8位Gray/NRGBA图像，避免构建float32平面
 // 入参: ctx 取消Context, r JXL光栅, count PDF期望颜色通道数, useAlpha 是否保留内嵌Alpha通道, maxBytes 流解压字节上限
 // 返回: image.Image 紧凑8位图像（不适用返回nil）, error 预算或取消错误
 func jxlRasterIntFast(ctx context.Context, r *jxlgo.Raster, count int, useAlpha bool, maxBytes int64) (image.Image, error) {
@@ -769,10 +769,18 @@ func (r *Reader) jxlColorSpace(ctx context.Context, info jxlgo.Info) (Object, er
 	isCMYK := jxlInfoHasBlack(info) || (info.ColorEncoding.WantICC && len(info.ICCProfile) >= 20 && string(info.ICCProfile[16:20]) == "CMYK")
 	if info.ColorEncoding.WantICC && len(info.ICCProfile) >= 128 && r != nil {
 		model := string(info.ICCProfile[16:20])
-		components := map[string]Integer{"GRAY": 1, "RGB ": 3, "CMYK": 4, "Lab ": 3}[model]
+		var components Integer
+		switch model {
+		case "GRAY":
+			components = 1
+		case "RGB ", "Lab ":
+			components = 3
+		case "CMYK":
+			components = 4
+		}
 		if components != 0 {
 			profile := bytes.Clone(info.ICCProfile)
-			parsed, err := r.readICCProfileData(profile, int(components))
+			parsed, err := r.readICCProfileData(ctx, profile, int(components))
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
@@ -795,7 +803,7 @@ func (r *Reader) jxlColorSpace(ctx context.Context, info jxlgo.Info) (Object, er
 			if info.ColorEncoding.ColorSpace == jxlgo.ColorSpaceGray {
 				components = Integer(1)
 			}
-			parsed, parseErr := r.readICCProfileData(profile, int(components))
+			parsed, parseErr := r.readICCProfileData(ctx, profile, int(components))
 			if parseErr != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()

@@ -23,6 +23,9 @@ import (
 	"reflect"
 )
 
+// maxRichMediaInstances 限制单次读取富媒体注解允许展开的最大实例总数
+const maxRichMediaInstances = 4096
+
 // Movie 保存视频文件说明、显示参数和海报，不解码媒体或执行播放
 type Movie struct {
 	File          FileSpecification
@@ -56,11 +59,8 @@ type FileSpecification struct {
 // FileResolver 由调用方读取外部文件，库不自动访问网络或本地路径
 type FileResolver func(context.Context, FileSpecification) ([]byte, error)
 
-// maxRichMediaInstances 限制单次读取富媒体注解允许展开的最大实例总数
-const maxRichMediaInstances = 4096
-
 // ThreeD 保存3D数据、视图和激活参数，不解码模型或执行脚本
-// AnnotationBackground仅在面色要求宿主背景时读取，空值表示透明
+// AnnotationBackground仅在表面颜色要求宿主背景时读取，空值表示透明
 // AnnotationBox使用页面用户坐标，ViewBox以注解中心为原点
 type ThreeD struct {
 	Stream                *Stream

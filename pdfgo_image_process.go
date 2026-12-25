@@ -258,7 +258,7 @@ type pngTRNSInjectWriter struct {
 	err  error
 }
 
-// pngDirectSpec 描述满足零重压IDAT直通或无预测器流式直喂的PDF图像格式参数
+// pngDirectSpec 描述满足零重压IDAT直通或无预测器流式直传的PDF图像格式参数
 type pngDirectSpec struct {
 	kind       int
 	components int
@@ -3147,7 +3147,7 @@ func (i *Image) DecodeComponentsViewContext(ctx context.Context) (*ImageComponen
 }
 
 // EncodePNG 按原始尺寸无损导出图像，颜色、遮罩及精度与DecodeImageContext一致
-// 符合标准FlateDecode+PNG预测器时零重压直通封装IDAT，无预测器时逐行直喂gfxgo流式编码器
+// 符合标准FlateDecode+PNG预测器时零重压直通封装IDAT，无预测器时逐行直传gfxgo流式编码器
 // JPEG2000按行带解码，校准色逐行转换，不分配整幅显示缓冲；取消或失败时输出可能不完整
 // 入参: ctx 取消Context, writer PNG输出流
 // 返回: error 参数、解码、颜色或写入错误
@@ -3288,7 +3288,7 @@ func (i *Image) resolvePNGColorKeyTRNS(kind, bits int, palette []color.NRGBA) ([
 	return nil, false
 }
 
-// resolvePNGDirectSpec 校验图像是否满足标准PNG直通/流式直喂色彩与位深组合并解析辅助块数据
+// resolvePNGDirectSpec 校验图像是否满足标准PNG直通/流式直传色彩与位深组合并解析辅助块数据
 // 入参: ctx 取消Context, bits 有效位深, opts PNG编码选项
 // 返回: pngDirectSpec 格式规格, bool 是否满足直通条件
 func (i *Image) resolvePNGDirectSpec(ctx context.Context, bits int, opts PNGEncodeOptions) (pngDirectSpec, bool) {
@@ -3467,7 +3467,7 @@ func (i *Image) resolvePNGDirectSpec(ctx context.Context, bits int, opts PNGEnco
 
 // inferJPXPNGDirectBits 在JPX图像省略BitsPerComponent时从码流头推导统一PNG位深
 // 入参: ctx 取消Context
-// 返回: int 推导位深, bool 是否可用作PNG直喂位深, error 取消错误
+// 返回: int 推导位深, bool 是否可用作PNG直传位深, error 取消错误
 func (i *Image) inferJPXPNGDirectBits(ctx context.Context) (int, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, false, err
@@ -3521,7 +3521,7 @@ func (i *Image) inferJPXPNGDirectBits(ctx context.Context) (int, bool, error) {
 	return bits, true, nil
 }
 
-// tryEncodePNGDirectWithOptions 尝试对合规图像执行零重压IDAT直通、逐行流式直喂或原始样本直喂，支持tRNS/iCCP与压缩级别
+// tryEncodePNGDirectWithOptions 尝试对合规图像执行零重压IDAT直通、逐行流式直传或原始样本直传，支持tRNS/iCCP与压缩级别
 // 入参: ctx 取消Context, writer PNG输出流, opts PNG编码选项
 // 返回: bool 是否已完成PNG写出, error 校验预算或写入错误
 func (i *Image) tryEncodePNGDirectWithOptions(ctx context.Context, writer io.Writer, opts PNGEncodeOptions) (bool, error) {
@@ -3766,7 +3766,7 @@ func (i *Image) tryEncodePNGDirectWithOptions(ctx context.Context, writer io.Wri
 	return true, streamEnc.Close()
 }
 
-// tryEncodePNGSamplesWithOptions 解码原始颜色样本并按指定PNG规格流式直喂编码器，支持任意滤镜的iCCP与tRNS输出
+// tryEncodePNGSamplesWithOptions 解码原始颜色样本并按指定PNG规格流式直传编码器，支持任意滤镜的iCCP与tRNS输出
 // 入参: ctx 取消Context, writer PNG输出流, spec 目标PNG规格, opts PNG编码选项
 // 返回: bool 是否已完成写出, error 预算、解码或写入错误
 func (i *Image) tryEncodePNGSamplesWithOptions(ctx context.Context, writer io.Writer, spec pngDirectSpec, opts PNGEncodeOptions) (bool, error) {

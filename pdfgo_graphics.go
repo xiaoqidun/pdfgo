@@ -1386,7 +1386,7 @@ func (p *pageInterpreter) invalidateStyle() {
 	p.state.styleOwned = false
 }
 
-// currentStyle 返回当前帧绘制样式快照，未命中时从空闲槽物化只读共享快照供同状态及q/Q复用
+// currentStyle 返回当前帧绘制样式快照，未命中时从空闲槽生成只读共享快照供同状态及q/Q复用
 // 返回: Style 绘制样式快照
 func (p *pageInterpreter) currentStyle() Style {
 	if p.state.style != nil {
@@ -1803,7 +1803,7 @@ func (p *pageInterpreter) markedContentArgs(op string, operands []contentArg, of
 	return nil
 }
 
-// allocPathOps 从页级无指针Arena分配受限容量的路径操作符切片，超大路径独立分配避免钉住大块内存
+// allocPathOps 从页级无指针Arena分配受限容量的路径操作符切片，超大路径独立分配避免长期持有大块内存
 // 入参: n 所需操作符数
 // 返回: []PathOp 容量锁定为n的切片
 func (p *pageInterpreter) allocPathOps(n int) []PathOp {
@@ -1818,7 +1818,7 @@ func (p *pageInterpreter) allocPathOps(n int) []PathOp {
 	return ops
 }
 
-// allocPathPoints 从页级无指针Arena分配受限容量的坐标点切片，超大路径独立分配避免钉住大块内存
+// allocPathPoints 从页级无指针Arena分配受限容量的坐标点切片，超大路径独立分配避免长期持有大块内存
 // 入参: n 所需坐标点数
 // 返回: []Point 容量锁定为n的切片
 func (p *pageInterpreter) allocPathPoints(n int) []Point {
@@ -1863,9 +1863,9 @@ func (p *pageInterpreter) allocPositions(n int) []Point {
 	return out
 }
 
-// buildDeliveredPath 将当前路径构建缓冲物化为扁平Path，按需支持零拷贝借用或持久化Arena交付
+// buildDeliveredPath 将当前路径构建缓冲生成为扁平Path，按需支持零拷贝借用或持久化Arena交付
 // 入参: evenOdd 是否使用奇偶填充规则, borrow 是否允许零拷贝借用当前构建缓冲
-// 返回: Path 物化后的路径
+// 返回: Path 生成后的路径
 func (p *pageInterpreter) buildDeliveredPath(evenOdd, borrow bool) Path {
 	nOps := len(p.pathBuildOps)
 	if nOps == 0 {

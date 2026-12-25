@@ -2156,39 +2156,27 @@ func (r *Reader) optimizationContentData(ctx context.Context, stream *Stream, li
 				return nil, err
 			}
 		case "ASCIIHexDecode":
-			_, size, err := asciiHexSize(ctx, data, nil)
+			data, err = decodeASCIIHexLimitContext(ctx, data, nil, int64(limit))
 			if err != nil {
-				return nil, err
-			}
-			if size > limit {
-				return nil, io.ErrShortBuffer
-			}
-			data, err = decodeASCIIHexContext(ctx, data, nil)
-			if err != nil {
+				if errors.Is(err, ErrStreamLimitExceeded) {
+					return nil, io.ErrShortBuffer
+				}
 				return nil, err
 			}
 		case "ASCII85Decode":
-			_, size, err := ascii85Size(ctx, data, nil)
+			data, err = decodeASCII85LimitContext(ctx, data, nil, int64(limit))
 			if err != nil {
-				return nil, err
-			}
-			if size > limit {
-				return nil, io.ErrShortBuffer
-			}
-			data, err = decodeASCII85Context(ctx, data, nil)
-			if err != nil {
+				if errors.Is(err, ErrStreamLimitExceeded) {
+					return nil, io.ErrShortBuffer
+				}
 				return nil, err
 			}
 		case "RunLengthDecode":
-			size, err := runLengthSize(ctx, data, nil)
+			data, err = decodeRunLengthLimit(ctx, data, nil, int64(limit))
 			if err != nil {
-				return nil, err
-			}
-			if size > limit {
-				return nil, io.ErrShortBuffer
-			}
-			data, err = decodeRunLength(ctx, data, nil)
-			if err != nil {
+				if errors.Is(err, ErrStreamLimitExceeded) {
+					return nil, io.ErrShortBuffer
+				}
 				return nil, err
 			}
 		default:

@@ -128,7 +128,7 @@ type ThreeDMeasurement struct {
 }
 
 // ThreeDRenderMode 保存三维绘制参数，FaceColor为空时沿用视图背景色
-// AnnotationBackground为真时改用宿主注解背景色，对应未知的面色名称
+// AnnotationBackground为真时改用宿主注解背景色，对应未知的表面颜色名称
 // Opacity为附加不透明度，CreaseAngle为轮廓夹角，不适用的字段保持默认值
 type ThreeDRenderMode struct {
 	Subtype              Name

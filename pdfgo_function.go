@@ -24,15 +24,6 @@ import (
 	"sync"
 )
 
-// affineValue 保存常数项及各输入分量的系数
-type affineValue []float64
-
-// affineStackItem 保存符号执行栈上的仿射表达式及整型标记
-type affineStackItem struct {
-	value   affineValue
-	integer bool
-}
-
 // calculatorStackSize 采用PDF要求至少支持的百项操作数栈容量
 const calculatorStackSize = 100
 
@@ -48,6 +39,18 @@ const (
 	calculatorIntegerKind
 	calculatorBooleanKind
 )
+
+// maxSampledEvalPoints 限制单次多维采样插值展开的最大角点或控制点数，防止高维组合爆炸
+const maxSampledEvalPoints = 4096
+
+// affineValue 保存常数项及各输入分量的系数
+type affineValue []float64
+
+// affineStackItem 保存符号执行栈上的仿射表达式及整型标记
+type affineStackItem struct {
+	value   affineValue
+	integer bool
+}
 
 // calculatorValue 保存实数、整数或布尔操作数，避免逐像素装箱分配
 type calculatorValue struct {
@@ -68,9 +71,6 @@ type calculatorFunction struct {
 	warning func(Diagnostic)
 	once    sync.Once
 }
-
-// maxSampledEvalPoints 限制单次多维采样插值展开的最大角点或控制点数，防止高维组合爆炸
-const maxSampledEvalPoints = 4096
 
 // sampledFunction 保存多输入采样函数及高位优先的数据表
 type sampledFunction struct {

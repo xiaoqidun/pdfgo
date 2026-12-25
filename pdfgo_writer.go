@@ -1186,6 +1186,14 @@ func (w *StreamWriter) Finish(catalog Dictionary, info Dictionary) (retErr error
 	return w.ctx.Err()
 }
 
+// Close 幂等释放写出器持有的池化缓冲、压缩器并擦除内存加密密钥
+// 返回: error 始终返回nil
+func (w *StreamWriter) Close() error {
+	w.finished = true
+	w.releaseResources()
+	return nil
+}
+
 // releaseResources 幂等归还池化的输出缓冲、zlib压缩器并安全擦除加密密钥
 func (w *StreamWriter) releaseResources() {
 	if w.out != nil {

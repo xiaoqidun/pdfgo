@@ -27,6 +27,9 @@ import (
 	"unicode/utf8"
 )
 
+// annotationSingleLineReplacer 将选项文本中的回车与换行替换为空格
+var annotationSingleLineReplacer = strings.NewReplacer("\r", " ", "\n", " ")
+
 // annotationLetter 保存外观文字的原始编码与排版度量
 type annotationLetter struct {
 	text     rune
@@ -808,7 +811,6 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 	} else {
 		contentLimit := annotationRichContentLimit(r)
 		var builder strings.Builder
-		normalize := strings.NewReplacer("\r", " ", "\n", " ")
 		for i, option := range choice.Options[choice.TopIndex:] {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -823,7 +825,7 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 			if i > 0 {
 				builder.WriteByte('\n')
 			}
-			builder.WriteString(normalize.Replace(option.Label))
+			builder.WriteString(annotationSingleLineReplacer.Replace(option.Label))
 		}
 		text = builder.String()
 	}
@@ -831,7 +833,7 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 		return err
 	}
 	if choice != nil && choice.Combo {
-		text = strings.NewReplacer("\r", " ", "\n", " ").Replace(text)
+		text = annotationSingleLineReplacer.Replace(text)
 	}
 	if text == "" && len(rawButton) == 0 && !(choice != nil && !choice.Combo && len(choice.Options) > choice.TopIndex) {
 		return nil

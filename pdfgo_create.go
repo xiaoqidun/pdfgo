@@ -34,12 +34,13 @@ import (
 	basefont "github.com/xiaoqidun/pdfgo/internal/base/font"
 )
 
-// 常用纸张尺寸常量（单位：PDF点，1英寸=72点）
+// 常用纸张尺寸常量（单位：PDF点，1英寸=72点）与默认生成器标识
 const (
 	PageA4Width      = 595.28
 	PageA4Height     = 841.89
 	PageLetterWidth  = 612.0
 	PageLetterHeight = 792.0
+	pdfProducer      = "xiaoqidun/pdfgo"
 )
 
 // DocumentOptions 配置新建PDF文档的压缩、加密、交叉引用、并发写出、字体查找与图像编码策略
@@ -179,6 +180,7 @@ func NewDocument(opts DocumentOptions) *Document {
 	return &Document{
 		opts:       opts,
 		compress:   compress,
+		info:       DocumentInfo{Producer: pdfProducer},
 		resolver:   basefont.NewResolver(iopts),
 		stdFonts:   make(map[string]*DocumentFont),
 		imageByID:  make(map[image.Image]*docImageEntry),
@@ -537,9 +539,12 @@ func coreWinAnsiGlyphName(r rune) string {
 	return ""
 }
 
-// SetInfo 设置文档标题、作者、时间等元信息
+// SetInfo 设置文档标题、作者、时间等元信息；Producer为空且含其他字段时保留默认标识，传全零DocumentInfo{}清空全部元信息
 // 入参: info 元信息
 func (d *Document) SetInfo(info DocumentInfo) {
+	if info.Producer == "" && (info.Title != "" || info.Author != "" || info.Subject != "" || info.Keywords != "" || info.Creator != "" || info.CreationDate != "" || info.ModDate != "" || info.Trapped != "" || len(info.Custom) > 0) {
+		info.Producer = pdfProducer
+	}
 	d.info = info
 }
 
@@ -681,6 +686,7 @@ func (d *Document) WriteTo(ctx context.Context, w io.Writer) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer sw.releaseResources()
 	gsRefs, imgRefs, fontRefs, err := d.writeResources(ctx, sw, collectDocumentUsedFonts(d.pages))
 	if err != nil {
 		return sw.BytesWritten(), err
@@ -935,21 +941,13 @@ func (d *Document) writeFont(sw *StreamWriter, f *DocumentFont) (Reference, erro
 		fontFileKey = "FontFile3"
 		sub, err := basefont.SubsetCFF(f.face.Data, f.face.FaceIndex, gids)
 		if err != nil {
-			if f.face.Kind == basefont.KindCFF {
-				sub = f.face.Data
-			} else {
-				sub, err = basefont.ExtractSingleSFNT(f.face.Data, f.face.FaceIndex)
-				if err != nil {
-					return Reference{}, err
-				}
+			sub, err = basefont.ExtractSingleSFNT(f.face.Data, f.face.FaceIndex)
+			if err != nil {
+				return Reference{}, err
 			}
 		}
 		fontData = sub
-		if f.face.Kind == basefont.KindCFF {
-			fontFileDict = Dictionary{"Subtype": Name("CIDFontType0C")}
-		} else {
-			fontFileDict = Dictionary{"Subtype": Name("OpenType")}
-		}
+		fontFileDict = Dictionary{"Subtype": Name("OpenType")}
 	}
 	fontStreamRef := sw.AllocRef()
 	if err := sw.WriteStream(fontStreamRef, fontFileDict, fontData, d.compress); err != nil {
@@ -1169,12 +1167,23 @@ func (sd *StreamDocument) FlushPages(pages []*PageBuilder) error {
 	return nil
 }
 
+// Close 幂等释放未完成流式文档持有的底层池化资源并擦除内存加密密钥
+// 返回: error 始终返回nil
+func (sd *StreamDocument) Close() error {
+	sd.finished = true
+	if sd.sw != nil {
+		return sd.sw.Close()
+	}
+	return nil
+}
+
 // Finish 写出全部共享资源、子集化字体、平衡页面树、目录与交叉引用结构并刷新底层输出流
 // 返回: int64 写入字节总数, error 写出或取消错误
 func (sd *StreamDocument) Finish() (int64, error) {
 	if sd.finished {
 		return sd.sw.BytesWritten(), fmt.Errorf("stream document already finished")
 	}
+	defer sd.sw.releaseResources()
 	if len(sd.flushed) == 0 {
 		return sd.sw.BytesWritten(), fmt.Errorf("document has no pages")
 	}
@@ -1387,18 +1396,27 @@ func (f *DocumentFont) recordGlyphText(gid uint16, text string, width float64) {
 // SetRotation 设置页面顺时针旋转角度（自动规范化为0、90、180或270度）
 // 入参: degrees 旋转角度
 func (p *PageBuilder) SetRotation(degrees int) {
+	if p.flushed {
+		return
+	}
 	p.rotation = (((degrees % 360) + 360) % 360) / 90 * 90
 }
 
 // SetCropBox 设置页面裁切框
 // 入参: box 裁切矩形
 func (p *PageBuilder) SetCropBox(box Rectangle) {
+	if p.flushed {
+		return
+	}
 	r := normalizeRect(box)
 	p.cropBox = &r
 }
 
 // Save 保存当前图形状态（q）
 func (p *PageBuilder) Save() {
+	if p.flushed {
+		return
+	}
 	p.stateStack = append(p.stateStack, pageBuilderState{
 		fillA:   p.fillA,
 		strokeA: p.strokeA,
@@ -1409,6 +1427,9 @@ func (p *PageBuilder) Save() {
 
 // Restore 恢复先前保存的图形状态（Q）
 func (p *PageBuilder) Restore() {
+	if p.flushed {
+		return
+	}
 	if n := len(p.stateStack); n > 0 {
 		st := p.stateStack[n-1]
 		p.stateStack = p.stateStack[:n-1]
@@ -1420,6 +1441,9 @@ func (p *PageBuilder) Restore() {
 // Concat 右乘附加变换矩阵到当前变换矩阵（cm）
 // 入参: m 六参数仿射矩阵
 func (p *PageBuilder) Concat(m Matrix) {
+	if p.flushed {
+		return
+	}
 	p.writeNums(m[0], m[1], m[2], m[3], m[4], m[5])
 	p.buf.WriteString(" cm\n")
 }
@@ -1427,6 +1451,9 @@ func (p *PageBuilder) Concat(m Matrix) {
 // SetFillGray 设置填充灰度颜色（0黑到1白）
 // 入参: g 灰度分量
 func (p *PageBuilder) SetFillGray(g float64) {
+	if p.flushed {
+		return
+	}
 	p.writeNum(clampUnit(g))
 	p.buf.WriteString(" g\n")
 }
@@ -1434,6 +1461,9 @@ func (p *PageBuilder) SetFillGray(g float64) {
 // SetStrokeGray 设置描边灰度颜色（0黑到1白）
 // 入参: g 灰度分量
 func (p *PageBuilder) SetStrokeGray(g float64) {
+	if p.flushed {
+		return
+	}
 	p.writeNum(clampUnit(g))
 	p.buf.WriteString(" G\n")
 }
@@ -1441,6 +1471,9 @@ func (p *PageBuilder) SetStrokeGray(g float64) {
 // SetFillRGB 设置填充RGB颜色（分量范围0到1）
 // 入参: r 红, g 绿, b 蓝
 func (p *PageBuilder) SetFillRGB(r, g, b float64) {
+	if p.flushed {
+		return
+	}
 	p.writeNums(clampUnit(r), clampUnit(g), clampUnit(b))
 	p.buf.WriteString(" rg\n")
 }
@@ -1448,6 +1481,9 @@ func (p *PageBuilder) SetFillRGB(r, g, b float64) {
 // SetStrokeRGB 设置描边RGB颜色（分量范围0到1）
 // 入参: r 红, g 绿, b 蓝
 func (p *PageBuilder) SetStrokeRGB(r, g, b float64) {
+	if p.flushed {
+		return
+	}
 	p.writeNums(clampUnit(r), clampUnit(g), clampUnit(b))
 	p.buf.WriteString(" RG\n")
 }
@@ -1455,6 +1491,9 @@ func (p *PageBuilder) SetStrokeRGB(r, g, b float64) {
 // SetFillCMYK 设置填充CMYK印刷颜色（分量范围0到1）
 // 入参: c 青, m 品红, y 黄, k 黑
 func (p *PageBuilder) SetFillCMYK(c, m, y, k float64) {
+	if p.flushed {
+		return
+	}
 	p.writeNums(clampUnit(c), clampUnit(m), clampUnit(y), clampUnit(k))
 	p.buf.WriteString(" k\n")
 }
@@ -1462,6 +1501,9 @@ func (p *PageBuilder) SetFillCMYK(c, m, y, k float64) {
 // SetStrokeCMYK 设置描边CMYK印刷颜色（分量范围0到1）
 // 入参: c 青, m 品红, y 黄, k 黑
 func (p *PageBuilder) SetStrokeCMYK(c, m, y, k float64) {
+	if p.flushed {
+		return
+	}
 	p.writeNums(clampUnit(c), clampUnit(m), clampUnit(y), clampUnit(k))
 	p.buf.WriteString(" K\n")
 }
@@ -1469,7 +1511,7 @@ func (p *PageBuilder) SetStrokeCMYK(c, m, y, k float64) {
 // SetFillColor 使用标准color.Color设置填充色及不透明度
 // 入参: c 颜色值
 func (p *PageBuilder) SetFillColor(c color.Color) {
-	if c == nil {
+	if p.flushed || c == nil {
 		return
 	}
 	n := color.NRGBAModel.Convert(c).(color.NRGBA)
@@ -1482,7 +1524,7 @@ func (p *PageBuilder) SetFillColor(c color.Color) {
 // SetStrokeColor 使用标准color.Color设置描边色及不透明度
 // 入参: c 颜色值
 func (p *PageBuilder) SetStrokeColor(c color.Color) {
-	if c == nil {
+	if p.flushed || c == nil {
 		return
 	}
 	n := color.NRGBAModel.Convert(c).(color.NRGBA)
@@ -1495,6 +1537,9 @@ func (p *PageBuilder) SetStrokeColor(c color.Color) {
 // SetOpacity 设置填充与描边不透明度（0到1）
 // 入参: fill 填充不透明度, stroke 描边不透明度
 func (p *PageBuilder) SetOpacity(fill, stroke float64) {
+	if p.flushed {
+		return
+	}
 	p.fillA = clampUnit(fill)
 	p.strokeA = clampUnit(stroke)
 	p.applyExtState()
@@ -1503,6 +1548,9 @@ func (p *PageBuilder) SetOpacity(fill, stroke float64) {
 // SetBlendMode 设置PDF混合模式名称（如Normal、Multiply、Screen）
 // 入参: mode 混合模式名称
 func (p *PageBuilder) SetBlendMode(mode Name) {
+	if p.flushed {
+		return
+	}
 	if mode == "" {
 		mode = "Normal"
 	}
@@ -1513,6 +1561,9 @@ func (p *PageBuilder) SetBlendMode(mode Name) {
 // SetLineWidth 设置描边线宽（单位pt）
 // 入参: w 线宽
 func (p *PageBuilder) SetLineWidth(w float64) {
+	if p.flushed {
+		return
+	}
 	p.writeNum(math.Max(0, w))
 	p.buf.WriteString(" w\n")
 }
@@ -1520,6 +1571,9 @@ func (p *PageBuilder) SetLineWidth(w float64) {
 // SetLineCap 设置端点线帽样式（0平头, 1圆头, 2方头）
 // 入参: c 线帽枚举
 func (p *PageBuilder) SetLineCap(c int) {
+	if p.flushed {
+		return
+	}
 	if c < 0 || c > 2 {
 		c = 0
 	}
@@ -1530,6 +1584,9 @@ func (p *PageBuilder) SetLineCap(c int) {
 // SetLineJoin 设置拐角连接样式（0斜接, 1圆角, 2斜角）
 // 入参: j 连接枚举
 func (p *PageBuilder) SetLineJoin(j int) {
+	if p.flushed {
+		return
+	}
 	if j < 0 || j > 2 {
 		j = 0
 	}
@@ -1540,6 +1597,9 @@ func (p *PageBuilder) SetLineJoin(j int) {
 // SetMiterLimit 设置斜接限制比值
 // 入参: limit 限制值
 func (p *PageBuilder) SetMiterLimit(limit float64) {
+	if p.flushed {
+		return
+	}
 	if limit < 1 {
 		limit = 1
 	}
@@ -1550,6 +1610,9 @@ func (p *PageBuilder) SetMiterLimit(limit float64) {
 // SetDash 设置虚线模式数组与起始偏移
 // 入参: pattern 虚线交替长度数组, phase 起始偏移
 func (p *PageBuilder) SetDash(pattern []float64, phase float64) {
+	if p.flushed {
+		return
+	}
 	p.buf.WriteByte('[')
 	for i, v := range pattern {
 		if i > 0 {
@@ -1565,6 +1628,9 @@ func (p *PageBuilder) SetDash(pattern []float64, phase float64) {
 // MoveTo 开启新子路径（m）
 // 入参: x 横坐标, y 纵坐标
 func (p *PageBuilder) MoveTo(x, y float64) {
+	if p.flushed {
+		return
+	}
 	p.writeNums(x, y)
 	p.buf.WriteString(" m\n")
 }
@@ -1572,6 +1638,9 @@ func (p *PageBuilder) MoveTo(x, y float64) {
 // LineTo 添加直线段（l）
 // 入参: x 终点横坐标, y 终点纵坐标
 func (p *PageBuilder) LineTo(x, y float64) {
+	if p.flushed {
+		return
+	}
 	p.writeNums(x, y)
 	p.buf.WriteString(" l\n")
 }
@@ -1579,6 +1648,9 @@ func (p *PageBuilder) LineTo(x, y float64) {
 // CurveTo 添加三次贝塞尔曲线段（c）
 // 入参: x1/y1 控制点1, x2/y2 控制点2, x3/y3 终点
 func (p *PageBuilder) CurveTo(x1, y1, x2, y2, x3, y3 float64) {
+	if p.flushed {
+		return
+	}
 	p.writeNums(x1, y1, x2, y2, x3, y3)
 	p.buf.WriteString(" c\n")
 }
@@ -1586,49 +1658,73 @@ func (p *PageBuilder) CurveTo(x1, y1, x2, y2, x3, y3 float64) {
 // Rect 添加轴对齐矩形子路径（re）
 // 入参: x 左下X, y 左下Y, w 宽度, h 高度
 func (p *PageBuilder) Rect(x, y, w, h float64) {
+	if p.flushed {
+		return
+	}
 	p.writeNums(x, y, w, h)
 	p.buf.WriteString(" re\n")
 }
 
 // ClosePath 闭合当前子路径（h）
 func (p *PageBuilder) ClosePath() {
+	if p.flushed {
+		return
+	}
 	p.buf.WriteString("h\n")
 }
 
 // Fill 按非零绕数规则填充当前路径（f）
 func (p *PageBuilder) Fill() {
+	if p.flushed {
+		return
+	}
 	p.buf.WriteString("f\n")
 }
 
 // FillEvenOdd 按奇偶规则填充当前路径（f*）
 func (p *PageBuilder) FillEvenOdd() {
+	if p.flushed {
+		return
+	}
 	p.buf.WriteString("f*\n")
 }
 
 // Stroke 描边当前路径（S）
 func (p *PageBuilder) Stroke() {
+	if p.flushed {
+		return
+	}
 	p.buf.WriteString("S\n")
 }
 
 // FillAndStroke 同时填充并描边当前路径（B）
 func (p *PageBuilder) FillAndStroke() {
+	if p.flushed {
+		return
+	}
 	p.buf.WriteString("B\n")
 }
 
 // Clip 按非零规则将当前路径设为裁剪区域（W n）
 func (p *PageBuilder) Clip() {
+	if p.flushed {
+		return
+	}
 	p.buf.WriteString("W n\n")
 }
 
 // ClipEvenOdd 按奇偶规则将当前路径设为裁剪区域（W* n）
 func (p *PageBuilder) ClipEvenOdd() {
+	if p.flushed {
+		return
+	}
 	p.buf.WriteString("W* n\n")
 }
 
 // DrawRect 快捷绘制矩形
 // 入参: x 左下X, y 左下Y, w 宽度, h 高度, fill 是否填充, stroke 是否描边
 func (p *PageBuilder) DrawRect(x, y, w, h float64, fill, stroke bool) {
-	if !fill && !stroke {
+	if p.flushed || (!fill && !stroke) {
 		return
 	}
 	p.Rect(x, y, w, h)
@@ -1645,6 +1741,9 @@ func (p *PageBuilder) DrawRect(x, y, w, h float64, fill, stroke bool) {
 // DrawLine 快捷绘制单条直线段
 // 入参: x1/y1 起点, x2/y2 终点
 func (p *PageBuilder) DrawLine(x1, y1, x2, y2 float64) {
+	if p.flushed {
+		return
+	}
 	p.MoveTo(x1, y1)
 	p.LineTo(x2, y2)
 	p.Stroke()
@@ -1653,7 +1752,7 @@ func (p *PageBuilder) DrawLine(x1, y1, x2, y2 float64) {
 // DrawPath 绘制pdfgo.Path矢量路径
 // 入参: path 路径对象, fill 是否填充, stroke 是否描边
 func (p *PageBuilder) DrawPath(path Path, fill, stroke bool) {
-	if len(path.Ops) == 0 || (!fill && !stroke) {
+	if p.flushed || len(path.Ops) == 0 || (!fill && !stroke) {
 		return
 	}
 	path.ForEach(func(op PathOp, pts []Point) bool {
@@ -1686,7 +1785,7 @@ func (p *PageBuilder) DrawPath(path Path, fill, stroke bool) {
 // DrawImage 在指定矩形区域绘制标准Go图像（自动复用资源与保留Alpha透明通道）
 // 入参: img 源图像, x 左下X, y 左下Y, w 显示宽度, h 显示高度
 func (p *PageBuilder) DrawImage(img image.Image, x, y, w, h float64) {
-	if img == nil || w <= 0 || h <= 0 {
+	if p.flushed || img == nil || w <= 0 || h <= 0 {
 		return
 	}
 	var entry *docImageEntry
@@ -1709,8 +1808,11 @@ func (p *PageBuilder) DrawImage(img image.Image, x, y, w, h float64) {
 
 // DrawImageJPEG 零重编码直通嵌入原始JPEG图像数据并按内容摘要去重（支持灰度、RGB及CMYK）
 // 入参: data 原始JPEG字节, x 左下X, y 左下Y, w 显示宽度, h 显示高度
-// 返回: error JPEG格式或尺寸错误
+// 返回: error JPEG格式、页面状态或尺寸错误
 func (p *PageBuilder) DrawImageJPEG(data []byte, x, y, w, h float64) error {
+	if p.flushed {
+		return fmt.Errorf("page already flushed")
+	}
 	if len(data) == 0 || w <= 0 || h <= 0 {
 		return fmt.Errorf("invalid JPEG image draw arguments")
 	}
@@ -1755,7 +1857,7 @@ func (p *PageBuilder) DrawImageJPEG(data []byte, x, y, w, h float64) error {
 // DrawText 在基线坐标(x, y)以指定字体与字号绘制单行文本
 // 入参: font 文档字体句柄, size 字号(pt), x 基线X, y 基线Y, text UTF-8文本
 func (p *PageBuilder) DrawText(font *DocumentFont, size, x, y float64, text string) {
-	if font == nil || font.doc != p.doc || size <= 0 || text == "" {
+	if p.flushed || font == nil || font.doc != p.doc || size <= 0 || text == "" {
 		return
 	}
 	p.fonts[font.resName] = font
@@ -1782,10 +1884,12 @@ func (p *PageBuilder) DrawText(font *DocumentFont, size, x, y float64, text stri
 			p.buf.WriteString(" Tf\n")
 			for i, g := range shaped {
 				clusterText := ""
-				if g.Cluster >= 0 && g.Cluster < len(runes) {
-					end := g.Cluster + 1
-					if i+1 < len(shaped) && shaped[i+1].Cluster > g.Cluster && shaped[i+1].Cluster <= len(runes) {
-						end = shaped[i+1].Cluster
+				if g.Cluster >= 0 && g.Cluster < len(runes) && (i == 0 || shaped[i-1].Cluster != g.Cluster) {
+					end := len(runes)
+					for _, other := range shaped {
+						if other.Cluster > g.Cluster && other.Cluster < end {
+							end = other.Cluster
+						}
 					}
 					clusterText = string(runes[g.Cluster:end])
 				}

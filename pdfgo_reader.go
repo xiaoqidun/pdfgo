@@ -3157,13 +3157,18 @@ func (g *singleFlight[K, V]) do(ctx context.Context, key K, fn func() (V, error)
 // 入参: key 去重键, call 本次调用节点, fn 加载回调
 // 返回: V 加载结果, error 加载错误
 func (g *singleFlight[K, V]) runCall(key K, call *flightCall[V], fn func() (V, error)) (V, error) {
+	completed := false
 	defer func() {
+		if !completed {
+			call.err = fmt.Errorf("singleFlight callback panicked")
+		}
 		g.mu.Lock()
 		delete(g.calls, key)
 		g.mu.Unlock()
 		close(call.done)
 	}()
 	call.val, call.err = fn()
+	completed = true
 	return call.val, call.err
 }
 

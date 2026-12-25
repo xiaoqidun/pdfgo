@@ -647,9 +647,9 @@ func (r *faxReader) marker(required bool) (bool, error) {
 	return true, nil
 }
 
-// run 使用13-bit静态白/黑查表解码一个颜色行程，累加组成码直至终止码
-// 入参: black 是否读取黑色行程, remaining 剩余像素数
-// 返回: int 行程长度或未压缩模式标记-1, error 编码错误
+// run 使用13-bit静态白/黑查表解码一个颜色游程，累加补充码直至终止码
+// 入参: black 是否读取黑色游程, remaining 剩余像素数
+// 返回: int 游程长度或未压缩模式标记-1, error 编码错误
 func (r *faxReader) run(black bool, remaining int) (int, error) {
 	table := &faxRunTables[0]
 	if black {
@@ -759,8 +759,8 @@ func (r *faxReader) mode() (int, error) {
 }
 
 // uncompressed 读取T.4表5的未压缩图像片段和退出颜色标记
-// 入参: x 当前像素, black 当前行程颜色, changes 已解码的变化位置
-// 返回: int 下一像素, bool 下一行程颜色, []int 变化位置, error 编码错误
+// 入参: x 当前像素, black 当前游程颜色, changes 已解码的变化位置
+// 返回: int 下一像素, bool 下一游程颜色, []int 变化位置, error 编码错误
 func (r *faxReader) uncompressed(x int, black bool, changes []int) (int, bool, []int, error) {
 	for {
 		zeros := 0
@@ -812,7 +812,7 @@ func (r *faxReader) uncompressed(x int, black bool, changes []int) (int, bool, [
 	}
 }
 
-// black 将黑色行程写入逐行字节对齐的图像样本，使用字节掩码与块填充避免逐位循环
+// black 将黑色游程写入逐行字节对齐的图像样本，使用字节掩码与块填充避免逐位循环
 // 入参: start 起始像素, end 结束像素
 func (r *faxReader) black(start, end int) {
 	if start >= end {
@@ -853,7 +853,7 @@ func (r *faxReader) black(start, end int) {
 	}
 }
 
-// decodeRow 按一维行程或二维单调参考行游标生成当前行
+// decodeRow 按一维游程或二维单调参考行游标生成当前行
 // 入参: oneD 是否为一维编码
 // 返回: []int 当前行变化位置, error 编码错误
 func (r *faxReader) decodeRow(oneD bool) ([]int, error) {
@@ -1163,7 +1163,12 @@ func (r *faxReader) nextRowInner() error {
 			return err
 		}
 		zeros := r.trailingZeros
-		for {
+		for steps := 0; ; steps++ {
+			if r.ctx != nil && steps&63 == 63 {
+				if err := r.ctx.Err(); err != nil {
+					return err
+				}
+			}
 			bit, boundaryErr := r.take(1)
 			if boundaryErr != nil {
 				return boundaryErr

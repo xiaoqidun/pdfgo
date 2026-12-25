@@ -267,7 +267,7 @@ func (rf *resolvedFontFace) outline(f *Font, g Glyph) (gfxgo.Path, bool) {
 	return p, true
 }
 
-// resolveGlyphID 精确解析字形在目标字体面中的GID，避免无轮廓空白字形误穿透到字符码兜底
+// resolveGlyphID 精确解析字形在目标字体面中的GID，避免无轮廓空白字形误回退到字符码查找
 // 入参: f PDF字体, g 解码后的字形
 // 返回: uint16 字形编号, bool 是否匹配到确定字形
 func (rf *resolvedFontFace) resolveGlyphID(f *Font, g Glyph) (uint16, bool) {

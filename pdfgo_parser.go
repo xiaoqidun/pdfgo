@@ -792,7 +792,12 @@ func (p *objectParser) integerOrReference(value int64) Object {
 func (p *objectParser) name(ctx context.Context) (Object, error) {
 	p.pos++
 	start := p.pos
-	for !p.atEOF() && !isDelimiter(p.data[p.pos]) && p.data[p.pos] != '#' {
+	for steps := 0; !p.atEOF() && !isDelimiter(p.data[p.pos]) && p.data[p.pos] != '#'; steps++ {
+		if ctx != nil && steps&1023 == 1023 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		p.pos++
 	}
 	if p.pos == len(p.data) || isDelimiter(p.data[p.pos]) {

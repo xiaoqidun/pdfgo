@@ -2227,13 +2227,23 @@ func (s *standardSecurity) decryptBytes(data []byte, ref Reference, name Name) (
 // 入参: r 阅读器, value 对象, ref 所属间接引用, embedded 是否按内嵌文件流过滤器解密
 // 返回: Object 解密对象, error 解密错误
 func (s *standardSecurity) decryptObject(r *Reader, value Object, ref Reference, embedded bool) (Object, error) {
+	return s.decryptObjectDepth(r, value, ref, embedded, 0)
+}
+
+// decryptObjectDepth 按最大嵌套深度递归解密直接字符串与流，保留签名值和交叉引用流
+// 入参: r 阅读器, value 对象, ref 所属间接引用, embedded 是否按内嵌文件流过滤器解密, depth 当前嵌套深度
+// 返回: Object 解密对象, error 解密或嵌套超限错误
+func (s *standardSecurity) decryptObjectDepth(r *Reader, value Object, ref Reference, embedded bool, depth int) (Object, error) {
+	if depth > 256 {
+		return nil, fmt.Errorf("decrypt object %d %d: nesting depth limit exceeded", ref.Number, ref.Generation)
+	}
 	switch v := value.(type) {
 	case String:
 		data, err := s.decryptBytes(v, ref, s.stringFilter)
 		return String(data), err
 	case Array:
 		for i, item := range v {
-			decoded, err := s.decryptObject(r, item, ref, false)
+			decoded, err := s.decryptObjectDepth(r, item, ref, false, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -2256,7 +2266,7 @@ func (s *standardSecurity) decryptObject(r *Reader, value Object, ref Reference,
 			if name == "Contents" && skipContents {
 				continue
 			}
-			decoded, err := s.decryptObject(r, item, ref, false)
+			decoded, err := s.decryptObjectDepth(r, item, ref, false, depth+1)
 			if err != nil {
 				return nil, fmt.Errorf("decrypt object %d %d /%s: %w", ref.Number, ref.Generation, name, err)
 			}
@@ -2270,7 +2280,7 @@ func (s *standardSecurity) decryptObject(r *Reader, value Object, ref Reference,
 		if streamType == Name("XRef") {
 			return v, nil
 		}
-		if _, err := s.decryptObject(r, v.Dictionary, ref, false); err != nil {
+		if _, err := s.decryptObjectDepth(r, v.Dictionary, ref, false, depth+1); err != nil {
 			return nil, err
 		}
 		name := s.streamFilter

@@ -943,7 +943,7 @@ func (r *Reader) readICCSourceSpaceContext(ctx context.Context, object Array, ef
 	var space *iccColorSpace
 	data, err := r.DecodeStreamContext(ctx, stream)
 	if err == nil {
-		space, err = r.readICCProfileData(data, int(count))
+		space, err = r.readICCProfileData(ctx, data, int(count))
 	}
 	if err != nil {
 		if ctx.Err() != nil || isFatalReaderError(err) {
@@ -980,9 +980,14 @@ func (r *Reader) readICCSourceSpaceContext(ctx context.Context, object Array, ef
 }
 
 // readICCProfileData 校验并缓存源配置，后续版本返回空值以选择标准备用空间
-// 入参: data 配置数据, count PDF声明的分量数
-// 返回: *iccColorSpace 配置变换，后续版本为空, error 配置或预算错误
-func (r *Reader) readICCProfileData(data []byte, count int) (*iccColorSpace, error) {
+// 入参: ctx 取消上下文, data 配置数据, count PDF声明的分量数
+// 返回: *iccColorSpace 配置变换，后续版本为空, error 配置、取消或预算错误
+func (r *Reader) readICCProfileData(ctx context.Context, data []byte, count int) (*iccColorSpace, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if err := validateICCSourceHeader(data, count); err != nil {
 		return nil, err
 	}
@@ -1001,7 +1006,7 @@ func (r *Reader) readICCProfileData(data []byte, count int) (*iccColorSpace, err
 			}
 			return cached, nil
 		}
-		space, err := r.shared.iccFlight.do(nil, key, func() (*iccColorSpace, error) {
+		space, err := r.shared.iccFlight.do(ctx, key, func() (*iccColorSpace, error) {
 			r.shared.iccMu.RLock()
 			hit := r.shared.colorProfiles[key]
 			r.shared.iccMu.RUnlock()
@@ -3004,7 +3009,7 @@ func (r *Reader) remapICCAlternate(ctx context.Context, object Array, resources 
 			data, cause = r.DecodeStreamContext(ctx, stream)
 			if cause == nil {
 				var profile *iccColorSpace
-				profile, cause = r.readICCProfileData(data, int(count))
+				profile, cause = r.readICCProfileData(ctx, data, int(count))
 				if cause == nil && profile != nil {
 					r.storeICCRef(stream, int(count), profile, false)
 					if state.iccValid == nil {

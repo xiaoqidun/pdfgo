@@ -82,30 +82,15 @@ func appendWindowsRegFonts(dst []systemFontRef, seen map[string]bool, root sysca
 	}
 	defer procRegCloseKey.Call(uintptr(key))
 	nameBuf := make([]uint16, 256)
-	dataBuf := make([]byte, 512)
+	dataBuf := make([]uint16, 256)
 	for index := uint32(0); ; index++ {
-		nameLen := uint32(len(nameBuf))
-		dataLen := uint32(len(dataBuf))
+		var nameLen uint32
+		var dataLen uint32
 		var valType uint32
-		r, _, _ := procRegEnumValueW.Call(
-			uintptr(key),
-			uintptr(index),
-			uintptr(unsafe.Pointer(&nameBuf[0])),
-			uintptr(unsafe.Pointer(&nameLen)),
-			0,
-			uintptr(unsafe.Pointer(&valType)),
-			uintptr(unsafe.Pointer(&dataBuf[0])),
-			uintptr(unsafe.Pointer(&dataLen)),
-		)
-		if r == winErrMoreData {
-			if int(nameLen)+1 > len(nameBuf) {
-				nameBuf = make([]uint16, nameLen+1)
-			}
-			if int(dataLen)+2 > len(dataBuf) {
-				dataBuf = make([]byte, dataLen+2)
-			}
+		var r uintptr
+		for {
 			nameLen = uint32(len(nameBuf))
-			dataLen = uint32(len(dataBuf))
+			dataLen = uint32(len(dataBuf) * 2)
 			r, _, _ = procRegEnumValueW.Call(
 				uintptr(key),
 				uintptr(index),
@@ -116,6 +101,25 @@ func appendWindowsRegFonts(dst []systemFontRef, seen map[string]bool, root sysca
 				uintptr(unsafe.Pointer(&dataBuf[0])),
 				uintptr(unsafe.Pointer(&dataLen)),
 			)
+			if r != winErrMoreData {
+				break
+			}
+			grew := false
+			needData := int(dataLen/2) + 2
+			if needData > len(dataBuf) && needData <= 32768 {
+				dataBuf = make([]uint16, needData)
+				grew = true
+			}
+			if int(nameLen)+1 > len(nameBuf) && int(nameLen)+1 <= 16384 {
+				nameBuf = make([]uint16, nameLen+1)
+				grew = true
+			} else if !grew && len(nameBuf) < 16384 {
+				nameBuf = make([]uint16, min(len(nameBuf)*2, 16384))
+				grew = true
+			}
+			if !grew {
+				break
+			}
 		}
 		if r == winErrNoMore {
 			break
@@ -124,8 +128,8 @@ func appendWindowsRegFonts(dst []systemFontRef, seen map[string]bool, root sysca
 			continue
 		}
 		displayName := syscall.UTF16ToString(nameBuf[:nameLen])
-		u16Len := int(dataLen / 2)
-		rawVal := syscall.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&dataBuf[0])), u16Len))
+		u16Len := min(int(dataLen/2), len(dataBuf))
+		rawVal := syscall.UTF16ToString(dataBuf[:u16Len])
 		rawVal = strings.TrimSpace(rawVal)
 		if valType == winRegExpandSZ {
 			rawVal = strings.TrimSpace(expandWindowsEnv(rawVal))

@@ -250,6 +250,11 @@ func encodeSurfacePNGDataURI(ctx context.Context, pngEnc *gfxgo.PNGEncoder, surf
 			}
 			img := image.NewPaletted(image.Rect(0, 0, surf.Width, surf.Height), pal)
 			for y := 0; y < surf.Height; y++ {
+				if y&31 == 0 {
+					if err := ctx.Err(); err != nil {
+						return "", err
+					}
+				}
 				srcRow := bits[y*stride:]
 				dstRow := img.Pix[y*img.Stride:]
 				for x := 0; x < surf.Width; x++ {
@@ -440,7 +445,10 @@ func (t *svgTarget) Fill(path gfxgo.Path, rule gfxgo.FillRule, matrix gfxgo.Matr
 	if needsRasterFallback(paint) {
 		return t.rasterizeFillFallback(devPath, rule, totalMat, paint)
 	}
-	fillVal, fillOp, ok := t.encodePaint(paint, totalMat)
+	fillVal, fillOp, ok, err := t.encodePaint(paint, totalMat)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		return t.rasterizeFillFallback(devPath, rule, totalMat, paint)
 	}
@@ -492,7 +500,11 @@ func (t *svgTarget) Stroke(path gfxgo.Path, style gfxgo.StrokeStyle, matrix gfxg
 	var strokeOp float64
 	ok := !needsRasterFallback(paint)
 	if ok {
-		strokeVal, strokeOp, ok = t.encodePaint(paint, totalMat)
+		var err error
+		strokeVal, strokeOp, ok, err = t.encodePaint(paint, totalMat)
+		if err != nil {
+			return err
+		}
 	}
 	if !ok {
 		expanded, err := gfxgo.StrokePath(path, style)
@@ -577,7 +589,10 @@ func (t *svgTarget) DrawGlyphRun(run gfxgo.GlyphRun, matrix gfxgo.Matrix, paint 
 		}
 		return t.Fill(pb.Build(), run.Rule, matrix, paint)
 	}
-	fillVal, fillOp, ok := t.encodePaint(paint, totalMat)
+	fillVal, fillOp, ok, err := t.encodePaint(paint, totalMat)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		var pb gfxgo.PathBuilder
 		for _, g := range run.Glyphs {
@@ -976,6 +991,12 @@ func (t *svgTarget) defineSoftMask(sm *gfxgo.SoftMask, layerMat gfxgo.Matrix) (s
 		if err := sm.Scene.Play(t.ctx, sub); err != nil {
 			return "", err
 		}
+		for len(sub.layerStack) > 0 {
+			_ = sub.PopLayer()
+		}
+		for len(sub.tagStack) > 0 {
+			_ = sub.PopTag()
+		}
 		t.defs.Write(sub.defs.Bytes())
 		t.defs.Write(sub.body.Bytes())
 	} else {
@@ -989,26 +1010,33 @@ func (t *svgTarget) defineSoftMask(sm *gfxgo.SoftMask, layerMat gfxgo.Matrix) (s
 		rec.PushLayer(gfxgo.LayerSpec{Mask: sm})
 		rec.Fill(pb.Build(), gfxgo.FillNonZero, gfxgo.Solid(gfxgo.White))
 		rec.PopLayer()
-		img, err := gfxgo.RenderImage(t.ctx, rec.Finish(), max(1, int(math.Ceil(t.width))), max(1, int(math.Ceil(t.height))), gfxgo.RenderOptions{Transform: layerMat})
+		const maxDim = 4096
+		scale := 1.0
+		if t.width > maxDim || t.height > maxDim {
+			scale = math.Min(float64(maxDim)/t.width, float64(maxDim)/t.height)
+		}
+		pxW := max(1, int(math.Ceil(t.width*scale)))
+		pxH := max(1, int(math.Ceil(t.height*scale)))
+		renderMat := layerMat
+		if scale != 1.0 {
+			renderMat = gfxgo.Scale(scale, scale).Mul(layerMat)
+		}
+		img, err := gfxgo.RenderImage(t.ctx, rec.Finish(), pxW, pxH, gfxgo.RenderOptions{Transform: renderMat})
 		if err != nil {
-			if t.ctx.Err() != nil {
-				return "", t.ctx.Err()
-			}
-		} else if img != nil {
+			return "", err
+		}
+		if img != nil {
 			uri, uerr := encodeImagePNGDataURI(t.ctx, t.pngEnc, img, false)
 			if uerr != nil {
-				if t.ctx.Err() != nil {
-					return "", t.ctx.Err()
-				}
-			} else {
-				t.defs.WriteString(`<image width="`)
-				t.writeNum(&t.defs, t.width)
-				t.defs.WriteString(`" height="`)
-				t.writeNum(&t.defs, t.height)
-				t.defs.WriteString(`" href="`)
-				t.defs.WriteString(uri)
-				t.defs.WriteString(`"/>`)
+				return "", uerr
 			}
+			t.defs.WriteString(`<image width="`)
+			t.writeNum(&t.defs, t.width)
+			t.defs.WriteString(`" height="`)
+			t.writeNum(&t.defs, t.height)
+			t.defs.WriteString(`" href="`)
+			t.defs.WriteString(uri)
+			t.defs.WriteString(`"/>`)
 		}
 	}
 	t.defs.WriteString(`</mask>`)
@@ -1017,32 +1045,32 @@ func (t *svgTarget) defineSoftMask(sm *gfxgo.SoftMask, layerMat gfxgo.Matrix) (s
 
 // encodePaint 将着色器编码为SVG颜色或defs引用
 // 入参: paint 着色器, totalMat 设备变换矩阵
-// 返回: string SVG属性取值, float64 附加不透明度, bool 是否可原生矢量编码
-func (t *svgTarget) encodePaint(paint gfxgo.Paint, totalMat gfxgo.Matrix) (string, float64, bool) {
+// 返回: string SVG属性取值, float64 附加不透明度, bool 是否可原生矢量编码, error 导出或取消错误
+func (t *svgTarget) encodePaint(paint gfxgo.Paint, totalMat gfxgo.Matrix) (string, float64, bool, error) {
 	switch paint.Kind {
 	case gfxgo.PaintSolid:
-		return formatHexColor(paint.Color), clamp01(float64(paint.Color.A)), true
+		return formatHexColor(paint.Color), clamp01(float64(paint.Color.A)), true, nil
 	case gfxgo.PaintLinear:
 		if paint.Gradient == nil {
-			return "none", 0, true
+			return "none", 0, true, nil
 		}
-		return "url(#" + t.defineLinearGradient(paint.Gradient, totalMat) + ")", 1, true
+		return "url(#" + t.defineLinearGradient(paint.Gradient, totalMat) + ")", 1, true, nil
 	case gfxgo.PaintRadial:
 		if paint.Gradient == nil {
-			return "none", 0, true
+			return "none", 0, true, nil
 		}
-		return "url(#" + t.defineRadialGradient(paint.Gradient, totalMat) + ")", 1, true
+		return "url(#" + t.defineRadialGradient(paint.Gradient, totalMat) + ")", 1, true, nil
 	case gfxgo.PaintPattern:
 		if paint.Pattern == nil || paint.Pattern.XStep <= 0 || paint.Pattern.YStep <= 0 {
-			return "", 0, false
+			return "", 0, false, nil
 		}
-		id, ok := t.definePattern(paint.Pattern, totalMat)
-		if !ok {
-			return "", 0, false
+		id, ok, err := t.definePattern(paint.Pattern, totalMat)
+		if err != nil || !ok {
+			return "", 0, false, err
 		}
-		return "url(#" + id + ")", 1, true
+		return "url(#" + id + ")", 1, true, nil
 	default:
-		return "", 0, false
+		return "", 0, false, nil
 	}
 }
 
@@ -1151,13 +1179,13 @@ func (t *svgTarget) writeGradientStops(g *gfxgo.GradientSpec) {
 
 // definePattern 在defs中生成SVG平铺图案定义
 // 入参: pat 图案配置, totalMat 设备变换矩阵
-// 返回: string 图案ID, bool 是否成功编码
-func (t *svgTarget) definePattern(pat *gfxgo.PatternSpec, totalMat gfxgo.Matrix) (string, bool) {
+// 返回: string 图案ID, bool 是否成功编码, error 导出或取消错误
+func (t *svgTarget) definePattern(pat *gfxgo.PatternSpec, totalMat gfxgo.Matrix) (string, bool, error) {
 	if pat.Scene == nil && pat.Surface == nil {
-		return "", false
+		return "", false, nil
 	}
 	if pat.Bounds.Width() > pat.XStep+1e-3 || pat.Bounds.Height() > pat.YStep+1e-3 {
-		return "", false
+		return "", false, nil
 	}
 	id := t.allocID("p")
 	mat := totalMat
@@ -1179,12 +1207,18 @@ func (t *svgTarget) definePattern(pat *gfxgo.PatternSpec, totalMat gfxgo.Matrix)
 	}
 	if pat.Scene != nil {
 		if err := pat.Scene.Play(t.ctx, sub); err != nil {
-			return "", false
+			return "", false, err
 		}
 	} else {
 		if err := sub.DrawImage(pat.Surface, pat.Bounds, gfxgo.Identity(), pat.Filter, 1); err != nil {
-			return "", false
+			return "", false, err
 		}
+	}
+	for len(sub.layerStack) > 0 {
+		_ = sub.PopLayer()
+	}
+	for len(sub.tagStack) > 0 {
+		_ = sub.PopTag()
 	}
 	if sub.defs.Len() > 0 {
 		t.defs.Write(sub.defs.Bytes())
@@ -1208,7 +1242,7 @@ func (t *svgTarget) definePattern(pat *gfxgo.PatternSpec, totalMat gfxgo.Matrix)
 	t.defs.WriteByte('>')
 	t.defs.Write(sub.body.Bytes())
 	t.defs.WriteString(`</pattern>`)
-	return id, true
+	return id, true, nil
 }
 
 // rasterizeFillFallback 将SVG不支持的复杂着色器局部光栅化为裁切位图嵌入SVG

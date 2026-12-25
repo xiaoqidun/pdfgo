@@ -2934,12 +2934,20 @@ func (r *Reader) jpxColorSpace(ctx context.Context, data []byte, dict Dictionary
 				continue
 			}
 			model := string(profile[16:20])
-			components := map[string]Integer{"GRAY": 1, "RGB ": 3, "CMYK": 4, "Lab ": 3}[model]
+			var components Integer
+			switch model {
+			case "GRAY":
+				components = 1
+			case "RGB ", "Lab ":
+				components = 3
+			case "CMYK":
+				components = 4
+			}
 			if components == 0 || r == nil {
 				continue
 			}
 			profile = bytes.Clone(profile)
-			parsed, err := r.readICCProfileData(profile, int(components))
+			parsed, err := r.readICCProfileData(ctx, profile, int(components))
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, false, ctx.Err()

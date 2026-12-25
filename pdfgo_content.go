@@ -41,6 +41,12 @@ const (
 	contentArgMCID
 )
 
+// inlineImageKeys 保存内联图像字典缩写键到标准PDF键名的映射
+var inlineImageKeys = map[Name]Name{"BPC": "BitsPerComponent", "CS": "ColorSpace", "D": "Decode", "DP": "DecodeParms", "F": "Filter", "H": "Height", "IM": "ImageMask", "I": "Interpolate", "W": "Width"}
+
+// inlineImageColorSpaceAliases 保存内联图像颜色空间缩写到标准名称的映射
+var inlineImageColorSpaceAliases = map[Name]Name{"G": "DeviceGray", "RGB": "DeviceRGB", "CMYK": "DeviceCMYK", "I": "Indexed"}
+
 // tjItem 表示TJ数组或数值数组中的扁平零装箱元素
 type tjItem struct {
 	isNum bool
@@ -720,7 +726,7 @@ func walkContentArgsReader(ctx context.Context, data []byte, visit func(op strin
 	}
 }
 
-// scanContentString 零装箱解析内容流字面串或十六进制串，无转义普通串直接零拷贝引原流切片
+// scanContentString 零装箱解析内容流字面串或十六进制串，无转义普通串直接零拷贝引用原流切片
 // 入参: ctx 取消上下文, data 内容流字节, pos 起始偏移, scratch 可复用转义解码缓冲
 // 返回: []byte 字符串原始字节, int 结束偏移, bool 是否成功
 func scanContentString(ctx context.Context, data []byte, pos int, scratch *[]byte) ([]byte, int, bool) {
@@ -1665,7 +1671,6 @@ func (p *objectParser) inlineImage(ctx context.Context, resolve func(Object) (Ob
 		return nil, err
 	}
 	dict := Dictionary{"Subtype": Name("Image")}
-	keys := map[Name]Name{"BPC": "BitsPerComponent", "CS": "ColorSpace", "D": "Decode", "DP": "DecodeParms", "F": "Filter", "H": "Height", "IM": "ImageMask", "I": "Interpolate", "W": "Width"}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1685,7 +1690,7 @@ func (p *objectParser) inlineImage(ctx context.Context, resolve func(Object) (Ob
 			return nil, err
 		}
 		name := key.(Name)
-		if full, ok := keys[name]; ok {
+		if full, ok := inlineImageKeys[name]; ok {
 			name = full
 		}
 		value, err := p.objectContext(ctx)
@@ -1699,7 +1704,6 @@ func (p *objectParser) inlineImage(ctx context.Context, resolve func(Object) (Ob
 	}
 	sep := p.pos
 	p.pos++
-	colorSpaceAliases := map[Name]Name{"G": "DeviceGray", "RGB": "DeviceRGB", "CMYK": "DeviceCMYK", "I": "Indexed"}
 	foldAlias := func(name Name, table map[Name]Name) (Name, bool) {
 		for alias, full := range table {
 			if strings.EqualFold(string(name), string(alias)) {
@@ -1726,7 +1730,7 @@ func (p *objectParser) inlineImage(ctx context.Context, resolve func(Object) (Ob
 		if p.warning == nil {
 			return "", false
 		}
-		full, ok := foldAlias(name, colorSpaceAliases)
+		full, ok := foldAlias(name, inlineImageColorSpaceAliases)
 		if !ok {
 			return "", false
 		}
@@ -1743,7 +1747,7 @@ func (p *objectParser) inlineImage(ctx context.Context, resolve func(Object) (Ob
 			return value, nil
 		}
 		if name, ok := value.(Name); ok {
-			if full, ok := colorSpaceAliases[name]; ok {
+			if full, ok := inlineImageColorSpaceAliases[name]; ok {
 				return full, nil
 			}
 			if resolve != nil {
@@ -1793,7 +1797,7 @@ func (p *objectParser) inlineImage(ctx context.Context, resolve func(Object) (Ob
 		}
 		cloned := false
 		if headName, ok := array[0].(Name); ok {
-			if full, ok := colorSpaceAliases[headName]; ok {
+			if full, ok := inlineImageColorSpaceAliases[headName]; ok {
 				array = slices.Clone(array)
 				cloned = true
 				array[0] = full

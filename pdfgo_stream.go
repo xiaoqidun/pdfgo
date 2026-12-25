@@ -399,13 +399,6 @@ func completeFlatePayload(ctx context.Context, encoded []byte, decodedLen int64)
 	return bytes.Equal(encoded[len(encoded)-source.Len():], expected[:source.Len()])
 }
 
-// decodeASCIIHexContext 按校验后的长度解码十六进制流，补齐末尾半字节
-// 入参: ctx 取消上下文, data 编码数据, warning 可恢复诊断
-// 返回: []byte 解码数据, error 编码或取消错误
-func decodeASCIIHexContext(ctx context.Context, data []byte, warning func(Diagnostic)) ([]byte, error) {
-	return decodeASCIIHexLimitContext(ctx, data, warning, 0)
-}
-
 // decodeASCIIHexLimitContext 按上限校验长度后解码十六进制流，补齐末尾半字节
 // 入参: ctx 取消上下文, data 编码数据, warning 可恢复诊断, limit 解码字节上限，非正数表示不限
 // 返回: []byte 解码数据, error 编码、超限或取消错误
@@ -636,13 +629,6 @@ func measureLZWBytesLimitContext(ctx context.Context, data []byte, early int64, 
 	}
 }
 
-// decodeASCII85Context 按校验后的长度解码ASCII85，不复制编码数据
-// 入参: ctx 取消上下文, data 编码数据, warning 可恢复诊断
-// 返回: []byte 独立解码数据, error 编码、溢出或取消错误
-func decodeASCII85Context(ctx context.Context, data []byte, warning func(Diagnostic)) ([]byte, error) {
-	return decodeASCII85LimitContext(ctx, data, warning, 0)
-}
-
 // decodeASCII85LimitContext 按上限校验长度后解码ASCII85，不复制编码数据
 // 入参: ctx 取消上下文, data 编码数据, warning 可恢复诊断, limit 解码字节上限，非正数表示不限
 // 返回: []byte 独立解码数据, error 编码、溢出、超限或取消错误
@@ -759,13 +745,6 @@ func ascii85Size(ctx context.Context, data []byte, warning func(Diagnostic)) (in
 	return end, size, ctx.Err()
 }
 
-// decodeRunLength 按校验后的长度一次分配解码缓冲，分段检查取消
-// 入参: ctx 取消上下文, data 编码数据, warning 可恢复诊断
-// 返回: []byte 解码数据, error 编码或取消错误
-func decodeRunLength(ctx context.Context, data []byte, warning func(Diagnostic)) ([]byte, error) {
-	return decodeRunLengthLimit(ctx, data, warning, 0)
-}
-
 // decodeRunLengthLimit 按上限校验游程长度后解码，超限立即拒绝且不分配展开缓冲
 // 入参: ctx 取消上下文, data 编码数据, warning 可恢复诊断, limit 解码字节上限，非正数表示不限
 // 返回: []byte 解码数据, error 编码、超限或取消错误
@@ -802,13 +781,6 @@ func decodeRunLengthLimit(ctx context.Context, data []byte, warning func(Diagnos
 		position += count
 	}
 	return out, ctx.Err()
-}
-
-// runLengthSize 校验游程边界、结束标记及解码长度，不分配展开样本
-// 入参: ctx 取消上下文, data 编码数据, warning 可恢复诊断
-// 返回: int 解码字节数, error 编码、溢出或取消错误
-func runLengthSize(ctx context.Context, data []byte, warning func(Diagnostic)) (int, error) {
-	return runLengthSizeLimit(ctx, data, warning, 0)
 }
 
 // runLengthSizeLimit 按字节上限校验游程边界、结束标记及解码长度，不分配展开样本
@@ -2234,7 +2206,7 @@ func (h *brotliHuffman) decode(r *brotliBitReader) (uint32, bool, bool) {
 }
 
 // decodeStreamPooled 使用当前阅读器及诊断配置借池解码流，调用方消费完毕后须调用releaseStreamBuffer
-// 入参: ctx 取消Context, stream 数据流
+// 入参: ctx 取消上下文, stream 数据流
 // 返回: *streamBuffer 可归还池化缓冲（可能为nil）, []byte 只读解码数据, error 解码、关闭或取消错误
 func (r *Reader) decodeStreamPooled(ctx context.Context, stream *Stream) (*streamBuffer, []byte, error) {
 	return r.decodeStreamPooledWithHint(ctx, stream, 0)
@@ -2297,7 +2269,7 @@ func (r *Reader) DecodeStreamContext(ctx context.Context, stream *Stream) ([]byt
 	return stream.decodeWith(ctx, r, r.warning, 0)
 }
 
-// Decode 解码通用流过滤器（图像专用过滤器由图像接口处理），手工构造流须提供直接参数；经Reader.Fork共享后不再调用原Warning回调，源阅读器关闭后返回os.ErrClosed
+// Decode 解码通用流过滤器（图像专用过滤器由图像解码方法处理），手工构造流须提供直接参数；经Reader.Fork共享后不再调用原Warning回调，源阅读器关闭后返回os.ErrClosed
 // 返回: []byte 解码数据, error 解码或关闭错误
 func (s *Stream) Decode() ([]byte, error) {
 	return s.DecodeContext(context.Background())

@@ -294,7 +294,7 @@ type fontPostMapping struct {
 type TextShaper func(ctx context.Context, font *Font, text string, rightToLeft bool) ([]ShapedGlyph, error)
 
 // ShapedGlyph 保存整形后的字形编号、原文簇及千分之一字号的定位与推进量
-// Cluster为原文的符文索引，VisualOrder为簇从左到右的零起始连续序号，同簇字形共用序号
+// Cluster为原文的Unicode码点索引，VisualOrder为簇从左到右的零起始连续序号，同簇字形共用序号
 // X和Y相对行起点及基线，横轴向右、纵轴向上，Advance为横向推进量
 // Width为字体程序的横向字宽，不含整形调整，同一字形须保持一致
 type ShapedGlyph struct {
@@ -3001,9 +3001,9 @@ func (f *Font) loadLazyUnicode(ctx context.Context, r *Reader) (UnicodeMap, stri
 	return uni, "", nil
 }
 
-// materializeUnicodeWithWarning 物化延迟ToUnicode并返回不可变字体浅拷贝及诊断消息
+// materializeUnicodeWithWarning 按需加载延迟ToUnicode并返回不可变字体浅拷贝及诊断消息
 // 入参: ctx 取消Context, r 阅读器
-// 返回: *Font 物化后的字体拷贝, string 诊断消息, error 解析错误
+// 返回: *Font 加载后的字体拷贝, string 诊断消息, error 解析错误
 func (f *Font) materializeUnicodeWithWarning(ctx context.Context, r *Reader) (*Font, string, error) {
 	uni, warnMsg, err := f.loadLazyUnicode(ctx, r)
 	if err != nil {
@@ -3018,9 +3018,9 @@ func (f *Font) materializeUnicodeWithWarning(ctx context.Context, r *Reader) (*F
 	return &cloned, warnMsg, nil
 }
 
-// materializeUnicode 物化延迟ToUnicode并在存在警告回调时发出诊断
+// materializeUnicode 按需加载延迟ToUnicode并在存在警告回调时发出诊断
 // 入参: ctx 取消Context, r 阅读器
-// 返回: *Font 物化后的字体拷贝, error 解析错误
+// 返回: *Font 加载后的字体拷贝, error 解析错误
 func (f *Font) materializeUnicode(ctx context.Context, r *Reader) (*Font, error) {
 	cloned, warnMsg, err := f.materializeUnicodeWithWarning(ctx, r)
 	if err != nil {
@@ -3033,7 +3033,7 @@ func (f *Font) materializeUnicode(ctx context.Context, r *Reader) (*Font, error)
 }
 
 // effectiveUnicodeMap 返回当前字体可用的UnicodeMap（必要时惰性解析延迟ToUnicode）
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: UnicodeMap 映射表, error 解析或取消错误
 func (f *Font) effectiveUnicodeMap(ctx context.Context) (UnicodeMap, error) {
 	if f.Unicode != nil {

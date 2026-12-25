@@ -70,6 +70,8 @@ type type1VM struct {
 	n          int
 	psStack    []float64
 	flexMode   bool
+	flexStartX float64
+	flexStartY float64
 	flexPoints [][2]float64
 	x, y       float64
 	sbx, sby   float64
@@ -223,6 +225,9 @@ func parseType1Program(data []byte) (*type1Program, error) {
 	}
 	if len(rawGlyphs) == 0 {
 		return nil, fmt.Errorf("Type1 font has no glyphs")
+	}
+	if len(rawGlyphs) > 65535 {
+		return nil, fmt.Errorf("Type1 glyph count exceeds 65535")
 	}
 	for i := range subrs {
 		if subrs[i] != nil {
@@ -741,6 +746,7 @@ func (vm *type1VM) execEscape(esc byte) bool {
 		switch other {
 		case 1:
 			vm.flexMode = true
+			vm.flexStartX, vm.flexStartY = vm.x, vm.y
 			vm.flexPoints = vm.flexPoints[:0]
 		case 2:
 		case 0:
@@ -748,7 +754,7 @@ func (vm *type1VM) execEscape(esc byte) bool {
 			if len(vm.flexPoints) >= 7 {
 				pts := vm.flexPoints[len(vm.flexPoints)-6:]
 				if !vm.open {
-					vm.pb.MoveTo(applyFontMatrix(vm.mat, vm.x, vm.y))
+					vm.pb.MoveTo(applyFontMatrix(vm.mat, vm.flexStartX, vm.flexStartY))
 					vm.open = true
 				}
 				vm.pb.CubicTo(

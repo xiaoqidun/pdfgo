@@ -55,7 +55,7 @@ var embeddedFileSpecKeys = [5]Name{"UF", "F", "DOS", "Mac", "Unix"}
 // OptimizeOptions 配置原生PDF重写，不经过页面渲染
 // 原始模式或包含签名时保留源文件；加密文档保留原安全处理器、密码和权限
 // Creator非空时设置重写结果的制作软件；OnProgress回报scan、compress、write阶段，支持取消
-// Workers限制并行优化的工作协程数，零值自动按处理器核数选择，WASM环境恒为单线程
+// Workers限制并行优化的工作Goroutine数，零值自动按处理器核数选择，WASM环境恒为单线程
 // AllowVersionUpgrade为真时允许在优化模式下将低于1.5的PDF版本升级至1.5以启用对象流与交叉引用流压缩
 type OptimizeOptions struct {
 	Compression         CompressionOptions
@@ -151,9 +151,9 @@ func releaseOutputBufioWriter(bw *bufio.Writer) {
 	pdfOutputBufioPool.Put(bw)
 }
 
-// optimizeWorkers 按配置与运行平台计算并行工作协程数，WASM环境恒返回1
+// optimizeWorkers 按配置与运行平台计算并行工作Goroutine数，WASM环境恒返回1
 // 入参: workers 用户指定的并发数，非正数时按处理器核数自动选择
-// 返回: int 有效工作协程数
+// 返回: int 有效工作Goroutine数
 func optimizeWorkers(workers int) int {
 	if runtime.GOOS == "js" || runtime.GOARCH == "wasm" {
 		return 1
@@ -164,7 +164,7 @@ func optimizeWorkers(workers int) int {
 	return max(1, runtime.GOMAXPROCS(0))
 }
 
-// syncWarning 包装可恢复诊断回调以支持多协程并发上报
+// syncWarning 包装可恢复诊断回调以支持多Goroutine并发上报
 // 入参: warning 原始警告回调
 // 返回: func(Diagnostic) 并发安全的警告回调
 func syncWarning(warning func(Diagnostic)) func(Diagnostic) {
@@ -1811,11 +1811,11 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		} else {
 			newInfo = Dictionary{}
 		}
-		encoded := []byte{0xfe, 0xff}
-		for _, unit := range utf16.Encode([]rune(options.Creator)) {
-			encoded = binary.BigEndian.AppendUint16(encoded, unit)
-		}
 		if options.Creator != "" {
+			encoded := []byte{0xfe, 0xff}
+			for _, unit := range utf16.Encode([]rune(options.Creator)) {
+				encoded = binary.BigEndian.AppendUint16(encoded, unit)
+			}
 			newInfo["Creator"], newInfo["Producer"] = String(encoded), String(encoded)
 		}
 		if infoRef.Number == 0 || !isLiveRef(infoRef) {
@@ -2236,11 +2236,6 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 				return report, jobErr
 			}
 			if job != nil {
-				if options.Compression.Mode != CompressionUnchanged {
-					if err := progress("compress", report.Streams, 0); err != nil {
-						return report, err
-					}
-				}
 				r.executeStreamJob(withInnerWorkers(ctx, workers), job)
 				if job.err != nil {
 					return report, job.err
@@ -2807,7 +2802,10 @@ func (r *Reader) optimizeStreamEncoding(ctx context.Context, s *Stream, options 
 	}
 	filters, params, err := s.filterChain(r)
 	if err != nil {
-		return s, nil
+		if isFatalOptimizationReadError(ctx, err) {
+			return nil, err
+		}
+		return s, ctx.Err()
 	}
 	if len(filters) > 1 && (filters[len(filters)-1] == Name("DCTDecode") || filters[len(filters)-1] == Name("JPXDecode") || filters[len(filters)-1] == Name("JXLDecode")) {
 		inner, err := r.unwrapImageStream(ctx, s, filters, params)
@@ -2903,19 +2901,9 @@ func (r *Reader) optimizeDataStreamLevel(ctx context.Context, s *Stream, level i
 				}
 				var decodeErr error
 				if filter == Name("ASCII85Decode") {
-					_, size, e := ascii85Size(ctx, data, nil)
-					if e != nil || size > optimizationBufferLimit {
-						decodeOK = false
-						break
-					}
-					data, decodeErr = decodeASCII85Context(ctx, data, nil)
+					data, decodeErr = decodeASCII85LimitContext(ctx, data, nil, optimizationBufferLimit)
 				} else {
-					_, size, e := asciiHexSize(ctx, data, nil)
-					if e != nil || size > optimizationBufferLimit {
-						decodeOK = false
-						break
-					}
-					data, decodeErr = decodeASCIIHexContext(ctx, data, nil)
+					data, decodeErr = decodeASCIIHexLimitContext(ctx, data, nil, optimizationBufferLimit)
 				}
 				if decodeErr != nil || len(data) > optimizationBufferLimit {
 					decodeOK = false
@@ -3207,7 +3195,10 @@ func (r *Reader) optimizeImagePixelsWithOptions(ctx context.Context, stream *Str
 	}
 	filters, params, err := stream.filterChain(r)
 	if err != nil {
-		return stream, nil
+		if isFatalOptimizationReadError(ctx, err) {
+			return nil, err
+		}
+		return stream, ctx.Err()
 	}
 	for _, f := range filters {
 		if f != Name("FlateDecode") && f != Name("LZWDecode") && f != Name("ASCII85Decode") && f != Name("ASCIIHexDecode") && f != Name("RunLengthDecode") {
@@ -3392,7 +3383,10 @@ func (r *Reader) optimizeBilevelImage(ctx context.Context, stream *Stream, d Dic
 	}
 	filters, _, err := stream.filterChain(r)
 	if err != nil {
-		return stream, nil
+		if isFatalOptimizationReadError(ctx, err) {
+			return nil, err
+		}
+		return stream, ctx.Err()
 	}
 	for _, f := range filters {
 		if f != Name("FlateDecode") && f != Name("LZWDecode") && f != Name("ASCII85Decode") && f != Name("ASCIIHexDecode") && f != Name("RunLengthDecode") && f != Name("CCITTFaxDecode") {
