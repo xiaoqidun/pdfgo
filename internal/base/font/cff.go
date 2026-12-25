@@ -606,6 +606,9 @@ func parseCFFCharset(data []byte, offset, count int) []uint16 {
 // 入参: data CFF字节, offset FDSelect偏移, count 字形总数
 // 返回: []uint8 每字形对应的FD索引
 func parseCFFFDSelect(data []byte, offset, count int) []uint8 {
+	if count <= 0 {
+		return nil
+	}
 	res := make([]uint8, count)
 	if offset < 0 || offset >= len(data) {
 		return res
@@ -624,15 +627,24 @@ func parseCFFFDSelect(data []byte, offset, count int) []uint8 {
 		}
 		nRanges := int(binary.BigEndian.Uint16(data[pos:]))
 		pos += 2
-		if pos+nRanges*3+2 > len(data) {
+		if nRanges <= 0 || nRanges > count || pos+nRanges*3+2 > len(data) {
 			return res
 		}
+		sentinel := int(binary.BigEndian.Uint16(data[pos+nRanges*3:]))
+		if sentinel <= 0 || sentinel > count {
+			return res
+		}
+		prevFirst := -1
 		for i := 0; i < nRanges; i++ {
 			first := int(binary.BigEndian.Uint16(data[pos:]))
 			fd := data[pos+2]
 			nextFirst := int(binary.BigEndian.Uint16(data[pos+3:]))
 			pos += 3
-			for g := first; g < nextFirst && g < count; g++ {
+			if first <= prevFirst || first >= nextFirst || nextFirst > sentinel {
+				return make([]uint8, count)
+			}
+			prevFirst = first
+			for g := first; g < nextFirst; g++ {
 				res[g] = fd
 			}
 		}
@@ -652,6 +664,19 @@ func cffSIDString(sid uint16, custom [][]byte) string {
 		return string(custom[idx])
 	}
 	return ""
+}
+
+// subrBias 返回CFF子程序索引偏置量
+// 入参: count 子程序数量
+// 返回: int 偏置量
+func subrBias(count int) int {
+	if count < 1240 {
+		return 107
+	}
+	if count < 33900 {
+		return 1131
+	}
+	return 32768
 }
 
 // privateForGID 返回指定字形所属私有字典与有效字体矩阵
@@ -716,19 +741,6 @@ func (p *cffProgram) outline(gid uint16, baseMat [6]float64) (gfxgo.Path, error)
 		vm.pb.Close()
 	}
 	return vm.pb.Build(), nil
-}
-
-// subrBias 返回CFF子程序索引偏置量
-// 入参: count 子程序数量
-// 返回: int 偏置量
-func subrBias(count int) int {
-	if count < 1240 {
-		return 107
-	}
-	if count < 33900 {
-		return 1131
-	}
-	return 32768
 }
 
 // moveTo 闭合先前子路径并移动到相对偏移坐标

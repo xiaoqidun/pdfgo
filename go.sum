@@ -1,7 +1,7 @@
 github.com/andybalholm/brotli v1.3.0 h1:IdkhjSe/+34U+fP7FSR2Q6Poj1hnHUa2GoWmzXJd6qY=
 github.com/andybalholm/brotli v1.3.0/go.mod h1:rzTDkvFWvIrjDXZHkuS16NPggd91W3kUSvPlQ1pLaKY=
-github.com/xiaoqidun/gfxgo v1.0.15 h1:V/CrVGSQunpl+cO/bILXAOjTKX4Rd9s5QQX+vbYtyLE=
-github.com/xiaoqidun/gfxgo v1.0.15/go.mod h1:oj7vMyKQHCbqarq5jhrcGTTvv5UW33aAl14i+r3lfuw=
+github.com/xiaoqidun/gfxgo v1.0.16 h1:YihgKxRNQvhZtU+U4GT0SM2A8p05BcsEsWqRKGqr84g=
+github.com/xiaoqidun/gfxgo v1.0.16/go.mod h1:oj7vMyKQHCbqarq5jhrcGTTvv5UW33aAl14i+r3lfuw=
 github.com/xiaoqidun/j2kgo v1.0.18 h1:D4oGRKCcEzCwGQ3KKpQ7vZO1mCExYAQsFUqIZB4/x1k=
 github.com/xiaoqidun/j2kgo v1.0.18/go.mod h1:DCwAfuDzCDYqUiAlZ7BDwigTjaXw7o9L1FtEma/D1aA=
 github.com/xiaoqidun/jbig2 v1.2.6 h1:DVjsKXDx1INAHTbW1zRLfwFj0msKGj5KtU+wJUuE+UE=

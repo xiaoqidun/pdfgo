@@ -48,7 +48,7 @@ const (
 )
 
 // errSharedImageFlightPanicked 表示跨页图像singleflight解码执行者发生panic导致本次并发加载中止
-var errSharedImageFlightPanicked = errors.New("pdfgo: shared image flight panicked")
+var errSharedImageFlightPanicked = errors.New("shared image flight panicked")
 
 // PageBox 定义渲染采用的PDF页面裁切边界框类型
 type PageBox uint8

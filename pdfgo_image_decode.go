@@ -3340,7 +3340,7 @@ func (i *Image) jpegSamplesSizeOwnedContext(ctx context.Context, data []byte, pa
 		if components == 1 {
 			pixelBytes = 1
 		}
-		if _, _, budgetErr := imageCompositeBufferSize(frame.width, frame.height, pixelBytes, maxBytes); budgetErr == nil {
+		if _, surfBytes, budgetErr := imageCompositeBufferSize(frame.width, frame.height, pixelBytes, maxBytes); budgetErr == nil && ((^uint(0)>>63 != 0 && runtime.GOARCH != "wasm") || !isYCbCr || surfBytes <= 128<<20) {
 			ct := gfxgo.JPEGColorTransformAuto
 			if components == 3 && !tagged {
 				if transform {

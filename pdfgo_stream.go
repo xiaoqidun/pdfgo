@@ -1016,11 +1016,11 @@ func normalizeGfxZlibErr(err error) error {
 		return err
 	}
 	switch err.Error() {
-	case "gfxgo: invalid zlib checksum":
+	case "invalid zlib checksum":
 		return zlib.ErrChecksum
-	case "gfxgo: invalid zlib header":
+	case "invalid zlib header":
 		return zlib.ErrHeader
-	case "gfxgo: unsupported zlib preset dictionary":
+	case "unsupported zlib preset dictionary":
 		return zlib.ErrDictionary
 	}
 	return err
