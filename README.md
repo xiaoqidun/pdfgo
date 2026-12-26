@@ -1,6 +1,17 @@
 # PDFGo [![PkgGoDev](https://pkg.go.dev/badge/github.com/xiaoqidun/pdfgo)](https://pkg.go.dev/github.com/xiaoqidun/pdfgo)
 全功能、全平台、纯 Go 实现的高性能 PDF 引擎
 
+# 实施标准
+- 文档标准：ISO 32000-1（PDF 1.7）、ISO 32000-2（PDF 2.0）
+- 文档格式：PDF（.pdf）
+- 压缩编码：Flate、LZW、RunLength、Brotli、ASCIIHex、ASCII85
+- 矢量格式：SVG 1.1（.svg 导出）
+- 图像格式：JPEG、CCITT Fax（Group 3、Group 4）、[JBIG2](https://github.com/xiaoqidun/jbig2)、[JPEG 2000](https://github.com/xiaoqidun/j2kgo)、[JPEG XL](https://github.com/xiaoqidun/jxlgo)
+- 色彩空间：Gray、RGB、CMYK、CalGray、CalRGB、Lab、ICCBased、Separation、DeviceN
+- 字体格式：TrueType（.ttf、.ttc）、CFF1（.otf）、Type 1、Type 3、CIDFont
+- 字符映射：Adobe CMap（GB1、CNS1、Japan1、Korea1、KR、Identity）、ToUnicode
+- 加密标准：Standard Security Handler（AES-256 与 AES-128 加解密、RC4 解密）
+
 # 安装指南
 ```shell
 go get -u github.com/xiaoqidun/pdfgo
