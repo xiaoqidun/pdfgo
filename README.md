@@ -5,7 +5,7 @@
 - 文档标准：ISO 32000-1（PDF 1.7）、ISO 32000-2（PDF 2.0）
 - 文档格式：PDF（.pdf）
 - 压缩编码：Flate、LZW、RunLength、Brotli、ASCIIHex、ASCII85
-- 矢量格式：SVG 1.1（.svg 导出）
+- 矢量格式：SVG 2 静态图形（.svg 导出）
 - 图像格式：JPEG、CCITT Fax（Group 3、Group 4）、[JBIG2](https://github.com/xiaoqidun/jbig2)、[JPEG 2000](https://github.com/xiaoqidun/j2kgo)、[JPEG XL](https://github.com/xiaoqidun/jxlgo)
 - 色彩空间：Gray、RGB、CMYK、CalGray、CalRGB、Lab、ICCBased、Separation、DeviceN
 - 字体格式：TrueType（.ttf、.ttc）、CFF1（.otf）、Type 1、Type 3、CIDFont
