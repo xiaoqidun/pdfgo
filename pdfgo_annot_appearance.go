@@ -147,6 +147,140 @@ func writeAnnotationOperation(content *strings.Builder, operator string, values 
 	content.Write(data)
 }
 
+// annotationExpandedBounds 按实际图元范围和笔画余量计算有限非空外观边界，退化或溢出时沿用原边界
+// 入参: minX 最小横坐标, minY 最小纵坐标, maxX 最大横坐标, maxY 最大纵坐标, pad 笔画外扩余量, fallback 退化时使用的原边界
+// 返回: Rectangle 合法外观边界
+func annotationExpandedBounds(minX, minY, maxX, maxY, pad float64, fallback Rectangle) Rectangle {
+	if math.IsInf(minX, 0) || math.IsInf(minY, 0) || math.IsInf(maxX, 0) || math.IsInf(maxY, 0) || math.IsNaN(minX) || math.IsNaN(minY) || math.IsNaN(maxX) || math.IsNaN(maxY) || math.IsInf(pad, 0) || math.IsNaN(pad) || pad < 0 {
+		return fallback
+	}
+	x0, y0, x1, y1 := minX-pad, minY-pad, maxX+pad, maxY+pad
+	w, h := x1-x0, y1-y0
+	if w <= 0 || h <= 0 || math.IsInf(x0, 0) || math.IsInf(y0, 0) || math.IsInf(x1, 0) || math.IsInf(y1, 0) || math.IsInf(w, 0) || math.IsInf(h, 0) || math.IsNaN(w) || math.IsNaN(h) {
+		return fallback
+	}
+	return Rectangle{XMin: x0, YMin: y0, XMax: x1, YMax: y1}
+}
+
+// writeAnnotationCircle 写入圆形闭合路径，不改变绘图样式
+// 入参: content 内容, x 横坐标, y 纵坐标, radius 半径
+func writeAnnotationCircle(content *strings.Builder, x, y, radius float64) {
+	k := radius * 4 * (math.Sqrt2 - 1) / 3
+	writeAnnotationOperation(content, "m", x+radius, y)
+	writeAnnotationOperation(content, "c", x+radius, y+k, x+k, y+radius, x, y+radius)
+	writeAnnotationOperation(content, "c", x-k, y+radius, x-radius, y+k, x-radius, y)
+	writeAnnotationOperation(content, "c", x-radius, y-k, x-k, y-radius, x, y-radius)
+	writeAnnotationOperation(content, "c h", x+k, y-radius, x+radius, y-k, x+radius, y)
+}
+
+// writeRichLineCaption 在标题局部坐标写入段落，保留样式、行内基线偏移与字节上限检查
+// 入参: ctx 取消上下文, content 内容, caption 富文本标题, contentLimit 内容流字节上限
+// 返回: error 取消、超限或范围溢出错误
+func writeRichLineCaption(ctx context.Context, content *strings.Builder, caption *annotationLineCaption, contentLimit int) error {
+	decorated := annotationRichDecorated(caption.rich)
+	var decorations annotationRichDecorations
+	if decorated {
+		content.WriteString("q\n")
+	}
+	content.WriteString("BT\n")
+	if contentLimit > 0 && content.Len() > contentLimit {
+		return fmt.Errorf("%w: rich text appearance content limit exceeded", ErrStreamLimitExceeded)
+	}
+	state := newDefaultGraphicsState(Identity())
+	top := caption.height / 2
+	for _, line := range caption.rich {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		left := -caption.width/2 + float64(line.style.align)*(caption.width-line.width)/2
+		baseline := top - line.ascent
+		for start := 0; start < len(line.glyphs); {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			glyph := line.glyphs[start]
+			end := start + 1
+			for end < len(line.glyphs) && line.glyphs[end].font == glyph.font && line.glyphs[end].style == glyph.style {
+				if end&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				end++
+			}
+			if err := writeAnnotationRichHorizontalRun(ctx, content, line.glyphs[start:end], state, "", Identity(), annotationCaptionSize, left, baseline, contentLimit); err != nil {
+				return err
+			}
+			runLeft := left
+			for i, current := range line.glyphs[start:end] {
+				if i&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				left += annotationRichAdvance(current, state, annotationCaptionSize, false)
+			}
+			if err := decorations.add(ctx, glyph, state, annotationCaptionSize, runLeft, baseline, left-runLeft); err != nil {
+				return err
+			}
+			start = end
+		}
+		top -= line.advance
+	}
+	content.WriteString("ET\n")
+	if decorated {
+		content.WriteString("Q\n")
+		if contentLimit > 0 && content.Len() > contentLimit {
+			return fmt.Errorf("%w: rich text appearance content limit exceeded", ErrStreamLimitExceeded)
+		}
+		return writeAnnotationRichDecorations(ctx, content, decorations.spans, "0 g\n", Identity(), contentLimit)
+	}
+	if contentLimit > 0 && content.Len() > contentLimit {
+		return fmt.Errorf("%w: rich text appearance content limit exceeded", ErrStreamLimitExceeded)
+	}
+	return ctx.Err()
+}
+
+// annotationNeedsShaping 判断文字是否需要字形组合、上下文替换或双向排列
+// 入参: text 原文
+// 返回: bool 是否需要整形
+func annotationNeedsShaping(text string) bool {
+	for _, c := range text {
+		if unicode.IsMark(c) || unicode.Is(unicode.Cf, c) || unicode.IsLetter(c) && !unicode.In(c, unicode.Latin, unicode.Greek, unicode.Cyrillic, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
+			return true
+		}
+	}
+	return false
+}
+
+// annotationParagraphRTL 按Unicode双向算法P2与P3确定段落方向，不计隔离区段内的强方向字符
+// 入参: text 段落原文
+// 返回: bool 是否从右向左
+func annotationParagraphRTL(text string) bool {
+	isolates := 0
+	for _, c := range text {
+		property, _ := bidi.LookupRune(c)
+		switch property.Class() {
+		case bidi.LRI, bidi.RLI, bidi.FSI:
+			isolates++
+			continue
+		case bidi.PDI:
+			isolates = max(0, isolates-1)
+			continue
+		}
+		if isolates != 0 {
+			continue
+		}
+		switch property.Class() {
+		case bidi.L:
+			return false
+		case bidi.R, bidi.AL:
+			return true
+		}
+	}
+	return false
+}
+
 // ReadAnnotationBackground 按PDF标准表189读取外观特征中的背景色，空值表示透明
 // 入参: annotation 注解，仅读取MK中的BG，不分析外观流
 // 返回: *[3]float64 设备RGB背景色, error 字典、颜色或引用错误
@@ -1090,21 +1224,6 @@ func (r *Reader) annotationContentBounds(annotation Annotation) (Rectangle, erro
 	return box, nil
 }
 
-// annotationExpandedBounds 按实际图元范围和笔画余量计算有限非空外观边界，退化或溢出时沿用原边界
-// 入参: minX 最小横坐标, minY 最小纵坐标, maxX 最大横坐标, maxY 最大纵坐标, pad 笔画外扩余量, fallback 退化时使用的原边界
-// 返回: Rectangle 合法外观边界
-func annotationExpandedBounds(minX, minY, maxX, maxY, pad float64, fallback Rectangle) Rectangle {
-	if math.IsInf(minX, 0) || math.IsInf(minY, 0) || math.IsInf(maxX, 0) || math.IsInf(maxY, 0) || math.IsNaN(minX) || math.IsNaN(minY) || math.IsNaN(maxX) || math.IsNaN(maxY) || math.IsInf(pad, 0) || math.IsNaN(pad) || pad < 0 {
-		return fallback
-	}
-	x0, y0, x1, y1 := minX-pad, minY-pad, maxX+pad, maxY+pad
-	w, h := x1-x0, y1-y0
-	if w <= 0 || h <= 0 || math.IsInf(x0, 0) || math.IsInf(y0, 0) || math.IsInf(x1, 0) || math.IsInf(y1, 0) || math.IsInf(w, 0) || math.IsInf(h, 0) || math.IsNaN(w) || math.IsNaN(h) {
-		return fallback
-	}
-	return Rectangle{XMin: x0, YMin: y0, XMax: x1, YMax: y1}
-}
-
 // annotationAppearance 将组合图形的不透明度应用一次，避免填充和描边重叠变暗
 // 入参: annotation 注解, content 外观绘制内容, resources 外观资源
 // 返回: *Stream 外观流, error 不透明度错误
@@ -1139,17 +1258,6 @@ func (r *Reader) annotationAppearance(annotation Annotation, content string, res
 	}
 	resources = Dictionary{"XObject": Dictionary{"Shape": body}, "ExtGState": Dictionary{"Opacity": state}}
 	return &Stream{Dictionary: Dictionary{"Subtype": Name("Form"), "BBox": bbox, "Resources": resources}, Data: []byte("/Opacity gs /Shape Do"), reader: r, cache: r.cache, hasWarning: r.warning != nil}, nil
-}
-
-// writeAnnotationCircle 写入圆形闭合路径，不改变绘图样式
-// 入参: content 内容, x 横坐标, y 纵坐标, radius 半径
-func writeAnnotationCircle(content *strings.Builder, x, y, radius float64) {
-	k := radius * 4 * (math.Sqrt2 - 1) / 3
-	writeAnnotationOperation(content, "m", x+radius, y)
-	writeAnnotationOperation(content, "c", x+radius, y+k, x+k, y+radius, x, y+radius)
-	writeAnnotationOperation(content, "c", x-k, y+radius, x-radius, y+k, x-radius, y)
-	writeAnnotationOperation(content, "c", x-radius, y-k, x-k, y-radius, x, y-radius)
-	writeAnnotationOperation(content, "c h", x+k, y-radius, x+radius, y-k, x+radius, y)
 }
 
 // writeAnnotationPushButton 生成按钮正常图标及标题，组合区域等分属于排版选择
@@ -2247,74 +2355,6 @@ func (r *Reader) readLineCaption(ctx context.Context, page *Page, annotation Ann
 	return caption, nil
 }
 
-// writeRichLineCaption 在标题局部坐标写入段落，保留样式、行内基线偏移与字节上限检查
-// 入参: ctx 取消上下文, content 内容, caption 富文本标题, contentLimit 内容流字节上限
-// 返回: error 取消、超限或范围溢出错误
-func writeRichLineCaption(ctx context.Context, content *strings.Builder, caption *annotationLineCaption, contentLimit int) error {
-	decorated := annotationRichDecorated(caption.rich)
-	var decorations annotationRichDecorations
-	if decorated {
-		content.WriteString("q\n")
-	}
-	content.WriteString("BT\n")
-	if contentLimit > 0 && content.Len() > contentLimit {
-		return fmt.Errorf("%w: rich text appearance content limit exceeded", ErrStreamLimitExceeded)
-	}
-	state := newDefaultGraphicsState(Identity())
-	top := caption.height / 2
-	for _, line := range caption.rich {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		left := -caption.width/2 + float64(line.style.align)*(caption.width-line.width)/2
-		baseline := top - line.ascent
-		for start := 0; start < len(line.glyphs); {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			glyph := line.glyphs[start]
-			end := start + 1
-			for end < len(line.glyphs) && line.glyphs[end].font == glyph.font && line.glyphs[end].style == glyph.style {
-				if end&255 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-				}
-				end++
-			}
-			if err := writeAnnotationRichHorizontalRun(ctx, content, line.glyphs[start:end], state, "", Identity(), annotationCaptionSize, left, baseline, contentLimit); err != nil {
-				return err
-			}
-			runLeft := left
-			for i, current := range line.glyphs[start:end] {
-				if i&255 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-				}
-				left += annotationRichAdvance(current, state, annotationCaptionSize, false)
-			}
-			if err := decorations.add(ctx, glyph, state, annotationCaptionSize, runLeft, baseline, left-runLeft); err != nil {
-				return err
-			}
-			start = end
-		}
-		top -= line.advance
-	}
-	content.WriteString("ET\n")
-	if decorated {
-		content.WriteString("Q\n")
-		if contentLimit > 0 && content.Len() > contentLimit {
-			return fmt.Errorf("%w: rich text appearance content limit exceeded", ErrStreamLimitExceeded)
-		}
-		return writeAnnotationRichDecorations(ctx, content, decorations.spans, "0 g\n", Identity(), contentLimit)
-	}
-	if contentLimit > 0 && content.Len() > contentLimit {
-		return fmt.Errorf("%w: rich text appearance content limit exceeded", ErrStreamLimitExceeded)
-	}
-	return ctx.Err()
-}
-
 // readRichLineCaption 读取直线富文本标题，共用字符编码及混合字体排版
 // 入参: ctx 取消上下文, page 所在页面, object 富文本, caption 标题位置
 // 返回: *annotationLineCaption 标题或空值, error 富文本、资源或字体错误
@@ -2387,46 +2427,6 @@ func (r *Reader) readRichLineCaption(ctx context.Context, page *Page, object Obj
 	}
 	caption.resources = resources
 	return caption, nil
-}
-
-// annotationNeedsShaping 判断文字是否需要字形组合、上下文替换或双向排列
-// 入参: text 原文
-// 返回: bool 是否需要整形
-func annotationNeedsShaping(text string) bool {
-	for _, c := range text {
-		if unicode.IsMark(c) || unicode.Is(unicode.Cf, c) || unicode.IsLetter(c) && !unicode.In(c, unicode.Latin, unicode.Greek, unicode.Cyrillic, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
-			return true
-		}
-	}
-	return false
-}
-
-// annotationParagraphRTL 按Unicode双向算法P2与P3确定段落方向，不计隔离区段内的强方向字符
-// 入参: text 段落原文
-// 返回: bool 是否从右向左
-func annotationParagraphRTL(text string) bool {
-	isolates := 0
-	for _, c := range text {
-		property, _ := bidi.LookupRune(c)
-		switch property.Class() {
-		case bidi.LRI, bidi.RLI, bidi.FSI:
-			isolates++
-			continue
-		case bidi.PDI:
-			isolates = max(0, isolates-1)
-			continue
-		}
-		if isolates != 0 {
-			continue
-		}
-		switch property.Class() {
-		case bidi.L:
-			return false
-		case bidi.R, bidi.AL:
-			return true
-		}
-	}
-	return false
 }
 
 // line 整形单行并验证簇与编码，不以缺省字形补齐缺字

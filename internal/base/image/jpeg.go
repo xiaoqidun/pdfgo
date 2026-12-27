@@ -530,6 +530,85 @@ func optimalJPEGHuffman(frequency [256]uint64) jpegHuffman {
 	return h
 }
 
+// consumeRestart 校验并消费扫描中的重启标记
+// 入参: r 位流读取器, data 完整JPEG数据, restart 预期重启序号
+// 返回: error 标记错误
+func consumeRestart(r *jpegEntropy, data []byte, restart byte) error {
+	r.unreadBytes()
+	r.n = 0
+	for r.pos+1 < len(data) && data[r.pos] == 0xff && data[r.pos+1] == 0xff {
+		r.pos++
+	}
+	if r.pos+2 > len(data) || data[r.pos] != 0xff || data[r.pos+1] != 0xd0+restart {
+		return fmt.Errorf("invalid JPEG restart marker")
+	}
+	r.pos += 2
+	return nil
+}
+
+// jpegQualityTables 读取扫描前的量化表与基线分量，保留表内原始顺序
+// 入参: ctx 取消上下文, data JPEG数据或扫描头
+// 返回: [4][64]uint16 量化表, []jpegQualityComponent 分量, bool 可安全比较
+func jpegQualityTables(ctx context.Context, data []byte) ([4][64]uint16, []jpegQualityComponent, bool) {
+	var tables [4][64]uint16
+	var components []jpegQualityComponent
+	if len(data) < 2 || data[0] != 255 || data[1] != 216 {
+		return tables, nil, false
+	}
+	for pos := 2; pos < len(data); {
+		if ctx.Err() != nil {
+			return tables, nil, false
+		}
+		if data[pos] != 255 {
+			return tables, nil, false
+		}
+		for pos < len(data) && data[pos] == 255 {
+			if pos&4095 == 0 && ctx.Err() != nil {
+				return tables, nil, false
+			}
+			pos++
+		}
+		if len(data)-pos < 3 {
+			return tables, nil, false
+		}
+		marker := data[pos]
+		length := int(binary.BigEndian.Uint16(data[pos+1:]))
+		if length < 2 || length > len(data)-pos-1 {
+			return tables, nil, false
+		}
+		value := data[pos+3 : pos+1+length]
+		switch marker {
+		case 0xdb:
+			for len(value) != 0 {
+				if len(value) < 65 || value[0] > 3 {
+					return tables, nil, false
+				}
+				for index, q := range value[1:65] {
+					if q == 0 {
+						return tables, nil, false
+					}
+					tables[value[0]][index] = uint16(q)
+				}
+				value = value[65:]
+			}
+		case 0xc0:
+			if components != nil || len(value) < 6 || value[0] != 8 || len(value) != 6+3*int(value[5]) {
+				return tables, nil, false
+			}
+			for index := 6; index < len(value); index += 3 {
+				if value[index+2] > 3 {
+					return tables, nil, false
+				}
+				components = append(components, jpegQualityComponent{value[index], value[index+2]})
+			}
+		case 0xda:
+			return tables, components, len(components) != 0
+		}
+		pos += 1 + length
+	}
+	return tables, components, len(components) != 0
+}
+
 // prepare 构造霍夫曼编解码索引与10位主查表
 // 返回: error 码表错误
 func (h *jpegHuffman) prepare() error {
@@ -704,22 +783,6 @@ func (r *jpegEntropy) symbol(h *jpegHuffman) (byte, error) {
 		}
 	}
 	return 0, fmt.Errorf("invalid JPEG Huffman code")
-}
-
-// consumeRestart 校验并消费扫描中的重启标记
-// 入参: r 位流读取器, data 完整JPEG数据, restart 预期重启序号
-// 返回: error 标记错误
-func consumeRestart(r *jpegEntropy, data []byte, restart byte) error {
-	r.unreadBytes()
-	r.n = 0
-	for r.pos+1 < len(data) && data[r.pos] == 0xff && data[r.pos+1] == 0xff {
-		r.pos++
-	}
-	if r.pos+2 > len(data) || data[r.pos] != 0xff || data[r.pos+1] != 0xd0+restart {
-		return fmt.Errorf("invalid JPEG restart marker")
-	}
-	r.pos += 2
-	return nil
 }
 
 // countFrequencies 无闭包遍历扫描系数并统计各霍夫曼表符号频数与附加位数
@@ -1016,67 +1079,4 @@ func (w *jpegBitWriter) flush() {
 		}
 	}
 	w.bits = 0
-}
-
-// jpegQualityTables 读取扫描前的量化表与基线分量，保留表内原始顺序
-// 入参: ctx 取消上下文, data JPEG数据或扫描头
-// 返回: [4][64]uint16 量化表, []jpegQualityComponent 分量, bool 可安全比较
-func jpegQualityTables(ctx context.Context, data []byte) ([4][64]uint16, []jpegQualityComponent, bool) {
-	var tables [4][64]uint16
-	var components []jpegQualityComponent
-	if len(data) < 2 || data[0] != 255 || data[1] != 216 {
-		return tables, nil, false
-	}
-	for pos := 2; pos < len(data); {
-		if ctx.Err() != nil {
-			return tables, nil, false
-		}
-		if data[pos] != 255 {
-			return tables, nil, false
-		}
-		for pos < len(data) && data[pos] == 255 {
-			if pos&4095 == 0 && ctx.Err() != nil {
-				return tables, nil, false
-			}
-			pos++
-		}
-		if len(data)-pos < 3 {
-			return tables, nil, false
-		}
-		marker := data[pos]
-		length := int(binary.BigEndian.Uint16(data[pos+1:]))
-		if length < 2 || length > len(data)-pos-1 {
-			return tables, nil, false
-		}
-		value := data[pos+3 : pos+1+length]
-		switch marker {
-		case 0xdb:
-			for len(value) != 0 {
-				if len(value) < 65 || value[0] > 3 {
-					return tables, nil, false
-				}
-				for index, q := range value[1:65] {
-					if q == 0 {
-						return tables, nil, false
-					}
-					tables[value[0]][index] = uint16(q)
-				}
-				value = value[65:]
-			}
-		case 0xc0:
-			if components != nil || len(value) < 6 || value[0] != 8 || len(value) != 6+3*int(value[5]) {
-				return tables, nil, false
-			}
-			for index := 6; index < len(value); index += 3 {
-				if value[index+2] > 3 {
-					return tables, nil, false
-				}
-				components = append(components, jpegQualityComponent{value[index], value[index+2]})
-			}
-		case 0xda:
-			return tables, components, len(components) != 0
-		}
-		pos += 1 + length
-	}
-	return tables, components, len(components) != 0
 }

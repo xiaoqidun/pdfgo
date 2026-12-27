@@ -405,7 +405,10 @@ func (r *Reader) optimizeJPXImage(ctx context.Context, stream *Stream, options C
 		if err != nil {
 			return stream, ctx.Err()
 		}
-		reduce, err := jpxReduction(ctx, data, code, size)
+		maxBytes, _ := effectiveStreamLimits(source.reader, source.Stream)
+		opts := source.jpxDecodeOptions(false, maxBytes)
+		opts.Workers = 1
+		reduce, err := jpxReductionWithOptions(ctx, data, code, size, opts)
 		if err != nil || reduce == 0 {
 			return stream, ctx.Err()
 		}

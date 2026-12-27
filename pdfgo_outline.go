@@ -84,6 +84,44 @@ type ChoiceField struct {
 	MultiSelect bool
 }
 
+// destinationParameterCount 返回标准显式目标的参数数量
+// 入参: mode 目标模式
+// 返回: int 参数数量, bool 是否为标准模式
+func destinationParameterCount(mode Name) (int, bool) {
+	switch mode {
+	case "Fit", "FitB":
+		return 0, true
+	case "FitH", "FitV", "FitBH", "FitBV":
+		return 1, true
+	case "XYZ":
+		return 3, true
+	case "FitR":
+		return 4, true
+	}
+	return 0, false
+}
+
+// destinationRectangle 检查目标矩形的有限坐标和正面积
+// 入参: box 目标矩形
+// 返回: bool 范围是否有效
+func destinationRectangle(box Rectangle) bool {
+	return destinationFinite(box.XMin) && destinationFinite(box.YMin) && destinationFinite(box.XMax) && destinationFinite(box.YMax) && box.XMax > box.XMin && box.YMax > box.YMin && destinationFinite(box.XMax-box.XMin) && destinationFinite(box.YMax-box.YMin)
+}
+
+// destinationFinite 检查目标计算数值是否有限
+// 入参: value 数值
+// 返回: bool 是否为有限值
+func destinationFinite(value float64) bool {
+	return !math.IsNaN(value) && !math.IsInf(value, 0)
+}
+
+// newTextStringBudget 创建受流解压上限和十六兆字节双重约束的文本解码预算
+// 入参: reader 关联阅读器
+// 返回: textStringBudget 文本解码预算
+func newTextStringBudget(reader *Reader) textStringBudget {
+	return textStringBudget{limit: int64(annotationRichContentLimit(reader))}
+}
+
 // WalkOutlines 按先序访问文档目录，包括折叠节点的子项，不限制层级
 // 配置Warning时跳过损坏、循环或格式异常的目录根及目录项，保留可访问条目并记录诊断
 // 入参: ctx 取消上下文, visit 零基层级和目录项的访问函数
@@ -298,37 +336,6 @@ func (r *Reader) WalkOutlines(ctx context.Context, visit func(int, OutlineItem) 
 		stack = append(stack, entry{dict["Next"], next.level}, entry{dict["First"], next.level + 1})
 	}
 	return ctx.Err()
-}
-
-// destinationParameterCount 返回标准显式目标的参数数量
-// 入参: mode 目标模式
-// 返回: int 参数数量, bool 是否为标准模式
-func destinationParameterCount(mode Name) (int, bool) {
-	switch mode {
-	case "Fit", "FitB":
-		return 0, true
-	case "FitH", "FitV", "FitBH", "FitBV":
-		return 1, true
-	case "XYZ":
-		return 3, true
-	case "FitR":
-		return 4, true
-	}
-	return 0, false
-}
-
-// destinationRectangle 检查目标矩形的有限坐标和正面积
-// 入参: box 目标矩形
-// 返回: bool 范围是否有效
-func destinationRectangle(box Rectangle) bool {
-	return destinationFinite(box.XMin) && destinationFinite(box.YMin) && destinationFinite(box.XMax) && destinationFinite(box.YMax) && box.XMax > box.XMin && box.YMax > box.YMin && destinationFinite(box.XMax-box.XMin) && destinationFinite(box.YMax-box.YMin)
-}
-
-// destinationFinite 检查目标计算数值是否有限
-// 入参: value 数值
-// 返回: bool 是否为有限值
-func destinationFinite(value float64) bool {
-	return !math.IsNaN(value) && !math.IsInf(value, 0)
 }
 
 // Transform 变换已解析的目标坐标，保留空坐标和缩放语义
@@ -1459,13 +1466,6 @@ func (r *Reader) catalogDictionary() (Dictionary, error) {
 		return nil, fmt.Errorf("invalid catalog")
 	}
 	return catalog, nil
-}
-
-// newTextStringBudget 创建受流解压上限和十六兆字节双重约束的文本解码预算
-// 入参: reader 关联阅读器
-// 返回: textStringBudget 文本解码预算
-func newTextStringBudget(reader *Reader) textStringBudget {
-	return textStringBudget{limit: int64(annotationRichContentLimit(reader))}
 }
 
 // consume 累计逻辑文本字节数，超过上限时返回超限错误

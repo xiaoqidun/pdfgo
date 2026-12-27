@@ -307,6 +307,9 @@ func compactCFF(ctx context.Context, data []byte, glyphs []uint16, isCID bool) (
 				return data, nil
 			}
 		}
+		if os2, err := fontTable(data, "OS/2"); err == nil && len(os2) >= 10 && binary.BigEndian.Uint16(os2[8:])&0x100 != 0 {
+			return data, nil
+		}
 		table, err := fontTable(data, "CFF ")
 		if err != nil || len(table) < 4 {
 			return data, nil
@@ -429,6 +432,7 @@ func (r *Reader) optimizationFontUpdates(ctx context.Context, glyphs map[Referen
 			wr := r.workerReader(sharedWarning)
 			go func() {
 				defer wg.Done()
+				defer wr.clearSecurityKey()
 				for idx := range jobs {
 					if err := workCtx.Err(); err != nil {
 						results[idx].err = err

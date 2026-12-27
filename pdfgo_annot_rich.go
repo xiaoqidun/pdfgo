@@ -195,227 +195,6 @@ type annotationRichVerticalDecoration struct {
 	x, y, height, size float64
 }
 
-// readAnnotationRich 读取PDF文本编码的富文本XML，保留段落和行内样式
-// 入参: ctx 取消上下文, object 富文本对象, defaults 默认样式字符串, align 默认对齐
-// 返回: []annotationRichParagraph 段落, error XML、样式、超限、引用或取消错误
-func (r *Reader) readAnnotationRich(ctx context.Context, object Object, defaults Object, align int) ([]annotationRichParagraph, error) {
-	text, err := r.annotationTextString(ctx, object)
-	if err != nil {
-		return nil, err
-	}
-	style := annotationRichStyle{align: align}
-	if defaults != nil {
-		value, err := r.readAnnotationText(ctx, Annotation{Dictionary: Dictionary{"DS": defaults}}, "DS", nil)
-		if err != nil {
-			return nil, err
-		}
-		if len(value) > annotationRichContentLimit(r) {
-			return nil, fmt.Errorf("%w: rich text default style limit exceeded", ErrStreamLimitExceeded)
-		}
-		style, err = annotationRichCSSStyle(ctx, style, style, value)
-		if err != nil {
-			return nil, err
-		}
-	}
-	decoder := xml.NewDecoder(&contextInput{ctx: ctx, reader: strings.NewReader(text)})
-	decoder.CharsetReader = func(charset string, input io.Reader) (io.Reader, error) {
-		switch strings.ToLower(charset) {
-		case "utf-16", "utf-16be", "utf-16le", "us-ascii":
-			return input, nil
-		default:
-			return nil, &UnsupportedError{Feature: "rich text XML encoding " + charset}
-		}
-	}
-	var stack []annotationRichStyle
-	var paragraphs []annotationRichParagraph
-	paragraph := -1
-	nodes, steps := 0, 0
-	root, closed := false, false
-	for {
-		if steps&255 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		steps++
-		token, err := decoder.Token()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			if canceled := ctx.Err(); canceled != nil {
-				return nil, canceled
-			}
-			return nil, fmt.Errorf("invalid rich text XML: %w", err)
-		}
-		switch token := token.(type) {
-		case xml.StartElement:
-			if closed {
-				return nil, fmt.Errorf("invalid rich text document structure")
-			}
-			if len(stack) >= maxAnnotationRichDepth {
-				return nil, fmt.Errorf("%w: rich text nesting depth limit exceeded", ErrStreamLimitExceeded)
-			}
-			if nodes+1+len(token.Attr) > maxAnnotationRichNodes {
-				return nil, fmt.Errorf("%w: rich text node limit exceeded", ErrStreamLimitExceeded)
-			}
-			nodes += 1 + len(token.Attr)
-			if token.Name.Space != "http://www.w3.org/1999/xhtml" {
-				return nil, fmt.Errorf("invalid rich text element namespace")
-			}
-			current := style
-			if len(stack) != 0 {
-				current = stack[len(stack)-1]
-			}
-			parent := current
-			if len(stack) == 0 {
-				parent.rise = 0
-			} else {
-				current.decoration = 0
-			}
-			switch token.Name.Local {
-			case "body":
-				if root || len(stack) != 0 {
-					return nil, fmt.Errorf("invalid rich text root")
-				}
-				root = true
-			case "p":
-				if len(stack) != 1 {
-					return nil, fmt.Errorf("invalid rich text paragraph nesting")
-				}
-			case "b":
-				current.weight = 700
-			case "i":
-				italic := true
-				current.italic = &italic
-			case "span":
-			default:
-				return nil, &UnsupportedError{Feature: "rich text element " + token.Name.Local}
-			}
-			if !root {
-				return nil, fmt.Errorf("missing rich text body")
-			}
-			for _, attr := range token.Attr {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				switch {
-				case attr.Name.Space == "" && attr.Name.Local == "style":
-					current, err = annotationRichCSSStyle(ctx, parent, current, attr.Value)
-					if err != nil {
-						return nil, err
-					}
-				case attr.Name.Space == "" && attr.Name.Local == "dir":
-					if strings.EqualFold(attr.Value, "rtl") {
-						return nil, &UnsupportedError{Feature: "rich text direction rtl"}
-					}
-					if !strings.EqualFold(attr.Value, "ltr") {
-						return nil, fmt.Errorf("invalid rich text direction")
-					}
-				case attr.Name.Space == "xmlns" || attr.Name.Local == "xmlns", (attr.Name.Space == "http://www.xfa.org/schema/xfa-data/1.0/" || attr.Name.Space == "http://www.xfa.org/schema/xfa-data/1.0") && (attr.Name.Local == "contentType" || attr.Name.Local == "APIVersion" || attr.Name.Local == "spec"):
-				default:
-					return nil, &UnsupportedError{Feature: "rich text attribute " + attr.Name.Local}
-				}
-			}
-			if current.decoration != 0 {
-				depth := 1
-				if current.decorations != nil {
-					depth = current.decorations.depth + 1
-				}
-				if depth > maxAnnotationRichDecorations {
-					return nil, fmt.Errorf("%w: rich text decoration depth limit exceeded", ErrStreamLimitExceeded)
-				}
-				current.decorations = &annotationRichDecoration{parent: current.decorations, kind: current.decoration, size: current.size, color: current.color, rise: current.rise, depth: depth}
-			}
-			if token.Name.Local == "p" {
-				paragraphs = append(paragraphs, annotationRichParagraph{style: current})
-				paragraph = len(paragraphs) - 1
-			}
-			stack = append(stack, current)
-		case xml.EndElement:
-			if len(stack) == 0 {
-				return nil, fmt.Errorf("invalid rich text closing element")
-			}
-			if token.Name.Local == "p" {
-				paragraph = -1
-			}
-			stack = stack[:len(stack)-1]
-			closed = len(stack) == 0
-		case xml.CharData:
-			if len(stack) == 0 {
-				if strings.TrimSpace(string(token)) != "" {
-					return nil, fmt.Errorf("rich text outside body")
-				}
-				continue
-			}
-			if paragraph < 0 {
-				if strings.Trim(string(token), " \t\r\n") == "" {
-					continue
-				}
-				if nodes >= maxAnnotationRichNodes {
-					return nil, fmt.Errorf("%w: rich text node limit exceeded", ErrStreamLimitExceeded)
-				}
-				nodes++
-				paragraphs = append(paragraphs, annotationRichParagraph{style: stack[0]})
-				paragraph = len(paragraphs) - 1
-			}
-			p := &paragraphs[paragraph]
-			var normalized strings.Builder
-			space := len(p.runs) == 0
-			if !space {
-				space = strings.HasSuffix(p.runs[len(p.runs)-1].text, " ")
-			}
-			check := 0
-			for index, ch := range string(token) {
-				if index >= check {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-					check = index + 256
-				}
-				if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
-					if !space {
-						normalized.WriteByte(' ')
-					}
-					space = true
-				} else {
-					normalized.WriteRune(ch)
-					space = false
-				}
-			}
-			if normalized.Len() != 0 {
-				if nodes >= maxAnnotationRichNodes {
-					return nil, fmt.Errorf("%w: rich text node limit exceeded", ErrStreamLimitExceeded)
-				}
-				nodes++
-				p.runs = append(p.runs, annotationRichRun{normalized.String(), stack[len(stack)-1]})
-			}
-		case xml.Directive:
-			return nil, &UnsupportedError{Feature: "rich text XML directive"}
-		}
-	}
-	if !root || !closed || len(stack) != 0 {
-		return nil, fmt.Errorf("incomplete rich text body")
-	}
-	for i := range paragraphs {
-		if i&255 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		runs := paragraphs[i].runs
-		for len(runs) != 0 {
-			runs[len(runs)-1].text = strings.TrimRight(runs[len(runs)-1].text, " ")
-			if runs[len(runs)-1].text != "" {
-				break
-			}
-			runs = runs[:len(runs)-1]
-		}
-		paragraphs[i].runs = runs
-	}
-	return paragraphs, ctx.Err()
-}
-
 // annotationRichCSSStyle 将CSS声明应用到元素样式，inherit取父元素而非前一条声明
 // 入参: ctx 取消上下文, parent 父元素样式, style 当前元素样式, text CSS声明
 // 返回: annotationRichStyle 当前样式, error 属性、数值、超限或取消错误
@@ -949,47 +728,6 @@ func writeAnnotationRichDecorations(ctx context.Context, content *strings.Builde
 	return nil
 }
 
-// add 在取消上下文和片段上限内收集并合并同一来源的连续装饰，横向范围包括适用的字词间距
-// 入参: ctx 取消上下文, glyph 字符, state 文字状态, size 默认字号, x 起点, y 基线, width 推进量
-// 返回: error 取消或装饰数量超限错误
-func (d *annotationRichDecorations) add(ctx context.Context, glyph annotationRichGlyph, state graphicsState, size, x, y, width float64) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if annotationRichSize(glyph, size) == 0 || width == 0 {
-		return nil
-	}
-	start := len(d.spans)
-	for origin := glyph.style.decorations; origin != nil; origin = origin.parent {
-		fontSize := size
-		if origin.size != nil {
-			fontSize = *origin.size
-		}
-		if fontSize != 0 {
-			baseline := y + state.readExtra().rise + origin.rise
-			if index, ok := d.last[origin]; ok {
-				previous := &d.spans[index]
-				if previous.y == baseline && previous.size == fontSize && previous.x+previous.width == x && previous.width*width > 0 {
-					previous.width += width
-					continue
-				}
-			}
-			if len(d.spans) >= maxAnnotationRichDecorationSpans {
-				return fmt.Errorf("%w: rich text decoration span limit exceeded", ErrStreamLimitExceeded)
-			}
-			d.spans = append(d.spans, annotationRichDecorationSpan{origin, x, baseline, width, fontSize})
-		}
-	}
-	slices.Reverse(d.spans[start:])
-	if len(d.spans) != start && d.last == nil {
-		d.last = make(map[*annotationRichDecoration]int)
-	}
-	for i := start; i < len(d.spans); i++ {
-		d.last[d.spans[i].origin] = i
-	}
-	return nil
-}
-
 // annotationRichStretchRank 为缺失宽度选择替代字体，窄类先向窄侧、宽类先向宽侧查找
 // 入参: wanted 请求宽度, actual 可用宽度
 // 返回: int 匹配优先级，数值越小越优先
@@ -1100,6 +838,590 @@ func annotationRichStandardName(family string, weight int, italic bool) string {
 		return bold
 	}
 	return regular
+}
+
+// annotationRichGlyphs 按富文本样式选择源编码，分格可保留零字号字符的位置
+// 入参: ctx 取消上下文, fonts 字体选择器, paragraphs 富文本, keepZero 是否保留零字号字符
+// 返回: [][]annotationRichGlyph 段落字符, error 字体、编码或布局错误
+func annotationRichGlyphs(ctx context.Context, fonts *annotationRichFonts, paragraphs []annotationRichParagraph, keepZero bool) ([][]annotationRichGlyph, error) {
+	glyphs := make([][]annotationRichGlyph, len(paragraphs))
+	selections := make(map[annotationRichStyleKey]*annotationRichFontSelection)
+	for i := range paragraphs {
+		capacity := 0
+		for _, run := range paragraphs[i].runs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if keepZero || run.style.size == nil || *run.style.size != 0 {
+				capacity += min(annotationRichGlyphCapacity-capacity, utf8.RuneCountInString(run.text))
+			}
+			if capacity == annotationRichGlyphCapacity {
+				break
+			}
+		}
+		if capacity != 0 {
+			glyphs[i] = make([]annotationRichGlyph, 0, capacity)
+		}
+		for j := range paragraphs[i].runs {
+			run := &paragraphs[i].runs[j]
+			zero := run.style.size != nil && *run.style.size == 0
+			if zero && !keepZero {
+				continue
+			}
+			start := len(glyphs[i])
+			key := annotationRichStyleKey{length: len(run.style.families), weight: run.style.weight, stretch: run.style.stretch}
+			if key.length != 0 {
+				key.first = &run.style.families[0]
+			}
+			if run.style.italic != nil {
+				if *run.style.italic {
+					key.italic = 2
+				} else {
+					key.italic = 1
+				}
+			}
+			selection := selections[key]
+			if selection == nil {
+				selection = &annotationRichFontSelection{source: fonts, style: &run.style}
+				if len(selections) < 256 {
+					selections[key] = selection
+				}
+			}
+			if !zero && annotationNeedsShaping(run.text) {
+				return nil, &UnsupportedError{Feature: "generated complex-script rich text"}
+			}
+			for _, ch := range run.text {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if zero {
+					glyphs[i] = append(glyphs[i], annotationRichGlyph{letter: annotationLetter{text: ch}, style: &run.style})
+					continue
+				}
+				font, letter, err := selection.letter(ch)
+				if err != nil {
+					if keepZero || isFatalReaderError(err) {
+						return nil, err
+					}
+					font, letters, err := fonts.selectText(run.style, run.text)
+					if err != nil {
+						return nil, err
+					}
+					glyphs[i] = glyphs[i][:start]
+					for _, letter := range letters {
+						glyphs[i] = append(glyphs[i], annotationRichGlyph{letter, font, &run.style})
+					}
+					break
+				}
+				glyphs[i] = append(glyphs[i], annotationRichGlyph{letter, font, &run.style})
+			}
+		}
+	}
+	return glyphs, nil
+}
+
+// writeAnnotationRichHorizontalRun 在横排行内定位文字，竖排字体按原点向量逐字补偿并检查内容流上限
+// 入参: ctx 取消上下文, content 内容, glyphs 字符, state 默认状态, defaults 默认操作, matrix 定位矩阵, size 默认字号, x 横坐标, y 基线, contentLimit 内容流字节上限
+// 返回: error 度量、超限或取消错误
+func writeAnnotationRichHorizontalRun(ctx context.Context, content *strings.Builder, glyphs []annotationRichGlyph, state graphicsState, defaults string, matrix Matrix, size, x, y float64, contentLimit int) error {
+	if !glyphs[0].font.font.Vertical {
+		return writeAnnotationRichRun(ctx, content, glyphs, state, defaults, matrix, size, x, y, contentLimit)
+	}
+	for i, glyph := range glyphs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if glyph.letter.vertical == nil {
+			return fmt.Errorf("missing vertical rich text metrics")
+		}
+		n := annotationRichSize(glyph, size) / 1000
+		origin := glyph.letter.vertical.Origin
+		ex := state.readExtra()
+		var err error
+		if i == 0 {
+			err = writeAnnotationRichRun(ctx, content, glyphs[i:i+1], state, defaults, matrix, size, x+origin.X*n*ex.hscale, y+origin.Y*n, contentLimit)
+		} else {
+			err = writeAnnotationRichCodesLimited(ctx, content, glyphs[i:i+1], matrix, x+origin.X*n*ex.hscale, y+origin.Y*n, contentLimit)
+		}
+		if err != nil {
+			return err
+		}
+		x += annotationRichAdvance(glyph, state, size, true)
+	}
+	return ctx.Err()
+}
+
+// writeAnnotationRichRun 在内容流字节上限内写入同一字体及样式的字符，保留原始编码和默认外观状态
+// 入参: ctx 取消上下文, content 内容, glyphs 字符, state 默认状态, defaults 默认操作, matrix 定位矩阵, size 默认字号, x 横坐标, y 基线, contentLimit 内容流字节上限
+// 返回: error 定位、超限或取消错误
+func writeAnnotationRichRun(ctx context.Context, content *strings.Builder, glyphs []annotationRichGlyph, state graphicsState, defaults string, matrix Matrix, size, x, y float64, contentLimit int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	glyph := glyphs[0]
+	fontSize := annotationRichSize(glyph, size)
+	rise := state.readExtra().rise + glyph.style.rise
+	if !finiteFloats([]float64{fontSize, rise}) {
+		return fmt.Errorf("rich text state exceeds coordinate range")
+	}
+	content.WriteString("0 g 0 G 1 w [] 0 d\n" + defaults)
+	fmt.Fprintf(content, "/%s ", escapeAnnotationName(glyph.font.name))
+	writeAnnotationOperation(content, "Tf", fontSize)
+	writeAnnotationOperation(content, "Ts", rise)
+	if glyph.style.color != nil {
+		color := glyph.style.color
+		writeAnnotationOperation(content, "rg", color[0], color[1], color[2])
+	}
+	if contentLimit > 0 && content.Len() > contentLimit {
+		return fmt.Errorf("%w: rich text appearance content limit exceeded", ErrStreamLimitExceeded)
+	}
+	return writeAnnotationRichCodesLimited(ctx, content, glyphs, matrix, x, y, contentLimit)
+}
+
+// writeAnnotationRichCodesLimited 在内容流字节上限内写入文字位置和原始编码
+// 入参: ctx 取消上下文, content 内容, glyphs 字符, matrix 定位矩阵, x 横坐标, y 基线, contentLimit 内容流字节上限
+// 返回: error 定位、超限或取消错误
+func writeAnnotationRichCodesLimited(ctx context.Context, content *strings.Builder, glyphs []annotationRichGlyph, matrix Matrix, x, y float64, contentLimit int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := writeAnnotationTextMatrix(content, matrix, x, y); err != nil {
+		return err
+	}
+	content.WriteByte('<')
+	for i, current := range glyphs {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if contentLimit > 0 && content.Len() > contentLimit {
+				return fmt.Errorf("%w: rich text appearance content limit exceeded", ErrStreamLimitExceeded)
+			}
+		}
+		fmt.Fprintf(content, "%x", current.letter.code)
+	}
+	content.WriteString("> Tj\n")
+	if contentLimit > 0 && content.Len() > contentLimit {
+		return fmt.Errorf("%w: rich text appearance content limit exceeded", ErrStreamLimitExceeded)
+	}
+	return nil
+}
+
+// annotationRichSize 读取字符的显式字号或默认外观字号
+// 入参: glyph 字符, size 默认字号
+// 返回: float64 字号
+func annotationRichSize(glyph annotationRichGlyph, size float64) float64 {
+	if glyph.style.size != nil {
+		return *glyph.style.size
+	}
+	return size
+}
+
+// annotationRichAdvance 计算混合字号字符推进量，行末不计额外间距
+// 入参: glyph 字符, state 文字状态, size 默认字号, following 后续是否有字符
+// 返回: float64 推进量
+func annotationRichAdvance(glyph annotationRichGlyph, state graphicsState, size float64, following bool) float64 {
+	ex := state.readExtra()
+	advance := glyph.letter.width / 1000 * annotationRichSize(glyph, size)
+	if following {
+		advance += ex.spacing
+		if glyph.letter.word {
+			advance += ex.wordSpacing
+		}
+	}
+	return advance * ex.hscale
+}
+
+// annotationRichLayout 按段落、词边界及混合字号计算排版行
+// 入参: ctx 取消上下文, paragraphs 段落字符, styles 段落样式, state 文字状态, size 默认字号, width 行宽, multiline 是否折行
+// 返回: []annotationRichLine 排版行, float64 总高度, error 度量、超限或取消错误
+func annotationRichLayout(ctx context.Context, paragraphs [][]annotationRichGlyph, styles []annotationRichParagraph, state graphicsState, size, width float64, multiline bool) ([]annotationRichLine, float64, error) {
+	var lines []annotationRichLine
+	for p, glyphs := range paragraphs {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		start, lastBreak, advance := 0, -1, 0.0
+		for i := 0; i < len(glyphs); i++ {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+			next := annotationRichAdvance(glyphs[i], state, size, false)
+			if i > start {
+				next += annotationRichAdvance(glyphs[i-1], state, size, true) - annotationRichAdvance(glyphs[i-1], state, size, false)
+			}
+			if multiline && advance+next > width && i > start {
+				end := i
+				if lastBreak >= start {
+					end = lastBreak + 1
+				}
+				lineEnd := end
+				for lineEnd > start && glyphs[lineEnd-1].letter.text == ' ' {
+					if err := ctx.Err(); err != nil {
+						return nil, 0, err
+					}
+					lineEnd--
+				}
+				if len(lines) >= maxAnnotationRichLines {
+					return nil, 0, fmt.Errorf("%w: rich text line limit exceeded", ErrStreamLimitExceeded)
+				}
+				lines = append(lines, annotationRichLine{glyphs: glyphs[start:lineEnd], style: &styles[p].style})
+				for end < len(glyphs) && glyphs[end].letter.text == ' ' {
+					if err := ctx.Err(); err != nil {
+						return nil, 0, err
+					}
+					end++
+				}
+				start, lastBreak, advance, i = end, -1, 0, end-1
+				continue
+			}
+			advance += next
+			if glyphs[i].letter.text == ' ' {
+				lastBreak = i
+			}
+		}
+		if len(lines) >= maxAnnotationRichLines {
+			return nil, 0, fmt.Errorf("%w: rich text line limit exceeded", ErrStreamLimitExceeded)
+		}
+		lines = append(lines, annotationRichLine{glyphs: glyphs[start:], style: &styles[p].style})
+	}
+	ex := state.readExtra()
+	total := 0.0
+	for i := range lines {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		line := &lines[i]
+		largest := size
+		if line.style.size != nil {
+			largest = *line.style.size
+		}
+		if len(line.glyphs) != 0 {
+			largest = 0
+		}
+		for j, glyph := range line.glyphs {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+			n := annotationRichSize(glyph, size)
+			largest = max(largest, n)
+			line.width += annotationRichAdvance(glyph, state, size, j+1 < len(line.glyphs))
+			if n == 0 {
+				continue
+			}
+			ascent, descent := .8*n, -.2*n
+			if box := glyph.font.font.BoundingBox; box != nil && box.YMin < box.YMax {
+				ascent, descent = box.YMax*n/1000, box.YMin*n/1000
+			}
+			line.ascent = max(line.ascent, ascent+ex.rise+glyph.style.rise)
+			line.descent = min(line.descent, descent+ex.rise+glyph.style.rise)
+		}
+		if len(line.glyphs) == 0 {
+			line.ascent, line.descent = .8*largest, -.2*largest
+		}
+		line.advance = max(line.ascent-line.descent, largest*1.2)
+		if ex.leading > 0 {
+			line.advance = max(line.ascent-line.descent, ex.leading)
+		}
+		total += line.advance
+		if i+1 == len(lines) {
+			total += line.ascent - line.descent - line.advance
+		}
+		for _, n := range []float64{line.width, line.ascent, line.descent, line.advance, total} {
+			if math.IsNaN(n) || math.IsInf(n, 0) {
+				return nil, 0, fmt.Errorf("rich text dimensions overflow")
+			}
+		}
+	}
+	return lines, total, ctx.Err()
+}
+
+// annotationRichVerticalBounds 计算原字体的竖排边界，横排字体按正立字框置入单元
+// 入参: glyph 字符, state 默认文字状态, size 默认字号, pen 列内位置
+// 返回: Rectangle 字形边界, float64 推进量, Point 横排字体定位补偿, error 度量错误
+func annotationRichVerticalBounds(glyph annotationRichGlyph, state graphicsState, size, pen float64) (Rectangle, float64, Point, error) {
+	n := annotationRichSize(glyph, size)
+	if n == 0 {
+		return Rectangle{}, 0, Point{}, nil
+	}
+	state = state.detach()
+	ex := state.editExtra()
+	state.font, ex.rise = glyph.font.font, ex.rise+glyph.style.rise
+	letter := glyph.letter
+	var offset Point
+	if !state.font.Vertical {
+		box := Rectangle{0, -200, letter.width, 800}
+		if b := state.font.BoundingBox; b != nil && b.XMin < b.XMax && b.YMin < b.YMax {
+			box = *b
+		}
+		metrics := VerticalMetrics{Origin: Point{(box.XMin + box.XMax) / 2, box.YMax}, Advance: -max(1000, box.YMax-box.YMin)}
+		letter.vertical = &metrics
+		offset = Point{-metrics.Origin.X * n * ex.hscale / 1000, -metrics.Origin.Y * n / 1000}
+	}
+	box, advance, err := annotationVerticalBounds(letter, state, n, pen)
+	return box, advance, offset, err
+}
+
+// readAnnotationRich 读取PDF文本编码的富文本XML，保留段落和行内样式
+// 入参: ctx 取消上下文, object 富文本对象, defaults 默认样式字符串, align 默认对齐
+// 返回: []annotationRichParagraph 段落, error XML、样式、超限、引用或取消错误
+func (r *Reader) readAnnotationRich(ctx context.Context, object Object, defaults Object, align int) ([]annotationRichParagraph, error) {
+	text, err := r.annotationTextString(ctx, object)
+	if err != nil {
+		return nil, err
+	}
+	style := annotationRichStyle{align: align}
+	if defaults != nil {
+		value, err := r.readAnnotationText(ctx, Annotation{Dictionary: Dictionary{"DS": defaults}}, "DS", nil)
+		if err != nil {
+			return nil, err
+		}
+		if len(value) > annotationRichContentLimit(r) {
+			return nil, fmt.Errorf("%w: rich text default style limit exceeded", ErrStreamLimitExceeded)
+		}
+		style, err = annotationRichCSSStyle(ctx, style, style, value)
+		if err != nil {
+			return nil, err
+		}
+	}
+	decoder := xml.NewDecoder(&contextInput{ctx: ctx, reader: strings.NewReader(text)})
+	decoder.CharsetReader = func(charset string, input io.Reader) (io.Reader, error) {
+		switch strings.ToLower(charset) {
+		case "utf-16", "utf-16be", "utf-16le", "us-ascii":
+			return input, nil
+		default:
+			return nil, &UnsupportedError{Feature: "rich text XML encoding " + charset}
+		}
+	}
+	var stack []annotationRichStyle
+	var paragraphs []annotationRichParagraph
+	paragraph := -1
+	nodes, steps := 0, 0
+	root, closed := false, false
+	for {
+		if steps&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		steps++
+		token, err := decoder.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			if canceled := ctx.Err(); canceled != nil {
+				return nil, canceled
+			}
+			return nil, fmt.Errorf("invalid rich text XML: %w", err)
+		}
+		switch token := token.(type) {
+		case xml.StartElement:
+			if closed {
+				return nil, fmt.Errorf("invalid rich text document structure")
+			}
+			if len(stack) >= maxAnnotationRichDepth {
+				return nil, fmt.Errorf("%w: rich text nesting depth limit exceeded", ErrStreamLimitExceeded)
+			}
+			if nodes+1+len(token.Attr) > maxAnnotationRichNodes {
+				return nil, fmt.Errorf("%w: rich text node limit exceeded", ErrStreamLimitExceeded)
+			}
+			nodes += 1 + len(token.Attr)
+			if token.Name.Space != "http://www.w3.org/1999/xhtml" {
+				return nil, fmt.Errorf("invalid rich text element namespace")
+			}
+			current := style
+			if len(stack) != 0 {
+				current = stack[len(stack)-1]
+			}
+			parent := current
+			if len(stack) == 0 {
+				parent.rise = 0
+			} else {
+				current.decoration = 0
+			}
+			switch token.Name.Local {
+			case "body":
+				if root || len(stack) != 0 {
+					return nil, fmt.Errorf("invalid rich text root")
+				}
+				root = true
+			case "p":
+				if len(stack) != 1 {
+					return nil, fmt.Errorf("invalid rich text paragraph nesting")
+				}
+			case "b":
+				current.weight = 700
+			case "i":
+				italic := true
+				current.italic = &italic
+			case "span":
+			default:
+				return nil, &UnsupportedError{Feature: "rich text element " + token.Name.Local}
+			}
+			if !root {
+				return nil, fmt.Errorf("missing rich text body")
+			}
+			for _, attr := range token.Attr {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				switch {
+				case attr.Name.Space == "" && attr.Name.Local == "style":
+					current, err = annotationRichCSSStyle(ctx, parent, current, attr.Value)
+					if err != nil {
+						return nil, err
+					}
+				case attr.Name.Space == "" && attr.Name.Local == "dir":
+					if strings.EqualFold(attr.Value, "rtl") {
+						return nil, &UnsupportedError{Feature: "rich text direction rtl"}
+					}
+					if !strings.EqualFold(attr.Value, "ltr") {
+						return nil, fmt.Errorf("invalid rich text direction")
+					}
+				case attr.Name.Space == "xmlns" || attr.Name.Local == "xmlns", (attr.Name.Space == "http://www.xfa.org/schema/xfa-data/1.0/" || attr.Name.Space == "http://www.xfa.org/schema/xfa-data/1.0") && (attr.Name.Local == "contentType" || attr.Name.Local == "APIVersion" || attr.Name.Local == "spec"):
+				default:
+					return nil, &UnsupportedError{Feature: "rich text attribute " + attr.Name.Local}
+				}
+			}
+			if current.decoration != 0 {
+				depth := 1
+				if current.decorations != nil {
+					depth = current.decorations.depth + 1
+				}
+				if depth > maxAnnotationRichDecorations {
+					return nil, fmt.Errorf("%w: rich text decoration depth limit exceeded", ErrStreamLimitExceeded)
+				}
+				current.decorations = &annotationRichDecoration{parent: current.decorations, kind: current.decoration, size: current.size, color: current.color, rise: current.rise, depth: depth}
+			}
+			if token.Name.Local == "p" {
+				paragraphs = append(paragraphs, annotationRichParagraph{style: current})
+				paragraph = len(paragraphs) - 1
+			}
+			stack = append(stack, current)
+		case xml.EndElement:
+			if len(stack) == 0 {
+				return nil, fmt.Errorf("invalid rich text closing element")
+			}
+			if token.Name.Local == "p" {
+				paragraph = -1
+			}
+			stack = stack[:len(stack)-1]
+			closed = len(stack) == 0
+		case xml.CharData:
+			if len(stack) == 0 {
+				if strings.TrimSpace(string(token)) != "" {
+					return nil, fmt.Errorf("rich text outside body")
+				}
+				continue
+			}
+			if paragraph < 0 {
+				if strings.Trim(string(token), " \t\r\n") == "" {
+					continue
+				}
+				if nodes >= maxAnnotationRichNodes {
+					return nil, fmt.Errorf("%w: rich text node limit exceeded", ErrStreamLimitExceeded)
+				}
+				nodes++
+				paragraphs = append(paragraphs, annotationRichParagraph{style: stack[0]})
+				paragraph = len(paragraphs) - 1
+			}
+			p := &paragraphs[paragraph]
+			var normalized strings.Builder
+			space := len(p.runs) == 0
+			if !space {
+				space = strings.HasSuffix(p.runs[len(p.runs)-1].text, " ")
+			}
+			check := 0
+			for index, ch := range string(token) {
+				if index >= check {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					check = index + 256
+				}
+				if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+					if !space {
+						normalized.WriteByte(' ')
+					}
+					space = true
+				} else {
+					normalized.WriteRune(ch)
+					space = false
+				}
+			}
+			if normalized.Len() != 0 {
+				if nodes >= maxAnnotationRichNodes {
+					return nil, fmt.Errorf("%w: rich text node limit exceeded", ErrStreamLimitExceeded)
+				}
+				nodes++
+				p.runs = append(p.runs, annotationRichRun{normalized.String(), stack[len(stack)-1]})
+			}
+		case xml.Directive:
+			return nil, &UnsupportedError{Feature: "rich text XML directive"}
+		}
+	}
+	if !root || !closed || len(stack) != 0 {
+		return nil, fmt.Errorf("incomplete rich text body")
+	}
+	for i := range paragraphs {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		runs := paragraphs[i].runs
+		for len(runs) != 0 {
+			runs[len(runs)-1].text = strings.TrimRight(runs[len(runs)-1].text, " ")
+			if runs[len(runs)-1].text != "" {
+				break
+			}
+			runs = runs[:len(runs)-1]
+		}
+		paragraphs[i].runs = runs
+	}
+	return paragraphs, ctx.Err()
+}
+
+// add 在取消上下文和片段上限内收集并合并同一来源的连续装饰，横向范围包括适用的字词间距
+// 入参: ctx 取消上下文, glyph 字符, state 文字状态, size 默认字号, x 起点, y 基线, width 推进量
+// 返回: error 取消或装饰数量超限错误
+func (d *annotationRichDecorations) add(ctx context.Context, glyph annotationRichGlyph, state graphicsState, size, x, y, width float64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if annotationRichSize(glyph, size) == 0 || width == 0 {
+		return nil
+	}
+	start := len(d.spans)
+	for origin := glyph.style.decorations; origin != nil; origin = origin.parent {
+		fontSize := size
+		if origin.size != nil {
+			fontSize = *origin.size
+		}
+		if fontSize != 0 {
+			baseline := y + state.readExtra().rise + origin.rise
+			if index, ok := d.last[origin]; ok {
+				previous := &d.spans[index]
+				if previous.y == baseline && previous.size == fontSize && previous.x+previous.width == x && previous.width*width > 0 {
+					previous.width += width
+					continue
+				}
+			}
+			if len(d.spans) >= maxAnnotationRichDecorationSpans {
+				return fmt.Errorf("%w: rich text decoration span limit exceeded", ErrStreamLimitExceeded)
+			}
+			d.spans = append(d.spans, annotationRichDecorationSpan{origin, x, baseline, width, fontSize})
+		}
+	}
+	slices.Reverse(d.spans[start:])
+	if len(d.spans) != start && d.last == nil {
+		d.last = make(map[*annotationRichDecoration]int)
+	}
+	for i := start; i < len(d.spans); i++ {
+		d.last[d.spans[i].origin] = i
+	}
+	return nil
 }
 
 // letter 复用当前样式的字符字体，字体资源增加时失效重选
@@ -1545,302 +1867,6 @@ func (s *annotationRichFonts) selectFont(style annotationRichStyle, covered func
 	return nil, nil
 }
 
-// annotationRichGlyphs 按富文本样式选择源编码，分格可保留零字号字符的位置
-// 入参: ctx 取消上下文, fonts 字体选择器, paragraphs 富文本, keepZero 是否保留零字号字符
-// 返回: [][]annotationRichGlyph 段落字符, error 字体、编码或布局错误
-func annotationRichGlyphs(ctx context.Context, fonts *annotationRichFonts, paragraphs []annotationRichParagraph, keepZero bool) ([][]annotationRichGlyph, error) {
-	glyphs := make([][]annotationRichGlyph, len(paragraphs))
-	selections := make(map[annotationRichStyleKey]*annotationRichFontSelection)
-	for i := range paragraphs {
-		capacity := 0
-		for _, run := range paragraphs[i].runs {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if keepZero || run.style.size == nil || *run.style.size != 0 {
-				capacity += min(annotationRichGlyphCapacity-capacity, utf8.RuneCountInString(run.text))
-			}
-			if capacity == annotationRichGlyphCapacity {
-				break
-			}
-		}
-		if capacity != 0 {
-			glyphs[i] = make([]annotationRichGlyph, 0, capacity)
-		}
-		for j := range paragraphs[i].runs {
-			run := &paragraphs[i].runs[j]
-			zero := run.style.size != nil && *run.style.size == 0
-			if zero && !keepZero {
-				continue
-			}
-			start := len(glyphs[i])
-			key := annotationRichStyleKey{length: len(run.style.families), weight: run.style.weight, stretch: run.style.stretch}
-			if key.length != 0 {
-				key.first = &run.style.families[0]
-			}
-			if run.style.italic != nil {
-				if *run.style.italic {
-					key.italic = 2
-				} else {
-					key.italic = 1
-				}
-			}
-			selection := selections[key]
-			if selection == nil {
-				selection = &annotationRichFontSelection{source: fonts, style: &run.style}
-				if len(selections) < 256 {
-					selections[key] = selection
-				}
-			}
-			if !zero && annotationNeedsShaping(run.text) {
-				return nil, &UnsupportedError{Feature: "generated complex-script rich text"}
-			}
-			for _, ch := range run.text {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				if zero {
-					glyphs[i] = append(glyphs[i], annotationRichGlyph{letter: annotationLetter{text: ch}, style: &run.style})
-					continue
-				}
-				font, letter, err := selection.letter(ch)
-				if err != nil {
-					if keepZero || isFatalReaderError(err) {
-						return nil, err
-					}
-					font, letters, err := fonts.selectText(run.style, run.text)
-					if err != nil {
-						return nil, err
-					}
-					glyphs[i] = glyphs[i][:start]
-					for _, letter := range letters {
-						glyphs[i] = append(glyphs[i], annotationRichGlyph{letter, font, &run.style})
-					}
-					break
-				}
-				glyphs[i] = append(glyphs[i], annotationRichGlyph{letter, font, &run.style})
-			}
-		}
-	}
-	return glyphs, nil
-}
-
-// writeAnnotationRichHorizontalRun 在横排行内定位文字，竖排字体按原点向量逐字补偿并检查内容流上限
-// 入参: ctx 取消上下文, content 内容, glyphs 字符, state 默认状态, defaults 默认操作, matrix 定位矩阵, size 默认字号, x 横坐标, y 基线, contentLimit 内容流字节上限
-// 返回: error 度量、超限或取消错误
-func writeAnnotationRichHorizontalRun(ctx context.Context, content *strings.Builder, glyphs []annotationRichGlyph, state graphicsState, defaults string, matrix Matrix, size, x, y float64, contentLimit int) error {
-	if !glyphs[0].font.font.Vertical {
-		return writeAnnotationRichRun(ctx, content, glyphs, state, defaults, matrix, size, x, y, contentLimit)
-	}
-	for i, glyph := range glyphs {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if glyph.letter.vertical == nil {
-			return fmt.Errorf("missing vertical rich text metrics")
-		}
-		n := annotationRichSize(glyph, size) / 1000
-		origin := glyph.letter.vertical.Origin
-		ex := state.readExtra()
-		var err error
-		if i == 0 {
-			err = writeAnnotationRichRun(ctx, content, glyphs[i:i+1], state, defaults, matrix, size, x+origin.X*n*ex.hscale, y+origin.Y*n, contentLimit)
-		} else {
-			err = writeAnnotationRichCodesLimited(ctx, content, glyphs[i:i+1], matrix, x+origin.X*n*ex.hscale, y+origin.Y*n, contentLimit)
-		}
-		if err != nil {
-			return err
-		}
-		x += annotationRichAdvance(glyph, state, size, true)
-	}
-	return ctx.Err()
-}
-
-// writeAnnotationRichRun 在内容流字节上限内写入同一字体及样式的字符，保留原始编码和默认外观状态
-// 入参: ctx 取消上下文, content 内容, glyphs 字符, state 默认状态, defaults 默认操作, matrix 定位矩阵, size 默认字号, x 横坐标, y 基线, contentLimit 内容流字节上限
-// 返回: error 定位、超限或取消错误
-func writeAnnotationRichRun(ctx context.Context, content *strings.Builder, glyphs []annotationRichGlyph, state graphicsState, defaults string, matrix Matrix, size, x, y float64, contentLimit int) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	glyph := glyphs[0]
-	fontSize := annotationRichSize(glyph, size)
-	rise := state.readExtra().rise + glyph.style.rise
-	if !finiteFloats([]float64{fontSize, rise}) {
-		return fmt.Errorf("rich text state exceeds coordinate range")
-	}
-	content.WriteString("0 g 0 G 1 w [] 0 d\n" + defaults)
-	fmt.Fprintf(content, "/%s ", escapeAnnotationName(glyph.font.name))
-	writeAnnotationOperation(content, "Tf", fontSize)
-	writeAnnotationOperation(content, "Ts", rise)
-	if glyph.style.color != nil {
-		color := glyph.style.color
-		writeAnnotationOperation(content, "rg", color[0], color[1], color[2])
-	}
-	if contentLimit > 0 && content.Len() > contentLimit {
-		return fmt.Errorf("%w: rich text appearance content limit exceeded", ErrStreamLimitExceeded)
-	}
-	return writeAnnotationRichCodesLimited(ctx, content, glyphs, matrix, x, y, contentLimit)
-}
-
-// writeAnnotationRichCodesLimited 在内容流字节上限内写入文字位置和原始编码
-// 入参: ctx 取消上下文, content 内容, glyphs 字符, matrix 定位矩阵, x 横坐标, y 基线, contentLimit 内容流字节上限
-// 返回: error 定位、超限或取消错误
-func writeAnnotationRichCodesLimited(ctx context.Context, content *strings.Builder, glyphs []annotationRichGlyph, matrix Matrix, x, y float64, contentLimit int) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := writeAnnotationTextMatrix(content, matrix, x, y); err != nil {
-		return err
-	}
-	content.WriteByte('<')
-	for i, current := range glyphs {
-		if i&255 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if contentLimit > 0 && content.Len() > contentLimit {
-				return fmt.Errorf("%w: rich text appearance content limit exceeded", ErrStreamLimitExceeded)
-			}
-		}
-		fmt.Fprintf(content, "%x", current.letter.code)
-	}
-	content.WriteString("> Tj\n")
-	if contentLimit > 0 && content.Len() > contentLimit {
-		return fmt.Errorf("%w: rich text appearance content limit exceeded", ErrStreamLimitExceeded)
-	}
-	return nil
-}
-
-// annotationRichSize 读取字符的显式字号或默认外观字号
-// 入参: glyph 字符, size 默认字号
-// 返回: float64 字号
-func annotationRichSize(glyph annotationRichGlyph, size float64) float64 {
-	if glyph.style.size != nil {
-		return *glyph.style.size
-	}
-	return size
-}
-
-// annotationRichAdvance 计算混合字号字符推进量，行末不计额外间距
-// 入参: glyph 字符, state 文字状态, size 默认字号, following 后续是否有字符
-// 返回: float64 推进量
-func annotationRichAdvance(glyph annotationRichGlyph, state graphicsState, size float64, following bool) float64 {
-	ex := state.readExtra()
-	advance := glyph.letter.width / 1000 * annotationRichSize(glyph, size)
-	if following {
-		advance += ex.spacing
-		if glyph.letter.word {
-			advance += ex.wordSpacing
-		}
-	}
-	return advance * ex.hscale
-}
-
-// annotationRichLayout 按段落、词边界及混合字号计算排版行
-// 入参: ctx 取消上下文, paragraphs 段落字符, styles 段落样式, state 文字状态, size 默认字号, width 行宽, multiline 是否折行
-// 返回: []annotationRichLine 排版行, float64 总高度, error 度量、超限或取消错误
-func annotationRichLayout(ctx context.Context, paragraphs [][]annotationRichGlyph, styles []annotationRichParagraph, state graphicsState, size, width float64, multiline bool) ([]annotationRichLine, float64, error) {
-	var lines []annotationRichLine
-	for p, glyphs := range paragraphs {
-		if err := ctx.Err(); err != nil {
-			return nil, 0, err
-		}
-		start, lastBreak, advance := 0, -1, 0.0
-		for i := 0; i < len(glyphs); i++ {
-			if err := ctx.Err(); err != nil {
-				return nil, 0, err
-			}
-			next := annotationRichAdvance(glyphs[i], state, size, false)
-			if i > start {
-				next += annotationRichAdvance(glyphs[i-1], state, size, true) - annotationRichAdvance(glyphs[i-1], state, size, false)
-			}
-			if multiline && advance+next > width && i > start {
-				end := i
-				if lastBreak >= start {
-					end = lastBreak + 1
-				}
-				lineEnd := end
-				for lineEnd > start && glyphs[lineEnd-1].letter.text == ' ' {
-					if err := ctx.Err(); err != nil {
-						return nil, 0, err
-					}
-					lineEnd--
-				}
-				if len(lines) >= maxAnnotationRichLines {
-					return nil, 0, fmt.Errorf("%w: rich text line limit exceeded", ErrStreamLimitExceeded)
-				}
-				lines = append(lines, annotationRichLine{glyphs: glyphs[start:lineEnd], style: &styles[p].style})
-				for end < len(glyphs) && glyphs[end].letter.text == ' ' {
-					if err := ctx.Err(); err != nil {
-						return nil, 0, err
-					}
-					end++
-				}
-				start, lastBreak, advance, i = end, -1, 0, end-1
-				continue
-			}
-			advance += next
-			if glyphs[i].letter.text == ' ' {
-				lastBreak = i
-			}
-		}
-		if len(lines) >= maxAnnotationRichLines {
-			return nil, 0, fmt.Errorf("%w: rich text line limit exceeded", ErrStreamLimitExceeded)
-		}
-		lines = append(lines, annotationRichLine{glyphs: glyphs[start:], style: &styles[p].style})
-	}
-	ex := state.readExtra()
-	total := 0.0
-	for i := range lines {
-		if err := ctx.Err(); err != nil {
-			return nil, 0, err
-		}
-		line := &lines[i]
-		largest := size
-		if line.style.size != nil {
-			largest = *line.style.size
-		}
-		if len(line.glyphs) != 0 {
-			largest = 0
-		}
-		for j, glyph := range line.glyphs {
-			if err := ctx.Err(); err != nil {
-				return nil, 0, err
-			}
-			n := annotationRichSize(glyph, size)
-			largest = max(largest, n)
-			line.width += annotationRichAdvance(glyph, state, size, j+1 < len(line.glyphs))
-			if n == 0 {
-				continue
-			}
-			ascent, descent := .8*n, -.2*n
-			if box := glyph.font.font.BoundingBox; box != nil && box.YMin < box.YMax {
-				ascent, descent = box.YMax*n/1000, box.YMin*n/1000
-			}
-			line.ascent = max(line.ascent, ascent+ex.rise+glyph.style.rise)
-			line.descent = min(line.descent, descent+ex.rise+glyph.style.rise)
-		}
-		if len(line.glyphs) == 0 {
-			line.ascent, line.descent = .8*largest, -.2*largest
-		}
-		line.advance = max(line.ascent-line.descent, largest*1.2)
-		if ex.leading > 0 {
-			line.advance = max(line.ascent-line.descent, ex.leading)
-		}
-		total += line.advance
-		if i+1 == len(lines) {
-			total += line.ascent - line.descent - line.advance
-		}
-		for _, n := range []float64{line.width, line.ascent, line.descent, line.advance, total} {
-			if math.IsNaN(n) || math.IsInf(n, 0) {
-				return nil, 0, fmt.Errorf("rich text dimensions overflow")
-			}
-		}
-	}
-	return lines, total, ctx.Err()
-}
-
 // writeAnnotationRichText 生成富文本外观，保留混合字体、颜色和基线偏移
 // 入参: ctx 取消上下文, annotation 注解, object 富文本, flags 字段标志, frame 内框, border 边框, resources 外观资源, content 内容
 // 返回: error 富文本、布局或字体错误
@@ -2062,32 +2088,6 @@ func (r *Reader) writeAnnotationRichText(ctx context.Context, annotation Annotat
 		return fmt.Errorf("%w: rich text appearance content limit exceeded", ErrStreamLimitExceeded)
 	}
 	return ctx.Err()
-}
-
-// annotationRichVerticalBounds 计算原字体的竖排边界，横排字体按正立字框置入单元
-// 入参: glyph 字符, state 默认文字状态, size 默认字号, pen 列内位置
-// 返回: Rectangle 字形边界, float64 推进量, Point 横排字体定位补偿, error 度量错误
-func annotationRichVerticalBounds(glyph annotationRichGlyph, state graphicsState, size, pen float64) (Rectangle, float64, Point, error) {
-	n := annotationRichSize(glyph, size)
-	if n == 0 {
-		return Rectangle{}, 0, Point{}, nil
-	}
-	state = state.detach()
-	ex := state.editExtra()
-	state.font, ex.rise = glyph.font.font, ex.rise+glyph.style.rise
-	letter := glyph.letter
-	var offset Point
-	if !state.font.Vertical {
-		box := Rectangle{0, -200, letter.width, 800}
-		if b := state.font.BoundingBox; b != nil && b.XMin < b.XMax && b.YMin < b.YMax {
-			box = *b
-		}
-		metrics := VerticalMetrics{Origin: Point{(box.XMin + box.XMax) / 2, box.YMax}, Advance: -max(1000, box.YMax-box.YMin)}
-		letter.vertical = &metrics
-		offset = Point{-metrics.Origin.X * n * ex.hscale / 1000, -metrics.Origin.Y * n / 1000}
-	}
-	box, advance, err := annotationVerticalBounds(letter, state, n, pen)
-	return box, advance, offset, err
 }
 
 // write 生成混合字体竖排外观，文字裁剪与装饰分别绘制

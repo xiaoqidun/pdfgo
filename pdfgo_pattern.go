@@ -658,17 +658,17 @@ func (p *pageInterpreter) readSoftMask(value Object) (*SoftMask, error) {
 	} else if m.Subtype == "Luminosity" {
 		return nil, fmt.Errorf("missing luminosity mask color space")
 	}
-	if m.ColorSpace != nil {
-		m.Backdrop = make([]float64, m.ColorSpace.Components())
-		if m.ColorSpace.Model == "DeviceCMYK" {
-			m.Backdrop[3] = 1
-		}
-		if profile := m.ColorSpace.profile; profile != nil {
-			values := profile.normalize(m.Backdrop)
-			copy(m.Backdrop, values[:])
-		}
-	}
 	if m.Subtype == "Luminosity" {
+		if m.ColorSpace != nil {
+			m.Backdrop = make([]float64, m.ColorSpace.Components())
+			if m.ColorSpace.Model == "DeviceCMYK" {
+				m.Backdrop[3] = 1
+			}
+			if profile := m.ColorSpace.profile; profile != nil {
+				values := profile.normalize(m.Backdrop)
+				copy(m.Backdrop, values[:])
+			}
+		}
 		v, err := p.reader.Resolve(dict["BC"])
 		if err != nil {
 			return nil, err

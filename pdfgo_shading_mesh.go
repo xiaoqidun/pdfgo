@@ -90,6 +90,120 @@ func meshBernstein(t float64) [4]float64 {
 	return [4]float64{s * s * s, 3 * t * s * s, 3 * t * t * s, t * t * t}
 }
 
+// coonsBlend 计算双线性边界混合值，大坐标采用二次幂缩放避免可避免的中间溢出
+// 入参: ru 沿u方向线性插值, rv 沿v方向线性插值, rb 角点双线性插值
+// 返回: float64 混合坐标
+func coonsBlend(ru, rv, rb float64) float64 {
+	if math.Max(math.Abs(ru), math.Max(math.Abs(rv), math.Abs(rb))) > math.MaxFloat64/4 {
+		return (0.25*ru + 0.25*rv - 0.25*rb) * 4
+	}
+	return ru + rv - rb
+}
+
+// meshLinearClamp 裁切三个顶点的分量，仅在整个三角形内保持线性时返回成功
+// 入参: values 顶点分量, low 下界, high 上界
+// 返回: [3]float64 裁切后的分量, bool 是否保持线性
+func meshLinearClamp(values [3]float64, low, high float64) ([3]float64, bool) {
+	lower, upper := min(values[0], values[1], values[2]), max(values[0], values[1], values[2])
+	if low != high && (lower < low && upper > low || lower < high && upper > high) {
+		return values, false
+	}
+	for i, value := range values {
+		values[i] = math.Max(low, math.Min(high, value))
+	}
+	return values, true
+}
+
+// clipMeshLinear 沿函数输入等值线裁切凸多边形，保持顶点顺序
+// 入参: dst 输出缓冲, source 原多边形, boundary 裁切值, lower 是否保留下界一侧
+// 返回: []meshLinearVertex 裁切后的顶点
+func clipMeshLinear(dst, source []meshLinearVertex, boundary float64, lower bool) []meshLinearVertex {
+	if len(source) == 0 {
+		return dst
+	}
+	a := source[len(source)-1]
+	inside := func(value float64) bool {
+		return lower && value >= boundary || !lower && value <= boundary
+	}
+	appendVertex := func(vertex meshLinearVertex) {
+		if len(dst) == 0 || dst[len(dst)-1] != vertex {
+			dst = append(dst, vertex)
+		}
+	}
+	for _, b := range source {
+		if inside(a.value) != inside(b.value) {
+			left, right := a, b
+			if left.value > right.value {
+				left, right = right, left
+			}
+			t := functionPosition(boundary, left.value, right.value)
+			point := Point{functionValue(t, left.point.X, right.point.X), functionValue(t, left.point.Y, right.point.Y)}
+			appendVertex(meshLinearVertex{point, boundary})
+		}
+		if inside(b.value) {
+			appendVertex(b)
+		}
+		a = b
+	}
+	if len(dst) > 1 && dst[0] == dst[len(dst)-1] {
+		dst = dst[:len(dst)-1]
+	}
+	return dst
+}
+
+// meshTriangleValue 按重心坐标插值分量，避免有限端点相减溢出
+// 入参: point 第二、第三顶点权重, a 第一顶点分量, b 第二顶点分量, c 第三顶点分量
+// 返回: float64 插值结果
+func meshTriangleValue(point Point, a, b, c float64) float64 {
+	if point.Y == 1 {
+		return c
+	}
+	x := math.Max(0, math.Min(1, point.X/(1-point.Y)))
+	return functionValue(point.Y, functionValue(x, a, b), c)
+}
+
+// splitMeshTint 按分量等值线拆分凸多边形，未跨边界的区域直接复用
+// 入参: ctx 取消上下文, polygons 原区域, boundary 截断边界, value 当前区域内的仿射分量
+// 返回: [][]Point 拆分后的区域, error 非有限分量、超限或取消错误
+func splitMeshTint(ctx context.Context, polygons [][]Point, boundary float64, value func(Point) float64) ([][]Point, error) {
+	var result [][]Point
+	var source []meshLinearVertex
+	for _, polygon := range polygons {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		source = source[:0]
+		low, high := math.Inf(1), math.Inf(-1)
+		for _, point := range polygon {
+			v := value(point)
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				return nil, fmt.Errorf("nonfinite mesh vertex color")
+			}
+			low, high = math.Min(low, v), math.Max(high, v)
+			source = append(source, meshLinearVertex{point: point, value: v})
+		}
+		if low >= boundary || high <= boundary {
+			if len(result) >= maxMeshLinearPolygons {
+				return nil, &UnsupportedError{Feature: "piecewise mesh tint complexity"}
+			}
+			result = append(result, polygon)
+			continue
+		}
+		for _, lower := range [2]bool{false, true} {
+			if len(result) >= maxMeshLinearPolygons {
+				return nil, &UnsupportedError{Feature: "piecewise mesh tint complexity"}
+			}
+			clipped := clipMeshLinear(make([]meshLinearVertex, 0, len(polygon)+1), source, boundary, lower)
+			points := make([]Point, len(clipped))
+			for i, vertex := range clipped {
+				points[i] = vertex.point
+			}
+			result = append(result, points)
+		}
+	}
+	return result, nil
+}
+
 // UsesFunction 判断颜色分量是否需在插值后经过函数变换
 // 返回: bool 是否使用颜色函数
 func (g *MeshGradient) UsesFunction() bool {
@@ -679,16 +793,6 @@ func (g *MeshGradient) decodeColorBounds(components int) []float64 {
 	return bounds
 }
 
-// coonsBlend 计算双线性边界混合值，大坐标采用二次幂缩放避免可避免的中间溢出
-// 入参: ru 沿u方向线性插值, rv 沿v方向线性插值, rb 角点双线性插值
-// 返回: float64 混合坐标
-func coonsBlend(ru, rv, rb float64) float64 {
-	if math.Max(math.Abs(ru), math.Max(math.Abs(rv), math.Abs(rb))) > math.MaxFloat64/4 {
-		return (0.25*ru + 0.25*rv - 0.25*rb) * 4
-	}
-	return ru + rv - rb
-}
-
 // completeCoons 按双线性边界混合补齐Coons曲面的内部控制点
 func (p *MeshPatch) completeCoons() {
 	for i := 1; i < 3; i++ {
@@ -710,57 +814,6 @@ func (p *MeshPatch) completeCoons() {
 			p.Points[i][j] = Point{X: coonsBlend(ruX, rvX, rbX), Y: coonsBlend(ruY, rvY, rbY)}
 		}
 	}
-}
-
-// meshLinearClamp 裁切三个顶点的分量，仅在整个三角形内保持线性时返回成功
-// 入参: values 顶点分量, low 下界, high 上界
-// 返回: [3]float64 裁切后的分量, bool 是否保持线性
-func meshLinearClamp(values [3]float64, low, high float64) ([3]float64, bool) {
-	lower, upper := min(values[0], values[1], values[2]), max(values[0], values[1], values[2])
-	if low != high && (lower < low && upper > low || lower < high && upper > high) {
-		return values, false
-	}
-	for i, value := range values {
-		values[i] = math.Max(low, math.Min(high, value))
-	}
-	return values, true
-}
-
-// clipMeshLinear 沿函数输入等值线裁切凸多边形，保持顶点顺序
-// 入参: dst 输出缓冲, source 原多边形, boundary 裁切值, lower 是否保留下界一侧
-// 返回: []meshLinearVertex 裁切后的顶点
-func clipMeshLinear(dst, source []meshLinearVertex, boundary float64, lower bool) []meshLinearVertex {
-	if len(source) == 0 {
-		return dst
-	}
-	a := source[len(source)-1]
-	inside := func(value float64) bool {
-		return lower && value >= boundary || !lower && value <= boundary
-	}
-	appendVertex := func(vertex meshLinearVertex) {
-		if len(dst) == 0 || dst[len(dst)-1] != vertex {
-			dst = append(dst, vertex)
-		}
-	}
-	for _, b := range source {
-		if inside(a.value) != inside(b.value) {
-			left, right := a, b
-			if left.value > right.value {
-				left, right = right, left
-			}
-			t := functionPosition(boundary, left.value, right.value)
-			point := Point{functionValue(t, left.point.X, right.point.X), functionValue(t, left.point.Y, right.point.Y)}
-			appendVertex(meshLinearVertex{point, boundary})
-		}
-		if inside(b.value) {
-			appendVertex(b)
-		}
-		a = b
-	}
-	if len(dst) > 1 && dst[0] == dst[len(dst)-1] {
-		dst = dst[:len(dst)-1]
-	}
-	return dst
 }
 
 // LinearTriangles 将连续分段线性颜色函数及专色变换展开为三角形，不改变源网格
@@ -1032,59 +1085,6 @@ func (s *MeshSampler) ColorantValuesAt(patch int, u, v float64, out []float64) e
 	*entry = meshSampleEntry{input: input, valid: true}
 	copy(entry.values[:], out)
 	return nil
-}
-
-// meshTriangleValue 按重心坐标插值分量，避免有限端点相减溢出
-// 入参: point 第二、第三顶点权重, a 第一顶点分量, b 第二顶点分量, c 第三顶点分量
-// 返回: float64 插值结果
-func meshTriangleValue(point Point, a, b, c float64) float64 {
-	if point.Y == 1 {
-		return c
-	}
-	x := math.Max(0, math.Min(1, point.X/(1-point.Y)))
-	return functionValue(point.Y, functionValue(x, a, b), c)
-}
-
-// splitMeshTint 按分量等值线拆分凸多边形，未跨边界的区域直接复用
-// 入参: ctx 取消上下文, polygons 原区域, boundary 截断边界, value 当前区域内的仿射分量
-// 返回: [][]Point 拆分后的区域, error 非有限分量、超限或取消错误
-func splitMeshTint(ctx context.Context, polygons [][]Point, boundary float64, value func(Point) float64) ([][]Point, error) {
-	var result [][]Point
-	var source []meshLinearVertex
-	for _, polygon := range polygons {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		source = source[:0]
-		low, high := math.Inf(1), math.Inf(-1)
-		for _, point := range polygon {
-			v := value(point)
-			if math.IsNaN(v) || math.IsInf(v, 0) {
-				return nil, fmt.Errorf("nonfinite mesh vertex color")
-			}
-			low, high = math.Min(low, v), math.Max(high, v)
-			source = append(source, meshLinearVertex{point: point, value: v})
-		}
-		if low >= boundary || high <= boundary {
-			if len(result) >= maxMeshLinearPolygons {
-				return nil, &UnsupportedError{Feature: "piecewise mesh tint complexity"}
-			}
-			result = append(result, polygon)
-			continue
-		}
-		for _, lower := range [2]bool{false, true} {
-			if len(result) >= maxMeshLinearPolygons {
-				return nil, &UnsupportedError{Feature: "piecewise mesh tint complexity"}
-			}
-			clipped := clipMeshLinear(make([]meshLinearVertex, 0, len(polygon)+1), source, boundary, lower)
-			points := make([]Point, len(clipped))
-			for i, vertex := range clipped {
-				points[i] = vertex.point
-			}
-			result = append(result, points)
-		}
-	}
-	return result, nil
 }
 
 // linearTintTriangles 沿多专色仿射变换的输入与输出截断边界拆分三角形

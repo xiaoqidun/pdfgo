@@ -303,8 +303,8 @@ func jpxFullRasterBytes(info j2kgo.Info) uint64 {
 	return total
 }
 
-// jpegEncodingImage 为不透明八位及CMYK图像生成一致的JPEG编码视图，避免朴素CMYK公式与逐像素Interface分配
-// 入参: ctx 取消Context, source 待编码图像
+// jpegEncodingImage 为不透明八位及CMYK图像生成一致的JPEG编码视图，避免朴素CMYK公式与逐像素接口分配
+// 入参: ctx 取消上下文, source 待编码图像
 // 返回: image.Image 只读编码视图, error 缓冲或取消错误
 func jpegEncodingImage(ctx context.Context, source image.Image) (image.Image, error) {
 	switch s := source.(type) {
@@ -962,15 +962,72 @@ func jpxTargetSize(ctx context.Context, data []byte, size image.Point) (image.Po
 	return size, err
 }
 
+// jpxLimits 按生效流解压上限构造JPEG2000解码资源限额，非正值放开至平台缓冲上限，正值严格遵循配置预算
+// 入参: maxBytes 生效流解压字节上限（非正值表示不限制）
+// 返回: j2kgo.Limits 资源限额配置
+func jpxLimits(maxBytes int64) j2kgo.Limits {
+	platformLimit := uint64(imageBufferLimit())
+	if maxBytes <= 0 {
+		return j2kgo.Limits{
+			MaxInputBytes:  platformLimit,
+			MaxSamples:     platformLimit,
+			MaxMemoryBytes: platformLimit,
+		}
+	}
+	limit := min(platformLimit, uint64(imageCompositeBudget(maxBytes)))
+	memLimit := limit
+	if uint64(maxBytes) <= math.MaxUint64/2 {
+		memLimit = min(limit, max(uint64(maxBytes)*2, uint64(64<<20)))
+	}
+	return j2kgo.Limits{
+		MaxInputBytes:  limit,
+		MaxSamples:     limit,
+		MaxMemoryBytes: memLimit,
+	}
+}
+
+// imageRecoveryPixelLimit 按生效流解压上限推导图像尺寸探测与恢复的像素上限，非正值仅保留平台切片可寻址防溢出边界
+// 入参: maxBytes 生效流解压字节上限（非正值表示不限制）
+// 返回: int64 最大允许像素数
+func imageRecoveryPixelLimit(maxBytes int64) int64 {
+	platformLimit := int64(imageBufferLimit())
+	if maxBytes <= 0 {
+		return platformLimit
+	}
+	budget := imageCompositeBudget(maxBytes)
+	if budget <= 0 {
+		return platformLimit
+	}
+	limit := max(int64(1), budget/8)
+	if maxBytes == defaultMaxStreamBytes {
+		limit = jpegRecoveryPixelLimit
+	}
+	return min(platformLimit, limit)
+}
+
 // jpxReduction 查询码流在目标尺寸下可用的分辨率缩减级数
-// 入参: ctx 取消Context, data 容器数据, stream 码流数据, size 像素需求
+// 入参: ctx 取消上下文, data 容器数据, stream 码流数据, size 像素需求
 // 返回: int 缩减级数, error 容器、码流或取消错误
 func jpxReduction(ctx context.Context, data, stream []byte, size image.Point) (int, error) {
+	return jpxReductionWithOptions(ctx, data, stream, size, nil)
+}
+
+// jpxReductionWithOptions 按显式解码限额查询码流在目标尺寸下可用的分辨率缩减级数
+// 入参: ctx 取消上下文, data 容器数据, stream 码流数据, size 像素需求, options 解码选项（可为nil）
+// 返回: int 缩减级数, error 容器、码流或取消错误
+func jpxReductionWithOptions(ctx context.Context, data, stream []byte, size image.Point, options *j2kgo.DecodeOptions) (int, error) {
 	size, err := jpxTargetSize(ctx, data, size)
 	if err != nil || size == (image.Point{}) {
 		return 0, err
 	}
-	decoder, err := j2kgo.NewDecoderBytes(ctx, stream, &j2kgo.DecodeOptions{Workers: 1})
+	var opts j2kgo.DecodeOptions
+	if options != nil {
+		opts = *options
+	} else {
+		opts.Limits = jpxLimits(defaultMaxStreamBytes)
+	}
+	opts.Workers = 1
+	decoder, err := j2kgo.NewDecoderBytes(ctx, stream, &opts)
 	if err != nil {
 		return 0, err
 	}
@@ -1657,7 +1714,12 @@ func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error 
 				if rowBuf == nil {
 					rowBuf = make([]byte, width*4)
 				}
-				if !src.writeRowRGBA8(rowBuf, y, false) {
+				okRow, werr := src.writeRowRGBA8(ctx, rowBuf, y, false)
+				if werr != nil {
+					_ = streamEnc.Close()
+					return werr
+				}
+				if !okRow {
 					written, jerr := pngJPXRow(ctx, rowBuf, src, y, 8, 4, &jpxScratch)
 					if jerr != nil {
 						_ = streamEnc.Close()
@@ -2704,13 +2766,15 @@ func (r *Reader) encodedImageDimensions(ctx context.Context, stream *Stream) (in
 		return 0, 0, err
 	}
 	if len(filters) == 1 {
+		maxBytes, _ := effectiveStreamLimits(r, stream)
+		pixelLimit := imageRecoveryPixelLimit(maxBytes)
 		switch filters[0] {
 		case Name("DCTDecode"):
 			w, h, err := jpegHeaderDimensionsContext(ctx, stream.Data)
 			if err != nil {
 				return 0, 0, err
 			}
-			if h <= 0 || w <= 0 || w > jpegRecoveryPixelLimit/h {
+			if h <= 0 || w <= 0 || int64(w) > pixelLimit/int64(h) {
 				return 0, 0, fmt.Errorf("JPEG dimension recovery exceeds sample budget")
 			}
 			return w, h, nil
@@ -2723,18 +2787,17 @@ func (r *Reader) encodedImageDimensions(ctx context.Context, stream *Stream) (in
 				return 0, 0, err
 			}
 			width, height, _, err := jpxSize(data)
-			if err == nil && (height <= 0 || width <= 0 || width > jpegRecoveryPixelLimit/height) {
+			if err == nil && (height <= 0 || width <= 0 || int64(width) > pixelLimit/int64(height)) {
 				return 0, 0, fmt.Errorf("JPEG2000 dimension recovery exceeds sample budget")
 			}
 			return width, height, err
 		case Name("JBIG2Decode"):
 			w, h, err := jbig2HeaderDimensions(stream.Data)
-			if err == nil && (h <= 0 || w <= 0 || w > jpegRecoveryPixelLimit/h) {
+			if err == nil && (h <= 0 || w <= 0 || int64(w) > pixelLimit/int64(h)) {
 				return 0, 0, fmt.Errorf("JBIG2 dimension recovery exceeds sample budget")
 			}
 			return w, h, err
 		case Name("JXLDecode"):
-			maxBytes, _ := effectiveStreamLimits(r, stream)
 			return jxlEncodedDimensions(ctx, stream.Data, maxBytes)
 		}
 	}
@@ -3489,7 +3552,8 @@ func (i *Image) jpegReadTransformContext(ctx context.Context, data []byte, param
 	if err := frame.sampleSize(maxBytes); err != nil {
 		return nil, jpegFrame{}, false, false, err
 	}
-	if frame.height <= 0 || frame.width <= 0 || frame.width > jpegRecoveryPixelLimit/frame.height {
+	pixelLimit := imageRecoveryPixelLimit(maxBytes)
+	if frame.height <= 0 || frame.width <= 0 || int64(frame.width) > pixelLimit/int64(frame.height) {
 		return nil, jpegFrame{}, false, false, fmt.Errorf("JPEG framing recovery exceeds sample budget")
 	}
 	validation := *i
@@ -3519,8 +3583,10 @@ func (i *Image) jpegDimensionFileContext(ctx context.Context, data []byte, frame
 	if !jpegDimensionRecoveryAllowed(i.Width, i.Height, frame.width, frame.height) {
 		return nil, fmt.Errorf("JPEG dimensions differ from image dictionary")
 	}
+	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
+	pixelLimit := imageRecoveryPixelLimit(maxBytes)
 	validate := func(encoded []byte, width, height int) error {
-		if width <= 0 || height <= 0 || width > jpegRecoveryPixelLimit/height {
+		if width <= 0 || height <= 0 || int64(width) > pixelLimit/int64(height) {
 			return fmt.Errorf("JPEG dimension recovery exceeds sample budget")
 		}
 		validation := *i
@@ -3776,7 +3842,8 @@ func (i *Image) jpxSamplesRowsContext(ctx context.Context, data []byte, cmyk boo
 		if err := jpxCheckSampleBudget(stream, checkW, checkH, streamCount, count, maxBytes); err != nil {
 			return nil, err
 		}
-		if width <= 0 || height <= 0 || width > jpegRecoveryPixelLimit/height {
+		pixelLimit := imageRecoveryPixelLimit(maxBytes)
+		if width <= 0 || height <= 0 || int64(width) > pixelLimit/int64(height) {
 			return nil, fmt.Errorf("JPEG2000 dimension recovery exceeds sample budget")
 		}
 		i.Warning(Diagnostic{Message: fmt.Sprintf("JPEG2000 dimensions differ from image dictionary; using image data dimensions %dx%d", width, height)})
@@ -3923,23 +3990,9 @@ func (i *Image) jpxDecodeOptions(withWarning bool, maxBytes int64) *j2kgo.Decode
 	if workers <= 0 && i.reader != nil {
 		workers = i.reader.decodeWorkers
 	}
-	platformLimit := uint64(imageBufferLimit())
-	maxInput := min(platformLimit, uint64(1<<30))
-	maxSamples := min(platformLimit, uint64(1<<30))
-	maxMemory := min(platformLimit, uint64(512<<20))
-	if budget := imageCompositeBudget(maxBytes); budget > 0 {
-		limit := min(platformLimit, uint64(budget))
-		maxInput = min(maxInput, limit)
-		maxSamples = min(maxSamples, limit)
-		maxMemory = min(maxMemory, limit)
-	}
 	options := &j2kgo.DecodeOptions{
 		Workers: workers,
-		Limits: j2kgo.Limits{
-			MaxInputBytes:  maxInput,
-			MaxSamples:     maxSamples,
-			MaxMemoryBytes: maxMemory,
-		},
+		Limits:  jpxLimits(maxBytes),
 	}
 	if withWarning && i.Warning != nil {
 		options.Warning = func(err error) { i.Warning(Diagnostic{Message: err.Error()}) }
@@ -4331,7 +4384,7 @@ func (s *jpxSampleImage) NRGBA64At(x, y int) color.NRGBA64 {
 	return color.NRGBA64{R: pixel.values[0], G: pixel.values[1], B: pixel.values[2], A: pixel.alpha}
 }
 
-// pixel 读取映射后的原始分量，不通过color.Color Interface传递
+// pixel 读取映射后的原始分量，不通过color.Color接口传递
 // 入参: x 横向坐标, y 纵向坐标
 // 返回: jpxSample 样本颜色
 func (s *jpxSampleImage) pixel(x, y int) jpxSample {

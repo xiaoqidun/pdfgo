@@ -246,6 +246,38 @@ func (f *Face) GlyphByCID(cid uint16) (uint16, bool) {
 	return 0, false
 }
 
+// CIDSystemInfo 返回CID-keyed CFF字体的原始Registry/Ordering/Supplement信息
+// 返回: string 注册方, string 排序集, int 增补号, bool 是否为CID-keyed CFF字体
+func (f *Face) CIDSystemInfo() (string, string, int, bool) {
+	if f.cff == nil || !f.cff.cid {
+		return "", "", 0, false
+	}
+	reg, ord, supp := f.cff.rosRegistry, f.cff.rosOrdering, f.cff.rosSupplement
+	if reg == "" || ord == "" {
+		return "Adobe", "Identity", 0, true
+	}
+	return reg, ord, supp, true
+}
+
+// CIDForGlyph 按字形编号返回CID-keyed CFF对应的CID，非CID字体返回原GID
+// 入参: gid 字形编号
+// 返回: uint16 字符标识, bool 是否存在映射
+func (f *Face) CIDForGlyph(gid uint16) (uint16, bool) {
+	if f.cff != nil && f.cff.cid {
+		if int(gid) < len(f.cff.gidToCID) {
+			return f.cff.gidToCID[gid], true
+		}
+		if gid == 0 {
+			return 0, true
+		}
+		return 0, false
+	}
+	if int(gid) < f.numGlyphs {
+		return gid, true
+	}
+	return 0, false
+}
+
 // Advance 返回字形在1000单位文字空间中的水平前进宽度
 // 入参: gid 字形编号
 // 返回: float64 千分之一EM宽度

@@ -107,22 +107,6 @@ type SpotFunction struct {
 	cost  int
 }
 
-// newHalftoneReadState 创建受生效流限制约束的单次半色调解析状态
-// 返回: *halftoneReadState 解析状态
-func (r *Reader) newHalftoneReadState() *halftoneReadState {
-	thresholdLimit := maxHalftoneThresholdBytes
-	limit := maxHalftoneThresholdBytes
-	if maxBytes, _ := effectiveStreamLimits(r, nil); maxBytes > 0 {
-		if maxBytes < thresholdLimit {
-			thresholdLimit = maxBytes
-		}
-		if maxBytes < limit {
-			limit = max(maxBytes, 4096)
-		}
-	}
-	return &halftoneReadState{limit: limit, thresholdLimit: thresholdLimit}
-}
-
 // halftoneMemoryBytes 估算单个网屏定义的完整内存占用，包含阈值表、名称、字典键值、分量网屏及固定开销
 // 入参: h 网屏定义
 // 返回: int64 估算字节数
@@ -161,6 +145,170 @@ func halftoneMemoryBytesSeen(h *Halftone, seen map[*Halftone]bool) int64 {
 		}
 	}
 	return cost
+}
+
+// cloneHalftoneContext 在取消上下文内深拷贝网屏的可变字段，隔离内部缓存与外部修改
+// 入参: ctx 取消上下文, h 源网屏定义
+// 返回: *Halftone 独立副本, error 取消错误
+func cloneHalftoneContext(ctx context.Context, h *Halftone) (*Halftone, error) {
+	if h == nil {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cloned := *h
+	cloned.Name = bytes.Clone(h.Name)
+	if h.Dictionary != nil {
+		cloned.Dictionary = make(Dictionary, len(h.Dictionary))
+		steps := 0
+		for key, value := range h.Dictionary {
+			if steps&255 == 255 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			cloned.Dictionary[key] = value
+			steps++
+		}
+	}
+	cloned.Thresholds = slices.Clone(h.Thresholds)
+	if h.Components != nil {
+		cloned.Components = make(map[Name]*Halftone, len(h.Components))
+		for key, part := range h.Components {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			copied, err := cloneHalftoneContext(ctx, part)
+			if err != nil {
+				return nil, err
+			}
+			cloned.Components[key] = copied
+		}
+	}
+	return &cloned, nil
+}
+
+// halftonePhase 从坐标余数扣除原点相位，避免有符号坐标相减溢出
+// 入参: value 坐标余数, origin 原点余数, period 网格周期
+// 返回: uint64 平移后的非负余数
+func halftonePhase(value, origin, period uint64) uint64 {
+	if value < origin {
+		return value + period - origin
+	}
+	return value - origin
+}
+
+// halftoneModulo 计算有符号设备坐标的非负余数
+// 入参: value 设备坐标, modulus 网格周期
+// 返回: uint64 非负余数
+func halftoneModulo(value int, modulus uint64) uint64 {
+	v := value % int(modulus)
+	if v < 0 {
+		v += int(modulus)
+	}
+	return uint64(v)
+}
+
+// halftoneProduct 计算格点乘积的余数，不截断大坐标乘积
+// 入参: a 第一因子, b 第二因子, modulus 周期
+// 返回: uint64 乘积余数
+func halftoneProduct(a, b, modulus uint64) uint64 {
+	hi, lo := bits.Mul64(a, b)
+	_, remainder := bits.Div64(hi, lo, modulus)
+	return remainder
+}
+
+// predefinedSpot 按ISO32000-1表128定义预置网点，不引入资源文件
+// 入参: name 标准网点名称
+// 返回: func(float64, float64) float64 网点函数, error 未知名称
+func predefinedSpot(name Name) (func(float64, float64) float64, error) {
+	switch name {
+	case "SimpleDot":
+		return func(x, y float64) float64 { return 1 - x*x - y*y }, nil
+	case "InvertedSimpleDot":
+		return func(x, y float64) float64 { return x*x + y*y - 1 }, nil
+	case "DoubleDot":
+		return func(x, y float64) float64 { return (math.Sin(2*math.Pi*x) + math.Sin(2*math.Pi*y)) / 2 }, nil
+	case "InvertedDoubleDot":
+		return func(x, y float64) float64 { return -(math.Sin(2*math.Pi*x) + math.Sin(2*math.Pi*y)) / 2 }, nil
+	case "CosineDot":
+		return func(x, y float64) float64 { return (math.Cos(math.Pi*x) + math.Cos(math.Pi*y)) / 2 }, nil
+	case "Double":
+		return func(x, y float64) float64 { return (math.Sin(math.Pi*x) + math.Sin(2*math.Pi*y)) / 2 }, nil
+	case "InvertedDouble":
+		return func(x, y float64) float64 { return -(math.Sin(math.Pi*x) + math.Sin(2*math.Pi*y)) / 2 }, nil
+	case "Line":
+		return func(x, y float64) float64 { return -math.Abs(y) }, nil
+	case "LineX":
+		return func(x, y float64) float64 { return x }, nil
+	case "LineY":
+		return func(x, y float64) float64 { return y }, nil
+	case "Round":
+		return func(x, y float64) float64 {
+			x, y = math.Abs(x), math.Abs(y)
+			if x+y <= 1 {
+				return 1 - x*x - y*y
+			}
+			return (x-1)*(x-1) + (y-1)*(y-1) - 1
+		}, nil
+	case "Ellipse":
+		return func(x, y float64) float64 {
+			x, y = math.Abs(x), math.Abs(y)
+			w := 3*x + 4*y - 3
+			if w < 0 {
+				return 1 - (x*x+y*y/(0.75*0.75))/4
+			}
+			if w > 1 {
+				return ((1-x)*(1-x)+(1-y)*(1-y)/(0.75*0.75))/4 - 1
+			}
+			return 0.5 - w
+		}, nil
+	case "EllipseA":
+		return func(x, y float64) float64 { return 1 - x*x - 0.9*y*y }, nil
+	case "InvertedEllipseA":
+		return func(x, y float64) float64 { return x*x + 0.9*y*y - 1 }, nil
+	case "EllipseB":
+		return func(x, y float64) float64 { return 1 - math.Sqrt(x*x+5*y*y/8) }, nil
+	case "EllipseC":
+		return func(x, y float64) float64 { return 1 - 0.9*x*x - y*y }, nil
+	case "InvertedEllipseC":
+		return func(x, y float64) float64 { return 0.9*x*x + y*y - 1 }, nil
+	case "Square":
+		return func(x, y float64) float64 { return -math.Max(math.Abs(x), math.Abs(y)) }, nil
+	case "Cross":
+		return func(x, y float64) float64 { return -math.Min(math.Abs(x), math.Abs(y)) }, nil
+	case "Rhomboid":
+		return func(x, y float64) float64 { return (0.9*math.Abs(x) + math.Abs(y)) / 2 }, nil
+	case "Diamond":
+		return func(x, y float64) float64 {
+			x, y = math.Abs(x), math.Abs(y)
+			if x+y <= 0.75 {
+				return 1 - x*x - y*y
+			}
+			if x+y <= 1.23 {
+				return 1 - 0.85*x - y
+			}
+			return (x-1)*(x-1) + (y-1)*(y-1) - 1
+		}, nil
+	}
+	return nil, &UnsupportedError{Feature: "spot function " + string(name)}
+}
+
+// newHalftoneReadState 创建受生效流限制约束的单次半色调解析状态
+// 返回: *halftoneReadState 解析状态
+func (r *Reader) newHalftoneReadState() *halftoneReadState {
+	thresholdLimit := maxHalftoneThresholdBytes
+	limit := maxHalftoneThresholdBytes
+	if maxBytes, _ := effectiveStreamLimits(r, nil); maxBytes > 0 {
+		if maxBytes < thresholdLimit {
+			thresholdLimit = maxBytes
+		}
+		if maxBytes < limit {
+			limit = max(maxBytes, 4096)
+		}
+	}
+	return &halftoneReadState{limit: limit, thresholdLimit: thresholdLimit}
 }
 
 // cacheHalftone 在条目数与总字节上限内缓存已解析网屏，超限时清空旧缓存
@@ -264,48 +412,6 @@ func (r *Reader) ReadHalftoneForDevice(ctx context.Context, object Object, named
 		return cloneHalftoneContext(ctx, h)
 	}
 	return h, err
-}
-
-// cloneHalftoneContext 在取消上下文内深拷贝网屏的可变字段，隔离内部缓存与外部修改
-// 入参: ctx 取消上下文, h 源网屏定义
-// 返回: *Halftone 独立副本, error 取消错误
-func cloneHalftoneContext(ctx context.Context, h *Halftone) (*Halftone, error) {
-	if h == nil {
-		return nil, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	cloned := *h
-	cloned.Name = bytes.Clone(h.Name)
-	if h.Dictionary != nil {
-		cloned.Dictionary = make(Dictionary, len(h.Dictionary))
-		steps := 0
-		for key, value := range h.Dictionary {
-			if steps&255 == 255 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			cloned.Dictionary[key] = value
-			steps++
-		}
-	}
-	cloned.Thresholds = slices.Clone(h.Thresholds)
-	if h.Components != nil {
-		cloned.Components = make(map[Name]*Halftone, len(h.Components))
-		for key, part := range h.Components {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			copied, err := cloneHalftoneContext(ctx, part)
-			if err != nil {
-				return nil, err
-			}
-			cloned.Components[key] = copied
-		}
-	}
-	return &cloned, nil
 }
 
 // namedOverride 检查缓存定义及其单层分量是否被设备名称覆盖
@@ -723,36 +829,6 @@ func (h *Halftone) component(colorant Name) (*Halftone, error) {
 	return part, nil
 }
 
-// halftonePhase 从坐标余数扣除原点相位，避免有符号坐标相减溢出
-// 入参: value 坐标余数, origin 原点余数, period 网格周期
-// 返回: uint64 平移后的非负余数
-func halftonePhase(value, origin, period uint64) uint64 {
-	if value < origin {
-		return value + period - origin
-	}
-	return value - origin
-}
-
-// halftoneModulo 计算有符号设备坐标的非负余数
-// 入参: value 设备坐标, modulus 网格周期
-// 返回: uint64 非负余数
-func halftoneModulo(value int, modulus uint64) uint64 {
-	v := value % int(modulus)
-	if v < 0 {
-		v += int(modulus)
-	}
-	return uint64(v)
-}
-
-// halftoneProduct 计算格点乘积的余数，不截断大坐标乘积
-// 入参: a 第一因子, b 第二因子, modulus 周期
-// 返回: uint64 乘积余数
-func halftoneProduct(a, b, modulus uint64) uint64 {
-	hi, lo := bits.Mul64(a, b)
-	_, remainder := bits.Div64(hi, lo, modulus)
-	return remainder
-}
-
 // CompileHalftone 编译类型1、5、6、10和16网屏，名称优先匹配设备定义
 // 入参: ctx 取消上下文, h 网屏定义, options 设备参数，默认单比特及百万像素网屏上限
 // 返回: *HalftoneScreen 设备网屏，默认网屏返回空值, error 参数或函数错误
@@ -1163,82 +1239,6 @@ func (s *HalftoneScreen) Apply(ctx context.Context, source *image.Gray16) (*imag
 		}
 	}
 	return result, nil
-}
-
-// predefinedSpot 按ISO32000-1表128定义预置网点，不引入资源文件
-// 入参: name 标准网点名称
-// 返回: func(float64, float64) float64 网点函数, error 未知名称
-func predefinedSpot(name Name) (func(float64, float64) float64, error) {
-	switch name {
-	case "SimpleDot":
-		return func(x, y float64) float64 { return 1 - x*x - y*y }, nil
-	case "InvertedSimpleDot":
-		return func(x, y float64) float64 { return x*x + y*y - 1 }, nil
-	case "DoubleDot":
-		return func(x, y float64) float64 { return (math.Sin(2*math.Pi*x) + math.Sin(2*math.Pi*y)) / 2 }, nil
-	case "InvertedDoubleDot":
-		return func(x, y float64) float64 { return -(math.Sin(2*math.Pi*x) + math.Sin(2*math.Pi*y)) / 2 }, nil
-	case "CosineDot":
-		return func(x, y float64) float64 { return (math.Cos(math.Pi*x) + math.Cos(math.Pi*y)) / 2 }, nil
-	case "Double":
-		return func(x, y float64) float64 { return (math.Sin(math.Pi*x) + math.Sin(2*math.Pi*y)) / 2 }, nil
-	case "InvertedDouble":
-		return func(x, y float64) float64 { return -(math.Sin(math.Pi*x) + math.Sin(2*math.Pi*y)) / 2 }, nil
-	case "Line":
-		return func(x, y float64) float64 { return -math.Abs(y) }, nil
-	case "LineX":
-		return func(x, y float64) float64 { return x }, nil
-	case "LineY":
-		return func(x, y float64) float64 { return y }, nil
-	case "Round":
-		return func(x, y float64) float64 {
-			x, y = math.Abs(x), math.Abs(y)
-			if x+y <= 1 {
-				return 1 - x*x - y*y
-			}
-			return (x-1)*(x-1) + (y-1)*(y-1) - 1
-		}, nil
-	case "Ellipse":
-		return func(x, y float64) float64 {
-			x, y = math.Abs(x), math.Abs(y)
-			w := 3*x + 4*y - 3
-			if w < 0 {
-				return 1 - (x*x+y*y/(0.75*0.75))/4
-			}
-			if w > 1 {
-				return ((1-x)*(1-x)+(1-y)*(1-y)/(0.75*0.75))/4 - 1
-			}
-			return 0.5 - w
-		}, nil
-	case "EllipseA":
-		return func(x, y float64) float64 { return 1 - x*x - 0.9*y*y }, nil
-	case "InvertedEllipseA":
-		return func(x, y float64) float64 { return x*x + 0.9*y*y - 1 }, nil
-	case "EllipseB":
-		return func(x, y float64) float64 { return 1 - math.Sqrt(x*x+5*y*y/8) }, nil
-	case "EllipseC":
-		return func(x, y float64) float64 { return 1 - 0.9*x*x - y*y }, nil
-	case "InvertedEllipseC":
-		return func(x, y float64) float64 { return 0.9*x*x + y*y - 1 }, nil
-	case "Square":
-		return func(x, y float64) float64 { return -math.Max(math.Abs(x), math.Abs(y)) }, nil
-	case "Cross":
-		return func(x, y float64) float64 { return -math.Min(math.Abs(x), math.Abs(y)) }, nil
-	case "Rhomboid":
-		return func(x, y float64) float64 { return (0.9*math.Abs(x) + math.Abs(y)) / 2 }, nil
-	case "Diamond":
-		return func(x, y float64) float64 {
-			x, y = math.Abs(x), math.Abs(y)
-			if x+y <= 0.75 {
-				return 1 - x*x - y*y
-			}
-			if x+y <= 1.23 {
-				return 1 - 0.85*x - y
-			}
-			return (x-1)*(x-1) + (y-1)*(y-1) - 1
-		}, nil
-	}
-	return nil, &UnsupportedError{Feature: "spot function " + string(name)}
 }
 
 // ReadSpotFunction 读取标准预定义名称、类型0采样或类型4计算器网点函数

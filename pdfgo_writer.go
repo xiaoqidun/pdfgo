@@ -1394,6 +1394,11 @@ func (w *StreamWriter) writeLegacyXRef(infoRef, encryptRef Reference) error {
 	for i := 1; i < xrefSize; i++ {
 		entry := w.xref[i]
 		if entry.kind == streamXRefNormal {
+			if entry.field2 > 9999999999 {
+				w.xrefMu.Unlock()
+				w.err = fmt.Errorf("PDF cross-reference offset exceeds classic limit")
+				return w.err
+			}
 			formatLegacyXRefEntry(&line, entry.field2, 0, true)
 			w.scratchBuf.Write(line[:])
 		} else {

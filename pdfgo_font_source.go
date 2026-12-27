@@ -17,6 +17,7 @@ package pdfgo
 import (
 	"io/fs"
 	"sync"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/xiaoqidun/gfxgo"
@@ -35,6 +36,9 @@ const (
 	fontFaceKeyDigest
 	fontFaceKeyExternal
 )
+
+// nextFontRegistryID 为每个字体面注册表分配进程内唯一标识
+var nextFontRegistryID atomic.Uint64
 
 // FontQuery 描述外部字体解析回调的查询条件
 type FontQuery struct {
@@ -82,6 +86,7 @@ type fontRegistryFlight struct {
 
 // fontRegistry 使用有界LRU与singleflight加载缓存渲染器生命周期内的字体解析结果
 type fontRegistry struct {
+	id       uint64
 	resolver *basefont.Resolver
 	mu       sync.Mutex
 	entries  map[fontFaceKey]*fontRegistryNode
@@ -113,6 +118,7 @@ func newFontRegistry(opts FontOptions) *fontRegistry {
 		}
 	}
 	return &fontRegistry{
+		id:       nextFontRegistryID.Add(1),
 		resolver: basefont.NewResolver(iopts),
 		entries:  make(map[fontFaceKey]*fontRegistryNode),
 		inflight: make(map[fontFaceKey]*fontRegistryFlight),

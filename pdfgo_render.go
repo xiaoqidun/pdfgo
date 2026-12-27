@@ -21,13 +21,14 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"reflect"
 	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
-	baseimage "github.com/xiaoqidun/pdfgo/internal/base/image"
+	gfxsvg "github.com/xiaoqidun/gfxgo/svg"
 )
 
 // 页面边界框类型枚举
@@ -75,6 +76,7 @@ type SVGOptions struct {
 	Annotations     *bool
 	Precision       int
 	FallbackDPI     float64
+	Limits          gfxgo.Limits
 	Fonts           FontOptions
 	OptionalContent func(Object) (bool, error)
 	Warning         func(Diagnostic)
@@ -83,28 +85,34 @@ type SVGOptions struct {
 // Renderer 提供复用页面索引、跨页图像表单缓存与三级字体缓存的PDF多页渲染器
 // 实例需单Goroutine顺序使用，多核并行渲染请调用Fork克隆独立工作视图
 type Renderer struct {
-	reader      *Reader
-	owned       bool
-	opts        RenderOptions
-	fonts       *fontRegistry
-	sharedCache *rendererSharedCache
-	mu          sync.Mutex
-	pages       []*Page
-	boundPages  map[int]*Page
-	needsBind   bool
-	loaded      bool
-	pngEncoder  *gfxgo.PNGEncoder
+	reader        *Reader
+	publicReader  *Reader
+	owned         bool
+	opts          RenderOptions
+	fonts         *fontRegistry
+	sharedCache   *rendererSharedCache
+	warnMu        *sync.Mutex
+	readerWarning func(Diagnostic)
+	mu            sync.Mutex
+	pages         []*Page
+	boundPages    map[int]*Page
+	publicPages   map[int]*Page
+	needsBind     bool
+	loaded        bool
+	pngEncoder    *gfxgo.PNGEncoder
 }
 
-// formSceneKey 按表单流、坐标变换、边界、页面视口、倍率与继承状态指纹标识跨页复用的只读gfxgo.Scene
+// formSceneKey 按表单流、坐标变换、边界、页面视口、倍率、图像像素上限、字体注册表与继承状态指纹标识跨页复用的只读gfxgo.Scene
 type formSceneKey struct {
-	stream      *Stream
-	bounds      Rectangle
-	matrix      Matrix
-	pageBox     Rectangle
-	renderScale float64
-	recordTags  bool
-	inheritHash uint64
+	stream         *Stream
+	bounds         Rectangle
+	matrix         Matrix
+	pageBox        Rectangle
+	renderScale    float64
+	maxImagePixels int64
+	fontRegID      uint64
+	recordTags     bool
+	inheritHash    uint64
 }
 
 // sharedImageNode 保存跨页共享图像LRU节点
@@ -147,12 +155,16 @@ type rendererSharedCache struct {
 	formTail  *sharedFormNode
 }
 
-// imageSurfaceKey 按流指针与对齐像素需求隔离图像表面缓存
+// imageSurfaceKey 按流指针、遮罩流、像素需求、渲染意图、有效色彩空间及黑版底色去除函数隔离图像表面缓存
 type imageSurfaceKey struct {
-	stream     *Stream
-	maskStream *Stream
-	reqW       int
-	reqH       int
+	stream         *Stream
+	maskStream     *Stream
+	reqW           int
+	reqH           int
+	intent         Name
+	colorSpaceHash uint64
+	bgFunc         *ColorFunction
+	ucrFunc        *ColorFunction
 }
 
 // cachedImageSurface 缓存已解码的普通图像与模板掩码表面
@@ -231,6 +243,7 @@ type sceneBuilder struct {
 	pb              gfxgo.PathBuilder
 	pageBox         Rectangle
 	renderScale     float64
+	limits          gfxgo.Limits
 	recordTags      bool
 	oc              func(Object) (bool, error)
 	warn            func(Diagnostic)
@@ -278,7 +291,120 @@ func cachedImageSurfaceBytes(res *cachedImageSurface) int64 {
 	return total
 }
 
-// NewRenderer 基于已打开的PDF阅读器构造可复用多页渲染器
+// wrapWarningWithMutex 使用共享互斥锁保护诊断回调以支持多Fork并发调用
+// 入参: mu 共享互斥锁, fn 原始诊断回调
+// 返回: func(Diagnostic) 并发安全诊断回调
+func wrapWarningWithMutex(mu *sync.Mutex, fn func(Diagnostic)) func(Diagnostic) {
+	if fn == nil {
+		return nil
+	}
+	return func(d Diagnostic) {
+		mu.Lock()
+		defer mu.Unlock()
+		fn(d)
+	}
+}
+
+// imageColorSpaceHash 计算图像有效色彩空间对象的稳定64位哈希，用于隔离页级DefaultGray/RGB/CMYK重映射缓存
+// 入参: space 有效色彩空间对象, effective 是否已按页级资源重映射, imageMask 是否为模板掩码
+// 返回: uint64 稳定结构哈希
+func imageColorSpaceHash(space Object, effective, imageMask bool) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	if effective {
+		h = (h ^ 1) * prime64
+	}
+	if imageMask {
+		h = (h ^ 2) * prime64
+	}
+	return hashPDFColorSpaceObject(h, space, 0)
+}
+
+// hashPDFColorSpaceObject 递归计算色彩空间PDF对象的FNV-1a哈希，流对象按指针标识避免整流扫描
+// 入参: h 当前哈希值, obj PDF对象, depth 嵌套深度
+// 返回: uint64 更新后的哈希值
+func hashPDFColorSpaceObject(h uint64, obj Object, depth int) uint64 {
+	const prime64 = 1099511628211
+	mix := func(v uint64) {
+		h ^= v
+		h *= prime64
+	}
+	mixStr := func(s string) {
+		mix(uint64(len(s)))
+		for i := 0; i < len(s); i++ {
+			mix(uint64(s[i]))
+		}
+	}
+	if depth > 16 {
+		mix(0xFF)
+		return h
+	}
+	switch v := obj.(type) {
+	case nil:
+		mix(0x10)
+	case Boolean:
+		if v {
+			mix(0x11)
+		} else {
+			mix(0x12)
+		}
+	case Integer:
+		mix(0x13)
+		mix(uint64(v))
+	case Real:
+		mix(0x14)
+		mix(math.Float64bits(float64(v)))
+	case Name:
+		mix(0x15)
+		mixStr(string(v))
+	case String:
+		mix(0x16)
+		mix(uint64(len(v)))
+		for i := 0; i < len(v); i++ {
+			mix(uint64(v[i]))
+		}
+	case Reference:
+		mix(0x17)
+		mix(uint64(v.Number))
+		mix(uint64(v.Generation))
+	case *Stream:
+		mix(0x18)
+		if v != nil {
+			if v.Reference.Number != 0 {
+				mix(uint64(v.Reference.Number))
+				mix(uint64(v.Reference.Generation))
+			} else {
+				mix(uint64(reflect.ValueOf(v).Pointer()))
+			}
+		}
+	case Array:
+		mix(0x19)
+		mix(uint64(len(v)))
+		for _, item := range v {
+			h = hashPDFColorSpaceObject(h, item, depth+1)
+		}
+	case Dictionary:
+		mix(0x1A)
+		mix(uint64(len(v)))
+		keys := make([]Name, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sortNames(keys)
+		for _, k := range keys {
+			mixStr(string(k))
+			h = hashPDFColorSpaceObject(h, v[k], depth+1)
+		}
+	default:
+		mix(0x1B)
+	}
+	return h
+}
+
+// NewRenderer 基于已打开的PDF阅读器构造可复用多页渲染器，不原地修改外部Reader字段并隔离并发渲染状态
 // 入参: reader PDF阅读器, opts 默认渲染选项
 // 返回: *Renderer 渲染器, error 参数错误
 func NewRenderer(reader *Reader, opts RenderOptions) (*Renderer, error) {
@@ -288,12 +414,32 @@ func NewRenderer(reader *Reader, opts RenderOptions) (*Renderer, error) {
 	if reader.isClosed() {
 		return nil, os.ErrClosed
 	}
+	var warnMu *sync.Mutex
+	if reader.shared != nil {
+		warnMu = &reader.shared.warnMu
+	} else {
+		warnMu = &sync.Mutex{}
+	}
+	opts.Warning = wrapWarningWithMutex(warnMu, opts.Warning)
+	readerWarning := wrapWarningWithMutex(warnMu, reader.warning)
+	view := reader.Fork(ForkOptions{
+		Warning:   readerWarning,
+		ShapeText: reader.textShaper,
+	})
+	if view.isClosed() {
+		return nil, os.ErrClosed
+	}
+	view.decodeWorkers = reader.decodeWorkers
 	return &Renderer{
-		reader:      reader,
-		opts:        opts,
-		fonts:       newFontRegistry(opts.Fonts),
-		sharedCache: newRendererSharedCache(),
-		pngEncoder:  gfxgo.NewPNGEncoder(),
+		reader:        view,
+		publicReader:  reader,
+		owned:         true,
+		opts:          opts,
+		fonts:         newFontRegistry(opts.Fonts),
+		sharedCache:   newRendererSharedCache(),
+		warnMu:        warnMu,
+		readerWarning: readerWarning,
+		pngEncoder:    gfxgo.NewPNGEncoder(),
 	}, nil
 }
 
@@ -308,6 +454,30 @@ func normalizeRect(r Rectangle) Rectangle {
 		r.YMin, r.YMax = r.YMax, r.YMin
 	}
 	return r
+}
+
+// renderImageMaxPixels 根据渲染资源上限推导单张解码图像表面的最大像素数，零表示不封顶
+// 入参: limits 渲染资源上限
+// 返回: int64 最大像素数，零表示不封顶
+func renderImageMaxPixels(limits gfxgo.Limits) int64 {
+	var maxPixels int64
+	if limits.MaxMemoryBytes > 0 {
+		maxPixels = limits.MaxMemoryBytes / 4
+	}
+	if limits.MaxPixels > 0 && (maxPixels == 0 || limits.MaxPixels < maxPixels) {
+		maxPixels = limits.MaxPixels
+	}
+	if maxPixels <= 0 {
+		return 0
+	}
+	platformMax := int64(imageBufferLimit()) / 4
+	if platformMax > 0 && maxPixels > platformMax {
+		maxPixels = platformMax
+	}
+	if maxPixels < 4 {
+		return 4
+	}
+	return maxPixels
 }
 
 // pageViewportTransform 计算PDF用户空间（Y轴向上）到设备视口（Y轴向下）的仿射变换与输出尺寸
@@ -392,6 +562,31 @@ func dictPtrValue(dict Dictionary) uintptr {
 // 返回: bool 是否为纯色
 func paintIsSimpleSolid(p Paint) bool {
 	return p.Axial == nil && p.Radial == nil && p.Function == nil && p.Mesh == nil && p.Tiling == nil && p.Shading == nil
+}
+
+// textMarkNeedsKnockout 判断文字图元在当前样式下是否必须开启Knockout挖空图层，纯色全不透明常规文字与直绘逐像素等价
+// 入参: mark 文字图元
+// 返回: bool 是否需要开启挖空图层
+func textMarkNeedsKnockout(mark TextMark) bool {
+	if mark.Object == nil || !mark.Object.Knockout {
+		return false
+	}
+	if mark.Font != nil && mark.Font.Subtype == "Type3" {
+		return true
+	}
+	if mapBlendMode(mark.Style.BlendMode) != gfxgo.BlendNormal || mark.Style.SoftMask != nil || mark.Style.Transfer != nil {
+		return true
+	}
+	paintMode := mark.Mode % 4
+	doFill := (paintMode == 0 || paintMode == 2) && !mark.Style.Fill.None
+	doStroke := (paintMode == 1 || paintMode == 2) && !mark.Style.Stroke.None
+	if doFill && (!paintIsSimpleSolid(mark.Style.Fill) || clampUnit(mark.Style.Fill.Alpha) < 1) {
+		return true
+	}
+	if doStroke && (!paintIsSimpleSolid(mark.Style.Stroke) || clampUnit(mark.Style.Stroke.Alpha) < 1) {
+		return true
+	}
+	return false
 }
 
 // type3ScaleBucket 将有效设备倍率量化为对数档位，保证位图型Type3字形按足够分辨率解码且高复用
@@ -581,6 +776,36 @@ func imageToSurfaceContext(ctx context.Context, src image.Image) (*gfxgo.Surface
 	return surf, false, err
 }
 
+// resolveDecodedImageSurface 将解码图像与借用池化表面归并为最终渲染表面及待统一归还的池化句柄
+// 入参: ctx 取消上下文, decoded 解码后的图像, leasedSurf 解码阶段借用的池化表面, surfDirect 借用表面是否可直接渲染
+// 返回: *gfxgo.Surface 最终渲染表面, *gfxgo.Surface 需统一归还的池化表面句柄, error 转换或取消错误
+func resolveDecodedImageSurface(ctx context.Context, decoded image.Image, leasedSurf *gfxgo.Surface, surfDirect bool) (*gfxgo.Surface, *gfxgo.Surface, error) {
+	if surfDirect && leasedSurf != nil {
+		return leasedSurf, leasedSurf, nil
+	}
+	surf, pooled, err := imageToSurfaceContext(ctx, decoded)
+	if err != nil {
+		if leasedSurf != nil {
+			leasedSurf.Release()
+		}
+		return nil, nil, err
+	}
+	var ownedSurf *gfxgo.Surface
+	if leasedSurf != nil {
+		if len(surf.Data) > 0 && len(leasedSurf.Data) > 0 && &surf.Data[0] == &leasedSurf.Data[0] {
+			ownedSurf = leasedSurf
+		} else {
+			leasedSurf.Release()
+			if pooled {
+				ownedSurf = surf
+			}
+		}
+	} else if pooled {
+		ownedSurf = surf
+	}
+	return surf, ownedSurf, nil
+}
+
 // deviceSampleToSurface 使用writeRowRGBA8零虚调用行快路直接将8位合成图像与SMask写入池化gfxgo.Surface
 // 入参: ctx 取消Context, ds 8位设备样本图像
 // 返回: *gfxgo.Surface 池化预乘表面, bool 是否命中行快路, error 转换或取消错误
@@ -604,7 +829,12 @@ func deviceSampleToSurface(ctx context.Context, ds *deviceSampleImage) (*gfxgo.S
 				return nil, true, err
 			}
 		}
-		if !ds.writeRowRGBA8(surf.Data[y*surf.Stride:], b.Min.Y+y, true) {
+		ok, werr := ds.writeRowRGBA8(ctx, surf.Data[y*surf.Stride:], b.Min.Y+y, true)
+		if werr != nil {
+			surf.Release()
+			return nil, true, werr
+		}
+		if !ok {
 			surf.Release()
 			return nil, false, nil
 		}
@@ -1082,7 +1312,7 @@ func (c *rendererSharedCache) removeFormLocked(node *sharedFormNode) {
 	node.next = nil
 }
 
-// Close 释放由Fork创建的独立子阅读器视图，不关闭外部传入的原始Reader
+// Close 释放渲染器持有的独立子阅读器视图，不关闭外部传入的原始Reader
 // 返回: error 关闭错误
 func (r *Renderer) Close() error {
 	if r == nil {
@@ -1095,9 +1325,11 @@ func (r *Renderer) Close() error {
 	}
 	err := r.reader.Close()
 	r.reader = nil
+	r.publicReader = nil
 	r.owned = false
 	r.pages = nil
 	r.boundPages = nil
+	r.publicPages = nil
 	r.needsBind = false
 	r.loaded = false
 	r.pngEncoder = nil
@@ -1105,7 +1337,7 @@ func (r *Renderer) Close() error {
 }
 
 // Fork 克隆共享三级字体缓存、跨页资源缓存与只读页面索引的轻量并发渲染器，按需绑定单页而免克隆全书页级结构
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: *Renderer 独立工作渲染器, error 克隆、读取或取消错误
 func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	if ctx == nil {
@@ -1114,17 +1346,30 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	if err := r.loadPages(ctx); err != nil {
 		return nil, err
 	}
-	forkedReader := r.reader.Fork(ForkOptions{Warning: r.reader.warning})
+	readerWarn := r.readerWarning
+	if readerWarn == nil && r.reader.warning != nil {
+		if r.warnMu == nil {
+			readerWarn = syncWarning(r.reader.warning)
+		} else {
+			readerWarn = wrapWarningWithMutex(r.warnMu, r.reader.warning)
+		}
+	}
+	forkedReader := r.reader.Fork(ForkOptions{
+		Warning:   readerWarn,
+		ShapeText: r.reader.textShaper,
+	})
 	return &Renderer{
-		reader:      forkedReader,
-		owned:       true,
-		opts:        r.opts,
-		fonts:       r.fonts,
-		sharedCache: r.sharedCache,
-		pages:       r.pages,
-		needsBind:   true,
-		loaded:      true,
-		pngEncoder:  gfxgo.NewPNGEncoder(),
+		reader:        forkedReader,
+		owned:         true,
+		opts:          r.opts,
+		fonts:         r.fonts,
+		sharedCache:   r.sharedCache,
+		warnMu:        r.warnMu,
+		readerWarning: readerWarn,
+		pages:         r.pages,
+		needsBind:     true,
+		loaded:        true,
+		pngEncoder:    gfxgo.NewPNGEncoder(),
 	}, nil
 }
 
@@ -1141,10 +1386,34 @@ func (r *Renderer) PageCount(ctx context.Context) (int, error) {
 	return len(r.pages), nil
 }
 
-// Page 按零起始索引获取页面对象，Fork视图按页按需轻量绑定
+// Page 按零起始索引获取页面对象，主渲染器返回绑定外部原始Reader的页面，Fork视图按页按需轻量绑定
 // 入参: ctx 取消Context, index 零起始页码
 // 返回: *Page 页面对象, error 越界或读取错误
 func (r *Renderer) Page(ctx context.Context, index int) (*Page, error) {
+	page, err := r.renderPageObj(ctx, index)
+	if err != nil {
+		return nil, err
+	}
+	if r.needsBind || r.publicReader == nil {
+		return page, nil
+	}
+	if p := r.publicPages[index]; p != nil {
+		return p, nil
+	}
+	if r.publicPages == nil {
+		r.publicPages = make(map[int]*Page, 4)
+	}
+	bound := *page
+	bound.reader = r.publicReader
+	bound.cache = r.reader.cache
+	r.publicPages[index] = &bound
+	return &bound, nil
+}
+
+// renderPageObj 按零起始索引获取绑定到当前渲染器独立工作视图的内部页面对象
+// 入参: ctx 取消上下文, index 零起始页码
+// 返回: *Page 内部页面对象, error 越界或读取错误
+func (r *Renderer) renderPageObj(ctx context.Context, index int) (*Page, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1172,7 +1441,7 @@ func (r *Renderer) Page(ctx context.Context, index int) (*Page, error) {
 // 入参: ctx 取消Context, index 零起始页码
 // 返回: float64 宽度, float64 高度, error 越界或读取错误
 func (r *Renderer) PageSize(ctx context.Context, index int) (float64, float64, error) {
-	page, err := r.Page(ctx, index)
+	page, err := r.renderPageObj(ctx, index)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1189,7 +1458,7 @@ func (r *Renderer) PageSize(ctx context.Context, index int) (float64, float64, e
 // 入参: ctx 取消Context, index 零起始页码
 // 返回: *image.RGBA 渲染图像, error 渲染错误
 func (r *Renderer) RenderPage(ctx context.Context, index int) (*image.RGBA, error) {
-	page, err := r.Page(ctx, index)
+	page, err := r.renderPageObj(ctx, index)
 	if err != nil {
 		return nil, err
 	}
@@ -1200,7 +1469,7 @@ func (r *Renderer) RenderPage(ctx context.Context, index int) (*image.RGBA, erro
 // 入参: ctx 取消Context, index 零起始页码, opts 本次渲染选项
 // 返回: *image.RGBA 渲染图像, error 渲染错误
 func (r *Renderer) RenderPageWithOptions(ctx context.Context, index int, opts RenderOptions) (*image.RGBA, error) {
-	page, err := r.Page(ctx, index)
+	page, err := r.renderPageObj(ctx, index)
 	if err != nil {
 		return nil, err
 	}
@@ -1214,7 +1483,7 @@ func (r *Renderer) RenderPagePNG(ctx context.Context, index int, w io.Writer) er
 	if w == nil {
 		return fmt.Errorf("missing output writer")
 	}
-	page, err := r.Page(ctx, index)
+	page, err := r.renderPageObj(ctx, index)
 	if err != nil {
 		return err
 	}
@@ -1228,7 +1497,7 @@ func (r *Renderer) RenderPageJPEG(ctx context.Context, index int, w io.Writer, q
 	if w == nil {
 		return fmt.Errorf("missing output writer")
 	}
-	page, err := r.Page(ctx, index)
+	page, err := r.renderPageObj(ctx, index)
 	if err != nil {
 		return err
 	}
@@ -1236,27 +1505,59 @@ func (r *Renderer) RenderPageJPEG(ctx context.Context, index int, w io.Writer, q
 }
 
 // RenderPageSVG 将指定页码导出为矢量SVG写入输出流
-// 入参: ctx 取消Context, index 零起始页码, w 目标输出流, opts SVG导出选项
+// 入参: ctx 取消上下文, index 零起始页码, w 目标输出流, opts SVG导出选项
 // 返回: error 导出或写入错误
 func (r *Renderer) RenderPageSVG(ctx context.Context, index int, w io.Writer, opts SVGOptions) error {
 	if w == nil {
 		return fmt.Errorf("missing output writer")
 	}
-	page, err := r.Page(ctx, index)
+	page, err := r.renderPageObj(ctx, index)
 	if err != nil {
 		return err
+	}
+	if opts.Limits == (gfxgo.Limits{}) {
+		opts.Limits = r.opts.Limits
 	}
 	return r.reader.renderPageSVGWithFonts(ctx, page, w, opts, r.fontsFor(opts.Fonts), r.sharedCache)
 }
 
-// fontsFor 在字体选项与默认配置一致时复用渲染器字体缓存，否则构建独立注册表
+// fontsFor 在字体选项无有效覆写时复用渲染器字体缓存，否则基于渲染器配置合并构建独立注册表并严守沙箱
 // 入参: opts 字体查找选项
 // 返回: *fontRegistry 字体注册表
 func (r *Renderer) fontsFor(opts FontOptions) *fontRegistry {
-	if len(opts.Dirs) > 0 || len(opts.FS) > 0 || opts.Lookup != nil || opts.DisableSystem != r.opts.Fonts.DisableSystem {
-		return newFontRegistry(opts)
+	base := r.opts.Fonts
+	if len(opts.Dirs) == 0 && len(opts.FS) == 0 && opts.Lookup == nil && (!opts.DisableSystem || base.DisableSystem) {
+		return r.fonts
 	}
-	return r.fonts
+	merged := FontOptions{
+		DisableSystem: base.DisableSystem || opts.DisableSystem,
+	}
+	switch {
+	case len(opts.Dirs) > 0 && len(base.Dirs) > 0:
+		merged.Dirs = make([]string, 0, len(opts.Dirs)+len(base.Dirs))
+		merged.Dirs = append(merged.Dirs, opts.Dirs...)
+		merged.Dirs = append(merged.Dirs, base.Dirs...)
+	case len(opts.Dirs) > 0:
+		merged.Dirs = opts.Dirs
+	default:
+		merged.Dirs = base.Dirs
+	}
+	switch {
+	case len(opts.FS) > 0 && len(base.FS) > 0:
+		merged.FS = make([]fs.FS, 0, len(opts.FS)+len(base.FS))
+		merged.FS = append(merged.FS, opts.FS...)
+		merged.FS = append(merged.FS, base.FS...)
+	case len(opts.FS) > 0:
+		merged.FS = opts.FS
+	default:
+		merged.FS = base.FS
+	}
+	if opts.Lookup != nil {
+		merged.Lookup = opts.Lookup
+	} else {
+		merged.Lookup = base.Lookup
+	}
+	return newFontRegistry(merged)
 }
 
 // loadPages 按需缓存文档全部页面元数据
@@ -1358,17 +1659,17 @@ func (r *Reader) preparePageRender(ctx context.Context, page *Page, opts RenderO
 	if warn == nil {
 		warn = r.warning
 	}
-	scene, releaseScene, err := r.buildPageScene(ctx, page, box, scale, renderAnnots, false, fonts, sharedCache, opts.OptionalContent, warn)
+	limits := opts.Limits
+	if limits == (gfxgo.Limits{}) {
+		limits = gfxgo.DefaultLimits()
+	}
+	scene, releaseScene, err := r.buildPageScene(ctx, page, box, scale, limits, renderAnnots, false, fonts, sharedCache, opts.OptionalContent, warn)
 	if err != nil {
 		return nil, nil, nil, 0, 0, gfxgo.RenderOptions{}, gfxgo.Color{}, err
 	}
 	bg := gfxgo.White
 	if opts.Background != nil {
 		bg = gfxgo.RGBA8(opts.Background.R, opts.Background.G, opts.Background.B, opts.Background.A)
-	}
-	limits := opts.Limits
-	if limits == (gfxgo.Limits{}) {
-		limits = gfxgo.DefaultLimits()
 	}
 	renderOpts := gfxgo.RenderOptions{
 		Transform:  xf,
@@ -1465,8 +1766,11 @@ func (r *Reader) renderPageSVGWithFonts(ctx context.Context, page *Page, w io.Wr
 	if fallbackDPI <= 0 {
 		fallbackDPI = 150
 	}
-	imgScale := max(1.0, fallbackDPI/72.0) * userUnit
-	scene, releaseScene, err := r.buildPageScene(ctx, page, box, imgScale, renderAnnots, true, fonts, sharedCache, opts.OptionalContent, warn)
+	limits := opts.Limits
+	if limits == (gfxgo.Limits{}) {
+		limits = gfxgo.DefaultLimits()
+	}
+	scene, releaseScene, err := r.buildPageScene(ctx, page, box, 0, limits, renderAnnots, true, fonts, sharedCache, opts.OptionalContent, warn)
 	if err != nil {
 		return err
 	}
@@ -1475,13 +1779,14 @@ func (r *Reader) renderPageSVGWithFonts(ctx context.Context, page *Page, w io.Wr
 	if opts.Background != nil {
 		bg = gfxgo.RGBA8(opts.Background.R, opts.Background.G, opts.Background.B, opts.Background.A)
 	}
-	return baseimage.ExportSVG(ctx, scene, w, baseimage.SVGOptions{
-		Width:       widthF,
-		Height:      heightF,
-		Transform:   xf,
-		Background:  &bg,
-		Precision:   opts.Precision,
-		FallbackDPI: fallbackDPI,
+	return gfxsvg.Encode(ctx, scene, w, gfxsvg.EncodeOptions{
+		Width:          widthF,
+		Height:         heightF,
+		Transform:      xf,
+		Background:     &bg,
+		Precision:      opts.Precision,
+		FallbackDPI:    fallbackDPI,
+		FallbackLimits: opts.Limits,
 	})
 }
 
@@ -1519,9 +1824,9 @@ func (r *Reader) resolvePageBox(page *Page, box PageBox) Rectangle {
 }
 
 // buildPageScene 解释整页内容流与可见批注外观并构建不可变gfxgo.Scene
-// 入参: ctx 取消Context, page 页面, box 页面边界框, renderScale 目标设备倍率, renderAnnots 是否绘制批注, recordTags 是否录制语义标签, fonts 字体注册表, sharedCache 可选跨页资源缓存, oc 可选内容回调, warn 诊断回调
+// 入参: ctx 取消上下文, page 页面, box 页面边界框, renderScale 目标设备倍率, limits 渲染资源上限, renderAnnots 是否绘制批注, recordTags 是否录制语义标签, fonts 字体注册表, sharedCache 可选跨页资源缓存, oc 可选内容回调, warn 诊断回调
 // 返回: *gfxgo.Scene 页面场景, func() 场景池化表面释放回调, error 构建错误
-func (r *Reader) buildPageScene(ctx context.Context, page *Page, box Rectangle, renderScale float64, renderAnnots, recordTags bool, fonts *fontRegistry, sharedCache *rendererSharedCache, oc func(Object) (bool, error), warn func(Diagnostic)) (*gfxgo.Scene, func(), error) {
+func (r *Reader) buildPageScene(ctx context.Context, page *Page, box Rectangle, renderScale float64, limits gfxgo.Limits, renderAnnots, recordTags bool, fonts *fontRegistry, sharedCache *rendererSharedCache, oc func(Object) (bool, error), warn func(Diagnostic)) (*gfxgo.Scene, func(), error) {
 	rec := gfxgo.NewRecorder()
 	b := &sceneBuilder{
 		ctx:         ctx,
@@ -1530,6 +1835,7 @@ func (r *Reader) buildPageScene(ctx context.Context, page *Page, box Rectangle, 
 		rec:         rec,
 		pageBox:     box,
 		renderScale: renderScale,
+		limits:      limits,
 		recordTags:  recordTags,
 		oc:          oc,
 		warn:        warn,
@@ -1630,14 +1936,19 @@ func (b *sceneBuilder) closeKnockout() {
 	b.knockoutObj = nil
 }
 
-// syncKnockout 维护同一TextObject下Knockout挖空合成图层的开启与关闭
-// 入参: obj 当前文字对象
-func (b *sceneBuilder) syncKnockout(obj *TextObject) {
+// syncKnockout 按需维护同一TextObject下Knockout挖空合成图层的开启与关闭，纯色全不透明常规文字免除冗余非隔离挖空层
+// 入参: mark 当前文字图元
+func (b *sceneBuilder) syncKnockout(mark TextMark) {
+	obj := mark.Object
 	if obj == nil || !obj.Knockout {
 		b.closeKnockout()
 		return
 	}
 	if b.knockoutOpen && b.knockoutObj == obj {
+		return
+	}
+	if !textMarkNeedsKnockout(mark) {
+		b.closeKnockout()
 		return
 	}
 	b.closeKnockout()
@@ -1855,7 +2166,7 @@ func (b *sceneBuilder) visitText(mark TextMark) error {
 	if err := b.syncClips(mark.Style.Clips); err != nil {
 		return err
 	}
-	b.syncKnockout(mark.Object)
+	b.syncKnockout(mark)
 	if mark.Font.Subtype == "Type3" {
 		opened, err := b.pushStyleEffects(mark.Style, rectToGFX(b.pageBox))
 		if err != nil {
@@ -2050,7 +2361,7 @@ func (b *sceneBuilder) visitImage(mark ImageMark) error {
 		maskStream, maskW, maskH = imageMaskInfo(b.ctx, b.reader, mark.Image.Mask)
 	}
 	reqSize := b.imageRequestSize(mark.Image, mark.Matrix, maskW, maskH)
-	cached, err := b.decodeImageSurface(mark.Image, maskStream, reqSize)
+	cached, err := b.decodeImageSurface(mark.Image, maskStream, reqSize, mark.Style.ColorConversion)
 	if err != nil {
 		if b.ctx.Err() != nil {
 			return b.ctx.Err()
@@ -2074,9 +2385,6 @@ func (b *sceneBuilder) visitImage(mark ImageMark) error {
 	if opened {
 		defer b.rec.PopLayer()
 	}
-	b.rec.Save()
-	b.rec.Concat(imgMat)
-	defer b.rec.Restore()
 	filter := gfxgo.FilterAuto
 	if mark.Image.Interpolate {
 		filter = gfxgo.FilterBilinear
@@ -2085,16 +2393,42 @@ func (b *sceneBuilder) visitImage(mark ImageMark) error {
 		if cached.mask == nil || mark.Style.Fill.None {
 			return nil
 		}
-		gpPaint, handled, err := b.buildGFXPaint(mark.Style.Fill)
-		if err != nil {
-			return err
-		}
-		if handled {
-			b.rec.DrawMask(cached.mask, dst, filter, gpPaint)
+		if paintIsSimpleSolid(mark.Style.Fill) {
+			if clampUnit(mark.Style.Fill.Alpha) <= 0 {
+				return nil
+			}
+			b.rec.Save()
+			b.rec.Concat(imgMat)
+			b.rec.DrawMask(cached.mask, dst, filter, gfxgo.Solid(pdfRGBAColor(mark.Style.Fill.RGB, mark.Style.Fill.Alpha)))
+			b.rec.Restore()
 			return nil
 		}
-		b.rec.DrawMask(cached.mask, dst, filter, gfxgo.Solid(pdfRGBAColor(mark.Style.Fill.RGB, mark.Style.Fill.Alpha)))
-		return nil
+		cb := effBounds.Intersect(rectToGFX(b.pageBox))
+		if cb.Empty() {
+			return nil
+		}
+		var mpb gfxgo.PathBuilder
+		mpb.AddRect(dst)
+		maskPath := mpb.Build().Transform(imgMat)
+		maskRec := gfxgo.NewRecorder()
+		maskRec.Save()
+		maskRec.Concat(imgMat)
+		maskRec.DrawMask(cached.mask, dst, filter, gfxgo.Solid(gfxgo.White))
+		maskRec.Restore()
+		b.type3CacheAbort = true
+		b.rec.PushLayer(gfxgo.LayerSpec{
+			Isolated: true,
+			Mask: &gfxgo.SoftMask{
+				Scene:  maskRec.Finish(),
+				Bounds: effBounds,
+				Matrix: gfxgo.Identity(),
+				Mode:   gfxgo.MaskAlpha,
+			},
+			Bounds: &cb,
+		})
+		fillErr := b.fillPathWithPaint(maskPath, gfxgo.FillNonZero, mark.Style.Fill)
+		b.rec.PopLayer()
+		return fillErr
 	}
 	if cached.surf == nil {
 		return nil
@@ -2103,7 +2437,10 @@ func (b *sceneBuilder) visitImage(mark ImageMark) error {
 	if opacity <= 0 {
 		return nil
 	}
+	b.rec.Save()
+	b.rec.Concat(imgMat)
 	b.rec.DrawImage(cached.surf, dst, filter, opacity)
+	b.rec.Restore()
 	return nil
 }
 
@@ -2115,14 +2452,20 @@ func (b *sceneBuilder) visitForm(mark FormMark, walk func(Visitor) error) error 
 		return err
 	}
 	if b.sharedCache != nil && mark.Stream != nil && mark.Group == nil && mark.OuterClips == 0 && mark.inheritHash != 0 && b.oc == nil && b.warn == nil && b.patternDepth == 0 && b.softMaskDepth == 0 && !b.knockoutOpen {
+		var fontRegID uint64
+		if b.fonts != nil {
+			fontRegID = b.fonts.id
+		}
 		key := formSceneKey{
-			stream:      mark.Stream,
-			bounds:      mark.Bounds,
-			matrix:      mark.Matrix,
-			pageBox:     b.pageBox,
-			renderScale: b.renderScale,
-			recordTags:  b.recordTags,
-			inheritHash: mark.inheritHash,
+			stream:         mark.Stream,
+			bounds:         mark.Bounds,
+			matrix:         mark.Matrix,
+			pageBox:        b.pageBox,
+			renderScale:    b.renderScale,
+			maxImagePixels: renderImageMaxPixels(b.limits),
+			fontRegID:      fontRegID,
+			recordTags:     b.recordTags,
+			inheritHash:    mark.inheritHash,
 		}
 		if cached, ok := b.sharedCache.getForm(key); ok {
 			b.closeKnockout()
@@ -2144,6 +2487,7 @@ func (b *sceneBuilder) visitForm(mark FormMark, walk func(Visitor) error) error 
 			rec:           subRec,
 			pageBox:       b.pageBox,
 			renderScale:   b.renderScale,
+			limits:        b.limits,
 			recordTags:    b.recordTags,
 			oc:            b.oc,
 			warn:          b.warn,
@@ -2365,6 +2709,7 @@ func (b *sceneBuilder) forkSubBuilder(rec *gfxgo.Recorder) *sceneBuilder {
 		rec:           rec,
 		pageBox:       b.pageBox,
 		renderScale:   b.renderScale,
+		limits:        b.limits,
 		recordTags:    b.recordTags,
 		oc:            b.oc,
 		warn:          b.warn,
@@ -2674,10 +3019,23 @@ func (b *sceneBuilder) buildMeshPaint(g *MeshGradient, alpha float64) gfxgo.Pain
 		spec.Triangles = append(spec.Triangles, mt)
 	}
 	if useFunc {
-		sampler := g.NewSampler()
+		var samplerPool sync.Pool
+		if g.function != nil {
+			samplerPool.New = func() any {
+				return g.NewSampler()
+			}
+		}
 		patchCount := len(g.Patches)
 		evalSample := func(idx int, u, v float64) gfxgo.Color {
-			vals, err := sampler.ValuesAt(idx, u, v)
+			var vals [4]float64
+			var err error
+			if g.function != nil {
+				sampler := samplerPool.Get().(*MeshSampler)
+				vals, err = sampler.ValuesAt(idx, u, v)
+				samplerPool.Put(sampler)
+			} else {
+				vals, err = g.ValuesAt(idx, u, v)
+			}
 			if err != nil || g.Space == nil {
 				return gfxgo.Transparent
 			}
@@ -2796,19 +3154,19 @@ func (b *sceneBuilder) buildSoftMask(sm *SoftMask) (*gfxgo.SoftMask, error) {
 		return cached, nil
 	}
 	mode := gfxgo.MaskAlpha
+	backdrop := gfxgo.Transparent
 	if sm.Subtype == "Luminosity" {
 		mode = gfxgo.MaskLuminosityBT601
-	}
-	backdrop := gfxgo.Transparent
-	if len(sm.Backdrop) > 0 && sm.ColorSpace != nil {
-		if rgb, err := sm.ColorSpace.SRGB(sm.Backdrop, ""); err == nil {
-			backdrop = pdfRGBAColor(rgb, 1)
+		if len(sm.Backdrop) > 0 && sm.ColorSpace != nil {
+			if rgb, err := sm.ColorSpace.SRGB(sm.Backdrop, ""); err == nil {
+				backdrop = pdfRGBAColor(rgb, 1)
+			}
+		} else if len(sm.Backdrop) == 1 {
+			g := float32(clampUnit(sm.Backdrop[0]))
+			backdrop = gfxgo.Color{R: g, G: g, B: g, A: 1}
+		} else if len(sm.Backdrop) >= 3 {
+			backdrop = pdfRGBAColor([3]float64{sm.Backdrop[0], sm.Backdrop[1], sm.Backdrop[2]}, 1)
 		}
-	} else if len(sm.Backdrop) == 1 {
-		g := float32(clampUnit(sm.Backdrop[0]))
-		backdrop = gfxgo.Color{R: g, G: g, B: g, A: 1}
-	} else if len(sm.Backdrop) >= 3 {
-		backdrop = pdfRGBAColor([3]float64{sm.Backdrop[0], sm.Backdrop[1], sm.Backdrop[2]}, 1)
 	}
 	canKeyCache := sm.stream != nil && len(sm.interpreter.formStreams) == 0
 	var key softMaskSceneKey
@@ -2872,60 +3230,81 @@ func (b *sceneBuilder) buildSoftMask(sm *SoftMask) (*gfxgo.SoftMask, error) {
 	return built, nil
 }
 
-// imageRequestSize 根据图像绘制矩阵与视口倍率估算带2倍超采样的目标解码像素尺寸
+// imageRequestSize 根据图像绘制矩阵、视口倍率与资源上限估算目标解码像素尺寸；视口倍率非正时保留原始分辨率并仅受内存安全面积约束
 // 入参: img PDF图像对象, mat 图像变换矩阵, maskW 遮罩声明宽度, maskH 遮罩声明高度
 // 返回: image.Point 目标像素尺寸，零值表示保留原始分辨率
 func (b *sceneBuilder) imageRequestSize(img *Image, mat Matrix, maskW, maskH int) image.Point {
-	if b.renderScale <= 0 {
-		return image.Point{}
-	}
 	srcW, srcH := img.Width, img.Height
-	hasMask := maskW > 0 && maskH > 0
-	if hasMask {
+	if maskW > 0 && maskH > 0 {
 		srcW = max(srcW, maskW)
 		srcH = max(srcH, maskH)
 	}
 	if srcW <= 0 || srcH <= 0 {
 		return image.Point{}
 	}
-	dstW := math.Hypot(mat[0], mat[1]) * b.renderScale * 2.0
-	dstH := math.Hypot(mat[2], mat[3]) * b.renderScale * 2.0
-	if math.IsNaN(dstW) || math.IsInf(dstW, 0) || math.IsNaN(dstH) || math.IsInf(dstH, 0) || dstW <= 0 || dstH <= 0 {
-		return image.Point{}
+	maxPixels := renderImageMaxPixels(b.limits)
+	reqW, reqH := srcW, srcH
+	if b.renderScale > 0 {
+		dstW := math.Hypot(mat[0], mat[1]) * b.renderScale * 2.0
+		dstH := math.Hypot(mat[2], mat[3]) * b.renderScale * 2.0
+		if math.IsNaN(dstW) || math.IsInf(dstW, 0) || math.IsNaN(dstH) || math.IsInf(dstH, 0) || dstW <= 0 || dstH <= 0 {
+			if maxPixels <= 0 || int64(srcW) <= maxPixels/int64(srcH) {
+				return image.Point{}
+			}
+		} else {
+			ratio := max(dstW/float64(srcW), dstH/float64(srcH))
+			if ratio < 1.0 {
+				reqW = min(max(2, int(math.Ceil(float64(srcW)*ratio))), srcW)
+				reqH = min(max(2, int(math.Ceil(float64(srcH)*ratio))), srcH)
+			}
+		}
 	}
-	ratio := max(dstW/float64(srcW), dstH/float64(srcH))
-	if ratio >= 1.0 && !hasMask {
-		return image.Point{}
-	}
-	if ratio > 1.0 {
-		ratio = 1.0
-	}
-	reqW := max(2, int(math.Ceil(float64(srcW)*ratio)))
-	reqH := max(2, int(math.Ceil(float64(srcH)*ratio)))
-	const maxRenderImageDim = 4096
-	if reqW > maxRenderImageDim || reqH > maxRenderImageDim {
-		shrink := min(float64(maxRenderImageDim)/float64(reqW), float64(maxRenderImageDim)/float64(reqH))
-		reqW = max(2, int(math.Ceil(float64(reqW)*shrink)))
-		reqH = max(2, int(math.Ceil(float64(reqH)*shrink)))
+	clamped := false
+	if maxPixels > 0 && int64(reqW) > maxPixels/int64(reqH) {
+		shrink := math.Sqrt(float64(maxPixels) / (float64(reqW) * float64(reqH)))
+		reqW = min(max(2, int(math.Floor(float64(reqW)*shrink))), srcW)
+		reqH = min(max(2, int(math.Floor(float64(reqH)*shrink))), srcH)
+		for int64(reqW) > maxPixels/int64(reqH) && (reqW > 2 || reqH > 2) {
+			if reqW >= reqH && reqW > 2 {
+				reqW--
+			} else if reqH > 2 {
+				reqH--
+			}
+		}
+		clamped = true
 	}
 	if reqW >= srcW && reqH >= srcH {
 		return image.Point{}
 	}
-	reqW = ((reqW + 63) / 64) * 64
-	reqH = ((reqH + 63) / 64) * 64
+	if !clamped {
+		alignedW := min(((reqW+63)/64)*64, srcW)
+		alignedH := min(((reqH+63)/64)*64, srcH)
+		if maxPixels <= 0 || int64(alignedW) <= maxPixels/int64(alignedH) {
+			reqW, reqH = alignedW, alignedH
+		}
+	}
 	if reqW >= srcW && reqH >= srcH {
 		return image.Point{}
 	}
-	return image.Pt(min(reqW, srcW), min(reqH, srcH))
+	return image.Pt(reqW, reqH)
 }
 
 // decodeImageSurface 按目标尺寸分级解码并跨页复用PDF图像或模板掩码为gfxgo.Surface
-// 入参: img PDF图像对象, maskStream 关联遮罩流, reqSize 目标解码尺寸（零值表示原尺寸）
+// 入参: img PDF图像对象, maskStream 关联遮罩流, reqSize 目标解码尺寸（零值表示原尺寸）, conv 色彩转换黑版与底色去除函数
 // 返回: *cachedImageSurface 像素表面缓存, error 解码错误
-func (b *sceneBuilder) decodeImageSurface(img *Image, maskStream *Stream, reqSize image.Point) (*cachedImageSurface, error) {
+func (b *sceneBuilder) decodeImageSurface(img *Image, maskStream *Stream, reqSize image.Point, conv ColorConversion) (*cachedImageSurface, error) {
 	var key imageSurfaceKey
 	if img.Stream != nil {
-		key = imageSurfaceKey{stream: img.Stream, maskStream: maskStream, reqW: reqSize.X, reqH: reqSize.Y}
+		key = imageSurfaceKey{
+			stream:         img.Stream,
+			maskStream:     maskStream,
+			reqW:           reqSize.X,
+			reqH:           reqSize.Y,
+			intent:         normalizeRenderingIntent(img.Intent),
+			colorSpaceHash: imageColorSpaceHash(img.ColorSpace, img.effectiveColorSpace, img.ImageMask),
+			bgFunc:         conv.BlackGeneration,
+			ucrFunc:        conv.UndercolorRemoval,
+		}
 		if cached, ok := b.cache.images[key]; ok {
 			return cached, nil
 		}
@@ -2961,27 +3340,13 @@ func (b *sceneBuilder) decodeImageSurface(img *Image, maskStream *Stream, reqSiz
 				return nil, nil, serr
 			}
 			res.mask = maskSurf
-		} else if surfDirect && leasedSurf != nil {
-			res.surf = leasedSurf
-			ownedSurf = leasedSurf
 		} else {
-			surf, pooled, serr := imageToSurfaceContext(b.ctx, decoded)
+			surf, owned, serr := resolveDecodedImageSurface(b.ctx, decoded, leasedSurf, surfDirect)
 			if serr != nil {
-				if leasedSurf != nil {
-					leasedSurf.Release()
-				}
 				return nil, nil, serr
 			}
-			if leasedSurf != nil {
-				if len(surf.Data) > 0 && len(leasedSurf.Data) > 0 && &surf.Data[0] == &leasedSurf.Data[0] {
-					ownedSurf = leasedSurf
-				} else {
-					leasedSurf.Release()
-				}
-			} else if pooled {
-				ownedSurf = surf
-			}
 			res.surf = surf
+			ownedSurf = owned
 		}
 		return res, ownedSurf, nil
 	}

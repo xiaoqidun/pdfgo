@@ -166,35 +166,6 @@ func deviceCMYKRGB(values []float64) [3]float64 {
 	return DeviceCMYKToSRGB(values[0], values[1], values[2], values[3])
 }
 
-// Device 判断分量是否属于原始设备空间，不将校准色的RGB显示结果视为设备源色
-// 返回: bool 是否原始设备空间
-func (s *ColorSpace) Device() bool {
-	return s != nil && s.profile == nil && !s.mapped && s.Components() != 0
-}
-
-// Calibrated 判断颜色空间是否含校准参数
-// 返回: bool 是否校准
-func (s *ColorSpace) Calibrated() bool { return s != nil && s.profile != nil }
-
-// DefaultIntent 返回ICC头建议的渲染意图，不替代PDF内容流指定的意图
-// 返回: Name 配置默认意图，设备及其他校准空间为相对色度
-func (s *ColorSpace) DefaultIntent() Name {
-	if s != nil && s.profile != nil {
-		return normalizeRenderingIntent(s.profile.intent)
-	}
-	return "RelativeColorimetric"
-}
-
-// Equal 判断颜色模型、配置定义与分量范围是否相同，仅比较不可变定义字段且不访问懒加载状态
-// 入参: other 待比较空间
-// 返回: bool 是否相同
-func (s *ColorSpace) Equal(other *ColorSpace) bool {
-	if s == nil || other == nil || s.Model != other.Model || s.mapped != other.mapped {
-		return false
-	}
-	return equalICCProfile(s.profile, other.profile)
-}
-
 // equalICCProfile 按不可变定义字段比较两个ICC或校准颜色配置，不访问逆向懒加载与函数字段
 // 入参: a 首个配置, b 对比配置
 // 返回: bool 是否相同
@@ -281,6 +252,181 @@ func equalICCRGB(a, b *iccRGBSpace) bool {
 // 返回: bool 是否相同
 func equalICCToneCurve(a, b iccToneCurve) bool {
 	return a.function == b.function && a.direction == b.direction && slices.Equal(a.samples, b.samples) && slices.Equal(a.parameters, b.parameters)
+}
+
+// calibratedSpaceFrom 由已解析的calRGBSpace直接构造D50矩阵曲线ColorSpace，避免重复解析字典与计算幂表
+// 入参: calibrated 已解析校准空间, gray 是否为单通道CalGray
+// 返回: *ColorSpace 颜色变换, error 矩阵有效性错误
+func calibratedSpaceFrom(calibrated *calRGBSpace, gray bool) (*ColorSpace, error) {
+	d65 := bradford([3]float64{.95047, 1, 1.08883})
+	d50 := bradford([3]float64{.9642, 1, .8249})
+	var adapt [3]float64
+	for i := range adapt {
+		adapt[i] = d65[i] / d50[i]
+	}
+	var mat [9]float64
+	for c := 0; c < 3; c++ {
+		cone := bradford([3]float64(calibrated.matrix[c*3 : c*3+3]))
+		for i := range cone {
+			cone[i] *= calibrated.adapt[i] * d50[i] / d65[i]
+		}
+		mat[c*3] = .9869929*cone[0] - .1470543*cone[1] + .1599627*cone[2]
+		mat[c*3+1] = .4323053*cone[0] + .5183603*cone[1] + .0492912*cone[2]
+		mat[c*3+2] = -.0085287*cone[0] + .0400428*cone[1] + .9684867*cone[2]
+	}
+	cone := bradford(calibrated.offset)
+	for i := range cone {
+		cone[i] *= calibrated.adapt[i] * d50[i] / d65[i]
+	}
+	offset := [3]float64{.9869929*cone[0] - .1470543*cone[1] + .1599627*cone[2], .4323053*cone[0] + .5183603*cone[1] + .0492912*cone[2], -.0085287*cone[0] + .0400428*cone[1] + .9684867*cone[2]}
+	if !finiteFloats(mat[:]) || !finiteFloats(offset[:]) {
+		return nil, fmt.Errorf("invalid calibrated color space matrix")
+	}
+	profile := &iccColorSpace{absoluteScale: [3]float64{1, 1, 1}}
+	model := Name("DeviceRGB")
+	if gray {
+		profile.gray = &iccGraySpace{
+			matrix: calRGBSpace{gamma: [3]float64{1, 1, 1}, matrix: mat, adapt: adapt, offset: offset},
+			curve:  iccToneCurve{parameters: []float64{calibrated.gamma[0]}},
+		}
+		model = "DeviceGray"
+	} else {
+		profile.rgb = &iccRGBSpace{
+			matrix:  calRGBSpace{gamma: [3]float64{1, 1, 1}, matrix: mat, adapt: adapt, offset: offset},
+			inverse: iccInverseMatrix(mat),
+		}
+		for i, gamma := range calibrated.gamma {
+			profile.rgb.curves[i] = iccToneCurve{parameters: []float64{gamma}}
+		}
+	}
+	return &ColorSpace{Model: model, profile: profile}, nil
+}
+
+// NewColorantDevice 建立只读输出设备定义，复制色料列表并拒绝保留名称和重复色料
+// 入参: space 原生设备空间，nil使用设备RGB, spots 额外减色色料
+// 返回: *ColorantDevice 输出设备, error 设备或色料错误
+func NewColorantDevice(space *ColorSpace, spots []Name) (*ColorantDevice, error) {
+	if space == nil {
+		space = &ColorSpace{Model: "DeviceRGB"}
+	}
+	if !space.Device() || len(spots) != 0 && space.Model != "DeviceCMYK" {
+		return nil, fmt.Errorf("invalid native colorant device")
+	}
+	device := &ColorantDevice{space: space, spots: append([]Name(nil), spots...), index: make(map[Name]int, len(spots))}
+	for i, name := range spots {
+		if _, exists := device.index[name]; exists || name == "" || name == "All" || name == "None" || nChannelCMYKComponent(name) >= 0 {
+			return nil, fmt.Errorf("invalid device spot colorant %q", name)
+		}
+		device.index[name] = i
+	}
+	return device, nil
+}
+
+// colorantProcessPaint 建立原生过程画刷，保留单位分量与设备四色
+// 入参: values 过程分量, space 过程空间, intent 渲染意图
+// 返回: Paint 原生画刷, error 颜色变换错误
+func colorantProcessPaint(values [4]float64, space *ColorSpace, intent Name) (Paint, error) {
+	rgb, err := space.SRGB(values[:space.Components()], intent)
+	if err != nil {
+		return Paint{}, err
+	}
+	paint := Paint{SourceSpace: space.Model, Space: space, Values: values, RGB: rgb, Alpha: 1}
+	if space.Device() && space.Model == "DeviceCMYK" {
+		paint.CMYK = values
+		paint.HasCMYK = true
+	}
+	return paint, nil
+}
+
+// newColorantPaint 复制已裁切的源浓度，不使用备用函数区间替代源浓度
+// 入参: space 色料定义, tints 源浓度
+// 返回: *ColorantPaint 独立浓度快照
+func newColorantPaint(space *ColorantSpace, tints []float64) *ColorantPaint {
+	if space == nil {
+		return nil
+	}
+	result := &ColorantPaint{Space: space}
+	if len(tints) <= len(result.values) {
+		result.Tints = result.values[:len(tints)]
+	} else {
+		result.Tints = make([]float64, len(tints))
+	}
+	for i, value := range tints {
+		result.Tints[i] = math.Max(0, math.Min(1, value))
+	}
+	return result
+}
+
+// affineExpressionsFinite 验证多输入仿射表达式在有效定义域内的累计上下界均不溢出为非有限值
+// 入参: expressions 仿射表达式列表, input 函数定义域边界
+// 返回: bool 是否可安全使用仿射快速路径
+func affineExpressionsFinite(expressions []affineValue, input []float64) bool {
+	for _, expression := range expressions {
+		lowSum, highSum := expression[0], expression[0]
+		if math.IsNaN(lowSum) || math.IsInf(lowSum, 0) {
+			return false
+		}
+		for j, coefficient := range expression[1:] {
+			lo := math.Max(input[2*j], math.Min(input[2*j+1], 0))
+			hi := math.Max(input[2*j], math.Min(input[2*j+1], 1))
+			a, b := coefficient*lo, coefficient*hi
+			if math.IsNaN(a) || math.IsInf(a, 0) || math.IsNaN(b) || math.IsInf(b, 0) {
+				return false
+			}
+			lowSum += min(a, b)
+			highSum += max(a, b)
+			if math.IsNaN(lowSum) || math.IsInf(lowSum, 0) || math.IsNaN(highSum) || math.IsInf(highSum, 0) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// nChannelCMYKComponent 返回保留过程色的标准分量位置
+// 入参: name 色料名称
+// 返回: int 分量序号，非保留名称为-1
+func nChannelCMYKComponent(name Name) int {
+	switch name {
+	case "Cyan":
+		return 0
+	case "Magenta":
+		return 1
+	case "Yellow":
+		return 2
+	case "Black":
+		return 3
+	}
+	return -1
+}
+
+// Device 判断分量是否属于原始设备空间，不将校准色的RGB显示结果视为设备源色
+// 返回: bool 是否原始设备空间
+func (s *ColorSpace) Device() bool {
+	return s != nil && s.profile == nil && !s.mapped && s.Components() != 0
+}
+
+// Calibrated 判断颜色空间是否含校准参数
+// 返回: bool 是否校准
+func (s *ColorSpace) Calibrated() bool { return s != nil && s.profile != nil }
+
+// DefaultIntent 返回ICC头建议的渲染意图，不替代PDF内容流指定的意图
+// 返回: Name 配置默认意图，设备及其他校准空间为相对色度
+func (s *ColorSpace) DefaultIntent() Name {
+	if s != nil && s.profile != nil {
+		return normalizeRenderingIntent(s.profile.intent)
+	}
+	return "RelativeColorimetric"
+}
+
+// Equal 判断颜色模型、配置定义与分量范围是否相同，仅比较不可变定义字段且不访问懒加载状态
+// 入参: other 待比较空间
+// 返回: bool 是否相同
+func (s *ColorSpace) Equal(other *ColorSpace) bool {
+	if s == nil || other == nil || s.Model != other.Model || s.mapped != other.mapped {
+		return false
+	}
+	return equalICCProfile(s.profile, other.profile)
 }
 
 // Digest 返回颜色空间配置的确定性摘要，仅规范模型及含原始签名或配置数据的空间返回true，无原始数据的CalGray/CalRGB与复合空间返回false，nil接收者返回零值与true
@@ -784,74 +930,6 @@ func (r *Reader) readCalibratedSpace(array Array) (*ColorSpace, error) {
 	return calibratedSpaceFrom(calibrated, gray)
 }
 
-// calibratedSpaceFrom 由已解析的calRGBSpace直接构造D50矩阵曲线ColorSpace，避免重复解析字典与计算幂表
-// 入参: calibrated 已解析校准空间, gray 是否为单通道CalGray
-// 返回: *ColorSpace 颜色变换, error 矩阵有效性错误
-func calibratedSpaceFrom(calibrated *calRGBSpace, gray bool) (*ColorSpace, error) {
-	d65 := bradford([3]float64{.95047, 1, 1.08883})
-	d50 := bradford([3]float64{.9642, 1, .8249})
-	var adapt [3]float64
-	for i := range adapt {
-		adapt[i] = d65[i] / d50[i]
-	}
-	var mat [9]float64
-	for c := 0; c < 3; c++ {
-		cone := bradford([3]float64(calibrated.matrix[c*3 : c*3+3]))
-		for i := range cone {
-			cone[i] *= calibrated.adapt[i] * d50[i] / d65[i]
-		}
-		mat[c*3] = .9869929*cone[0] - .1470543*cone[1] + .1599627*cone[2]
-		mat[c*3+1] = .4323053*cone[0] + .5183603*cone[1] + .0492912*cone[2]
-		mat[c*3+2] = -.0085287*cone[0] + .0400428*cone[1] + .9684867*cone[2]
-	}
-	cone := bradford(calibrated.offset)
-	for i := range cone {
-		cone[i] *= calibrated.adapt[i] * d50[i] / d65[i]
-	}
-	offset := [3]float64{.9869929*cone[0] - .1470543*cone[1] + .1599627*cone[2], .4323053*cone[0] + .5183603*cone[1] + .0492912*cone[2], -.0085287*cone[0] + .0400428*cone[1] + .9684867*cone[2]}
-	if !finiteFloats(mat[:]) || !finiteFloats(offset[:]) {
-		return nil, fmt.Errorf("invalid calibrated color space matrix")
-	}
-	profile := &iccColorSpace{absoluteScale: [3]float64{1, 1, 1}}
-	model := Name("DeviceRGB")
-	if gray {
-		profile.gray = &iccGraySpace{
-			matrix: calRGBSpace{gamma: [3]float64{1, 1, 1}, matrix: mat, adapt: adapt, offset: offset},
-			curve:  iccToneCurve{parameters: []float64{calibrated.gamma[0]}},
-		}
-		model = "DeviceGray"
-	} else {
-		profile.rgb = &iccRGBSpace{
-			matrix:  calRGBSpace{gamma: [3]float64{1, 1, 1}, matrix: mat, adapt: adapt, offset: offset},
-			inverse: iccInverseMatrix(mat),
-		}
-		for i, gamma := range calibrated.gamma {
-			profile.rgb.curves[i] = iccToneCurve{parameters: []float64{gamma}}
-		}
-	}
-	return &ColorSpace{Model: model, profile: profile}, nil
-}
-
-// NewColorantDevice 建立只读输出设备定义，复制色料列表并拒绝保留名称和重复色料
-// 入参: space 原生设备空间，nil使用设备RGB, spots 额外减色色料
-// 返回: *ColorantDevice 输出设备, error 设备或色料错误
-func NewColorantDevice(space *ColorSpace, spots []Name) (*ColorantDevice, error) {
-	if space == nil {
-		space = &ColorSpace{Model: "DeviceRGB"}
-	}
-	if !space.Device() || len(spots) != 0 && space.Model != "DeviceCMYK" {
-		return nil, fmt.Errorf("invalid native colorant device")
-	}
-	device := &ColorantDevice{space: space, spots: append([]Name(nil), spots...), index: make(map[Name]int, len(spots))}
-	for i, name := range spots {
-		if _, exists := device.index[name]; exists || name == "" || name == "All" || name == "None" || nChannelCMYKComponent(name) >= 0 {
-			return nil, fmt.Errorf("invalid device spot colorant %q", name)
-		}
-		device.index[name] = i
-	}
-	return device, nil
-}
-
 // Space 返回输出设备的原生过程空间
 // 返回: *ColorSpace 原生过程空间，空设备返回nil
 func (d *ColorantDevice) Space() *ColorSpace {
@@ -868,41 +946,6 @@ func (d *ColorantDevice) Spots() []Name {
 		return nil
 	}
 	return slices.Clone(d.spots)
-}
-
-// colorantProcessPaint 建立原生过程画刷，保留单位分量与设备四色
-// 入参: values 过程分量, space 过程空间, intent 渲染意图
-// 返回: Paint 原生画刷, error 颜色变换错误
-func colorantProcessPaint(values [4]float64, space *ColorSpace, intent Name) (Paint, error) {
-	rgb, err := space.SRGB(values[:space.Components()], intent)
-	if err != nil {
-		return Paint{}, err
-	}
-	paint := Paint{SourceSpace: space.Model, Space: space, Values: values, RGB: rgb, Alpha: 1}
-	if space.Device() && space.Model == "DeviceCMYK" {
-		paint.CMYK = values
-		paint.HasCMYK = true
-	}
-	return paint, nil
-}
-
-// newColorantPaint 复制已裁切的源浓度，不使用备用函数区间替代源浓度
-// 入参: space 色料定义, tints 源浓度
-// 返回: *ColorantPaint 独立浓度快照
-func newColorantPaint(space *ColorantSpace, tints []float64) *ColorantPaint {
-	if space == nil {
-		return nil
-	}
-	result := &ColorantPaint{Space: space}
-	if len(tints) <= len(result.values) {
-		result.Tints = result.values[:len(tints)]
-	} else {
-		result.Tints = make([]float64, len(tints))
-	}
-	for i, value := range tints {
-		result.Tints[i] = math.Max(0, math.Min(1, value))
-	}
-	return result
 }
 
 // CompositeOpaque 按不透明分色套印规则合成原生通道，显式零值仍标记命名通道
@@ -1617,32 +1660,6 @@ func (r *Reader) readMultiDeviceN(ctx context.Context, space Array, effective bo
 	return s, nil
 }
 
-// affineExpressionsFinite 验证多输入仿射表达式在有效定义域内的累计上下界均不溢出为非有限值
-// 入参: expressions 仿射表达式列表, input 函数定义域边界
-// 返回: bool 是否可安全使用仿射快速路径
-func affineExpressionsFinite(expressions []affineValue, input []float64) bool {
-	for _, expression := range expressions {
-		lowSum, highSum := expression[0], expression[0]
-		if math.IsNaN(lowSum) || math.IsInf(lowSum, 0) {
-			return false
-		}
-		for j, coefficient := range expression[1:] {
-			lo := math.Max(input[2*j], math.Min(input[2*j+1], 0))
-			hi := math.Max(input[2*j], math.Min(input[2*j+1], 1))
-			a, b := coefficient*lo, coefficient*hi
-			if math.IsNaN(a) || math.IsInf(a, 0) || math.IsNaN(b) || math.IsInf(b, 0) {
-				return false
-			}
-			lowSum += min(a, b)
-			highSum += max(a, b)
-			if math.IsNaN(lowSum) || math.IsInf(lowSum, 0) || math.IsNaN(highSum) || math.IsInf(highSum, 0) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 // readDeviceNAlternateContext 在取消上下文内读取专色备用空间，Lab在着色求值后转换为RGB
 // 入参: ctx 取消上下文, object 备用颜色空间
 // 返回: *ColorSpace 输出空间, *labSpace Lab变换, error 解析或取消错误
@@ -1667,23 +1684,6 @@ func (r *Reader) readDeviceNAlternateSpaceContext(ctx context.Context, object Ob
 	}
 	space, err := r.readEffectiveColorSpaceContext(ctx, object, effective)
 	return space, nil, err
-}
-
-// nChannelCMYKComponent 返回保留过程色的标准分量位置
-// 入参: name 色料名称
-// 返回: int 分量序号，非保留名称为-1
-func nChannelCMYKComponent(name Name) int {
-	switch name {
-	case "Cyan":
-		return 0
-	case "Magenta":
-		return 1
-	case "Yellow":
-		return 2
-	case "Black":
-		return 3
-	}
-	return -1
 }
 
 // CMYKMask 返回可直接在设备四色空间绘制的过程通道

@@ -226,17 +226,6 @@ func affineCalculator(data []byte, inputs, outputs int) ([]affineValue, error) {
 	return result, nil
 }
 
-// constant 判断表达式是否与输入无关
-// 返回: bool 是否常量
-func (v affineValue) constant() bool {
-	for _, c := range v[1:] {
-		if c != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 // newCalculatorFunction 编译函数并绑定本次阅读器的兼容策略
 // 入参: data 函数字节, warning 兼容诊断，空值保持严格校验
 // 返回: *calculatorFunction 函数, error 语法或指令上限错误
@@ -673,17 +662,6 @@ func calculatorOperation(op string, values []calculatorValue) (calculatorValue, 
 	return calculatorValue{number: result}, nil
 }
 
-// evaluate 求值计算器，仅对确定的整数值和栈顶输出进行有界兼容
-// 入参: input 输入值, output 输出缓冲区
-// 返回: error 类型、算术或栈错误
-func (f *calculatorFunction) evaluate(input, output []float64) error {
-	return evaluateCalculatorRecovery(f.program, input, output, f.warning != nil, func() {
-		f.once.Do(func() {
-			f.warning(Diagnostic{Message: "calculator integral real operands or excess stack values recovered using declared outputs"})
-		})
-	})
-}
-
 // functionPosition 归一化函数区间位置，单点区间固定到编码起点
 // 入参: value 已限制的输入值, lower 区间起点, upper 区间终点
 // 返回: float64 区间位置
@@ -762,6 +740,28 @@ func sampledSplineSpan(position float64, size int) ([4]int, [4]float64) {
 		weights[3] = 0
 	}
 	return indices, weights
+}
+
+// constant 判断表达式是否与输入无关
+// 返回: bool 是否常量
+func (v affineValue) constant() bool {
+	for _, c := range v[1:] {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// evaluate 求值计算器，仅对确定的整数值和栈顶输出进行有界兼容
+// 入参: input 输入值, output 输出缓冲区
+// 返回: error 类型、算术或栈错误
+func (f *calculatorFunction) evaluate(input, output []float64) error {
+	return evaluateCalculatorRecovery(f.program, input, output, f.warning != nil, func() {
+		f.once.Do(func() {
+			f.warning(Diagnostic{Message: "calculator integral real operands or excess stack values recovered using declared outputs"})
+		})
+	})
 }
 
 // readSampledFunctionContext 在本次取消上下文内解码和验证采样函数

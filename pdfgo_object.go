@@ -80,30 +80,6 @@ type PageLabelRange struct {
 	First  int64
 }
 
-// pdfObject 实现Object Interface
-func (Boolean) pdfObject() {}
-
-// pdfObject 实现Object Interface
-func (Integer) pdfObject() {}
-
-// pdfObject 实现Object Interface
-func (Real) pdfObject() {}
-
-// pdfObject 实现Object Interface
-func (Name) pdfObject() {}
-
-// pdfObject 实现Object Interface
-func (String) pdfObject() {}
-
-// pdfObject 实现Object Interface
-func (Array) pdfObject() {}
-
-// pdfObject 实现Object Interface
-func (Dictionary) pdfObject() {}
-
-// pdfObject 实现Object Interface
-func (Reference) pdfObject() {}
-
 // EqualObject 按PDF值语义深度比较两个对象，流对象仅比较引用、字典与字节内容而不访问内部阅读器状态
 // 入参: a 左侧对象, b 右侧对象
 // 返回: bool 是否值等价
@@ -280,6 +256,46 @@ func hashObject(h hash.Hash, value Object, depth int) bool {
 		return false
 	}
 }
+
+// copyUncoloredGraphicsState 复制无色图案或无色Type3字形需保留的全部颜色及相关图形状态
+// 入参: dst 目标图形状态, src 源图形状态
+func copyUncoloredGraphicsState(dst *graphicsState, src graphicsState) {
+	sp := src.readPaint()
+	dp := dst.editPaint()
+	*dp = *sp
+	se := src.readExtra()
+	de := dst.editExtra()
+	de.renderingIntent = se.renderingIntent
+	de.blackPointCompensation = se.blackPointCompensation
+	de.halftone = se.halftone
+	de.halftoneOrigin = se.halftoneOrigin
+	de.transfer = se.transfer
+	de.colorConversion = se.colorConversion
+}
+
+// pdfObject 实现Object接口
+func (Boolean) pdfObject() {}
+
+// pdfObject 实现Object接口
+func (Integer) pdfObject() {}
+
+// pdfObject 实现Object接口
+func (Real) pdfObject() {}
+
+// pdfObject 实现Object接口
+func (Name) pdfObject() {}
+
+// pdfObject 实现Object接口
+func (String) pdfObject() {}
+
+// pdfObject 实现Object接口
+func (Array) pdfObject() {}
+
+// pdfObject 实现Object接口
+func (Dictionary) pdfObject() {}
+
+// pdfObject 实现Object接口
+func (Reference) pdfObject() {}
 
 // ReadReferenceXObject 读取引用表单的Ref字典，不访问目标文件
 // 入参: object 引用字典或间接引用
@@ -515,22 +531,6 @@ func (r *Reader) ReferenceIDMatches(reference ReferenceXObject) (bool, error) {
 		}
 	}
 	return true, nil
-}
-
-// copyUncoloredGraphicsState 复制无色图案或无色Type3字形需保留的全部颜色及相关图形状态
-// 入参: dst 目标图形状态, src 源图形状态
-func copyUncoloredGraphicsState(dst *graphicsState, src graphicsState) {
-	sp := src.readPaint()
-	dp := dst.editPaint()
-	*dp = *sp
-	se := src.readExtra()
-	de := dst.editExtra()
-	de.renderingIntent = se.renderingIntent
-	de.blackPointCompensation = se.blackPointCompensation
-	de.halftone = se.halftone
-	de.halftoneOrigin = se.halftoneOrigin
-	de.transfer = se.transfer
-	de.colorConversion = se.colorConversion
 }
 
 // referencePage 重置目标页面独立初始图形状态并绘制内容及可打印注解外观，保留引用表单的变换、裁剪及外层透明合成属性

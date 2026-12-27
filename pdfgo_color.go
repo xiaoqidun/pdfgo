@@ -393,6 +393,299 @@ func srgbComponent(v float64) uint16 {
 	return uint16(math.Round(srgbEncodeLinear(srgbHighPrecTable(), v) * 65535))
 }
 
+// DeviceCMYKToSRGB 按内置印刷配置文件将未标定CMYK分量转换为sRGB显示颜色
+// 入参: c 青色分量, m 品红分量, y 黄色分量, k 黑色分量，范围均为0至1
+// 返回: [3]float64 sRGB单位分量
+func DeviceCMYKToSRGB(c, m, y, k float64) [3]float64 {
+	values := [4]float64{
+		math.Max(0, math.Min(1, c)),
+		math.Max(0, math.Min(1, m)),
+		math.Max(0, math.Min(1, y)),
+		math.Max(0, math.Min(1, k)),
+	}
+	if profile := defaultCMYKSpace(); profile != nil {
+		if rgb, err := profile.color(values[:], "Perceptual"); err == nil {
+			return rgb
+		}
+	}
+	return [3]float64{1 - math.Min(1, values[0]+values[3]), 1 - math.Min(1, values[1]+values[3]), 1 - math.Min(1, values[2]+values[3])}
+}
+
+// iccInverseMatrix 预计算RGB矩阵的逆向系数，不拒绝只能用于源绘制的配置
+// 入参: matrix 正向色度矩阵
+// 返回: [9]float64 逆向系数，不可逆时为零
+func iccInverseMatrix(matrix [9]float64) [9]float64 {
+	m := matrix
+	inverse := [9]float64{m[4]*m[8] - m[5]*m[7], m[5]*m[6] - m[3]*m[8], m[3]*m[7] - m[4]*m[6], m[2]*m[7] - m[1]*m[8], m[0]*m[8] - m[2]*m[6], m[1]*m[6] - m[0]*m[7], m[1]*m[5] - m[2]*m[4], m[2]*m[3] - m[0]*m[5], m[0]*m[4] - m[1]*m[3]}
+	determinant := m[0]*inverse[0] + m[1]*inverse[1] + m[2]*inverse[2]
+	if determinant == 0 || math.IsNaN(determinant) || math.IsInf(determinant, 0) {
+		return [9]float64{}
+	}
+	for i := range inverse {
+		inverse[i] /= determinant
+		if math.IsNaN(inverse[i]) || math.IsInf(inverse[i], 0) {
+			return [9]float64{}
+		}
+	}
+	return inverse
+}
+
+// iccProcessIntentIndex 选择浮点变换的渲染意图，绝对色度使用独立标签
+// 入参: intent 渲染意图
+// 返回: int 标签序号, error 未知意图
+func iccProcessIntentIndex(intent Name) (int, error) {
+	if intent == "AbsoluteColorimetric" {
+		return 3, nil
+	}
+	return iccIntentIndex(intent)
+}
+
+// iccFloatLabXYZ 将浮点Lab色度转换为D50的XYZ，不截断负值
+// 入参: lab Lab色度
+// 返回: [3]float64 XYZ色度
+func iccFloatLabXYZ(lab [3]float64) [3]float64 {
+	y := (lab[0] + 16) / 116
+	inverse := func(v float64) float64 {
+		if v > 6.0/29 {
+			return v * v * v
+		}
+		return 3 * (6.0 / 29) * (6.0 / 29) * (v - 4.0/29)
+	}
+	return [3]float64{.9642 * inverse(y+lab[1]/500), inverse(y), .8249 * inverse(y-lab[2]/200)}
+}
+
+// iccFloatXYZLab 将D50的XYZ转换为浮点Lab色度，不截断负值
+// 入参: xyz XYZ色度
+// 返回: [3]float64 Lab色度
+func iccFloatXYZLab(xyz [3]float64) [3]float64 {
+	f := func(v float64) float64 {
+		if v > (6.0/29)*(6.0/29)*(6.0/29) {
+			return math.Cbrt(v)
+		}
+		return v/(3*(6.0/29)*(6.0/29)) + 4.0/29
+	}
+	x, y, z := f(xyz[0]/.9642), f(xyz[1]), f(xyz[2]/.8249)
+	return [3]float64{116*y - 16, 500 * (x - y), 200 * (y - z)}
+}
+
+// newICCInverse 保存逆向标签快照，不解码普通绘制用不到的查找表
+// 入参: tags 已校验标签, components 设备分量数, pcs 连接空间
+// 返回: *iccInverseSpace 延迟变换，无逆向标签时为空
+func newICCInverse(tags map[string][]byte, components int, pcs string) *iccInverseSpace {
+	var inverse *iccInverseSpace
+	for name, data := range tags {
+		if name != "B2A0" && name != "B2A1" && name != "B2A2" && name != "B2D0" && name != "B2D1" && name != "B2D2" && name != "B2D3" {
+			continue
+		}
+		if inverse == nil {
+			inverse = &iccInverseSpace{tags: make(map[string][]byte), lut: &iccLUTSpace{components: components, pcs: pcs}}
+		}
+		for previous, copy := range inverse.tags {
+			if sameICCTag(data, tags[previous]) {
+				inverse.tags[name] = copy
+				break
+			}
+		}
+		if inverse.tags[name] == nil {
+			inverse.tags[name] = bytes.Clone(data)
+			inverse.tagBytes += int64(len(data))
+		}
+	}
+	return inverse
+}
+
+// sameICCTag 判断标签是否引用同一段配置数据，不比较或修改内容
+// 入参: first 首个标签, second 另一个标签
+// 返回: bool 是否共享数据
+func sameICCTag(first, second []byte) bool {
+	return len(first) > 0 && len(first) == len(second) && &first[0] == &second[0]
+}
+
+// parseICCPipeline 解析ICC.1第10.12、10.13节的多阶段查找表并约束展开内存
+// 入参: data 标签数据, budget 剩余字节预算指针
+// 返回: *iccLUT 颜色变换, error 格式或预算错误
+func parseICCPipeline(data []byte, budget *int64) (*iccLUT, error) {
+	if len(data) < 32 || string(data[:4]) != "mAB " && string(data[:4]) != "mBA " {
+		return nil, fmt.Errorf("invalid ICC pipeline header")
+	}
+	s := &iccPipeline{input: int(data[8]), output: int(data[9]), reverse: string(data[:4]) == "mBA "}
+	if s.input < 1 || s.input > 4 || s.output < 1 || s.output > 4 {
+		return nil, fmt.Errorf("invalid ICC pipeline channels")
+	}
+	var offsets [5]int
+	for n := range offsets {
+		value := uint64(binary.BigEndian.Uint32(data[12+4*n:]))
+		if value != 0 && (value < 32 || value%4 != 0 || value >= uint64(len(data))) {
+			return nil, fmt.Errorf("invalid ICC pipeline offset")
+		}
+		offsets[n] = int(value)
+	}
+	if offsets[0] == 0 || (offsets[1] == 0) != (offsets[2] == 0) || (offsets[3] == 0) != (offsets[4] == 0) || offsets[3] == 0 && s.input != s.output {
+		return nil, fmt.Errorf("invalid ICC pipeline stage combination")
+	}
+	aCount, bCount := s.input, s.output
+	if s.reverse {
+		aCount, bCount = s.output, s.input
+	}
+	var err error
+	curveSets := make(map[int][]iccToneCurve, 3)
+	curveCache := make(map[int]iccToneCurve)
+	curvesAt := func(offset, count int) ([]iccToneCurve, error) {
+		if cached := curveSets[offset]; len(cached) >= count {
+			return cached[:count], nil
+		}
+		end := len(data)
+		for _, boundary := range []int{offsets[1], offsets[3]} {
+			if boundary > offset && boundary < end {
+				end = boundary
+			}
+		}
+		curves, err := iccEmbeddedCurves(data, offset, end, count, budget, curveCache)
+		if err != nil {
+			return nil, err
+		}
+		curveSets[offset] = curves
+		return curves, nil
+	}
+	s.b, err = curvesAt(offsets[0], bCount)
+	if err != nil {
+		return nil, err
+	}
+	if offsets[1] != 0 {
+		if bCount != 3 || len(data)-offsets[1] < 48 {
+			return nil, fmt.Errorf("invalid ICC pipeline matrix")
+		}
+		for n, offset := range offsets {
+			if n != 1 && offset >= offsets[1] && offset < offsets[1]+48 {
+				return nil, fmt.Errorf("overlapping ICC pipeline matrix")
+			}
+		}
+		s.matrix = make([]float64, 12)
+		for n := range s.matrix {
+			s.matrix[n] = float64(int32(binary.BigEndian.Uint32(data[offsets[1]+4*n:]))) / 65536
+		}
+		s.m, err = curvesAt(offsets[2], 3)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if offsets[3] != 0 {
+		s.a, err = curvesAt(offsets[4], aCount)
+		if err != nil {
+			return nil, err
+		}
+		clut := data[offsets[3]:]
+		if len(clut) < 20 || clut[16] != 1 && clut[16] != 2 {
+			return nil, fmt.Errorf("invalid ICC pipeline CLUT header")
+		}
+		width, count := int(clut[16]), s.output
+		s.grid = make([]int, s.input)
+		for n := range s.grid {
+			s.grid[n] = int(clut[n])
+			if s.grid[n] < 2 || count > (len(clut)-20)/width/s.grid[n] {
+				return nil, fmt.Errorf("invalid ICC pipeline CLUT dimensions")
+			}
+			count *= s.grid[n]
+		}
+		for n, offset := range offsets {
+			if n != 3 && offset >= offsets[3] && offset < offsets[3]+20+count*width {
+				return nil, fmt.Errorf("overlapping ICC pipeline CLUT")
+			}
+		}
+		if err := iccReserveLUTBytes(budget, int64(count)); err != nil {
+			return nil, err
+		}
+		s.values = make([]float64, count)
+		for n := range s.values {
+			if width == 1 {
+				s.values[n] = float64(clut[20+n]) / 255
+			} else {
+				s.values[n] = float64(binary.BigEndian.Uint16(clut[20+2*n:])) / 65535
+			}
+		}
+	}
+	return &iccLUT{input: make([][]float64, s.input), output: make([][]float64, s.output), precision: 16, pipeline: s}, nil
+}
+
+// iccEmbeddedCurves 按曲线自身长度读取四字节对齐的连续曲线，按偏移去重并纳入字节预算
+// 入参: data 标签数据, offset 起始偏移, end 边界终点, count 曲线数, budget 剩余字节预算指针, seen 已解析曲线偏移缓存
+// 返回: []iccToneCurve 色调曲线, error 格式或预算错误
+func iccEmbeddedCurves(data []byte, offset, end, count int, budget *int64, seen map[int]iccToneCurve) ([]iccToneCurve, error) {
+	curves := make([]iccToneCurve, count)
+	pos := offset
+	for n := range curves {
+		cur := data[pos:end]
+		if len(cur) < 12 {
+			return nil, fmt.Errorf("truncated ICC embedded curve")
+		}
+		length := uint64(12)
+		var samples uint64
+		switch string(cur[:4]) {
+		case "curv":
+			samples = uint64(binary.BigEndian.Uint32(cur[8:]))
+			if samples > uint64(len(cur)-12)/2 {
+				return nil, fmt.Errorf("truncated ICC embedded curve")
+			}
+			length += 2 * samples
+		case "para":
+			counts := [...]int{1, 3, 4, 5, 7}
+			kind := int(binary.BigEndian.Uint16(cur[8:]))
+			if kind >= len(counts) {
+				return nil, fmt.Errorf("invalid ICC embedded parametric curve")
+			}
+			length += uint64(4 * counts[kind])
+		default:
+			return nil, &UnsupportedError{Feature: "ICC embedded curve type " + string(cur[:4])}
+		}
+		if length > uint64(len(cur)) {
+			return nil, fmt.Errorf("truncated ICC embedded curve")
+		}
+		curve, cached := seen[pos]
+		if !cached {
+			var err error
+			curve, err = iccCurve(cur[:length], budget)
+			if err != nil {
+				return nil, err
+			}
+			seen[pos] = curve
+		}
+		curves[n] = curve
+		if n+1 < count {
+			length = (length + 3) &^ 3
+			if length > uint64(len(cur)) {
+				return nil, fmt.Errorf("truncated ICC curve padding")
+			}
+			pos += int(length)
+		}
+	}
+	return curves, nil
+}
+
+// cloneColorantDictionary 复制需重映射的属性字典，不改变共享资源
+// 入参: source 源字典
+// 返回: Dictionary 独立浅副本
+func cloneColorantDictionary(source Dictionary) Dictionary {
+	result := make(Dictionary, len(source))
+	for key, value := range source {
+		result[key] = value
+	}
+	return result
+}
+
+// colorSpaceFamily 取得已解析颜色空间的族名
+// 入参: value 颜色空间定义
+// 返回: Name 族名，定义无效时为空
+func colorSpaceFamily(value Object) Name {
+	if name, ok := value.(Name); ok {
+		return name
+	}
+	if array, ok := value.(Array); ok && len(array) != 0 {
+		name, _ := array[0].(Name)
+		return name
+	}
+	return ""
+}
+
 // paint 将页面颜色操作数转换为画刷，索引色保留基色空间分量
 // 入参: values 颜色分量
 // 返回: Paint 画刷, error 无效分量
@@ -916,24 +1209,6 @@ func (s *calRGBSpace) linearXYZ(a, b, c float64) [3]float64 {
 	return [3]float64{m[0]*a + m[3]*b + m[6]*c + s.offset[0], m[1]*a + m[4]*b + m[7]*c + s.offset[1], m[2]*a + m[5]*b + m[8]*c + s.offset[2]}
 }
 
-// DeviceCMYKToSRGB 按内置印刷配置文件将未标定CMYK分量转换为sRGB显示颜色
-// 入参: c 青色分量, m 品红分量, y 黄色分量, k 黑色分量，范围均为0至1
-// 返回: [3]float64 sRGB单位分量
-func DeviceCMYKToSRGB(c, m, y, k float64) [3]float64 {
-	values := [4]float64{
-		math.Max(0, math.Min(1, c)),
-		math.Max(0, math.Min(1, m)),
-		math.Max(0, math.Min(1, y)),
-		math.Max(0, math.Min(1, k)),
-	}
-	if profile := defaultCMYKSpace(); profile != nil {
-		if rgb, err := profile.color(values[:], "Perceptual"); err == nil {
-			return rgb
-		}
-	}
-	return [3]float64{1 - math.Min(1, values[0]+values[3]), 1 - math.Min(1, values[1]+values[3]), 1 - math.Min(1, values[2]+values[3])}
-}
-
 // ReadColorFunction 解析类型0、2、3及4的单分量颜色函数，不截断负输出
 // 入参: object 函数字典或数据流
 // 返回: *ColorFunction 已解析函数, error 引用或函数错误
@@ -1014,63 +1289,6 @@ func (c ColorConversion) RGBToCMYK(rgb [3]float64) ([4]float64, error) {
 	}
 	result[3] = math.Max(0, math.Min(1, black))
 	return result, nil
-}
-
-// iccInverseMatrix 预计算RGB矩阵的逆向系数，不拒绝只能用于源绘制的配置
-// 入参: matrix 正向色度矩阵
-// 返回: [9]float64 逆向系数，不可逆时为零
-func iccInverseMatrix(matrix [9]float64) [9]float64 {
-	m := matrix
-	inverse := [9]float64{m[4]*m[8] - m[5]*m[7], m[5]*m[6] - m[3]*m[8], m[3]*m[7] - m[4]*m[6], m[2]*m[7] - m[1]*m[8], m[0]*m[8] - m[2]*m[6], m[1]*m[6] - m[0]*m[7], m[1]*m[5] - m[2]*m[4], m[2]*m[3] - m[0]*m[5], m[0]*m[4] - m[1]*m[3]}
-	determinant := m[0]*inverse[0] + m[1]*inverse[1] + m[2]*inverse[2]
-	if determinant == 0 || math.IsNaN(determinant) || math.IsInf(determinant, 0) {
-		return [9]float64{}
-	}
-	for i := range inverse {
-		inverse[i] /= determinant
-		if math.IsNaN(inverse[i]) || math.IsInf(inverse[i], 0) {
-			return [9]float64{}
-		}
-	}
-	return inverse
-}
-
-// iccProcessIntentIndex 选择浮点变换的渲染意图，绝对色度使用独立标签
-// 入参: intent 渲染意图
-// 返回: int 标签序号, error 未知意图
-func iccProcessIntentIndex(intent Name) (int, error) {
-	if intent == "AbsoluteColorimetric" {
-		return 3, nil
-	}
-	return iccIntentIndex(intent)
-}
-
-// iccFloatLabXYZ 将浮点Lab色度转换为D50的XYZ，不截断负值
-// 入参: lab Lab色度
-// 返回: [3]float64 XYZ色度
-func iccFloatLabXYZ(lab [3]float64) [3]float64 {
-	y := (lab[0] + 16) / 116
-	inverse := func(v float64) float64 {
-		if v > 6.0/29 {
-			return v * v * v
-		}
-		return 3 * (6.0 / 29) * (6.0 / 29) * (v - 4.0/29)
-	}
-	return [3]float64{.9642 * inverse(y+lab[1]/500), inverse(y), .8249 * inverse(y-lab[2]/200)}
-}
-
-// iccFloatXYZLab 将D50的XYZ转换为浮点Lab色度，不截断负值
-// 入参: xyz XYZ色度
-// 返回: [3]float64 Lab色度
-func iccFloatXYZLab(xyz [3]float64) [3]float64 {
-	f := func(v float64) float64 {
-		if v > (6.0/29)*(6.0/29)*(6.0/29) {
-			return math.Cbrt(v)
-		}
-		return v/(3*(6.0/29)*(6.0/29)) + 4.0/29
-	}
-	x, y, z := f(xyz[0]/.9642), f(xyz[1]), f(xyz[2]/.8249)
-	return [3]float64{116*y - 16, 500 * (x - y), 200 * (y - z)}
 }
 
 // xyz 将颜色分量转换到D50连接空间，避免通过sRGB中转截断色域
@@ -1860,39 +2078,6 @@ func (p *pageInterpreter) setDeviceColor(values []float64, name Name, fill bool)
 	return nil
 }
 
-// newICCInverse 保存逆向标签快照，不解码普通绘制用不到的查找表
-// 入参: tags 已校验标签, components 设备分量数, pcs 连接空间
-// 返回: *iccInverseSpace 延迟变换，无逆向标签时为空
-func newICCInverse(tags map[string][]byte, components int, pcs string) *iccInverseSpace {
-	var inverse *iccInverseSpace
-	for name, data := range tags {
-		if name != "B2A0" && name != "B2A1" && name != "B2A2" && name != "B2D0" && name != "B2D1" && name != "B2D2" && name != "B2D3" {
-			continue
-		}
-		if inverse == nil {
-			inverse = &iccInverseSpace{tags: make(map[string][]byte), lut: &iccLUTSpace{components: components, pcs: pcs}}
-		}
-		for previous, copy := range inverse.tags {
-			if sameICCTag(data, tags[previous]) {
-				inverse.tags[name] = copy
-				break
-			}
-		}
-		if inverse.tags[name] == nil {
-			inverse.tags[name] = bytes.Clone(data)
-			inverse.tagBytes += int64(len(data))
-		}
-	}
-	return inverse
-}
-
-// sameICCTag 判断标签是否引用同一段配置数据，不比较或修改内容
-// 入参: first 首个标签, second 另一个标签
-// 返回: bool 是否共享数据
-func sameICCTag(first, second []byte) bool {
-	return len(first) > 0 && len(first) == len(second) && &first[0] == &second[0]
-}
-
 // validateBlending 按PDF第11.3.4节排除明度色度空间，并检查全部基础意图的逆向变换
 // 返回: error 无效混合空间或不可逆的配置
 func (s *iccColorSpace) validateBlending() error {
@@ -2043,166 +2228,6 @@ func (s *iccInverseSpace) initialize() {
 	}
 }
 
-// parseICCPipeline 解析ICC.1第10.12、10.13节的多阶段查找表并约束展开内存
-// 入参: data 标签数据, budget 剩余字节预算指针
-// 返回: *iccLUT 颜色变换, error 格式或预算错误
-func parseICCPipeline(data []byte, budget *int64) (*iccLUT, error) {
-	if len(data) < 32 || string(data[:4]) != "mAB " && string(data[:4]) != "mBA " {
-		return nil, fmt.Errorf("invalid ICC pipeline header")
-	}
-	s := &iccPipeline{input: int(data[8]), output: int(data[9]), reverse: string(data[:4]) == "mBA "}
-	if s.input < 1 || s.input > 4 || s.output < 1 || s.output > 4 {
-		return nil, fmt.Errorf("invalid ICC pipeline channels")
-	}
-	var offsets [5]int
-	for n := range offsets {
-		value := uint64(binary.BigEndian.Uint32(data[12+4*n:]))
-		if value != 0 && (value < 32 || value%4 != 0 || value >= uint64(len(data))) {
-			return nil, fmt.Errorf("invalid ICC pipeline offset")
-		}
-		offsets[n] = int(value)
-	}
-	if offsets[0] == 0 || (offsets[1] == 0) != (offsets[2] == 0) || (offsets[3] == 0) != (offsets[4] == 0) || offsets[3] == 0 && s.input != s.output {
-		return nil, fmt.Errorf("invalid ICC pipeline stage combination")
-	}
-	aCount, bCount := s.input, s.output
-	if s.reverse {
-		aCount, bCount = s.output, s.input
-	}
-	var err error
-	curveSets := make(map[int][]iccToneCurve, 3)
-	curveCache := make(map[int]iccToneCurve)
-	curvesAt := func(offset, count int) ([]iccToneCurve, error) {
-		if cached := curveSets[offset]; len(cached) >= count {
-			return cached[:count], nil
-		}
-		end := len(data)
-		for _, boundary := range []int{offsets[1], offsets[3]} {
-			if boundary > offset && boundary < end {
-				end = boundary
-			}
-		}
-		curves, err := iccEmbeddedCurves(data, offset, end, count, budget, curveCache)
-		if err != nil {
-			return nil, err
-		}
-		curveSets[offset] = curves
-		return curves, nil
-	}
-	s.b, err = curvesAt(offsets[0], bCount)
-	if err != nil {
-		return nil, err
-	}
-	if offsets[1] != 0 {
-		if bCount != 3 || len(data)-offsets[1] < 48 {
-			return nil, fmt.Errorf("invalid ICC pipeline matrix")
-		}
-		for n, offset := range offsets {
-			if n != 1 && offset >= offsets[1] && offset < offsets[1]+48 {
-				return nil, fmt.Errorf("overlapping ICC pipeline matrix")
-			}
-		}
-		s.matrix = make([]float64, 12)
-		for n := range s.matrix {
-			s.matrix[n] = float64(int32(binary.BigEndian.Uint32(data[offsets[1]+4*n:]))) / 65536
-		}
-		s.m, err = curvesAt(offsets[2], 3)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if offsets[3] != 0 {
-		s.a, err = curvesAt(offsets[4], aCount)
-		if err != nil {
-			return nil, err
-		}
-		clut := data[offsets[3]:]
-		if len(clut) < 20 || clut[16] != 1 && clut[16] != 2 {
-			return nil, fmt.Errorf("invalid ICC pipeline CLUT header")
-		}
-		width, count := int(clut[16]), s.output
-		s.grid = make([]int, s.input)
-		for n := range s.grid {
-			s.grid[n] = int(clut[n])
-			if s.grid[n] < 2 || count > (len(clut)-20)/width/s.grid[n] {
-				return nil, fmt.Errorf("invalid ICC pipeline CLUT dimensions")
-			}
-			count *= s.grid[n]
-		}
-		for n, offset := range offsets {
-			if n != 3 && offset >= offsets[3] && offset < offsets[3]+20+count*width {
-				return nil, fmt.Errorf("overlapping ICC pipeline CLUT")
-			}
-		}
-		if err := iccReserveLUTBytes(budget, int64(count)); err != nil {
-			return nil, err
-		}
-		s.values = make([]float64, count)
-		for n := range s.values {
-			if width == 1 {
-				s.values[n] = float64(clut[20+n]) / 255
-			} else {
-				s.values[n] = float64(binary.BigEndian.Uint16(clut[20+2*n:])) / 65535
-			}
-		}
-	}
-	return &iccLUT{input: make([][]float64, s.input), output: make([][]float64, s.output), precision: 16, pipeline: s}, nil
-}
-
-// iccEmbeddedCurves 按曲线自身长度读取四字节对齐的连续曲线，按偏移去重并纳入字节预算
-// 入参: data 标签数据, offset 起始偏移, end 边界终点, count 曲线数, budget 剩余字节预算指针, seen 已解析曲线偏移缓存
-// 返回: []iccToneCurve 色调曲线, error 格式或预算错误
-func iccEmbeddedCurves(data []byte, offset, end, count int, budget *int64, seen map[int]iccToneCurve) ([]iccToneCurve, error) {
-	curves := make([]iccToneCurve, count)
-	pos := offset
-	for n := range curves {
-		cur := data[pos:end]
-		if len(cur) < 12 {
-			return nil, fmt.Errorf("truncated ICC embedded curve")
-		}
-		length := uint64(12)
-		var samples uint64
-		switch string(cur[:4]) {
-		case "curv":
-			samples = uint64(binary.BigEndian.Uint32(cur[8:]))
-			if samples > uint64(len(cur)-12)/2 {
-				return nil, fmt.Errorf("truncated ICC embedded curve")
-			}
-			length += 2 * samples
-		case "para":
-			counts := [...]int{1, 3, 4, 5, 7}
-			kind := int(binary.BigEndian.Uint16(cur[8:]))
-			if kind >= len(counts) {
-				return nil, fmt.Errorf("invalid ICC embedded parametric curve")
-			}
-			length += uint64(4 * counts[kind])
-		default:
-			return nil, &UnsupportedError{Feature: "ICC embedded curve type " + string(cur[:4])}
-		}
-		if length > uint64(len(cur)) {
-			return nil, fmt.Errorf("truncated ICC embedded curve")
-		}
-		curve, cached := seen[pos]
-		if !cached {
-			var err error
-			curve, err = iccCurve(cur[:length], budget)
-			if err != nil {
-				return nil, err
-			}
-			seen[pos] = curve
-		}
-		curves[n] = curve
-		if n+1 < count {
-			length = (length + 3) &^ 3
-			if length > uint64(len(cur)) {
-				return nil, fmt.Errorf("truncated ICC curve padding")
-			}
-			pos += int(length)
-		}
-	}
-	return curves, nil
-}
-
 // evaluate 按mAB或mBA规定的顺序执行曲线、网格和带偏移矩阵
 // 入参: values 单位输入分量
 // 返回: [4]float64 单位输出分量
@@ -2269,31 +2294,6 @@ func (s *iccPipeline) lookup(input [4]float64) [4]float64 {
 		}
 	}
 	return result
-}
-
-// cloneColorantDictionary 复制需重映射的属性字典，不改变共享资源
-// 入参: source 源字典
-// 返回: Dictionary 独立浅副本
-func cloneColorantDictionary(source Dictionary) Dictionary {
-	result := make(Dictionary, len(source))
-	for key, value := range source {
-		result[key] = value
-	}
-	return result
-}
-
-// colorSpaceFamily 取得已解析颜色空间的族名
-// 入参: value 颜色空间定义
-// 返回: Name 族名，定义无效时为空
-func colorSpaceFamily(value Object) Name {
-	if name, ok := value.(Name); ok {
-		return name
-	}
-	if array, ok := value.(Array); ok && len(array) != 0 {
-		name, _ := array[0].(Name)
-		return name
-	}
-	return ""
 }
 
 // resourceColorSpace 解析当前资源的颜色空间及默认设备色，不修改共享定义

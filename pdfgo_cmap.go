@@ -239,214 +239,6 @@ func newBoundedCache[K comparable, V any](capacity int) *boundedCache[K, V] {
 	return &boundedCache[K, V]{capacity: capacity}
 }
 
-// get 查询缓存并命中时提升到队头
-// 入参: key 缓存键
-// 返回: V 缓存值, bool 是否命中
-func (c *boundedCache[K, V]) get(key K) (V, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var zero V
-	if c.items == nil {
-		return zero, false
-	}
-	node := c.items[key]
-	if node == nil {
-		return zero, false
-	}
-	c.moveToFront(node)
-	return node.value, true
-}
-
-// getOrPut 查询已有缓存或插入新值，超容时淘汰最久未用条目
-// 入参: key 缓存键, value 待存入值
-// 返回: V 最终生效的只读共享值
-func (c *boundedCache[K, V]) getOrPut(key K, value V) V {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.items == nil {
-		c.items = make(map[K]*boundedCacheNode[K, V], c.capacity)
-	}
-	if node := c.items[key]; node != nil {
-		c.moveToFront(node)
-		return node.value
-	}
-	node := &boundedCacheNode[K, V]{key: key, value: value}
-	c.items[key] = node
-	c.pushFront(node)
-	for len(c.items) > c.capacity && c.tail != nil {
-		evict := c.tail
-		c.remove(evict)
-		delete(c.items, evict.key)
-	}
-	return value
-}
-
-// pushFront 将新节点插入链表头部
-// 入参: node 目标节点
-func (c *boundedCache[K, V]) pushFront(node *boundedCacheNode[K, V]) {
-	node.prev = nil
-	node.next = c.head
-	if c.head != nil {
-		c.head.prev = node
-	} else {
-		c.tail = node
-	}
-	c.head = node
-}
-
-// remove 从链表摘除指定节点
-// 入参: node 目标节点
-func (c *boundedCache[K, V]) remove(node *boundedCacheNode[K, V]) {
-	if node.prev != nil {
-		node.prev.next = node.next
-	} else {
-		c.head = node.next
-	}
-	if node.next != nil {
-		node.next.prev = node.prev
-	} else {
-		c.tail = node.prev
-	}
-	node.prev, node.next = nil, nil
-}
-
-// moveToFront 将已存在节点移至链表头部
-// 入参: node 目标节点
-func (c *boundedCache[K, V]) moveToFront(node *boundedCacheNode[K, V]) {
-	if c.head == node {
-		return
-	}
-	c.remove(node)
-	c.pushFront(node)
-}
-
-// len 返回映射覆盖的有效CID总数
-// 返回: int 映射条目数
-func (m *compactUnicodeMap) len() int {
-	if m == nil {
-		return 0
-	}
-	return m.count
-}
-
-// lookup 按二分查找返回指定CID对应的Unicode字符串
-// 入参: cid 16位字符编号
-// 返回: string Unicode文本, bool 是否命中
-func (m *compactUnicodeMap) lookup(cid uint16) (string, bool) {
-	if m == nil {
-		return "", false
-	}
-	if len(m.special) != 0 {
-		lo, hi := 0, len(m.special)
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			if m.special[mid].cid < cid {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		if lo < len(m.special) && m.special[lo].cid == cid {
-			return m.special[lo].text, true
-		}
-	}
-	lo, hi := 0, len(m.ranges)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if m.ranges[mid].end < cid {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo < len(m.ranges) && cid >= m.ranges[lo].start {
-		r := m.ranges[lo]
-		return string(r.startRune + rune(cid-r.start)), true
-	}
-	return "", false
-}
-
-// forEach 按CID顺序遍历全部映射，回调返回false提前终止
-// 入参: fn 遍历回调函数
-func (m *compactUnicodeMap) forEach(fn func(cid uint16, text string) bool) {
-	if m == nil {
-		return
-	}
-	for _, r := range m.ranges {
-		for cid := uint32(r.start); cid <= uint32(r.end); cid++ {
-			if !fn(uint16(cid), string(r.startRune+rune(cid-uint32(r.start)))) {
-				return
-			}
-		}
-	}
-	for _, e := range m.special {
-		if !fn(e.cid, e.text) {
-			return
-		}
-	}
-}
-
-// addRange 追加一个单码点连续区间，保持相邻可合并时即时压缩
-// 入参: start 起始CID, end 结束CID, startRune 起始Unicode码点
-func (b *compactUnicodeBuilder) addRange(start, end uint16, startRune rune) {
-	b.seq++
-	if n := len(b.ranges); n > 0 {
-		last := &b.ranges[n-1]
-		if b.lastWasRange && uint32(last.end)+1 == uint32(start) && last.startRune+rune(last.end-last.start)+1 == startRune {
-			last.end = end
-			last.seq = b.seq
-			return
-		}
-		if start <= last.end {
-			b.ordered = false
-		}
-	}
-	b.ranges = append(b.ranges, compactRangeSeq{start: start, end: end, startRune: startRune, seq: b.seq})
-	b.lastWasRange = true
-}
-
-// addSpecial 记录多字符或特例映射
-// 入参: cid 字符编号, text Unicode字符串
-func (b *compactUnicodeBuilder) addSpecial(cid uint16, text string) {
-	b.seq++
-	if b.special == nil {
-		b.special = make(map[uint16]compactSpecialSeq)
-	}
-	b.special[cid] = compactSpecialSeq{cid: cid, text: text, seq: b.seq}
-	b.lastWasRange = false
-}
-
-// build 生成无重叠、按CID升序排列的只读紧凑映射表
-// 返回: *compactUnicodeMap 紧凑映射表
-func (b *compactUnicodeBuilder) build() *compactUnicodeMap {
-	if !b.ordered && len(b.ranges) > 1 {
-		b.resolveRangeOverlaps()
-	}
-	var special []compactUnicodeEntry
-	if len(b.special) > 0 {
-		special = b.reconcileSpecials()
-	}
-	merged := make([]compactUnicodeRange, 0, len(b.ranges))
-	total := len(special)
-	for _, r := range b.ranges {
-		if n := len(merged); n > 0 {
-			last := &merged[n-1]
-			if uint32(last.end)+1 == uint32(r.start) && last.startRune+rune(last.end-last.start)+1 == r.startRune {
-				last.end = r.end
-				total += int(r.end-r.start) + 1
-				continue
-			}
-		}
-		merged = append(merged, compactUnicodeRange{start: r.start, end: r.end, startRune: r.startRune})
-		total += int(r.end-r.start) + 1
-	}
-	return &compactUnicodeMap{
-		ranges:  slices.Clip(merged),
-		special: slices.Clip(special),
-		count:   total,
-	}
-}
-
 // isStrictlyDisjointOrdered 检查区间切片是否已按start严格递增且互不重叠
 // 入参: items 区间切片
 // 返回: bool 是否严格有序无重叠
@@ -457,162 +249,6 @@ func isStrictlyDisjointOrdered(items []compactRangeSeq) bool {
 		}
 	}
 	return true
-}
-
-// resolveRangeOverlaps 按后写覆盖前写语义O(N log N)排序并用扫描线大顶堆拆解重叠区间
-func (b *compactUnicodeBuilder) resolveRangeOverlaps() {
-	if isStrictlyDisjointOrdered(b.ranges) {
-		return
-	}
-	slices.SortFunc(b.ranges, func(a, c compactRangeSeq) int {
-		if a.start != c.start {
-			return int(a.start) - int(c.start)
-		}
-		if a.seq > c.seq {
-			return -1
-		}
-		if a.seq < c.seq {
-			return 1
-		}
-		return 0
-	})
-	if isStrictlyDisjointOrdered(b.ranges) {
-		return
-	}
-	items := b.ranges
-	out := make([]compactRangeSeq, 0, len(items))
-	var heapBuf []compactRangeSeq
-	pushHeap := func(v compactRangeSeq) {
-		heapBuf = append(heapBuf, v)
-		idx := len(heapBuf) - 1
-		for idx > 0 {
-			parent := (idx - 1) >> 1
-			if heapBuf[parent].seq >= heapBuf[idx].seq {
-				break
-			}
-			heapBuf[parent], heapBuf[idx] = heapBuf[idx], heapBuf[parent]
-			idx = parent
-		}
-	}
-	popHeap := func() {
-		last := len(heapBuf) - 1
-		heapBuf[0] = heapBuf[last]
-		heapBuf = heapBuf[:last]
-		idx := 0
-		for {
-			left := idx*2 + 1
-			if left >= last {
-				break
-			}
-			best := left
-			if right := left + 1; right < last && heapBuf[right].seq > heapBuf[left].seq {
-				best = right
-			}
-			if heapBuf[idx].seq >= heapBuf[best].seq {
-				break
-			}
-			heapBuf[idx], heapBuf[best] = heapBuf[best], heapBuf[idx]
-			idx = best
-		}
-	}
-	i := 0
-	var curX int32
-	for {
-		if len(heapBuf) == 0 {
-			if i >= len(items) {
-				break
-			}
-			curX = int32(items[i].start)
-		}
-		for i < len(items) && int32(items[i].start) <= curX {
-			pushHeap(items[i])
-			i++
-		}
-		for len(heapBuf) > 0 && int32(heapBuf[0].end) < curX {
-			popHeap()
-		}
-		if len(heapBuf) == 0 {
-			continue
-		}
-		top := heapBuf[0]
-		segEnd := int32(top.end)
-		if i < len(items) && int32(items[i].start)-1 < segEnd {
-			segEnd = int32(items[i].start) - 1
-		}
-		out = append(out, compactRangeSeq{
-			start:     uint16(curX),
-			end:       uint16(segEnd),
-			startRune: top.startRune + rune(curX-int32(top.start)),
-			seq:       top.seq,
-		})
-		curX = segEnd + 1
-		if curX > 0xFFFF {
-			break
-		}
-	}
-	b.ranges = out
-}
-
-// reconcileSpecials 按写入序号双指针协调特例映射与有序无重叠区间，返回最终生效的有序特例表
-// 返回: []compactUnicodeEntry 有序生效特例表
-func (b *compactUnicodeBuilder) reconcileSpecials() []compactUnicodeEntry {
-	specials := make([]compactSpecialSeq, 0, len(b.special))
-	for _, sp := range b.special {
-		specials = append(specials, sp)
-	}
-	slices.SortFunc(specials, func(a, c compactSpecialSeq) int {
-		return int(a.cid) - int(c.cid)
-	})
-	if len(b.ranges) == 0 {
-		out := make([]compactUnicodeEntry, len(specials))
-		for i, sp := range specials {
-			out[i] = compactUnicodeEntry{cid: sp.cid, text: sp.text}
-		}
-		return out
-	}
-	kept := make([]compactUnicodeEntry, 0, len(specials))
-	outRanges := make([]compactRangeSeq, 0, len(b.ranges))
-	spIdx := 0
-	for _, r := range b.ranges {
-		for spIdx < len(specials) && specials[spIdx].cid < r.start {
-			kept = append(kept, compactUnicodeEntry{cid: specials[spIdx].cid, text: specials[spIdx].text})
-			spIdx++
-		}
-		curStart := int32(r.start)
-		rEnd := int32(r.end)
-		for spIdx < len(specials) && int32(specials[spIdx].cid) <= rEnd {
-			sp := specials[spIdx]
-			spIdx++
-			if sp.seq < r.seq {
-				continue
-			}
-			kept = append(kept, compactUnicodeEntry{cid: sp.cid, text: sp.text})
-			spCID := int32(sp.cid)
-			if spCID > curStart {
-				outRanges = append(outRanges, compactRangeSeq{
-					start:     uint16(curStart),
-					end:       uint16(spCID - 1),
-					startRune: r.startRune + rune(curStart-int32(r.start)),
-					seq:       r.seq,
-				})
-			}
-			curStart = spCID + 1
-		}
-		if curStart <= rEnd {
-			outRanges = append(outRanges, compactRangeSeq{
-				start:     uint16(curStart),
-				end:       r.end,
-				startRune: r.startRune + rune(curStart-int32(r.start)),
-				seq:       r.seq,
-			})
-		}
-	}
-	for spIdx < len(specials) {
-		kept = append(kept, compactUnicodeEntry{cid: specials[spIdx].cid, text: specials[spIdx].text})
-		spIdx++
-	}
-	b.ranges = outRanges
-	return kept
 }
 
 // ParseUnicodeMap 读取ToUnicode映射中的字符与范围定义
@@ -1208,129 +844,6 @@ func makeCIDCodeRange(first, last String) cidCodeRange {
 	return entry
 }
 
-// buildSpaceIndex 重建分桶索引、最小编码长度及大桶二级次字节索引，加速范围匹配与剪枝
-// 入参: ctx 取消上下文
-// 返回: error 取消错误
-func (c *cidCMap) buildSpaceIndex(ctx context.Context) error {
-	c.spaceByFirst = [256][]uint16{}
-	c.spaceMinByFirst = [256]uint8{}
-	c.spaceSingle = [256]uint16{}
-	c.spaceSecondMask = nil
-	c.spaceSecond = nil
-	c.minSpace = 0
-	if len(c.spaces) == 0 {
-		return ctx.Err()
-	}
-	var counts [256]int
-	total := 0
-	for i, space := range c.spaces {
-		if i&255 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		if c.minSpace == 0 || space.size < c.minSpace {
-			c.minSpace = space.size
-		}
-		lo, hi := int(space.first[0]), int(space.last[0])
-		total += hi - lo + 1
-		for b := lo; b <= hi; b++ {
-			counts[b]++
-			if c.spaceMinByFirst[b] == 0 || space.size < c.spaceMinByFirst[b] {
-				c.spaceMinByFirst[b] = space.size
-			}
-			if space.size == 1 && c.spaceSingle[b] == 0 {
-				c.spaceSingle[b] = uint16(i + 1)
-			}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	backing := make([]uint16, total)
-	offset := 0
-	for b, n := range counts {
-		if n > 0 {
-			c.spaceByFirst[b] = backing[offset : offset : offset+n]
-			offset += n
-		}
-	}
-	for i, space := range c.spaces {
-		if i&255 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		idx := uint16(i)
-		for b := int(space.first[0]); b <= int(space.last[0]); b++ {
-			c.spaceByFirst[b] = append(c.spaceByFirst[b], idx)
-		}
-	}
-	secondUsed := 0
-	for b0, bucket := range c.spaceByFirst {
-		if len(bucket) <= 16 {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if c.spaceSecondMask == nil {
-			c.spaceSecondMask = new([256][4]uint64)
-		}
-		var secCounts [256]int
-		secTotal := 0
-		for i, idx := range bucket {
-			if i&255 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			space := c.spaces[idx]
-			if space.size < 2 {
-				continue
-			}
-			lo, hi := int(space.first[1]), int(space.last[1])
-			secTotal += hi - lo + 1
-			for b1 := lo; b1 <= hi; b1++ {
-				c.spaceSecondMask[b0][b1>>6] |= 1 << (b1 & 63)
-				secCounts[b1]++
-			}
-		}
-		if secTotal == 0 || secTotal > maxSpaceSecondBucketEntries-secondUsed {
-			continue
-		}
-		if c.spaceSecond == nil {
-			c.spaceSecond = make(map[byte]*cidSecondBucket)
-		}
-		secBacking := make([]uint16, secTotal)
-		sb := &cidSecondBucket{}
-		secOffset := 0
-		for b1, n := range secCounts {
-			if n > 0 {
-				sb.bySecond[b1] = secBacking[secOffset : secOffset : secOffset+n]
-				secOffset += n
-			}
-		}
-		for i, idx := range bucket {
-			if i&255 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			space := c.spaces[idx]
-			if space.size < 2 {
-				continue
-			}
-			for b1 := int(space.first[1]); b1 <= int(space.last[1]); b1++ {
-				sb.bySecond[b1] = append(sb.bySecond[b1], idx)
-			}
-		}
-		c.spaceSecond[byte(b0)] = sb
-		secondUsed += secTotal
-	}
-	return ctx.Err()
-}
-
 // ParseCIDMap 读取CMap中的字符码到CID的直接映射及连续范围
 // 入参: data CMap数据
 // 返回: CIDMap 字符映射, error 错误信息
@@ -1833,6 +1346,1057 @@ func copyUnicodeMapContext(ctx context.Context, target, source UnicodeMap) (uint
 	return totalBytes, nil
 }
 
+// addCIDCMapBudget 将预定义基础映射的编码范围、未定义区间与映射区间计入继承链总预算
+// 入参: mapping 预定义映射, budget 继承链条目预算
+// 返回: error 超限错误
+func addCIDCMapBudget(mapping *cidCMap, budget *cidCMapBudget) error {
+	if uint64(len(mapping.spaces)) > maxCMapEntries-budget.spaces {
+		return fmt.Errorf("%w: CID CMap codespace limit exceeded", ErrStreamLimitExceeded)
+	}
+	budget.spaces += uint64(len(mapping.spaces))
+	if budget.uniqueSpaces == nil {
+		budget.uniqueSpaces = make(map[cidCodeRange]struct{}, len(mapping.spaces))
+	}
+	for _, space := range mapping.spaces {
+		if _, exists := budget.uniqueSpaces[space]; !exists {
+			if len(budget.uniqueSpaces) >= maxCMapCodespaceRanges {
+				return fmt.Errorf("%w: CID CMap codespace limit exceeded", ErrStreamLimitExceeded)
+			}
+			budget.uniqueSpaces[space] = struct{}{}
+		}
+	}
+	for current := mapping; current != nil; current = current.base {
+		if uint64(len(current.notdef)) > maxCMapEntries-budget.notdef {
+			return fmt.Errorf("%w: CID CMap notdef limit exceeded", ErrStreamLimitExceeded)
+		}
+		budget.notdef += uint64(len(current.notdef))
+		if uint64(len(current.ranges)) > maxCMapEntries-budget.ranges {
+			return fmt.Errorf("%w: CID CMap range limit exceeded", ErrStreamLimitExceeded)
+		}
+		budget.ranges += uint64(len(current.ranges))
+	}
+	return nil
+}
+
+// finalizeCIDCMapChain 一次性按派生优先去重合并继承链的编码范围并规范化未定义区间，释放中间层冗余拷贝
+// 入参: ctx 取消上下文, mapping 顶层映射, owned 本次流解析新建的节点列表
+// 返回: error 超限或取消错误
+func finalizeCIDCMapChain(ctx context.Context, mapping *cidCMap, owned []*cidCMap) error {
+	ownedSet := make(map[*cidCMap]bool, len(owned))
+	for _, node := range owned {
+		ownedSet[node] = true
+	}
+	var chain []*cidCMap
+	for current := mapping; current != nil; current = current.base {
+		chain = append(chain, current)
+	}
+	seenSpaces := make(map[cidCodeRange]struct{})
+	var mergedSpaces []cidCodeRange
+	for _, node := range chain {
+		for i, space := range node.spaces {
+			if i&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			if _, exists := seenSpaces[space]; !exists {
+				if len(mergedSpaces) >= maxCMapCodespaceRanges {
+					return fmt.Errorf("%w: CID CMap codespace limit exceeded", ErrStreamLimitExceeded)
+				}
+				seenSpaces[space] = struct{}{}
+				mergedSpaces = append(mergedSpaces, space)
+			}
+		}
+		if !ownedSet[node] {
+			break
+		}
+	}
+	var totalNotdef uint64
+	notdefLimit := len(chain)
+	for i, node := range chain {
+		if uint64(len(node.notdef)) > maxCMapEntries-totalNotdef {
+			return fmt.Errorf("%w: CID CMap notdef limit exceeded", ErrStreamLimitExceeded)
+		}
+		totalNotdef += uint64(len(node.notdef))
+		if node.notdefFlat {
+			notdefLimit = i + 1
+			break
+		}
+	}
+	if notdefLimit > 1 && totalNotdef > 0 {
+		allNotdef := make([]cidNotdefRange, 0, totalNotdef)
+		for i := notdefLimit - 1; i >= 0; i-- {
+			for j, entry := range chain[i].notdef {
+				if j&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				entry.order = len(allNotdef)
+				allNotdef = append(allNotdef, entry)
+			}
+		}
+		normalized, err := normalizeCIDNotdefRanges(ctx, allNotdef)
+		if err != nil {
+			return err
+		}
+		mapping.notdef = normalized
+	}
+	mapping.spaces = mergedSpaces
+	mapping.notdefFlat = true
+	if err := mapping.buildSpaceIndex(ctx); err != nil {
+		return err
+	}
+	for _, node := range owned {
+		if node != mapping {
+			node.spaces = nil
+			node.spaceByFirst = [256][]uint16{}
+			node.spaceMinByFirst = [256]uint8{}
+			node.spaceSingle = [256]uint16{}
+			node.spaceSecondMask = nil
+			node.spaceSecond = nil
+			node.notdef = nil
+		}
+	}
+	return ctx.Err()
+}
+
+// cmapResource 读取命名资源，不将资源名解释为文件系统路径
+// 入参: name 资源名称
+// 返回: []byte 原始资源, string 上游相对路径, error 读取错误
+func cmapResource(name Name) ([]byte, string, error) {
+	index, err := cmapResourceIndex()
+	if err != nil {
+		return nil, "", err
+	}
+	file, ok := index[name]
+	if !ok {
+		return nil, "", &UnsupportedError{Feature: "predefined CMap " + string(name)}
+	}
+	data, err := cmapResources.ReadFile(file)
+	return data, file, err
+}
+
+// loadCIDCMapContext 读取只读编码资源，缓存命中及继承过程仍检查取消
+// 入参: ctx 取消上下文, name 资源名称, active 当前继承链
+// 返回: *cidCMap 完整映射, error 读取、继承或取消错误
+func loadCIDCMapContext(ctx context.Context, name Name, active map[Name]bool) (*cidCMap, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if active[name] {
+		return nil, fmt.Errorf("cyclic CMap inheritance")
+	}
+	if cached, ok := predefinedCIDMaps.get(name); ok {
+		return cached, nil
+	}
+	data, file, err := cmapResource(name)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.Contains(file, "/cmap-resources/") {
+		return nil, fmt.Errorf("CMap %s is not a CID encoding", name)
+	}
+	if active == nil {
+		active = map[Name]bool{}
+	}
+	active[name] = true
+	defer delete(active, name)
+	mapping, err := parseCIDCMapContext(ctx, data)
+	if err != nil {
+		return nil, err
+	}
+	if mapping.use != "" {
+		mapping.base, err = loadCIDCMapContext(ctx, mapping.use, active)
+		if err != nil {
+			return nil, err
+		}
+	}
+	mapping.inherit()
+	if len(mapping.spaces) == 0 {
+		return nil, fmt.Errorf("missing CMap codespace")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	mapping.shared = true
+	return predefinedCIDMaps.getOrPut(name, mapping), nil
+}
+
+// loadUnicodeCMapContext 读取命名Unicode资源，仅缓存解析完整的映射
+// 入参: ctx 取消上下文, name 资源名称, active 当前继承链
+// 返回: UnicodeMap 只读映射, error 读取、继承或取消错误
+func loadUnicodeCMapContext(ctx context.Context, name Name, active map[Name]bool) (UnicodeMap, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if active[name] {
+		return nil, fmt.Errorf("cyclic ToUnicode CMap inheritance")
+	}
+	if cached, ok := predefinedUnicodeMaps.get(name); ok {
+		return cached, nil
+	}
+	data, file, err := cmapResource(name)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.Contains(file, "/pdf2unicode/") && !(strings.Contains(file, "/pdf2other/") && (strings.HasSuffix(string(name), "-UCS2") || strings.HasSuffix(string(name), "-UCS2C"))) {
+		return nil, fmt.Errorf("CMap %s is not a Unicode mapping", name)
+	}
+	if active == nil {
+		active = map[Name]bool{}
+	}
+	active[name] = true
+	defer delete(active, name)
+	mapping, err := parseUnicodeMapContext(ctx, data, active)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return predefinedUnicodeMaps.getOrPut(name, mapping), nil
+}
+
+// compactFromUnicodeMap 将标准UnicodeMap压缩为排序区间与特例表示
+// 入参: mapping 标准Unicode映射
+// 返回: *compactUnicodeMap 紧凑映射表
+func compactFromUnicodeMap(mapping UnicodeMap) *compactUnicodeMap {
+	type pair struct {
+		cid  uint16
+		text string
+	}
+	items := make([]pair, 0, len(mapping))
+	for raw, text := range mapping {
+		if len(raw) == 2 {
+			items = append(items, pair{cid: uint16(raw[0])<<8 | uint16(raw[1]), text: text})
+		}
+	}
+	slices.SortFunc(items, func(a, b pair) int {
+		return int(a.cid) - int(b.cid)
+	})
+	b := compactUnicodeBuilder{ordered: true}
+	for _, it := range items {
+		ch, n := utf8.DecodeRuneInString(it.text)
+		if n == len(it.text) && n > 0 && utf8.ValidString(it.text) {
+			b.addRange(it.cid, it.cid, ch)
+		} else {
+			b.addSpecial(it.cid, it.text)
+		}
+	}
+	return b.build()
+}
+
+// readCompactHex 在不分配堆内存的前提下从当前解析位置读取简短十六进制PDF字符串
+// 入参: p 对象解析器, dst 栈缓冲切片
+// 返回: []byte 解码字节切片, bool 是否命中十六进制串快路（未命中时解析器位置不变）
+func readCompactHex(p *objectParser, dst []byte) ([]byte, bool) {
+	p.skipSpace()
+	if p.pos >= len(p.data) || p.data[p.pos] != '<' || (p.pos+1 < len(p.data) && p.data[p.pos+1] == '<') {
+		return nil, false
+	}
+	start := p.pos
+	pos := start + 1
+	out := dst[:0]
+	high := byte(0)
+	hasHigh := false
+	for pos < len(p.data) {
+		b := p.data[pos]
+		pos++
+		if b == '>' {
+			if hasHigh {
+				if len(out) >= cap(dst) {
+					return nil, false
+				}
+				out = append(out, high<<4)
+			}
+			p.pos = pos
+			return out, true
+		}
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\f' || b == 0 {
+			continue
+		}
+		var nib byte
+		switch {
+		case b >= '0' && b <= '9':
+			nib = b - '0'
+		case b >= 'A' && b <= 'F':
+			nib = b - 'A' + 10
+		case b >= 'a' && b <= 'f':
+			nib = b - 'a' + 10
+		default:
+			return nil, false
+		}
+		if !hasHigh {
+			high = nib
+			hasHigh = true
+		} else {
+			if len(out) >= cap(dst) {
+				return nil, false
+			}
+			out = append(out, high<<4|nib)
+			hasHigh = false
+		}
+	}
+	return nil, false
+}
+
+// decodeCompactSingleRune 尝试将UTF-16BE字节直接解码为单个合法Unicode码点，避免string堆分配
+// 入参: raw UTF-16BE字节
+// 返回: rune 码点, bool 是否为单个合法Unicode码点
+func decodeCompactSingleRune(raw []byte) (rune, bool) {
+	if len(raw) == 2 {
+		v := binary.BigEndian.Uint16(raw)
+		if v < 0xD800 || v > 0xDFFF {
+			return rune(v), true
+		}
+		return 0, false
+	}
+	if len(raw) == 4 {
+		hi := binary.BigEndian.Uint16(raw[0:2])
+		lo := binary.BigEndian.Uint16(raw[2:4])
+		if hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF {
+			return utf16.DecodeRune(rune(hi), rune(lo)), true
+		}
+	}
+	return 0, false
+}
+
+// parseCompactUnicodeCMapFast 直接按区间解析纯2字节预定义Unicode CMap，避免展开为大map
+// 入参: ctx 取消上下文, data 原始CMap字节
+// 返回: *compactUnicodeMap 紧凑映射表, bool 是否命中快路, error 取消或格式错误
+func parseCompactUnicodeCMapFast(ctx context.Context, data []byte) (*compactUnicodeMap, bool, error) {
+	p := objectParser{data: data}
+	b := compactUnicodeBuilder{ordered: true}
+	var hexBuf1 [16]byte
+	var hexBuf2 [16]byte
+	previous := ""
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		p.skipSpace()
+		if p.pos >= len(p.data) {
+			return b.build(), true, nil
+		}
+		if ch := p.data[p.pos]; ch == '/' || ch == '(' || ch == '<' || ch == '[' {
+			if _, err := p.objectContext(ctx); err != nil {
+				return nil, false, err
+			}
+			previous = ""
+			continue
+		}
+		token := p.token()
+		if token == "" {
+			p.pos++
+			previous = ""
+			continue
+		}
+		if token == "usecmap" {
+			return nil, false, nil
+		}
+		if token != "beginbfchar" && token != "beginbfrange" {
+			previous = token
+			continue
+		}
+		count, err := strconv.Atoi(previous)
+		if err != nil || count < 0 || count > 65536 {
+			return nil, false, nil
+		}
+		for index := range count {
+			if index&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, false, err
+				}
+			}
+			var a uint16
+			if rawFrom, ok := readCompactHex(&p, hexBuf1[:]); ok {
+				if len(rawFrom) != 2 {
+					return nil, false, nil
+				}
+				a = binary.BigEndian.Uint16(rawFrom)
+			} else {
+				fromObj, err := p.objectContext(ctx)
+				if err != nil {
+					return nil, false, err
+				}
+				first, ok := fromObj.(String)
+				if !ok || len(first) != 2 {
+					return nil, false, nil
+				}
+				a = uint16(first[0])<<8 | uint16(first[1])
+			}
+			if token == "beginbfchar" {
+				if rawTo, ok := readCompactHex(&p, hexBuf2[:]); ok {
+					if r, single := decodeCompactSingleRune(rawTo); single {
+						b.addRange(a, a, r)
+						continue
+					}
+					val, err := unicodeBytes(rawTo)
+					if err != nil {
+						if errors.Is(err, errInvalidUnicodeSurrogate) {
+							return nil, false, nil
+						}
+						return nil, false, err
+					}
+					ch, n := utf8.DecodeRuneInString(val)
+					if n == len(val) && n > 0 && utf8.ValidString(val) {
+						b.addRange(a, a, ch)
+					} else {
+						b.addSpecial(a, val)
+					}
+					continue
+				}
+				toObj, err := p.objectContext(ctx)
+				if err != nil {
+					return nil, false, err
+				}
+				str, ok := toObj.(String)
+				if !ok {
+					return nil, false, nil
+				}
+				val, err := unicodeBytes(str)
+				if err != nil {
+					if errors.Is(err, errInvalidUnicodeSurrogate) {
+						return nil, false, nil
+					}
+					return nil, false, err
+				}
+				ch, n := utf8.DecodeRuneInString(val)
+				if n == len(val) && n > 0 && utf8.ValidString(val) {
+					b.addRange(a, a, ch)
+				} else {
+					b.addSpecial(a, val)
+				}
+				continue
+			}
+			var end uint16
+			if rawLast, ok := readCompactHex(&p, hexBuf1[:]); ok {
+				if len(rawLast) != 2 {
+					return nil, false, nil
+				}
+				end = binary.BigEndian.Uint16(rawLast)
+			} else {
+				lastObj, err := p.objectContext(ctx)
+				if err != nil {
+					return nil, false, err
+				}
+				last, ok := lastObj.(String)
+				if !ok || len(last) != 2 {
+					return nil, false, nil
+				}
+				end = uint16(last[0])<<8 | uint16(last[1])
+			}
+			if end < a {
+				return nil, false, nil
+			}
+			span := uint32(end-a) + 1
+			if rawTo, ok := readCompactHex(&p, hexBuf2[:]); ok {
+				if len(rawTo) == 2 {
+					base := uint32(rawTo[0])<<8 | uint32(rawTo[1])
+					lastCode := base + span - 1
+					if lastCode <= 0xFFFF && (lastCode < 0xD800 || base > 0xDFFF) {
+						b.addRange(a, end, rune(base))
+						continue
+					}
+				} else if len(rawTo) == 4 {
+					hi := binary.BigEndian.Uint16(rawTo[0:2])
+					lo := binary.BigEndian.Uint16(rawTo[2:4])
+					if hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF {
+						baseRune := utf16.DecodeRune(rune(hi), rune(lo))
+						if uint32(baseRune)+span-1 <= uint32(utf8.MaxRune) {
+							b.addRange(a, end, baseRune)
+							continue
+						}
+					}
+				}
+				return nil, false, nil
+			}
+			toObj, err := p.objectContext(ctx)
+			if err != nil {
+				return nil, false, err
+			}
+			switch v := toObj.(type) {
+			case String:
+				if len(v) == 2 {
+					base := uint32(v[0])<<8 | uint32(v[1])
+					lastCode := base + span - 1
+					if lastCode <= 0xFFFF && (lastCode < 0xD800 || base > 0xDFFF) {
+						b.addRange(a, end, rune(base))
+						continue
+					}
+				} else if len(v) == 4 {
+					hi := binary.BigEndian.Uint16(v[0:2])
+					lo := binary.BigEndian.Uint16(v[2:4])
+					if hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF {
+						baseRune := utf16.DecodeRune(rune(hi), rune(lo))
+						if uint32(baseRune)+span-1 <= uint32(utf8.MaxRune) {
+							b.addRange(a, end, baseRune)
+							continue
+						}
+					}
+				}
+				return nil, false, nil
+			case Array:
+				if uint32(len(v)) != span {
+					return nil, false, nil
+				}
+				for offset, elem := range v {
+					str, ok := elem.(String)
+					if !ok {
+						return nil, false, nil
+					}
+					val, err := unicodeBytes(str)
+					if err != nil {
+						if errors.Is(err, errInvalidUnicodeSurrogate) {
+							continue
+						}
+						return nil, false, err
+					}
+					cid := uint16(uint32(a) + uint32(offset))
+					ch, n := utf8.DecodeRuneInString(val)
+					if n == len(val) && n > 0 && utf8.ValidString(val) {
+						b.addRange(cid, cid, ch)
+					} else {
+						b.addSpecial(cid, val)
+					}
+				}
+			default:
+				return nil, false, nil
+			}
+		}
+		end := "endbfchar"
+		if token == "beginbfrange" {
+			end = "endbfrange"
+		}
+		if p.token() != end {
+			return nil, false, p.fail("missing CMap block terminator")
+		}
+		previous = ""
+	}
+}
+
+// loadCompactUnicodeCMapContext 按有界LRU加载预定义Unicode资源的紧凑区间表示，免展开为大map
+// 入参: ctx 取消上下文, name 资源名称
+// 返回: *compactUnicodeMap 只读紧凑映射表, error 读取或取消错误
+func loadCompactUnicodeCMapContext(ctx context.Context, name Name) (*compactUnicodeMap, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cached, ok := predefinedCompactUnicodeMaps.get(name); ok {
+		return cached, nil
+	}
+	data, file, err := cmapResource(name)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.Contains(file, "/pdf2unicode/") && !(strings.Contains(file, "/pdf2other/") && (strings.HasSuffix(string(name), "-UCS2") || strings.HasSuffix(string(name), "-UCS2C"))) {
+		return nil, fmt.Errorf("CMap %s is not a Unicode mapping", name)
+	}
+	compact, fastOK, err := parseCompactUnicodeCMapFast(ctx, data)
+	if err != nil {
+		return nil, err
+	}
+	if !fastOK {
+		full, err := loadUnicodeCMapContext(ctx, name, nil)
+		if err != nil {
+			return nil, err
+		}
+		compact = compactFromUnicodeMap(full)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return predefinedCompactUnicodeMaps.getOrPut(name, compact), nil
+}
+
+// get 查询缓存并命中时提升到队头
+// 入参: key 缓存键
+// 返回: V 缓存值, bool 是否命中
+func (c *boundedCache[K, V]) get(key K) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var zero V
+	if c.items == nil {
+		return zero, false
+	}
+	node := c.items[key]
+	if node == nil {
+		return zero, false
+	}
+	c.moveToFront(node)
+	return node.value, true
+}
+
+// getOrPut 查询已有缓存或插入新值，超容时淘汰最久未用条目
+// 入参: key 缓存键, value 待存入值
+// 返回: V 最终生效的只读共享值
+func (c *boundedCache[K, V]) getOrPut(key K, value V) V {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.items == nil {
+		c.items = make(map[K]*boundedCacheNode[K, V], c.capacity)
+	}
+	if node := c.items[key]; node != nil {
+		c.moveToFront(node)
+		return node.value
+	}
+	node := &boundedCacheNode[K, V]{key: key, value: value}
+	c.items[key] = node
+	c.pushFront(node)
+	for len(c.items) > c.capacity && c.tail != nil {
+		evict := c.tail
+		c.remove(evict)
+		delete(c.items, evict.key)
+	}
+	return value
+}
+
+// pushFront 将新节点插入链表头部
+// 入参: node 目标节点
+func (c *boundedCache[K, V]) pushFront(node *boundedCacheNode[K, V]) {
+	node.prev = nil
+	node.next = c.head
+	if c.head != nil {
+		c.head.prev = node
+	} else {
+		c.tail = node
+	}
+	c.head = node
+}
+
+// remove 从链表摘除指定节点
+// 入参: node 目标节点
+func (c *boundedCache[K, V]) remove(node *boundedCacheNode[K, V]) {
+	if node.prev != nil {
+		node.prev.next = node.next
+	} else {
+		c.head = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else {
+		c.tail = node.prev
+	}
+	node.prev, node.next = nil, nil
+}
+
+// moveToFront 将已存在节点移至链表头部
+// 入参: node 目标节点
+func (c *boundedCache[K, V]) moveToFront(node *boundedCacheNode[K, V]) {
+	if c.head == node {
+		return
+	}
+	c.remove(node)
+	c.pushFront(node)
+}
+
+// len 返回映射覆盖的有效CID总数
+// 返回: int 映射条目数
+func (m *compactUnicodeMap) len() int {
+	if m == nil {
+		return 0
+	}
+	return m.count
+}
+
+// lookup 按二分查找返回指定CID对应的Unicode字符串
+// 入参: cid 16位字符编号
+// 返回: string Unicode文本, bool 是否命中
+func (m *compactUnicodeMap) lookup(cid uint16) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	if len(m.special) != 0 {
+		lo, hi := 0, len(m.special)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if m.special[mid].cid < cid {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < len(m.special) && m.special[lo].cid == cid {
+			return m.special[lo].text, true
+		}
+	}
+	lo, hi := 0, len(m.ranges)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if m.ranges[mid].end < cid {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(m.ranges) && cid >= m.ranges[lo].start {
+		r := m.ranges[lo]
+		return string(r.startRune + rune(cid-r.start)), true
+	}
+	return "", false
+}
+
+// forEach 按CID顺序遍历全部映射，回调返回false提前终止
+// 入参: fn 遍历回调函数
+func (m *compactUnicodeMap) forEach(fn func(cid uint16, text string) bool) {
+	if m == nil {
+		return
+	}
+	for _, r := range m.ranges {
+		for cid := uint32(r.start); cid <= uint32(r.end); cid++ {
+			if !fn(uint16(cid), string(r.startRune+rune(cid-uint32(r.start)))) {
+				return
+			}
+		}
+	}
+	for _, e := range m.special {
+		if !fn(e.cid, e.text) {
+			return
+		}
+	}
+}
+
+// addRange 追加一个单码点连续区间，保持相邻可合并时即时压缩
+// 入参: start 起始CID, end 结束CID, startRune 起始Unicode码点
+func (b *compactUnicodeBuilder) addRange(start, end uint16, startRune rune) {
+	b.seq++
+	if n := len(b.ranges); n > 0 {
+		last := &b.ranges[n-1]
+		if b.lastWasRange && uint32(last.end)+1 == uint32(start) && last.startRune+rune(last.end-last.start)+1 == startRune {
+			last.end = end
+			last.seq = b.seq
+			return
+		}
+		if start <= last.end {
+			b.ordered = false
+		}
+	}
+	b.ranges = append(b.ranges, compactRangeSeq{start: start, end: end, startRune: startRune, seq: b.seq})
+	b.lastWasRange = true
+}
+
+// addSpecial 记录多字符或特例映射
+// 入参: cid 字符编号, text Unicode字符串
+func (b *compactUnicodeBuilder) addSpecial(cid uint16, text string) {
+	b.seq++
+	if b.special == nil {
+		b.special = make(map[uint16]compactSpecialSeq)
+	}
+	b.special[cid] = compactSpecialSeq{cid: cid, text: text, seq: b.seq}
+	b.lastWasRange = false
+}
+
+// build 生成无重叠、按CID升序排列的只读紧凑映射表
+// 返回: *compactUnicodeMap 紧凑映射表
+func (b *compactUnicodeBuilder) build() *compactUnicodeMap {
+	if !b.ordered && len(b.ranges) > 1 {
+		b.resolveRangeOverlaps()
+	}
+	var special []compactUnicodeEntry
+	if len(b.special) > 0 {
+		special = b.reconcileSpecials()
+	}
+	merged := make([]compactUnicodeRange, 0, len(b.ranges))
+	total := len(special)
+	for _, r := range b.ranges {
+		if n := len(merged); n > 0 {
+			last := &merged[n-1]
+			if uint32(last.end)+1 == uint32(r.start) && last.startRune+rune(last.end-last.start)+1 == r.startRune {
+				last.end = r.end
+				total += int(r.end-r.start) + 1
+				continue
+			}
+		}
+		merged = append(merged, compactUnicodeRange{start: r.start, end: r.end, startRune: r.startRune})
+		total += int(r.end-r.start) + 1
+	}
+	return &compactUnicodeMap{
+		ranges:  slices.Clip(merged),
+		special: slices.Clip(special),
+		count:   total,
+	}
+}
+
+// resolveRangeOverlaps 按后写覆盖前写语义O(N log N)排序并用扫描线大顶堆拆解重叠区间
+func (b *compactUnicodeBuilder) resolveRangeOverlaps() {
+	if isStrictlyDisjointOrdered(b.ranges) {
+		return
+	}
+	slices.SortFunc(b.ranges, func(a, c compactRangeSeq) int {
+		if a.start != c.start {
+			return int(a.start) - int(c.start)
+		}
+		if a.seq > c.seq {
+			return -1
+		}
+		if a.seq < c.seq {
+			return 1
+		}
+		return 0
+	})
+	if isStrictlyDisjointOrdered(b.ranges) {
+		return
+	}
+	items := b.ranges
+	out := make([]compactRangeSeq, 0, len(items))
+	var heapBuf []compactRangeSeq
+	pushHeap := func(v compactRangeSeq) {
+		heapBuf = append(heapBuf, v)
+		idx := len(heapBuf) - 1
+		for idx > 0 {
+			parent := (idx - 1) >> 1
+			if heapBuf[parent].seq >= heapBuf[idx].seq {
+				break
+			}
+			heapBuf[parent], heapBuf[idx] = heapBuf[idx], heapBuf[parent]
+			idx = parent
+		}
+	}
+	popHeap := func() {
+		last := len(heapBuf) - 1
+		heapBuf[0] = heapBuf[last]
+		heapBuf = heapBuf[:last]
+		idx := 0
+		for {
+			left := idx*2 + 1
+			if left >= last {
+				break
+			}
+			best := left
+			if right := left + 1; right < last && heapBuf[right].seq > heapBuf[left].seq {
+				best = right
+			}
+			if heapBuf[idx].seq >= heapBuf[best].seq {
+				break
+			}
+			heapBuf[idx], heapBuf[best] = heapBuf[best], heapBuf[idx]
+			idx = best
+		}
+	}
+	i := 0
+	var curX int32
+	for {
+		if len(heapBuf) == 0 {
+			if i >= len(items) {
+				break
+			}
+			curX = int32(items[i].start)
+		}
+		for i < len(items) && int32(items[i].start) <= curX {
+			pushHeap(items[i])
+			i++
+		}
+		for len(heapBuf) > 0 && int32(heapBuf[0].end) < curX {
+			popHeap()
+		}
+		if len(heapBuf) == 0 {
+			continue
+		}
+		top := heapBuf[0]
+		segEnd := int32(top.end)
+		if i < len(items) && int32(items[i].start)-1 < segEnd {
+			segEnd = int32(items[i].start) - 1
+		}
+		out = append(out, compactRangeSeq{
+			start:     uint16(curX),
+			end:       uint16(segEnd),
+			startRune: top.startRune + rune(curX-int32(top.start)),
+			seq:       top.seq,
+		})
+		curX = segEnd + 1
+		if curX > 0xFFFF {
+			break
+		}
+	}
+	b.ranges = out
+}
+
+// reconcileSpecials 按写入序号双指针协调特例映射与有序无重叠区间，返回最终生效的有序特例表
+// 返回: []compactUnicodeEntry 有序生效特例表
+func (b *compactUnicodeBuilder) reconcileSpecials() []compactUnicodeEntry {
+	specials := make([]compactSpecialSeq, 0, len(b.special))
+	for _, sp := range b.special {
+		specials = append(specials, sp)
+	}
+	slices.SortFunc(specials, func(a, c compactSpecialSeq) int {
+		return int(a.cid) - int(c.cid)
+	})
+	if len(b.ranges) == 0 {
+		out := make([]compactUnicodeEntry, len(specials))
+		for i, sp := range specials {
+			out[i] = compactUnicodeEntry{cid: sp.cid, text: sp.text}
+		}
+		return out
+	}
+	kept := make([]compactUnicodeEntry, 0, len(specials))
+	outRanges := make([]compactRangeSeq, 0, len(b.ranges))
+	spIdx := 0
+	for _, r := range b.ranges {
+		for spIdx < len(specials) && specials[spIdx].cid < r.start {
+			kept = append(kept, compactUnicodeEntry{cid: specials[spIdx].cid, text: specials[spIdx].text})
+			spIdx++
+		}
+		curStart := int32(r.start)
+		rEnd := int32(r.end)
+		for spIdx < len(specials) && int32(specials[spIdx].cid) <= rEnd {
+			sp := specials[spIdx]
+			spIdx++
+			if sp.seq < r.seq {
+				continue
+			}
+			kept = append(kept, compactUnicodeEntry{cid: sp.cid, text: sp.text})
+			spCID := int32(sp.cid)
+			if spCID > curStart {
+				outRanges = append(outRanges, compactRangeSeq{
+					start:     uint16(curStart),
+					end:       uint16(spCID - 1),
+					startRune: r.startRune + rune(curStart-int32(r.start)),
+					seq:       r.seq,
+				})
+			}
+			curStart = spCID + 1
+		}
+		if curStart <= rEnd {
+			outRanges = append(outRanges, compactRangeSeq{
+				start:     uint16(curStart),
+				end:       r.end,
+				startRune: r.startRune + rune(curStart-int32(r.start)),
+				seq:       r.seq,
+			})
+		}
+	}
+	for spIdx < len(specials) {
+		kept = append(kept, compactUnicodeEntry{cid: specials[spIdx].cid, text: specials[spIdx].text})
+		spIdx++
+	}
+	b.ranges = outRanges
+	return kept
+}
+
+// buildSpaceIndex 重建分桶索引、最小编码长度及大桶二级次字节索引，加速范围匹配与剪枝
+// 入参: ctx 取消上下文
+// 返回: error 取消错误
+func (c *cidCMap) buildSpaceIndex(ctx context.Context) error {
+	c.spaceByFirst = [256][]uint16{}
+	c.spaceMinByFirst = [256]uint8{}
+	c.spaceSingle = [256]uint16{}
+	c.spaceSecondMask = nil
+	c.spaceSecond = nil
+	c.minSpace = 0
+	if len(c.spaces) == 0 {
+		return ctx.Err()
+	}
+	var counts [256]int
+	total := 0
+	for i, space := range c.spaces {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if c.minSpace == 0 || space.size < c.minSpace {
+			c.minSpace = space.size
+		}
+		lo, hi := int(space.first[0]), int(space.last[0])
+		total += hi - lo + 1
+		for b := lo; b <= hi; b++ {
+			counts[b]++
+			if c.spaceMinByFirst[b] == 0 || space.size < c.spaceMinByFirst[b] {
+				c.spaceMinByFirst[b] = space.size
+			}
+			if space.size == 1 && c.spaceSingle[b] == 0 {
+				c.spaceSingle[b] = uint16(i + 1)
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	backing := make([]uint16, total)
+	offset := 0
+	for b, n := range counts {
+		if n > 0 {
+			c.spaceByFirst[b] = backing[offset : offset : offset+n]
+			offset += n
+		}
+	}
+	for i, space := range c.spaces {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		idx := uint16(i)
+		for b := int(space.first[0]); b <= int(space.last[0]); b++ {
+			c.spaceByFirst[b] = append(c.spaceByFirst[b], idx)
+		}
+	}
+	secondUsed := 0
+	for b0, bucket := range c.spaceByFirst {
+		if len(bucket) <= 16 {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if c.spaceSecondMask == nil {
+			c.spaceSecondMask = new([256][4]uint64)
+		}
+		var secCounts [256]int
+		secTotal := 0
+		for i, idx := range bucket {
+			if i&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			space := c.spaces[idx]
+			if space.size < 2 {
+				continue
+			}
+			lo, hi := int(space.first[1]), int(space.last[1])
+			secTotal += hi - lo + 1
+			for b1 := lo; b1 <= hi; b1++ {
+				c.spaceSecondMask[b0][b1>>6] |= 1 << (b1 & 63)
+				secCounts[b1]++
+			}
+		}
+		if secTotal == 0 || secTotal > maxSpaceSecondBucketEntries-secondUsed {
+			continue
+		}
+		if c.spaceSecond == nil {
+			c.spaceSecond = make(map[byte]*cidSecondBucket)
+		}
+		secBacking := make([]uint16, secTotal)
+		sb := &cidSecondBucket{}
+		secOffset := 0
+		for b1, n := range secCounts {
+			if n > 0 {
+				sb.bySecond[b1] = secBacking[secOffset : secOffset : secOffset+n]
+				secOffset += n
+			}
+		}
+		for i, idx := range bucket {
+			if i&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			space := c.spaces[idx]
+			if space.size < 2 {
+				continue
+			}
+			for b1 := int(space.first[1]); b1 <= int(space.last[1]); b1++ {
+				sb.bySecond[b1] = append(sb.bySecond[b1], idx)
+			}
+		}
+		c.spaceSecond[byte(b0)] = sb
+		secondUsed += secTotal
+	}
+	return ctx.Err()
+}
+
 // inherit 补齐基础映射的编码范围、字符集及书写方向
 func (c *cidCMap) inherit() {
 	if c.base == nil {
@@ -2285,121 +2849,6 @@ func (c *cidCMap) undefined(raw []byte) uint16 {
 	return 0
 }
 
-// addCIDCMapBudget 将预定义基础映射的编码范围、未定义区间与映射区间计入继承链总预算
-// 入参: mapping 预定义映射, budget 继承链条目预算
-// 返回: error 超限错误
-func addCIDCMapBudget(mapping *cidCMap, budget *cidCMapBudget) error {
-	if uint64(len(mapping.spaces)) > maxCMapEntries-budget.spaces {
-		return fmt.Errorf("%w: CID CMap codespace limit exceeded", ErrStreamLimitExceeded)
-	}
-	budget.spaces += uint64(len(mapping.spaces))
-	if budget.uniqueSpaces == nil {
-		budget.uniqueSpaces = make(map[cidCodeRange]struct{}, len(mapping.spaces))
-	}
-	for _, space := range mapping.spaces {
-		if _, exists := budget.uniqueSpaces[space]; !exists {
-			if len(budget.uniqueSpaces) >= maxCMapCodespaceRanges {
-				return fmt.Errorf("%w: CID CMap codespace limit exceeded", ErrStreamLimitExceeded)
-			}
-			budget.uniqueSpaces[space] = struct{}{}
-		}
-	}
-	for current := mapping; current != nil; current = current.base {
-		if uint64(len(current.notdef)) > maxCMapEntries-budget.notdef {
-			return fmt.Errorf("%w: CID CMap notdef limit exceeded", ErrStreamLimitExceeded)
-		}
-		budget.notdef += uint64(len(current.notdef))
-		if uint64(len(current.ranges)) > maxCMapEntries-budget.ranges {
-			return fmt.Errorf("%w: CID CMap range limit exceeded", ErrStreamLimitExceeded)
-		}
-		budget.ranges += uint64(len(current.ranges))
-	}
-	return nil
-}
-
-// finalizeCIDCMapChain 一次性按派生优先去重合并继承链的编码范围并规范化未定义区间，释放中间层冗余拷贝
-// 入参: ctx 取消上下文, mapping 顶层映射, owned 本次流解析新建的节点列表
-// 返回: error 超限或取消错误
-func finalizeCIDCMapChain(ctx context.Context, mapping *cidCMap, owned []*cidCMap) error {
-	ownedSet := make(map[*cidCMap]bool, len(owned))
-	for _, node := range owned {
-		ownedSet[node] = true
-	}
-	var chain []*cidCMap
-	for current := mapping; current != nil; current = current.base {
-		chain = append(chain, current)
-	}
-	seenSpaces := make(map[cidCodeRange]struct{})
-	var mergedSpaces []cidCodeRange
-	for _, node := range chain {
-		for i, space := range node.spaces {
-			if i&255 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			if _, exists := seenSpaces[space]; !exists {
-				if len(mergedSpaces) >= maxCMapCodespaceRanges {
-					return fmt.Errorf("%w: CID CMap codespace limit exceeded", ErrStreamLimitExceeded)
-				}
-				seenSpaces[space] = struct{}{}
-				mergedSpaces = append(mergedSpaces, space)
-			}
-		}
-		if !ownedSet[node] {
-			break
-		}
-	}
-	var totalNotdef uint64
-	notdefLimit := len(chain)
-	for i, node := range chain {
-		if uint64(len(node.notdef)) > maxCMapEntries-totalNotdef {
-			return fmt.Errorf("%w: CID CMap notdef limit exceeded", ErrStreamLimitExceeded)
-		}
-		totalNotdef += uint64(len(node.notdef))
-		if node.notdefFlat {
-			notdefLimit = i + 1
-			break
-		}
-	}
-	if notdefLimit > 1 && totalNotdef > 0 {
-		allNotdef := make([]cidNotdefRange, 0, totalNotdef)
-		for i := notdefLimit - 1; i >= 0; i-- {
-			for j, entry := range chain[i].notdef {
-				if j&255 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-				}
-				entry.order = len(allNotdef)
-				allNotdef = append(allNotdef, entry)
-			}
-		}
-		normalized, err := normalizeCIDNotdefRanges(ctx, allNotdef)
-		if err != nil {
-			return err
-		}
-		mapping.notdef = normalized
-	}
-	mapping.spaces = mergedSpaces
-	mapping.notdefFlat = true
-	if err := mapping.buildSpaceIndex(ctx); err != nil {
-		return err
-	}
-	for _, node := range owned {
-		if node != mapping {
-			node.spaces = nil
-			node.spaceByFirst = [256][]uint16{}
-			node.spaceMinByFirst = [256]uint8{}
-			node.spaceSingle = [256]uint16{}
-			node.spaceSecondMask = nil
-			node.spaceSecond = nil
-			node.notdef = nil
-		}
-	}
-	return ctx.Err()
-}
-
 // readCIDCMapContext 读取文档编码并沿用本次上下文解析继承流
 // 入参: ctx 取消上下文, object 编码对象
 // 返回: *cidCMap 完整映射, error 解析、环路、超限或取消错误
@@ -2731,453 +3180,4 @@ func (c *cidCMap) walkValidCIDs(ctx context.Context, validCIDs []uint16, maxCID 
 		upper = append(upper, current)
 	}
 	return ctx.Err()
-}
-
-// cmapResource 读取命名资源，不将资源名解释为文件系统路径
-// 入参: name 资源名称
-// 返回: []byte 原始资源, string 上游相对路径, error 读取错误
-func cmapResource(name Name) ([]byte, string, error) {
-	index, err := cmapResourceIndex()
-	if err != nil {
-		return nil, "", err
-	}
-	file, ok := index[name]
-	if !ok {
-		return nil, "", &UnsupportedError{Feature: "predefined CMap " + string(name)}
-	}
-	data, err := cmapResources.ReadFile(file)
-	return data, file, err
-}
-
-// loadCIDCMapContext 读取只读编码资源，缓存命中及继承过程仍检查取消
-// 入参: ctx 取消上下文, name 资源名称, active 当前继承链
-// 返回: *cidCMap 完整映射, error 读取、继承或取消错误
-func loadCIDCMapContext(ctx context.Context, name Name, active map[Name]bool) (*cidCMap, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if active[name] {
-		return nil, fmt.Errorf("cyclic CMap inheritance")
-	}
-	if cached, ok := predefinedCIDMaps.get(name); ok {
-		return cached, nil
-	}
-	data, file, err := cmapResource(name)
-	if err != nil {
-		return nil, err
-	}
-	if !strings.Contains(file, "/cmap-resources/") {
-		return nil, fmt.Errorf("CMap %s is not a CID encoding", name)
-	}
-	if active == nil {
-		active = map[Name]bool{}
-	}
-	active[name] = true
-	defer delete(active, name)
-	mapping, err := parseCIDCMapContext(ctx, data)
-	if err != nil {
-		return nil, err
-	}
-	if mapping.use != "" {
-		mapping.base, err = loadCIDCMapContext(ctx, mapping.use, active)
-		if err != nil {
-			return nil, err
-		}
-	}
-	mapping.inherit()
-	if len(mapping.spaces) == 0 {
-		return nil, fmt.Errorf("missing CMap codespace")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	mapping.shared = true
-	return predefinedCIDMaps.getOrPut(name, mapping), nil
-}
-
-// loadUnicodeCMapContext 读取命名Unicode资源，仅缓存解析完整的映射
-// 入参: ctx 取消上下文, name 资源名称, active 当前继承链
-// 返回: UnicodeMap 只读映射, error 读取、继承或取消错误
-func loadUnicodeCMapContext(ctx context.Context, name Name, active map[Name]bool) (UnicodeMap, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if active[name] {
-		return nil, fmt.Errorf("cyclic ToUnicode CMap inheritance")
-	}
-	if cached, ok := predefinedUnicodeMaps.get(name); ok {
-		return cached, nil
-	}
-	data, file, err := cmapResource(name)
-	if err != nil {
-		return nil, err
-	}
-	if !strings.Contains(file, "/pdf2unicode/") && !(strings.Contains(file, "/pdf2other/") && (strings.HasSuffix(string(name), "-UCS2") || strings.HasSuffix(string(name), "-UCS2C"))) {
-		return nil, fmt.Errorf("CMap %s is not a Unicode mapping", name)
-	}
-	if active == nil {
-		active = map[Name]bool{}
-	}
-	active[name] = true
-	defer delete(active, name)
-	mapping, err := parseUnicodeMapContext(ctx, data, active)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return predefinedUnicodeMaps.getOrPut(name, mapping), nil
-}
-
-// compactFromUnicodeMap 将标准UnicodeMap压缩为排序区间与特例表示
-// 入参: mapping 标准Unicode映射
-// 返回: *compactUnicodeMap 紧凑映射表
-func compactFromUnicodeMap(mapping UnicodeMap) *compactUnicodeMap {
-	type pair struct {
-		cid  uint16
-		text string
-	}
-	items := make([]pair, 0, len(mapping))
-	for raw, text := range mapping {
-		if len(raw) == 2 {
-			items = append(items, pair{cid: uint16(raw[0])<<8 | uint16(raw[1]), text: text})
-		}
-	}
-	slices.SortFunc(items, func(a, b pair) int {
-		return int(a.cid) - int(b.cid)
-	})
-	b := compactUnicodeBuilder{ordered: true}
-	for _, it := range items {
-		ch, n := utf8.DecodeRuneInString(it.text)
-		if n == len(it.text) && n > 0 && utf8.ValidString(it.text) {
-			b.addRange(it.cid, it.cid, ch)
-		} else {
-			b.addSpecial(it.cid, it.text)
-		}
-	}
-	return b.build()
-}
-
-// readCompactHex 在不分配堆内存的前提下从当前解析位置读取简短十六进制PDF字符串
-// 入参: p 对象解析器, dst 栈缓冲切片
-// 返回: []byte 解码字节切片, bool 是否命中十六进制串快路（未命中时解析器位置不变）
-func readCompactHex(p *objectParser, dst []byte) ([]byte, bool) {
-	p.skipSpace()
-	if p.pos >= len(p.data) || p.data[p.pos] != '<' || (p.pos+1 < len(p.data) && p.data[p.pos+1] == '<') {
-		return nil, false
-	}
-	start := p.pos
-	pos := start + 1
-	out := dst[:0]
-	high := byte(0)
-	hasHigh := false
-	for pos < len(p.data) {
-		b := p.data[pos]
-		pos++
-		if b == '>' {
-			if hasHigh {
-				if len(out) >= cap(dst) {
-					return nil, false
-				}
-				out = append(out, high<<4)
-			}
-			p.pos = pos
-			return out, true
-		}
-		if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\f' || b == 0 {
-			continue
-		}
-		var nib byte
-		switch {
-		case b >= '0' && b <= '9':
-			nib = b - '0'
-		case b >= 'A' && b <= 'F':
-			nib = b - 'A' + 10
-		case b >= 'a' && b <= 'f':
-			nib = b - 'a' + 10
-		default:
-			return nil, false
-		}
-		if !hasHigh {
-			high = nib
-			hasHigh = true
-		} else {
-			if len(out) >= cap(dst) {
-				return nil, false
-			}
-			out = append(out, high<<4|nib)
-			hasHigh = false
-		}
-	}
-	return nil, false
-}
-
-// decodeCompactSingleRune 尝试将UTF-16BE字节直接解码为单个合法Unicode码点，避免string堆分配
-// 入参: raw UTF-16BE字节
-// 返回: rune 码点, bool 是否为单个合法Unicode码点
-func decodeCompactSingleRune(raw []byte) (rune, bool) {
-	if len(raw) == 2 {
-		v := binary.BigEndian.Uint16(raw)
-		if v < 0xD800 || v > 0xDFFF {
-			return rune(v), true
-		}
-		return 0, false
-	}
-	if len(raw) == 4 {
-		hi := binary.BigEndian.Uint16(raw[0:2])
-		lo := binary.BigEndian.Uint16(raw[2:4])
-		if hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF {
-			return utf16.DecodeRune(rune(hi), rune(lo)), true
-		}
-	}
-	return 0, false
-}
-
-// parseCompactUnicodeCMapFast 直接按区间解析纯2字节预定义Unicode CMap，避免展开为大map
-// 入参: ctx 取消上下文, data 原始CMap字节
-// 返回: *compactUnicodeMap 紧凑映射表, bool 是否命中快路, error 取消或格式错误
-func parseCompactUnicodeCMapFast(ctx context.Context, data []byte) (*compactUnicodeMap, bool, error) {
-	p := objectParser{data: data}
-	b := compactUnicodeBuilder{ordered: true}
-	var hexBuf1 [16]byte
-	var hexBuf2 [16]byte
-	previous := ""
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, false, err
-		}
-		p.skipSpace()
-		if p.pos >= len(p.data) {
-			return b.build(), true, nil
-		}
-		if ch := p.data[p.pos]; ch == '/' || ch == '(' || ch == '<' || ch == '[' {
-			if _, err := p.objectContext(ctx); err != nil {
-				return nil, false, err
-			}
-			previous = ""
-			continue
-		}
-		token := p.token()
-		if token == "" {
-			p.pos++
-			previous = ""
-			continue
-		}
-		if token == "usecmap" {
-			return nil, false, nil
-		}
-		if token != "beginbfchar" && token != "beginbfrange" {
-			previous = token
-			continue
-		}
-		count, err := strconv.Atoi(previous)
-		if err != nil || count < 0 || count > 65536 {
-			return nil, false, nil
-		}
-		for index := range count {
-			if index&255 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, false, err
-				}
-			}
-			var a uint16
-			if rawFrom, ok := readCompactHex(&p, hexBuf1[:]); ok {
-				if len(rawFrom) != 2 {
-					return nil, false, nil
-				}
-				a = binary.BigEndian.Uint16(rawFrom)
-			} else {
-				fromObj, err := p.objectContext(ctx)
-				if err != nil {
-					return nil, false, err
-				}
-				first, ok := fromObj.(String)
-				if !ok || len(first) != 2 {
-					return nil, false, nil
-				}
-				a = uint16(first[0])<<8 | uint16(first[1])
-			}
-			if token == "beginbfchar" {
-				if rawTo, ok := readCompactHex(&p, hexBuf2[:]); ok {
-					if r, single := decodeCompactSingleRune(rawTo); single {
-						b.addRange(a, a, r)
-						continue
-					}
-					val, err := unicodeBytes(rawTo)
-					if err != nil {
-						if errors.Is(err, errInvalidUnicodeSurrogate) {
-							return nil, false, nil
-						}
-						return nil, false, err
-					}
-					ch, n := utf8.DecodeRuneInString(val)
-					if n == len(val) && n > 0 && utf8.ValidString(val) {
-						b.addRange(a, a, ch)
-					} else {
-						b.addSpecial(a, val)
-					}
-					continue
-				}
-				toObj, err := p.objectContext(ctx)
-				if err != nil {
-					return nil, false, err
-				}
-				str, ok := toObj.(String)
-				if !ok {
-					return nil, false, nil
-				}
-				val, err := unicodeBytes(str)
-				if err != nil {
-					if errors.Is(err, errInvalidUnicodeSurrogate) {
-						return nil, false, nil
-					}
-					return nil, false, err
-				}
-				ch, n := utf8.DecodeRuneInString(val)
-				if n == len(val) && n > 0 && utf8.ValidString(val) {
-					b.addRange(a, a, ch)
-				} else {
-					b.addSpecial(a, val)
-				}
-				continue
-			}
-			var end uint16
-			if rawLast, ok := readCompactHex(&p, hexBuf1[:]); ok {
-				if len(rawLast) != 2 {
-					return nil, false, nil
-				}
-				end = binary.BigEndian.Uint16(rawLast)
-			} else {
-				lastObj, err := p.objectContext(ctx)
-				if err != nil {
-					return nil, false, err
-				}
-				last, ok := lastObj.(String)
-				if !ok || len(last) != 2 {
-					return nil, false, nil
-				}
-				end = uint16(last[0])<<8 | uint16(last[1])
-			}
-			if end < a {
-				return nil, false, nil
-			}
-			span := uint32(end-a) + 1
-			if rawTo, ok := readCompactHex(&p, hexBuf2[:]); ok {
-				if len(rawTo) == 2 {
-					base := uint32(rawTo[0])<<8 | uint32(rawTo[1])
-					lastCode := base + span - 1
-					if lastCode <= 0xFFFF && (lastCode < 0xD800 || base > 0xDFFF) {
-						b.addRange(a, end, rune(base))
-						continue
-					}
-				} else if len(rawTo) == 4 {
-					hi := binary.BigEndian.Uint16(rawTo[0:2])
-					lo := binary.BigEndian.Uint16(rawTo[2:4])
-					if hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF {
-						baseRune := utf16.DecodeRune(rune(hi), rune(lo))
-						if uint32(baseRune)+span-1 <= uint32(utf8.MaxRune) {
-							b.addRange(a, end, baseRune)
-							continue
-						}
-					}
-				}
-				return nil, false, nil
-			}
-			toObj, err := p.objectContext(ctx)
-			if err != nil {
-				return nil, false, err
-			}
-			switch v := toObj.(type) {
-			case String:
-				if len(v) == 2 {
-					base := uint32(v[0])<<8 | uint32(v[1])
-					lastCode := base + span - 1
-					if lastCode <= 0xFFFF && (lastCode < 0xD800 || base > 0xDFFF) {
-						b.addRange(a, end, rune(base))
-						continue
-					}
-				} else if len(v) == 4 {
-					hi := binary.BigEndian.Uint16(v[0:2])
-					lo := binary.BigEndian.Uint16(v[2:4])
-					if hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF {
-						baseRune := utf16.DecodeRune(rune(hi), rune(lo))
-						if uint32(baseRune)+span-1 <= uint32(utf8.MaxRune) {
-							b.addRange(a, end, baseRune)
-							continue
-						}
-					}
-				}
-				return nil, false, nil
-			case Array:
-				if uint32(len(v)) != span {
-					return nil, false, nil
-				}
-				for offset, elem := range v {
-					str, ok := elem.(String)
-					if !ok {
-						return nil, false, nil
-					}
-					val, err := unicodeBytes(str)
-					if err != nil {
-						if errors.Is(err, errInvalidUnicodeSurrogate) {
-							continue
-						}
-						return nil, false, err
-					}
-					cid := uint16(uint32(a) + uint32(offset))
-					ch, n := utf8.DecodeRuneInString(val)
-					if n == len(val) && n > 0 && utf8.ValidString(val) {
-						b.addRange(cid, cid, ch)
-					} else {
-						b.addSpecial(cid, val)
-					}
-				}
-			default:
-				return nil, false, nil
-			}
-		}
-		end := "endbfchar"
-		if token == "beginbfrange" {
-			end = "endbfrange"
-		}
-		if p.token() != end {
-			return nil, false, p.fail("missing CMap block terminator")
-		}
-		previous = ""
-	}
-}
-
-// loadCompactUnicodeCMapContext 按有界LRU加载预定义Unicode资源的紧凑区间表示，免展开为大map
-// 入参: ctx 取消上下文, name 资源名称
-// 返回: *compactUnicodeMap 只读紧凑映射表, error 读取或取消错误
-func loadCompactUnicodeCMapContext(ctx context.Context, name Name) (*compactUnicodeMap, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if cached, ok := predefinedCompactUnicodeMaps.get(name); ok {
-		return cached, nil
-	}
-	data, file, err := cmapResource(name)
-	if err != nil {
-		return nil, err
-	}
-	if !strings.Contains(file, "/pdf2unicode/") && !(strings.Contains(file, "/pdf2other/") && (strings.HasSuffix(string(name), "-UCS2") || strings.HasSuffix(string(name), "-UCS2C"))) {
-		return nil, fmt.Errorf("CMap %s is not a Unicode mapping", name)
-	}
-	compact, fastOK, err := parseCompactUnicodeCMapFast(ctx, data)
-	if err != nil {
-		return nil, err
-	}
-	if !fastOK {
-		full, err := loadUnicodeCMapContext(ctx, name, nil)
-		if err != nil {
-			return nil, err
-		}
-		compact = compactFromUnicodeMap(full)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return predefinedCompactUnicodeMaps.getOrPut(name, compact), nil
 }

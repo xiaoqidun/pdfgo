@@ -127,6 +127,137 @@ func externalFileSpecification(file FileSpecification) (Dictionary, error) {
 	return dict, nil
 }
 
+// rewriteMovieTime 写出非负时间，超出32位整数范围时采用大端64位字节串
+// 入参: value 已校验的时间和时间单位
+// 返回: Object 时间值或二元数组
+func rewriteMovieTime(value MovieTime) Object {
+	var time Object = Integer(value.Value)
+	if value.Value > math.MaxInt32 {
+		data := make(String, 8)
+		binary.BigEndian.PutUint64(data, uint64(value.Value))
+		time = data
+	}
+	if value.Scale != 0 {
+		return Array{time, Integer(value.Scale)}
+	}
+	return time
+}
+
+// navigationURI 校验URI并将非ASCII字节及非法URI字符转换为百分号编码
+// 入参: value UTF-8地址
+// 返回: String ASCII地址, error 编码或地址错误
+func navigationURI(value string) (String, error) {
+	if !utf8.ValidString(value) {
+		return nil, fmt.Errorf("invalid PDF URI encoding")
+	}
+	if _, err := url.PathUnescape(value); err != nil {
+		return nil, fmt.Errorf("invalid PDF URI: %w", err)
+	}
+	parsed, err := url.Parse(value)
+	if err != nil {
+		return nil, fmt.Errorf("invalid PDF URI: %w", err)
+	}
+	value = parsed.String()
+	var result strings.Builder
+	result.Grow(len(value))
+	const hex = "0123456789ABCDEF"
+	for i := range len(value) {
+		c := value[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-._~:/?#[]@!$&'()*+,;=%", rune(c)) {
+			result.WriteByte(c)
+		} else {
+			result.WriteByte('%')
+			result.WriteByte(hex[c>>4])
+			result.WriteByte(hex[c&15])
+		}
+	}
+	return String(result.String()), nil
+}
+
+// normalizeOutlineRefs 将大纲修改映射中的间接引用链规范化为最终目录项对象引用
+// 入参: r 关联阅读器, source 原始大纲修改映射
+// 返回: map[Reference]T 规范化后的映射, error 引用循环或冲突错误
+func normalizeOutlineRefs[T any](r *Reader, source map[Reference]T) (map[Reference]T, error) {
+	if len(source) == 0 {
+		return nil, nil
+	}
+	normalized := make(map[Reference]T, len(source))
+	for ref, value := range source {
+		target := ref
+		if ref.Number > 0 && ref.Generation >= 0 && ref.Generation <= 65535 {
+			resolved, err := r.resolveIndirectReference(ref)
+			if err != nil {
+				return nil, err
+			}
+			if resolved != (Reference{}) {
+				target = resolved
+			}
+		}
+		if _, exists := normalized[target]; exists {
+			return nil, fmt.Errorf("conflicting PDF outline replacement")
+		}
+		normalized[target] = value
+	}
+	return normalized, nil
+}
+
+// rewriteSound 写出采样流或自描述音频文件，不访问外部资源或执行音频编码
+// 入参: ctx 取消上下文, r 当前阅读器, sound 音频信息, result 输出对象, number 最大对象编号, ref 音频输出引用
+// 返回: *Stream 独立音频流, error 参数、复制或取消错误
+func rewriteSound(ctx context.Context, r *Reader, sound Sound, result map[Reference]Object, number *int64, ref Reference) (*Stream, error) {
+	dict := Dictionary{"Type": Name("Sound")}
+	if sound.File != nil {
+		ref, err := rewriteFile(ctx, r, *sound.File, result, number)
+		if err != nil {
+			return nil, err
+		}
+		dict["F"] = ref
+		return &Stream{Dictionary: dict}, ctx.Err()
+	}
+	if sound.Stream == nil {
+		return nil, fmt.Errorf("missing sound samples")
+	}
+	if math.IsNaN(sound.Rate) || math.IsInf(sound.Rate, 0) || sound.Rate <= 0 {
+		return nil, fmt.Errorf("invalid sound sampling rate")
+	}
+	channels, bits, encoding := sound.Channels, sound.Bits, sound.Encoding
+	if channels == 0 {
+		channels = 1
+	}
+	if bits == 0 {
+		bits = 8
+	}
+	if encoding == "" {
+		encoding = "Raw"
+	}
+	if channels < 0 || bits < 0 {
+		return nil, fmt.Errorf("invalid sound sample dimensions")
+	}
+	if encoding != "Raw" && encoding != "Signed" && encoding != "muLaw" && encoding != "ALaw" {
+		return nil, fmt.Errorf("invalid sound encoding")
+	}
+	dict["R"], dict["C"], dict["B"], dict["E"] = Real(sound.Rate), Integer(channels), Integer(bits), encoding
+	dict["Filter"], dict["DecodeParms"] = sound.Stream.Dictionary["Filter"], sound.Stream.Dictionary["DecodeParms"]
+	if sound.Compression != "" {
+		dict["CO"] = sound.Compression
+		if parameter := sound.Stream.Dictionary["CP"]; parameter != nil {
+			dict["CP"] = parameter
+		}
+	}
+	stream := *sound.Stream
+	stream.Dictionary = dict
+	source := r
+	if !r.ownsObject(stream.reader, stream.cache) {
+		source = stream.reader
+	}
+	if source != nil && source.isClosed() {
+		return nil, os.ErrClosed
+	}
+	copier := rewriteObjectCopy{ctx: ctx, source: source, objects: result, number: number, copied: make(map[rewriteObjectIdentity]Reference)}
+	copier.copied[rewriteObjectIdentity{kind: 's', pointer: reflect.ValueOf(sound.Stream).Pointer()}] = ref
+	return copier.copyStream(&stream, 0)
+}
+
 // rewriteExternalGoTo 生成跨文件跳转动作，不读取或执行目标文件
 // 入参: ctx 取消上下文, action 跨文件跳转
 // 返回: Dictionary 动作字典, error 文件、目标或路径错误
@@ -425,22 +556,6 @@ func (r *Reader) rewriteDictionary(ref Reference, replacements map[Reference]Obj
 		return nil, fmt.Errorf("invalid PDF replacement dictionary")
 	}
 	return maps.Clone(dict), nil
-}
-
-// rewriteMovieTime 写出非负时间，超出32位整数范围时采用大端64位字节串
-// 入参: value 已校验的时间和时间单位
-// 返回: Object 时间值或二元数组
-func rewriteMovieTime(value MovieTime) Object {
-	var time Object = Integer(value.Value)
-	if value.Value > math.MaxInt32 {
-		data := make(String, 8)
-		binary.BigEndian.PutUint64(data, uint64(value.Value))
-		time = data
-	}
-	if value.Scale != 0 {
-		return Array{time, Integer(value.Scale)}
-	}
-	return time
 }
 
 // movieActions 校验视频目标并准备独立的播放动作，不读取或播放媒体文件
@@ -779,64 +894,6 @@ func (r *Reader) rewriteMovie(ctx context.Context, movie Movie, result map[Refer
 	}
 	dict["F"] = file
 	return appendRewriteObject(result, number, dict)
-}
-
-// navigationURI 校验URI并将非ASCII字节及非法URI字符转换为百分号编码
-// 入参: value UTF-8地址
-// 返回: String ASCII地址, error 编码或地址错误
-func navigationURI(value string) (String, error) {
-	if !utf8.ValidString(value) {
-		return nil, fmt.Errorf("invalid PDF URI encoding")
-	}
-	if _, err := url.PathUnescape(value); err != nil {
-		return nil, fmt.Errorf("invalid PDF URI: %w", err)
-	}
-	parsed, err := url.Parse(value)
-	if err != nil {
-		return nil, fmt.Errorf("invalid PDF URI: %w", err)
-	}
-	value = parsed.String()
-	var result strings.Builder
-	result.Grow(len(value))
-	const hex = "0123456789ABCDEF"
-	for i := range len(value) {
-		c := value[i]
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-._~:/?#[]@!$&'()*+,;=%", rune(c)) {
-			result.WriteByte(c)
-		} else {
-			result.WriteByte('%')
-			result.WriteByte(hex[c>>4])
-			result.WriteByte(hex[c&15])
-		}
-	}
-	return String(result.String()), nil
-}
-
-// normalizeOutlineRefs 将大纲修改映射中的间接引用链规范化为最终目录项对象引用
-// 入参: r 关联阅读器, source 原始大纲修改映射
-// 返回: map[Reference]T 规范化后的映射, error 引用循环或冲突错误
-func normalizeOutlineRefs[T any](r *Reader, source map[Reference]T) (map[Reference]T, error) {
-	if len(source) == 0 {
-		return nil, nil
-	}
-	normalized := make(map[Reference]T, len(source))
-	for ref, value := range source {
-		target := ref
-		if ref.Number > 0 && ref.Generation >= 0 && ref.Generation <= 65535 {
-			resolved, err := r.resolveIndirectReference(ref)
-			if err != nil {
-				return nil, err
-			}
-			if resolved != (Reference{}) {
-				target = resolved
-			}
-		}
-		if _, exists := normalized[target]; exists {
-			return nil, fmt.Errorf("conflicting PDF outline replacement")
-		}
-		normalized[target] = value
-	}
-	return normalized, nil
 }
 
 // navigationReplacements 校验导航修改并按实际层级更新大纲节点
@@ -1585,63 +1642,6 @@ func (r *Reader) screenAnnotationActions(ctx context.Context, options RewriteOpt
 		}
 	}
 	return ctx.Err()
-}
-
-// rewriteSound 写出采样流或自描述音频文件，不访问外部资源或执行音频编码
-// 入参: ctx 取消上下文, r 当前阅读器, sound 音频信息, result 输出对象, number 最大对象编号, ref 音频输出引用
-// 返回: *Stream 独立音频流, error 参数、复制或取消错误
-func rewriteSound(ctx context.Context, r *Reader, sound Sound, result map[Reference]Object, number *int64, ref Reference) (*Stream, error) {
-	dict := Dictionary{"Type": Name("Sound")}
-	if sound.File != nil {
-		ref, err := rewriteFile(ctx, r, *sound.File, result, number)
-		if err != nil {
-			return nil, err
-		}
-		dict["F"] = ref
-		return &Stream{Dictionary: dict}, ctx.Err()
-	}
-	if sound.Stream == nil {
-		return nil, fmt.Errorf("missing sound samples")
-	}
-	if math.IsNaN(sound.Rate) || math.IsInf(sound.Rate, 0) || sound.Rate <= 0 {
-		return nil, fmt.Errorf("invalid sound sampling rate")
-	}
-	channels, bits, encoding := sound.Channels, sound.Bits, sound.Encoding
-	if channels == 0 {
-		channels = 1
-	}
-	if bits == 0 {
-		bits = 8
-	}
-	if encoding == "" {
-		encoding = "Raw"
-	}
-	if channels < 0 || bits < 0 {
-		return nil, fmt.Errorf("invalid sound sample dimensions")
-	}
-	if encoding != "Raw" && encoding != "Signed" && encoding != "muLaw" && encoding != "ALaw" {
-		return nil, fmt.Errorf("invalid sound encoding")
-	}
-	dict["R"], dict["C"], dict["B"], dict["E"] = Real(sound.Rate), Integer(channels), Integer(bits), encoding
-	dict["Filter"], dict["DecodeParms"] = sound.Stream.Dictionary["Filter"], sound.Stream.Dictionary["DecodeParms"]
-	if sound.Compression != "" {
-		dict["CO"] = sound.Compression
-		if parameter := sound.Stream.Dictionary["CP"]; parameter != nil {
-			dict["CP"] = parameter
-		}
-	}
-	stream := *sound.Stream
-	stream.Dictionary = dict
-	source := r
-	if !r.ownsObject(stream.reader, stream.cache) {
-		source = stream.reader
-	}
-	if source != nil && source.isClosed() {
-		return nil, os.ErrClosed
-	}
-	copier := rewriteObjectCopy{ctx: ctx, source: source, objects: result, number: number, copied: make(map[rewriteObjectIdentity]Reference)}
-	copier.copied[rewriteObjectIdentity{kind: 's', pointer: reflect.ValueOf(sound.Stream).Pointer()}] = ref
-	return copier.copyStream(&stream, 0)
 }
 
 // soundReplacements 为动作中的音频分配输出资源，同一动作实例只写一次

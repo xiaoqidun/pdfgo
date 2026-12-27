@@ -553,6 +553,970 @@ func gradientValueSide(stops []GradientStop, position float64, left bool) [4]flo
 	return value
 }
 
+// gradientColorantFunction 复用已编译源函数，将常见分量写入调用方缓冲
+// 入参: source 源函数, components 源分量数
+// 返回: func(float64, []float64) error 原始色料求值函数
+func gradientColorantFunction(source *gradientFunction, components int) func(float64, []float64) error {
+	return func(x float64, out []float64) error {
+		values, err := source.evaluate(x)
+		copy(out, values[:components])
+		return err
+	}
+}
+
+// gradientColorantAt 求值原始函数，保留定义域和源浓度裁切，不反向转换备用色
+// 入参: function 映射后的渐变函数, domain 定义域, position 归一化位置
+// 返回: *ColorantPaint 色料快照，非色料渐变为nil, error 参数或函数错误
+func gradientColorantAt(function *gradientFunction, domain [2]float64, position float64) (*ColorantPaint, error) {
+	if function == nil || function.colorants == nil {
+		return nil, nil
+	}
+	components := len(function.colorants.Names)
+	var buffer [32]float64
+	values := buffer[:min(components, len(buffer))]
+	if components > len(buffer) {
+		values = make([]float64, components)
+	}
+	if err := gradientColorantValues(function, domain, position, values); err != nil {
+		return nil, err
+	}
+	return colorantSnapshot(function.colorants, values)
+}
+
+// gradientColorantValues 在源定义域求值并裁切色料浓度，不使用备用函数区间
+// 入参: function 渐变函数, domain 定义域, position 归一化位置, out 浓度缓冲
+// 返回: error 定义、分量或函数错误
+func gradientColorantValues(function *gradientFunction, domain [2]float64, position float64, out []float64) error {
+	if function == nil || function.colorants == nil || function.colorant == nil || len(out) != len(function.colorants.Names) || math.IsNaN(position) || math.IsInf(position, 0) {
+		return fmt.Errorf("invalid gradient colorant evaluation")
+	}
+	position = math.Max(0, math.Min(1, position))
+	if err := function.colorant(functionValue(position, domain[0], domain[1]), out); err != nil {
+		return err
+	}
+	return clampColorantValues(out)
+}
+
+// clampColorantValues 检查非有限结果并裁切到单位浓度区间
+// 入参: values 原始浓度及输出
+// 返回: error 非有限颜色错误
+func clampColorantValues(values []float64) error {
+	for i, value := range values {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return fmt.Errorf("nonfinite gradient color")
+		}
+		values[i] = math.Max(0, math.Min(1, value))
+	}
+	return nil
+}
+
+// colorantSnapshot 核验渐变源浓度后建立独立快照，不掩盖非有限函数结果
+// 入参: space 色料定义, values 原始函数或网格分量
+// 返回: *ColorantPaint 浓度快照, error 分量错误
+func colorantSnapshot(space *ColorantSpace, values []float64) (*ColorantPaint, error) {
+	if len(values) != len(space.Names) {
+		return nil, fmt.Errorf("invalid colorant component count")
+	}
+	for _, value := range values {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return nil, fmt.Errorf("nonfinite gradient color")
+		}
+	}
+	return newColorantPaint(space, values), nil
+}
+
+// meshFunctionInput 插值网格函数的单输入，拒绝混用颜色分量
+// 入参: weights 网格权重, colors 已校验的源分量
+// 返回: float64 函数输入, error 分量错误
+func meshFunctionInput(weights [4]float64, colors [4][]float64) (float64, error) {
+	if len(colors[0]) != 1 {
+		return 0, fmt.Errorf("invalid mesh function input count")
+	}
+	x := 0.0
+	for i, weight := range weights {
+		if weight != 0 {
+			x += colors[i][0] * weight
+		}
+	}
+	return x, nil
+}
+
+// meshInterpolate 将已校验的源分量写入零值缓冲，不产生逐像素分配
+// 入参: weights 网格权重, colors 源分量, out 插值缓冲
+func meshInterpolate(weights [4]float64, colors [4][]float64, out []float64) {
+	for i, weight := range weights {
+		if weight != 0 {
+			for c, value := range colors[i] {
+				out[c] += value * weight
+			}
+		}
+	}
+}
+
+// calculatorProgramBytes 估算已编译计算器函数指令树与条件分支的实际堆内存占用
+// 入参: f 已编译计算器函数
+// 返回: int64 估算字节数
+func calculatorProgramBytes(f *calculatorFunction) int64 {
+	if f == nil {
+		return 0
+	}
+	size := int64(64)
+	pending := [][]calculatorInstruction{f.program}
+	for len(pending) > 0 {
+		last := len(pending) - 1
+		instructions := pending[last]
+		pending = pending[:last]
+		size += int64(cap(instructions)) * 64
+		for i := range instructions {
+			size += int64(len(instructions[i].op))
+			if cap(instructions[i].branches) > 0 {
+				size += int64(cap(instructions[i].branches)) * 24
+				pending = append(pending, instructions[i].branches...)
+			}
+		}
+	}
+	return size
+}
+
+// coordinateFunctionBytes 估算二维函数及其去重分量的采样与计算器内存占用
+// 入参: f 二维函数定义
+// 返回: int64 估算字节数
+func coordinateFunctionBytes(f *coordinateFunction) int64 {
+	if f == nil {
+		return 0
+	}
+	seen := make(map[*coordinateFunction]bool)
+	var walk func(*coordinateFunction) int64
+	walk = func(node *coordinateFunction) int64 {
+		if node == nil || seen[node] {
+			return 0
+		}
+		seen[node] = true
+		size := int64(256)
+		if node.sampled != nil {
+			size += int64(len(node.sampled.table.samples))
+		}
+		if node.program != nil {
+			size += calculatorProgramBytes(node.program)
+		}
+		for _, part := range node.parts {
+			size += walk(part)
+		}
+		return size
+	}
+	return walk(f)
+}
+
+// withGradientParseBudget 在上下文中附着单次颜色或着色解析共享的渐变函数预算与记忆表
+// 入参: ctx 取消上下文, r 文档阅读器
+// 返回: context.Context 携带共享解析状态的上下文
+func withGradientParseBudget(ctx context.Context, r *Reader) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	if state, _ := ctx.Value(gradientParseStateKey{}).(*gradientParseState); state != nil {
+		return ctx
+	}
+	limit, _ := effectiveStreamLimits(r, nil)
+	return context.WithValue(ctx, gradientParseStateKey{}, &gradientParseState{limit: limit})
+}
+
+// gradientStateFromContext 复用上下文中已附着的渐变解析状态，未附着时创建局部状态
+// 入参: ctx 取消上下文, r 文档阅读器
+// 返回: *gradientParseState 渐变函数解析状态
+func gradientStateFromContext(ctx context.Context, r *Reader) *gradientParseState {
+	if ctx != nil {
+		if state, _ := ctx.Value(gradientParseStateKey{}).(*gradientParseState); state != nil {
+			return state
+		}
+	}
+	limit, _ := effectiveStreamLimits(r, nil)
+	return &gradientParseState{limit: limit}
+}
+
+// gradientParsedBytes 返回上下文共享解析状态已累计消耗的解码字节数
+// 入参: ctx 取消上下文
+// 返回: int64 已累计解码字节数
+func gradientParsedBytes(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	if state, _ := ctx.Value(gradientParseStateKey{}).(*gradientParseState); state != nil {
+		return state.bytes
+	}
+	return 0
+}
+
+// checkSampledSizesBudget 解码前按多维采样尺寸和位宽预检累计字节预算
+// 入参: sizes 各维度样本数, outputs 输出分量数, bits 每样本位数, state 解析状态
+// 返回: error 预算超限错误
+func checkSampledSizesBudget(sizes []float64, outputs, bits int, state *gradientParseState) error {
+	if state == nil || state.limit <= 0 {
+		return nil
+	}
+	remaining := uint64(max(int64(0), state.limit-state.bytes))
+	limitBits := remaining * 8
+	if remaining > math.MaxUint64/8 {
+		limitBits = math.MaxUint64
+	}
+	totalBits := uint64(outputs) * uint64(bits)
+	if totalBits == 0 {
+		return nil
+	}
+	for _, size := range sizes {
+		if size < 1 || size > float64(math.MaxInt64) || math.Trunc(size) != size {
+			return nil
+		}
+		s := uint64(size)
+		if s > limitBits/totalBits {
+			return fmt.Errorf("%w: gradient function memory limit exceeded", ErrStreamLimitExceeded)
+		}
+		totalBits *= s
+	}
+	if (totalBits-1)/8+1 > remaining {
+		return fmt.Errorf("%w: gradient function memory limit exceeded", ErrStreamLimitExceeded)
+	}
+	return nil
+}
+
+// constantGradientFunction 保存单点函数的确定结果及常量分段
+// 入参: values 函数结果
+// 返回: *gradientFunction 常量函数
+func constantGradientFunction(values [4]float64) *gradientFunction {
+	return &gradientFunction{
+		bytes: 256,
+		value: func(float64) [4]float64 { return values },
+		linear: func([2]float64) []GradientStop {
+			return []GradientStop{{Position: 0, Values: values}, {Position: 1, Values: values}}
+		},
+	}
+}
+
+// labGradientFunction 在源函数求值后转换Lab，不将非线性颜色变换近似为线性分段
+// 入参: source 源函数, lab Lab颜色参数
+// 返回: *gradientFunction 显示颜色函数
+func labGradientFunction(source *gradientFunction, lab *labSpace) *gradientFunction {
+	return &gradientFunction{bytes: 128 + source.bytes, calculate: func(x float64) ([4]float64, error) {
+		values, err := source.evaluate(x)
+		if err != nil {
+			return values, err
+		}
+		return shadingColorValues(nil, nil, lab, values[:3])
+	}}
+}
+
+// iccGradientFunction 在源函数求值后裁切并归一化ICC分量，保留范围外截断语义
+// 入参: source 源函数, profile ICC源空间
+// 返回: *gradientFunction 合成分量函数
+func iccGradientFunction(source *gradientFunction, profile *iccColorSpace) *gradientFunction {
+	if profile == nil || profile.ranges == nil {
+		return source
+	}
+	mapped := &gradientFunction{bytes: 128 + source.bytes, calculate: func(x float64) ([4]float64, error) {
+		values, err := source.evaluate(x)
+		if err != nil {
+			return values, err
+		}
+		for _, value := range values[:profile.components()] {
+			if math.IsNaN(value) || math.IsInf(value, 0) {
+				return values, fmt.Errorf("nonfinite shading color")
+			}
+		}
+		return profile.normalize(values[:profile.components()]), nil
+	}}
+	if source.linear != nil {
+		mapped.linear = func(interval [2]float64) []GradientStop {
+			return iccGradientStops(source.linear(interval), profile)
+		}
+	}
+	return mapped
+}
+
+// iccGradientStops 归一化精确分段并保留源范围的截断位置，不将颜色变换近似为RGB分段
+// 入参: stops 源分量分段, profile ICC源空间
+// 返回: []GradientStop 合成分量分段
+func iccGradientStops(stops []GradientStop, profile *iccColorSpace) []GradientStop {
+	if len(stops) == 0 || len(stops) > maxGradientLinearStops {
+		return nil
+	}
+	if profile == nil || profile.ranges == nil {
+		return stops
+	}
+	ranges := profile.sourceRanges()
+	stops = clipGradientValues(stops, ranges[:profile.components()*2])
+	for i := range stops {
+		stops[i].Values = profile.normalize(stops[i].Values[:profile.components()])
+	}
+	return stops
+}
+
+// composeGradientFunction 将单分量渐变输入着色函数，保留分段、跳变及非线性计算
+// 入参: source 浓度函数, tint 着色函数
+// 返回: *gradientFunction 复合颜色函数
+func composeGradientFunction(source, tint *gradientFunction) *gradientFunction {
+	size := int64(128) + source.bytes
+	if tint != source {
+		size += tint.bytes
+	}
+	f := &gradientFunction{bytes: size, calculate: func(x float64) ([4]float64, error) {
+		values, err := source.evaluate(x)
+		if err != nil {
+			return [4]float64{}, err
+		}
+		return tint.evaluate(math.Max(0, math.Min(1, values[0])))
+	}}
+	if source.linear != nil && tint.linear != nil {
+		f.linear = func(interval [2]float64) []GradientStop {
+			stops := clipGradientValues(source.linear(interval), []float64{0, 1})
+			if len(stops) == 0 {
+				return nil
+			}
+			result := make([]GradientStop, 0, len(stops))
+			for i, stop := range stops {
+				if i > 0 && stops[i-1].Position < stop.Position {
+					previous := stops[i-1]
+					mappedStops := tint.linear([2]float64{previous.Values[0], stop.Values[0]})
+					if len(mappedStops) == 0 {
+						return nil
+					}
+					for _, mapped := range mappedStops {
+						mapped.Position = gradientPosition(previous.Position, stop.Position, mapped.Position)
+						if len(result) == 0 || result[len(result)-1] != mapped {
+							if len(result) >= maxGradientLinearStops {
+								return nil
+							}
+							result = append(result, mapped)
+						}
+					}
+				} else {
+					mappedStops := tint.linear([2]float64{stop.Values[0], stop.Values[0]})
+					if len(mappedStops) == 0 {
+						return nil
+					}
+					values := gradientValue(mappedStops, 0)
+					mapped := GradientStop{Position: stop.Position, Values: values}
+					if len(result) == 0 || result[len(result)-1] != mapped {
+						if len(result) >= maxGradientLinearStops {
+							return nil
+						}
+						result = append(result, mapped)
+					}
+				}
+			}
+			return result
+		}
+	}
+	return f
+}
+
+// deviceNGradientFunction 在源函数后应用多色仿射映射，保留非线性和范围截断
+// 入参: source 源函数, input 着色输入区间, output 着色输出区间, expressions 仿射输出表达式
+// 返回: *gradientFunction 备用空间函数
+func deviceNGradientFunction(source *gradientFunction, input, output []float64, expressions []affineValue) *gradientFunction {
+	unit := gradientUnitBounds(len(input) / 2)
+	transform := func(values [4]float64) (result [4]float64) {
+		for c, expression := range expressions {
+			result[c] = expression[0]
+			for j, coefficient := range expression[1:] {
+				result[c] += coefficient * values[j]
+			}
+		}
+		return
+	}
+	f := &gradientFunction{bytes: 128 + source.bytes + int64(len(expressions))*48, calculate: func(x float64) ([4]float64, error) {
+		values, err := source.evaluate(x)
+		if err != nil {
+			return [4]float64{}, err
+		}
+		values = clipGradientValue(clipGradientValue(values, unit), input)
+		return clipGradientValue(transform(values), output), nil
+	}}
+	if source.linear != nil {
+		f.linear = func(interval [2]float64) []GradientStop {
+			stops := clipGradientValues(clipGradientValues(source.linear(interval), unit), input)
+			for i := range stops {
+				stops[i].Values = transform(stops[i].Values)
+			}
+			return clipGradientValues(stops, output)
+		}
+	}
+	return f
+}
+
+// gradientDomain 将函数定义域中的分段限制或反向映射到调用区间
+// 入参: stops 定义域分段, domain 定义域, interval 调用区间
+// 返回: []GradientStop 调用区间分段
+func gradientDomain(stops []GradientStop, domain []float64, interval [2]float64) []GradientStop {
+	return gradientInterval(stops, functionPosition(interval[0], domain[0], domain[1]), functionPosition(interval[1], domain[0], domain[1]))
+}
+
+// clipGradientValue 按函数范围限制各输出分量
+// 入参: values 原值, limits 分量上下界
+// 返回: [4]float64 截断值
+func clipGradientValue(values [4]float64, limits []float64) [4]float64 {
+	for c := 0; c < len(limits)/2; c++ {
+		values[c] = math.Max(limits[2*c], math.Min(limits[2*c+1], values[c]))
+	}
+	return values
+}
+
+// mergeGradientFunctions 合并独立分量的精确断点和跳变，超限或缺失分段时返回nil
+// 入参: functions 分量函数, interval 输入区间
+// 返回: []GradientStop 合并分段
+func mergeGradientFunctions(functions []*gradientFunction, interval [2]float64) []GradientStop {
+	parts := make([][]GradientStop, len(functions))
+	positions := []float64{0, 1}
+	for i, function := range functions {
+		part := function.linear(interval)
+		if len(part) == 0 || len(part) > maxGradientLinearStops {
+			return nil
+		}
+		parts[i] = part
+		for _, stop := range part {
+			positions = append(positions, stop.Position)
+		}
+		if len(positions) > maxGradientLinearStops {
+			slices.Sort(positions)
+			positions = slices.Compact(positions)
+			if len(positions) > maxGradientLinearStops {
+				return nil
+			}
+		}
+	}
+	slices.Sort(positions)
+	positions = slices.Compact(positions)
+	stops := make([]GradientStop, 0, len(positions))
+	for _, position := range positions {
+		for _, left := range []bool{true, false} {
+			stop := GradientStop{Position: position}
+			for c, part := range parts {
+				stop.Values[c] = gradientValueSide(part, position, left)[0]
+			}
+			if len(stops) == 0 || stops[len(stops)-1] != stop {
+				if len(stops) >= maxGradientLinearStops {
+					return nil
+				}
+				stops = append(stops, stop)
+			}
+		}
+	}
+	return stops
+}
+
+// sampledGradientPositions 提取采样函数定义域内的精确样本位置，超限、坍缩或取消时返回nil
+// 入参: ctx 取消上下文, f 已解析采样函数, limit 最大断点数上限
+// 返回: []float64 升序样本位置
+func sampledGradientPositions(ctx context.Context, f *tintFunction, limit int) []float64 {
+	if limit < 2 {
+		return nil
+	}
+	positions := []float64{f.domain[0], f.domain[1]}
+	if f.encoded[0] != f.encoded[1] {
+		lo, hi := min(f.encoded[0], f.encoded[1]), max(f.encoded[0], f.encoded[1])
+		start, end := 0, f.size-1
+		if lo >= 0 {
+			if lo >= float64(f.size-1) {
+				start = f.size
+			} else {
+				start = int(math.Floor(lo)) + 1
+			}
+		}
+		if hi <= float64(end) {
+			if hi <= 0 {
+				end = -1
+			} else {
+				end = int(math.Ceil(hi)) - 1
+			}
+		}
+		if end >= start && int64(end)-int64(start)+3 > int64(limit) {
+			return nil
+		}
+		var previous float64
+		for i := start; i <= end; i++ {
+			if i&255 == 0 && ctx.Err() != nil {
+				return nil
+			}
+			x := functionValue(functionPosition(float64(i), f.encoded[0], f.encoded[1]), f.domain[0], f.domain[1])
+			if !(x > f.domain[0] && x < f.domain[1]) || i > start && x == previous {
+				return nil
+			}
+			previous = x
+			positions = append(positions, x)
+		}
+	}
+	slices.Sort(positions)
+	return slices.Compact(positions)
+}
+
+// sampledGradientStops 展开采样函数的精确断点及范围截断，超限时返回nil退回按需求值
+// 入参: ctx 取消上下文, f 已解析采样函数, limit 最大断点数上限
+// 返回: []GradientStop 定义域中的线性分段
+func sampledGradientStops(ctx context.Context, f *tintFunction, limit int) []GradientStop {
+	positions := sampledGradientPositions(ctx, f, limit)
+	if len(positions) == 0 {
+		return nil
+	}
+	raw := *f
+	raw.values = make([]float64, 2*f.channels)
+	for i := 0; i < f.channels; i++ {
+		raw.values[2*i], raw.values[2*i+1] = math.Inf(-1), math.Inf(1)
+	}
+	stops := make([]GradientStop, len(positions))
+	for i, x := range positions {
+		stops[i].Position = functionPosition(x, f.domain[0], f.domain[1])
+		if i > 0 && stops[i].Position <= stops[i-1].Position {
+			return nil
+		}
+		raw.colorInto(x, stops[i].Values[:f.channels])
+	}
+	stops = clipGradientValues(stops, f.values)
+	if len(stops) > limit {
+		return nil
+	}
+	return stops
+}
+
+// shadingPaintBytes 估算着色画刷及其底层函数、专色、色彩配置和图案状态的完整内存占用
+// 入参: paint 着色画刷
+// 返回: int64 估算字节数
+func shadingPaintBytes(paint Paint) int64 {
+	return shadingPaintBytesWith(paint, &shadingByteTracker{})
+}
+
+// shadingPaintBytesWith 按去重表递归估算着色画刷内存占用
+// 入参: paint 着色画刷, seen 节点去重表
+// 返回: int64 估算字节数
+func shadingPaintBytesWith(paint Paint, seen *shadingByteTracker) int64 {
+	size := colorSpaceMemoryBytes(paint.Space, seen) + colorantPaintBytes(paint.Colorant, seen)
+	if paint.Process != nil {
+		size += colorSpaceMemoryBytes(paint.Process.Space, seen) + int64(len(paint.Process.Channels))*8
+	}
+	if paint.Shading != nil {
+		size += 256 + shadingPaintBytesWith(paint.Shading.Paint, seen) + shadingStyleBytes(paint.Shading.Style, seen) + backgroundPaintBytes(paint.Shading.Background, seen)
+		return size
+	}
+	if m := paint.Mesh; m != nil {
+		size += 256
+		if len(m.Triangles) > 0 {
+			size += int64(len(m.Triangles)) * (144 + int64(len(m.Triangles[0].Colors[0]))*24)
+		}
+		if len(m.Patches) > 0 {
+			size += int64(len(m.Patches)) * (400 + int64(len(m.Patches[0].Colors[0]))*32)
+		}
+		return size + gradientVectorMemoryBytes(m.function, seen) + tintMemoryBytes(m.tint, seen) + colorSpaceMemoryBytes(m.Space, seen)
+	}
+	if a := paint.Axial; a != nil {
+		return size + 256 + int64(len(a.Stops))*64 + gradientFunctionMemoryBytes(a.function, seen) + colorSpaceMemoryBytes(a.Space, seen)
+	}
+	if r := paint.Radial; r != nil {
+		return size + 256 + int64(len(r.Stops))*64 + gradientFunctionMemoryBytes(r.function, seen) + colorSpaceMemoryBytes(r.Space, seen)
+	}
+	if f := paint.Function; f != nil {
+		return size + 256 + coordinateFunctionBytes(f.function) + tintMemoryBytes(f.tint, seen) + colorSpaceMemoryBytes(f.Space, seen)
+	}
+	return size + 256
+}
+
+// colorantPaintBytes 按指针去重估算专色画刷及其色料空间的内存占用
+// 入参: c 专色画刷, seen 节点去重表
+// 返回: int64 估算字节数
+func colorantPaintBytes(c *ColorantPaint, seen *shadingByteTracker) int64 {
+	if c == nil {
+		return 0
+	}
+	size := int64(64) + colorantSpaceBytes(c.Space, seen)
+	if len(c.Tints) > len(c.values) {
+		size += int64(len(c.Tints)) * 8
+	}
+	return size
+}
+
+// backgroundPaintBytes 按指针去重估算着色背景画刷的空间、色料与过程通道内存占用
+// 入参: bg 背景画刷, seen 节点去重表
+// 返回: int64 估算字节数
+func backgroundPaintBytes(bg *Paint, seen *shadingByteTracker) int64 {
+	if bg == nil {
+		return 0
+	}
+	size := int64(128) + colorSpaceMemoryBytes(bg.Space, seen) + colorantPaintBytes(bg.Colorant, seen)
+	if bg.Process != nil {
+		size += colorSpaceMemoryBytes(bg.Process.Space, seen) + int64(len(bg.Process.Channels))*8
+	}
+	return size
+}
+
+// shadingStyleBytes 估算着色图案状态持有的网屏、传递函数、软蒙版及颜色转换内存
+// 入参: style 图案图形状态, seen 节点去重表
+// 返回: int64 估算字节数
+func shadingStyleBytes(style Style, seen *shadingByteTracker) int64 {
+	var size int64
+	if style.Halftone != nil {
+		size += halftoneTreeBytes(style.Halftone, seen)
+	}
+	if style.Transfer != nil {
+		size += 64
+		for _, fn := range style.Transfer.functions {
+			if fn != nil {
+				size += gradientFunctionMemoryBytes(fn.function, seen)
+			}
+		}
+	}
+	if style.SoftMask != nil {
+		size += 256 + int64(len(style.SoftMask.Backdrop))*8 + colorSpaceMemoryBytes(style.SoftMask.ColorSpace, seen) + gradientFunctionMemoryBytes(style.SoftMask.transfer, seen)
+	}
+	if style.ColorConversion.BlackGeneration != nil {
+		size += gradientFunctionMemoryBytes(style.ColorConversion.BlackGeneration.function, seen)
+	}
+	if style.ColorConversion.UndercolorRemoval != nil {
+		size += gradientFunctionMemoryBytes(style.ColorConversion.UndercolorRemoval.function, seen)
+	}
+	return size
+}
+
+// halftoneTreeBytes 按指针去重递归估算网屏及复合子网屏的完整内存占用
+// 入参: h 网屏定义, seen 节点去重表
+// 返回: int64 估算字节数
+func halftoneTreeBytes(h *Halftone, seen *shadingByteTracker) int64 {
+	if h == nil {
+		return 0
+	}
+	if seen.halftones == nil {
+		seen.halftones = make(map[*Halftone]bool)
+	}
+	if seen.halftones[h] {
+		return 0
+	}
+	seen.halftones[h] = true
+	return halftoneMemoryBytesSeen(h, seen.halftones)
+}
+
+// colorSpaceMemoryBytes 按指针去重估算颜色空间所持ICC配置及其备用空间的内存占用
+// 入参: space 颜色空间, seen 节点去重表
+// 返回: int64 估算字节数
+func colorSpaceMemoryBytes(space *ColorSpace, seen *shadingByteTracker) int64 {
+	if space == nil || space.profile == nil {
+		return 0
+	}
+	return iccProfileMemoryBytes(space.profile, seen)
+}
+
+// imagePaletteBytes 按指针去重估算索引色调色板及其基础空间和色料定义的内存占用
+// 入参: p 索引色调色板, seen 节点去重表
+// 返回: int64 估算字节数
+func imagePaletteBytes(p *imagePalette, seen *shadingByteTracker) int64 {
+	if p == nil {
+		return 0
+	}
+	if seen.palettes == nil {
+		seen.palettes = make(map[*imagePalette]bool)
+	}
+	if seen.palettes[p] {
+		return 0
+	}
+	seen.palettes[p] = true
+	size := int64(128) + int64(len(p.values))*32 + int64(len(p.colors))*8 + int64(len(p.tints))*24
+	for _, tint := range p.tints {
+		size += int64(len(tint)) * 8
+	}
+	size += colorSpaceMemoryBytes(p.space, seen) + colorantSpaceBytes(p.colorants, seen)
+	if p.process != nil {
+		size += colorSpaceMemoryBytes(p.process.Space, seen) + int64(len(p.process.Channels))*8
+	}
+	return size
+}
+
+// deviceNMemoryBytes 估算专色空间及其采样表、计算器、嵌套备用与色料定义的内存占用
+// 入参: tint 专色空间定义
+// 返回: int64 估算字节数
+func deviceNMemoryBytes(tint *deviceNSpace) int64 {
+	return tintMemoryBytes(tint, &shadingByteTracker{})
+}
+
+// separationMemoryBytes 估算分色空间及其备用变换和色料定义的内存占用
+// 入参: s 分色空间定义
+// 返回: int64 估算字节数
+func separationMemoryBytes(s *separationSpace) int64 {
+	return separationSpaceBytes(s, &shadingByteTracker{})
+}
+
+// gradientFunctionMemoryBytes 按指针去重估算一维渐变函数及其关联色料空间的内存占用
+// 入参: f 渐变函数, seen 节点去重表
+// 返回: int64 估算字节数
+func gradientFunctionMemoryBytes(f *gradientFunction, seen *shadingByteTracker) int64 {
+	if f == nil {
+		return 0
+	}
+	if seen.functions == nil {
+		seen.functions = make(map[*gradientFunction]bool)
+	}
+	if seen.functions[f] {
+		return 0
+	}
+	seen.functions[f] = true
+	return max(int64(128), f.bytes) + colorantSpaceBytes(f.colorants, seen)
+}
+
+// gradientVectorMemoryBytes 按指针去重估算多分量渐变函数的内存占用
+// 入参: v 多分量渐变函数, seen 节点去重表
+// 返回: int64 估算字节数
+func gradientVectorMemoryBytes(v *gradientVector, seen *shadingByteTracker) int64 {
+	if v == nil {
+		return 0
+	}
+	if seen.vectors == nil {
+		seen.vectors = make(map[*gradientVector]bool)
+	}
+	if seen.vectors[v] {
+		return 0
+	}
+	seen.vectors[v] = true
+	size := max(int64(128), v.bytes)
+	if v.scalar != nil {
+		if seen.functions == nil {
+			seen.functions = make(map[*gradientFunction]bool)
+		}
+		if !seen.functions[v.scalar] {
+			seen.functions[v.scalar] = true
+			if v.bytes == 0 {
+				size += v.scalar.bytes
+			}
+			size += colorantSpaceBytes(v.scalar.colorants, seen)
+		}
+	}
+	return size
+}
+
+// tintMemoryBytes 按指针去重估算专色空间及其采样表、计算器、嵌套备用与色料定义内存
+// 入参: tint 专色空间定义, seen 节点去重表
+// 返回: int64 估算字节数
+func tintMemoryBytes(tint *deviceNSpace, seen *shadingByteTracker) int64 {
+	if tint == nil {
+		return 0
+	}
+	if seen.tints == nil {
+		seen.tints = make(map[*deviceNSpace]bool)
+	}
+	if seen.tints[tint] {
+		return 0
+	}
+	seen.tints[tint] = true
+	size := int64(256) + int64(len(tint.input)+len(tint.output))*8 + int64(len(tint.processInputs))*8
+	for _, expr := range tint.expressions {
+		size += 24 + int64(len(expr))*8
+	}
+	size += colorSpaceMemoryBytes(tint.alternate, seen) + gradientFunctionMemoryBytes(tint.transform, seen)
+	if tint.program != nil {
+		if seen.programs == nil {
+			seen.programs = make(map[*calculatorFunction]bool)
+		}
+		if !seen.programs[tint.program] {
+			seen.programs[tint.program] = true
+			size += calculatorProgramBytes(tint.program)
+		}
+	}
+	if tint.sampled != nil {
+		if seen.sampled == nil {
+			seen.sampled = make(map[*sampledFunction]bool)
+		}
+		if !seen.sampled[tint.sampled] {
+			seen.sampled[tint.sampled] = true
+			size += sampledMemoryBytes(tint.sampled)
+		}
+	}
+	if tint.process != nil {
+		size += colorSpaceMemoryBytes(tint.process.Space, seen) + int64(len(tint.process.Channels))*8
+	}
+	return size + tintAlternateBytes(tint.nested, seen) + colorantSpaceBytes(tint.colorants, seen)
+}
+
+// separationSpaceBytes 按指针去重估算分色空间及其备用变换和色料定义内存
+// 入参: s 分色空间定义, seen 节点去重表
+// 返回: int64 估算字节数
+func separationSpaceBytes(s *separationSpace, seen *shadingByteTracker) int64 {
+	if s == nil {
+		return 0
+	}
+	if seen.separations == nil {
+		seen.separations = make(map[*separationSpace]bool)
+	}
+	if seen.separations[s] {
+		return 0
+	}
+	seen.separations[s] = true
+	return 256 + colorSpaceMemoryBytes(s.space, seen) + iccProfileMemoryBytes(s.icc, seen) + gradientFunctionMemoryBytes(s.transform, seen) + tintAlternateBytes(s.nested, seen) + colorantSpaceBytes(s.colorants, seen)
+}
+
+// colorantSpaceBytes 按指针去重估算色料空间及其独立过程色与专色表内存
+// 入参: cs 色料空间定义, seen 节点去重表
+// 返回: int64 估算字节数
+func colorantSpaceBytes(cs *ColorantSpace, seen *shadingByteTracker) int64 {
+	if cs == nil {
+		return 0
+	}
+	if seen.colorants == nil {
+		seen.colorants = make(map[*ColorantSpace]bool)
+	}
+	if seen.colorants[cs] {
+		return 0
+	}
+	seen.colorants[cs] = true
+	size := int64(128) + int64(len(cs.Names))*16
+	if cs.Process != nil {
+		size += colorSpaceMemoryBytes(cs.Process.Space, seen)
+	}
+	size += separationSpaceBytes(cs.separation, seen) + tintMemoryBytes(cs.tint, seen)
+	for _, spot := range cs.spots {
+		size += separationSpaceBytes(spot, seen)
+	}
+	return size
+}
+
+// tintAlternateBytes 按指针去重估算嵌套备用颜色空间的内存占用
+// 入参: alt 嵌套备用空间, seen 节点去重表
+// 返回: int64 估算字节数
+func tintAlternateBytes(alt *tintAlternate, seen *shadingByteTracker) int64 {
+	if alt == nil {
+		return 0
+	}
+	if seen.alternates == nil {
+		seen.alternates = make(map[*tintAlternate]bool)
+	}
+	if seen.alternates[alt] {
+		return 0
+	}
+	seen.alternates[alt] = true
+	return 128 + colorSpaceMemoryBytes(alt.space, seen) + separationSpaceBytes(alt.separation, seen) + tintMemoryBytes(alt.deviceN, seen)
+}
+
+// gradientRatio 缩放参数，避免中间乘除溢出，超出有限范围时保留端点方向
+// 入参: value 参数, numerator 分子尺度, denominator 非零分母尺度
+// 返回: float64 有限参数，非法参数仍返回NaN
+func gradientRatio(value, numerator, denominator float64) float64 {
+	if numerator == denominator {
+		return gradientFinite(value)
+	}
+	product := value * numerator
+	if product == 0 && value == 0 {
+		return value
+	}
+	if product != 0 && !math.IsInf(product, 0) {
+		if result := product / denominator; result != 0 && !math.IsInf(result, 0) {
+			return result
+		}
+	}
+	v, ve := math.Frexp(value)
+	n, ne := math.Frexp(numerator)
+	d, de := math.Frexp(denominator)
+	return gradientFinite(math.Ldexp(v*n/d, ve+ne-de))
+}
+
+// gradientFinite 保留参数符号，确保延伸颜色可以按有限端点求值
+// 入参: value 参数
+// 返回: float64 参数，溢出时取同方向的最大有限值
+func gradientFinite(value float64) float64 {
+	if math.IsInf(value, 0) {
+		return math.Copysign(math.MaxFloat64, value)
+	}
+	return value
+}
+
+// gradientCoordinate 缩放坐标差，跨有限端点溢出时先缩放端点
+// 入参: value 坐标, origin 原点, scale 非零尺度
+// 返回: float64 缩放后的坐标差
+func gradientCoordinate(value, origin, scale float64) float64 {
+	difference := value - origin
+	if math.IsInf(difference, 0) {
+		return value/scale - origin/scale
+	}
+	return difference / scale
+}
+
+// projectedTintStops 单遍提取全部输出分量的精确断点，超限或非有限时返回nil退回按需求值
+// 入参: ctx 取消上下文, f 着色函数, limit 跨通道总断点预算
+// 返回: [][]GradientStop 各分量线性分段, int 累计断点数, error 取消错误
+func projectedTintStops(ctx context.Context, f *tintFunction, limit int) ([][]GradientStop, int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	var positions []float64
+	if f.sampled {
+		positions = sampledGradientPositions(ctx, f, min(maxGradientLinearStops, limit/f.channels))
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		if len(positions) == 0 {
+			return nil, 0, nil
+		}
+	} else {
+		if f.exponent == 1 {
+			for c := 0; c < f.channels; c++ {
+				if math.IsInf(f.values[2*c+1]-f.values[2*c], 0) {
+					return nil, 0, nil
+				}
+			}
+		}
+		positions = []float64{f.domain[0], f.domain[1]}
+	}
+	if len(positions) > limit/f.channels {
+		return nil, 0, nil
+	}
+	raw := *f
+	raw.values = slices.Clone(f.values)
+	raw.outputRange = nil
+	if f.sampled {
+		for c := 0; c < f.channels; c++ {
+			raw.values[2*c], raw.values[2*c+1] = math.Inf(-1), math.Inf(1)
+		}
+	}
+	backing := make([]GradientStop, len(positions)*f.channels)
+	all := make([][]GradientStop, f.channels)
+	for c := range all {
+		all[c] = backing[c*len(positions) : (c+1)*len(positions)]
+	}
+	values := make([]float64, f.channels)
+	for i, x := range positions {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+		}
+		pos := functionPosition(x, f.domain[0], f.domain[1])
+		if !finiteFloat(pos) || i > 0 && pos <= all[0][i-1].Position {
+			return nil, 0, nil
+		}
+		raw.colorInto(x, values)
+		for c := 0; c < f.channels; c++ {
+			if !finiteFloat(values[c]) {
+				return nil, 0, nil
+			}
+			all[c][i] = GradientStop{Position: pos, Values: [4]float64{values[c]}}
+		}
+	}
+	limits := f.outputRange
+	if f.sampled {
+		limits = f.values
+	}
+	total := 0
+	for c := range all {
+		if c&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+		}
+		if limits != nil {
+			all[c] = clipGradientValues(all[c], limits[2*c:2*c+2])
+		}
+		if len(all[c]) == 0 || len(all[c]) > limit-total {
+			return nil, 0, nil
+		}
+		total += len(all[c])
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	return all, total, nil
+}
+
 // ColorAt 在源颜色空间内插值，再按渲染意图转换为sRGB
 // 入参: position 归一化轴位置，范围外使用端点颜色
 // 返回: [3]float64 sRGB颜色, error 无效渐变或颜色变换错误
@@ -1149,106 +2113,6 @@ func (r *Reader) readDeviceNGradientContext(ctx context.Context, space Array, fu
 	return stops, tint.alternate, mapped, nil
 }
 
-// gradientColorantFunction 复用已编译源函数，将常见分量写入调用方缓冲
-// 入参: source 源函数, components 源分量数
-// 返回: func(float64, []float64) error 原始色料求值函数
-func gradientColorantFunction(source *gradientFunction, components int) func(float64, []float64) error {
-	return func(x float64, out []float64) error {
-		values, err := source.evaluate(x)
-		copy(out, values[:components])
-		return err
-	}
-}
-
-// gradientColorantAt 求值原始函数，保留定义域和源浓度裁切，不反向转换备用色
-// 入参: function 映射后的渐变函数, domain 定义域, position 归一化位置
-// 返回: *ColorantPaint 色料快照，非色料渐变为nil, error 参数或函数错误
-func gradientColorantAt(function *gradientFunction, domain [2]float64, position float64) (*ColorantPaint, error) {
-	if function == nil || function.colorants == nil {
-		return nil, nil
-	}
-	components := len(function.colorants.Names)
-	var buffer [32]float64
-	values := buffer[:min(components, len(buffer))]
-	if components > len(buffer) {
-		values = make([]float64, components)
-	}
-	if err := gradientColorantValues(function, domain, position, values); err != nil {
-		return nil, err
-	}
-	return colorantSnapshot(function.colorants, values)
-}
-
-// gradientColorantValues 在源定义域求值并裁切色料浓度，不使用备用函数区间
-// 入参: function 渐变函数, domain 定义域, position 归一化位置, out 浓度缓冲
-// 返回: error 定义、分量或函数错误
-func gradientColorantValues(function *gradientFunction, domain [2]float64, position float64, out []float64) error {
-	if function == nil || function.colorants == nil || function.colorant == nil || len(out) != len(function.colorants.Names) || math.IsNaN(position) || math.IsInf(position, 0) {
-		return fmt.Errorf("invalid gradient colorant evaluation")
-	}
-	position = math.Max(0, math.Min(1, position))
-	if err := function.colorant(functionValue(position, domain[0], domain[1]), out); err != nil {
-		return err
-	}
-	return clampColorantValues(out)
-}
-
-// clampColorantValues 检查非有限结果并裁切到单位浓度区间
-// 入参: values 原始浓度及输出
-// 返回: error 非有限颜色错误
-func clampColorantValues(values []float64) error {
-	for i, value := range values {
-		if math.IsNaN(value) || math.IsInf(value, 0) {
-			return fmt.Errorf("nonfinite gradient color")
-		}
-		values[i] = math.Max(0, math.Min(1, value))
-	}
-	return nil
-}
-
-// colorantSnapshot 核验渐变源浓度后建立独立快照，不掩盖非有限函数结果
-// 入参: space 色料定义, values 原始函数或网格分量
-// 返回: *ColorantPaint 浓度快照, error 分量错误
-func colorantSnapshot(space *ColorantSpace, values []float64) (*ColorantPaint, error) {
-	if len(values) != len(space.Names) {
-		return nil, fmt.Errorf("invalid colorant component count")
-	}
-	for _, value := range values {
-		if math.IsNaN(value) || math.IsInf(value, 0) {
-			return nil, fmt.Errorf("nonfinite gradient color")
-		}
-	}
-	return newColorantPaint(space, values), nil
-}
-
-// meshFunctionInput 插值网格函数的单输入，拒绝混用颜色分量
-// 入参: weights 网格权重, colors 已校验的源分量
-// 返回: float64 函数输入, error 分量错误
-func meshFunctionInput(weights [4]float64, colors [4][]float64) (float64, error) {
-	if len(colors[0]) != 1 {
-		return 0, fmt.Errorf("invalid mesh function input count")
-	}
-	x := 0.0
-	for i, weight := range weights {
-		if weight != 0 {
-			x += colors[i][0] * weight
-		}
-	}
-	return x, nil
-}
-
-// meshInterpolate 将已校验的源分量写入零值缓冲，不产生逐像素分配
-// 入参: weights 网格权重, colors 源分量, out 插值缓冲
-func meshInterpolate(weights [4]float64, colors [4][]float64, out []float64) {
-	for i, weight := range weights {
-		if weight != 0 {
-			for c, value := range colors[i] {
-				out[c] += value * weight
-			}
-		}
-	}
-}
-
 // ColorantSpace 返回轴向渐变的只读原始色料定义
 // 返回: *ColorantSpace 色料定义，普通颜色空间为nil
 func (g *AxialGradient) ColorantSpace() *ColorantSpace {
@@ -1519,60 +2383,6 @@ func (f *coordinateFunction) evaluate(point [2]float64, out []float64) error {
 	return nil
 }
 
-// calculatorProgramBytes 估算已编译计算器函数指令树与条件分支的实际堆内存占用
-// 入参: f 已编译计算器函数
-// 返回: int64 估算字节数
-func calculatorProgramBytes(f *calculatorFunction) int64 {
-	if f == nil {
-		return 0
-	}
-	size := int64(64)
-	pending := [][]calculatorInstruction{f.program}
-	for len(pending) > 0 {
-		last := len(pending) - 1
-		instructions := pending[last]
-		pending = pending[:last]
-		size += int64(cap(instructions)) * 64
-		for i := range instructions {
-			size += int64(len(instructions[i].op))
-			if cap(instructions[i].branches) > 0 {
-				size += int64(cap(instructions[i].branches)) * 24
-				pending = append(pending, instructions[i].branches...)
-			}
-		}
-	}
-	return size
-}
-
-// coordinateFunctionBytes 估算二维函数及其去重分量的采样与计算器内存占用
-// 入参: f 二维函数定义
-// 返回: int64 估算字节数
-func coordinateFunctionBytes(f *coordinateFunction) int64 {
-	if f == nil {
-		return 0
-	}
-	seen := make(map[*coordinateFunction]bool)
-	var walk func(*coordinateFunction) int64
-	walk = func(node *coordinateFunction) int64 {
-		if node == nil || seen[node] {
-			return 0
-		}
-		seen[node] = true
-		size := int64(256)
-		if node.sampled != nil {
-			size += int64(len(node.sampled.table.samples))
-		}
-		if node.program != nil {
-			size += calculatorProgramBytes(node.program)
-		}
-		for _, part := range node.parts {
-			size += walk(part)
-		}
-		return size
-	}
-	return walk(f)
-}
-
 // readCoordinateFunctionContext 在本次取消上下文内读取二维函数及独立分量
 // 入参: ctx 取消上下文, object 函数或函数数组, outputs 输出分量数, domain 着色定义域
 // 返回: *coordinateFunction 函数定义, error 格式、解码、预算或取消错误
@@ -1786,46 +2596,6 @@ func (p *pageInterpreter) functionShading(shading Dictionary, matrix Matrix) (Pa
 	return paint, nil
 }
 
-// withGradientParseBudget 在上下文中附着单次颜色或着色解析共享的渐变函数预算与记忆表
-// 入参: ctx 取消上下文, r 文档阅读器
-// 返回: context.Context 携带共享解析状态的上下文
-func withGradientParseBudget(ctx context.Context, r *Reader) context.Context {
-	if ctx == nil {
-		return nil
-	}
-	if state, _ := ctx.Value(gradientParseStateKey{}).(*gradientParseState); state != nil {
-		return ctx
-	}
-	limit, _ := effectiveStreamLimits(r, nil)
-	return context.WithValue(ctx, gradientParseStateKey{}, &gradientParseState{limit: limit})
-}
-
-// gradientStateFromContext 复用上下文中已附着的渐变解析状态，未附着时创建局部状态
-// 入参: ctx 取消上下文, r 文档阅读器
-// 返回: *gradientParseState 渐变函数解析状态
-func gradientStateFromContext(ctx context.Context, r *Reader) *gradientParseState {
-	if ctx != nil {
-		if state, _ := ctx.Value(gradientParseStateKey{}).(*gradientParseState); state != nil {
-			return state
-		}
-	}
-	limit, _ := effectiveStreamLimits(r, nil)
-	return &gradientParseState{limit: limit}
-}
-
-// gradientParsedBytes 返回上下文共享解析状态已累计消耗的解码字节数
-// 入参: ctx 取消上下文
-// 返回: int64 已累计解码字节数
-func gradientParsedBytes(ctx context.Context) int64 {
-	if ctx == nil {
-		return 0
-	}
-	if state, _ := ctx.Value(gradientParseStateKey{}).(*gradientParseState); state != nil {
-		return state.bytes
-	}
-	return 0
-}
-
 // remainingStops 返回单次解析剩余允许保留的累计线性停点数
 // 返回: int 剩余停点预算
 func (s *gradientParseState) remainingStops() int {
@@ -1858,335 +2628,6 @@ func (s *gradientParseState) reserveBytes(size int64) error {
 	}
 	s.bytes += size
 	return nil
-}
-
-// checkSampledSizesBudget 解码前按多维采样尺寸和位宽预检累计字节预算
-// 入参: sizes 各维度样本数, outputs 输出分量数, bits 每样本位数, state 解析状态
-// 返回: error 预算超限错误
-func checkSampledSizesBudget(sizes []float64, outputs, bits int, state *gradientParseState) error {
-	if state == nil || state.limit <= 0 {
-		return nil
-	}
-	remaining := uint64(max(int64(0), state.limit-state.bytes))
-	limitBits := remaining * 8
-	if remaining > math.MaxUint64/8 {
-		limitBits = math.MaxUint64
-	}
-	totalBits := uint64(outputs) * uint64(bits)
-	if totalBits == 0 {
-		return nil
-	}
-	for _, size := range sizes {
-		if size < 1 || size > float64(math.MaxInt64) || math.Trunc(size) != size {
-			return nil
-		}
-		s := uint64(size)
-		if s > limitBits/totalBits {
-			return fmt.Errorf("%w: gradient function memory limit exceeded", ErrStreamLimitExceeded)
-		}
-		totalBits *= s
-	}
-	if (totalBits-1)/8+1 > remaining {
-		return fmt.Errorf("%w: gradient function memory limit exceeded", ErrStreamLimitExceeded)
-	}
-	return nil
-}
-
-// constantGradientFunction 保存单点函数的确定结果及常量分段
-// 入参: values 函数结果
-// 返回: *gradientFunction 常量函数
-func constantGradientFunction(values [4]float64) *gradientFunction {
-	return &gradientFunction{
-		bytes: 256,
-		value: func(float64) [4]float64 { return values },
-		linear: func([2]float64) []GradientStop {
-			return []GradientStop{{Position: 0, Values: values}, {Position: 1, Values: values}}
-		},
-	}
-}
-
-// labGradientFunction 在源函数求值后转换Lab，不将非线性颜色变换近似为线性分段
-// 入参: source 源函数, lab Lab颜色参数
-// 返回: *gradientFunction 显示颜色函数
-func labGradientFunction(source *gradientFunction, lab *labSpace) *gradientFunction {
-	return &gradientFunction{bytes: 128 + source.bytes, calculate: func(x float64) ([4]float64, error) {
-		values, err := source.evaluate(x)
-		if err != nil {
-			return values, err
-		}
-		return shadingColorValues(nil, nil, lab, values[:3])
-	}}
-}
-
-// iccGradientFunction 在源函数求值后裁切并归一化ICC分量，保留范围外截断语义
-// 入参: source 源函数, profile ICC源空间
-// 返回: *gradientFunction 合成分量函数
-func iccGradientFunction(source *gradientFunction, profile *iccColorSpace) *gradientFunction {
-	if profile == nil || profile.ranges == nil {
-		return source
-	}
-	mapped := &gradientFunction{bytes: 128 + source.bytes, calculate: func(x float64) ([4]float64, error) {
-		values, err := source.evaluate(x)
-		if err != nil {
-			return values, err
-		}
-		for _, value := range values[:profile.components()] {
-			if math.IsNaN(value) || math.IsInf(value, 0) {
-				return values, fmt.Errorf("nonfinite shading color")
-			}
-		}
-		return profile.normalize(values[:profile.components()]), nil
-	}}
-	if source.linear != nil {
-		mapped.linear = func(interval [2]float64) []GradientStop {
-			return iccGradientStops(source.linear(interval), profile)
-		}
-	}
-	return mapped
-}
-
-// iccGradientStops 归一化精确分段并保留源范围的截断位置，不将颜色变换近似为RGB分段
-// 入参: stops 源分量分段, profile ICC源空间
-// 返回: []GradientStop 合成分量分段
-func iccGradientStops(stops []GradientStop, profile *iccColorSpace) []GradientStop {
-	if len(stops) == 0 || len(stops) > maxGradientLinearStops {
-		return nil
-	}
-	if profile == nil || profile.ranges == nil {
-		return stops
-	}
-	ranges := profile.sourceRanges()
-	stops = clipGradientValues(stops, ranges[:profile.components()*2])
-	for i := range stops {
-		stops[i].Values = profile.normalize(stops[i].Values[:profile.components()])
-	}
-	return stops
-}
-
-// composeGradientFunction 将单分量渐变输入着色函数，保留分段、跳变及非线性计算
-// 入参: source 浓度函数, tint 着色函数
-// 返回: *gradientFunction 复合颜色函数
-func composeGradientFunction(source, tint *gradientFunction) *gradientFunction {
-	size := int64(128) + source.bytes
-	if tint != source {
-		size += tint.bytes
-	}
-	f := &gradientFunction{bytes: size, calculate: func(x float64) ([4]float64, error) {
-		values, err := source.evaluate(x)
-		if err != nil {
-			return [4]float64{}, err
-		}
-		return tint.evaluate(math.Max(0, math.Min(1, values[0])))
-	}}
-	if source.linear != nil && tint.linear != nil {
-		f.linear = func(interval [2]float64) []GradientStop {
-			stops := clipGradientValues(source.linear(interval), []float64{0, 1})
-			if len(stops) == 0 {
-				return nil
-			}
-			result := make([]GradientStop, 0, len(stops))
-			for i, stop := range stops {
-				if i > 0 && stops[i-1].Position < stop.Position {
-					previous := stops[i-1]
-					mappedStops := tint.linear([2]float64{previous.Values[0], stop.Values[0]})
-					if len(mappedStops) == 0 {
-						return nil
-					}
-					for _, mapped := range mappedStops {
-						mapped.Position = gradientPosition(previous.Position, stop.Position, mapped.Position)
-						if len(result) == 0 || result[len(result)-1] != mapped {
-							if len(result) >= maxGradientLinearStops {
-								return nil
-							}
-							result = append(result, mapped)
-						}
-					}
-				} else {
-					mappedStops := tint.linear([2]float64{stop.Values[0], stop.Values[0]})
-					if len(mappedStops) == 0 {
-						return nil
-					}
-					values := gradientValue(mappedStops, 0)
-					mapped := GradientStop{Position: stop.Position, Values: values}
-					if len(result) == 0 || result[len(result)-1] != mapped {
-						if len(result) >= maxGradientLinearStops {
-							return nil
-						}
-						result = append(result, mapped)
-					}
-				}
-			}
-			return result
-		}
-	}
-	return f
-}
-
-// deviceNGradientFunction 在源函数后应用多色仿射映射，保留非线性和范围截断
-// 入参: source 源函数, input 着色输入区间, output 着色输出区间, expressions 仿射输出表达式
-// 返回: *gradientFunction 备用空间函数
-func deviceNGradientFunction(source *gradientFunction, input, output []float64, expressions []affineValue) *gradientFunction {
-	unit := gradientUnitBounds(len(input) / 2)
-	transform := func(values [4]float64) (result [4]float64) {
-		for c, expression := range expressions {
-			result[c] = expression[0]
-			for j, coefficient := range expression[1:] {
-				result[c] += coefficient * values[j]
-			}
-		}
-		return
-	}
-	f := &gradientFunction{bytes: 128 + source.bytes + int64(len(expressions))*48, calculate: func(x float64) ([4]float64, error) {
-		values, err := source.evaluate(x)
-		if err != nil {
-			return [4]float64{}, err
-		}
-		values = clipGradientValue(clipGradientValue(values, unit), input)
-		return clipGradientValue(transform(values), output), nil
-	}}
-	if source.linear != nil {
-		f.linear = func(interval [2]float64) []GradientStop {
-			stops := clipGradientValues(clipGradientValues(source.linear(interval), unit), input)
-			for i := range stops {
-				stops[i].Values = transform(stops[i].Values)
-			}
-			return clipGradientValues(stops, output)
-		}
-	}
-	return f
-}
-
-// gradientDomain 将函数定义域中的分段限制或反向映射到调用区间
-// 入参: stops 定义域分段, domain 定义域, interval 调用区间
-// 返回: []GradientStop 调用区间分段
-func gradientDomain(stops []GradientStop, domain []float64, interval [2]float64) []GradientStop {
-	return gradientInterval(stops, functionPosition(interval[0], domain[0], domain[1]), functionPosition(interval[1], domain[0], domain[1]))
-}
-
-// clipGradientValue 按函数范围限制各输出分量
-// 入参: values 原值, limits 分量上下界
-// 返回: [4]float64 截断值
-func clipGradientValue(values [4]float64, limits []float64) [4]float64 {
-	for c := 0; c < len(limits)/2; c++ {
-		values[c] = math.Max(limits[2*c], math.Min(limits[2*c+1], values[c]))
-	}
-	return values
-}
-
-// mergeGradientFunctions 合并独立分量的精确断点和跳变，超限或缺失分段时返回nil
-// 入参: functions 分量函数, interval 输入区间
-// 返回: []GradientStop 合并分段
-func mergeGradientFunctions(functions []*gradientFunction, interval [2]float64) []GradientStop {
-	parts := make([][]GradientStop, len(functions))
-	positions := []float64{0, 1}
-	for i, function := range functions {
-		part := function.linear(interval)
-		if len(part) == 0 || len(part) > maxGradientLinearStops {
-			return nil
-		}
-		parts[i] = part
-		for _, stop := range part {
-			positions = append(positions, stop.Position)
-		}
-		if len(positions) > maxGradientLinearStops {
-			slices.Sort(positions)
-			positions = slices.Compact(positions)
-			if len(positions) > maxGradientLinearStops {
-				return nil
-			}
-		}
-	}
-	slices.Sort(positions)
-	positions = slices.Compact(positions)
-	stops := make([]GradientStop, 0, len(positions))
-	for _, position := range positions {
-		for _, left := range []bool{true, false} {
-			stop := GradientStop{Position: position}
-			for c, part := range parts {
-				stop.Values[c] = gradientValueSide(part, position, left)[0]
-			}
-			if len(stops) == 0 || stops[len(stops)-1] != stop {
-				if len(stops) >= maxGradientLinearStops {
-					return nil
-				}
-				stops = append(stops, stop)
-			}
-		}
-	}
-	return stops
-}
-
-// sampledGradientPositions 提取采样函数定义域内的精确样本位置，超限、坍缩或取消时返回nil
-// 入参: ctx 取消上下文, f 已解析采样函数, limit 最大断点数上限
-// 返回: []float64 升序样本位置
-func sampledGradientPositions(ctx context.Context, f *tintFunction, limit int) []float64 {
-	if limit < 2 {
-		return nil
-	}
-	positions := []float64{f.domain[0], f.domain[1]}
-	if f.encoded[0] != f.encoded[1] {
-		lo, hi := min(f.encoded[0], f.encoded[1]), max(f.encoded[0], f.encoded[1])
-		start, end := 0, f.size-1
-		if lo >= 0 {
-			if lo >= float64(f.size-1) {
-				start = f.size
-			} else {
-				start = int(math.Floor(lo)) + 1
-			}
-		}
-		if hi <= float64(end) {
-			if hi <= 0 {
-				end = -1
-			} else {
-				end = int(math.Ceil(hi)) - 1
-			}
-		}
-		if end >= start && int64(end)-int64(start)+3 > int64(limit) {
-			return nil
-		}
-		var previous float64
-		for i := start; i <= end; i++ {
-			if i&255 == 0 && ctx.Err() != nil {
-				return nil
-			}
-			x := functionValue(functionPosition(float64(i), f.encoded[0], f.encoded[1]), f.domain[0], f.domain[1])
-			if !(x > f.domain[0] && x < f.domain[1]) || i > start && x == previous {
-				return nil
-			}
-			previous = x
-			positions = append(positions, x)
-		}
-	}
-	slices.Sort(positions)
-	return slices.Compact(positions)
-}
-
-// sampledGradientStops 展开采样函数的精确断点及范围截断，超限时返回nil退回按需求值
-// 入参: ctx 取消上下文, f 已解析采样函数, limit 最大断点数上限
-// 返回: []GradientStop 定义域中的线性分段
-func sampledGradientStops(ctx context.Context, f *tintFunction, limit int) []GradientStop {
-	positions := sampledGradientPositions(ctx, f, limit)
-	if len(positions) == 0 {
-		return nil
-	}
-	raw := *f
-	raw.values = make([]float64, 2*f.channels)
-	for i := 0; i < f.channels; i++ {
-		raw.values[2*i], raw.values[2*i+1] = math.Inf(-1), math.Inf(1)
-	}
-	stops := make([]GradientStop, len(positions))
-	for i, x := range positions {
-		stops[i].Position = functionPosition(x, f.domain[0], f.domain[1])
-		if i > 0 && stops[i].Position <= stops[i-1].Position {
-			return nil
-		}
-		raw.colorInto(x, stops[i].Values[:f.channels])
-	}
-	stops = clipGradientValues(stops, f.values)
-	if len(stops) > limit {
-		return nil
-	}
-	return stops
 }
 
 // evaluate 计算颜色函数并传递运行时算术错误
@@ -2658,318 +3099,6 @@ func (p *ShadingPattern) source() (Paint, *Path, *Paint, error) {
 	return paint, clip, bg, nil
 }
 
-// shadingPaintBytes 估算着色画刷及其底层函数、专色、色彩配置和图案状态的完整内存占用
-// 入参: paint 着色画刷
-// 返回: int64 估算字节数
-func shadingPaintBytes(paint Paint) int64 {
-	return shadingPaintBytesWith(paint, &shadingByteTracker{})
-}
-
-// shadingPaintBytesWith 按去重表递归估算着色画刷内存占用
-// 入参: paint 着色画刷, seen 节点去重表
-// 返回: int64 估算字节数
-func shadingPaintBytesWith(paint Paint, seen *shadingByteTracker) int64 {
-	size := colorSpaceMemoryBytes(paint.Space, seen) + colorantPaintBytes(paint.Colorant, seen)
-	if paint.Process != nil {
-		size += colorSpaceMemoryBytes(paint.Process.Space, seen) + int64(len(paint.Process.Channels))*8
-	}
-	if paint.Shading != nil {
-		size += 256 + shadingPaintBytesWith(paint.Shading.Paint, seen) + shadingStyleBytes(paint.Shading.Style, seen) + backgroundPaintBytes(paint.Shading.Background, seen)
-		return size
-	}
-	if m := paint.Mesh; m != nil {
-		size += 256
-		if len(m.Triangles) > 0 {
-			size += int64(len(m.Triangles)) * (144 + int64(len(m.Triangles[0].Colors[0]))*24)
-		}
-		if len(m.Patches) > 0 {
-			size += int64(len(m.Patches)) * (400 + int64(len(m.Patches[0].Colors[0]))*32)
-		}
-		return size + gradientVectorMemoryBytes(m.function, seen) + tintMemoryBytes(m.tint, seen) + colorSpaceMemoryBytes(m.Space, seen)
-	}
-	if a := paint.Axial; a != nil {
-		return size + 256 + int64(len(a.Stops))*64 + gradientFunctionMemoryBytes(a.function, seen) + colorSpaceMemoryBytes(a.Space, seen)
-	}
-	if r := paint.Radial; r != nil {
-		return size + 256 + int64(len(r.Stops))*64 + gradientFunctionMemoryBytes(r.function, seen) + colorSpaceMemoryBytes(r.Space, seen)
-	}
-	if f := paint.Function; f != nil {
-		return size + 256 + coordinateFunctionBytes(f.function) + tintMemoryBytes(f.tint, seen) + colorSpaceMemoryBytes(f.Space, seen)
-	}
-	return size + 256
-}
-
-// colorantPaintBytes 按指针去重估算专色画刷及其色料空间的内存占用
-// 入参: c 专色画刷, seen 节点去重表
-// 返回: int64 估算字节数
-func colorantPaintBytes(c *ColorantPaint, seen *shadingByteTracker) int64 {
-	if c == nil {
-		return 0
-	}
-	size := int64(64) + colorantSpaceBytes(c.Space, seen)
-	if len(c.Tints) > len(c.values) {
-		size += int64(len(c.Tints)) * 8
-	}
-	return size
-}
-
-// backgroundPaintBytes 按指针去重估算着色背景画刷的空间、色料与过程通道内存占用
-// 入参: bg 背景画刷, seen 节点去重表
-// 返回: int64 估算字节数
-func backgroundPaintBytes(bg *Paint, seen *shadingByteTracker) int64 {
-	if bg == nil {
-		return 0
-	}
-	size := int64(128) + colorSpaceMemoryBytes(bg.Space, seen) + colorantPaintBytes(bg.Colorant, seen)
-	if bg.Process != nil {
-		size += colorSpaceMemoryBytes(bg.Process.Space, seen) + int64(len(bg.Process.Channels))*8
-	}
-	return size
-}
-
-// shadingStyleBytes 估算着色图案状态持有的网屏、传递函数、软蒙版及颜色转换内存
-// 入参: style 图案图形状态, seen 节点去重表
-// 返回: int64 估算字节数
-func shadingStyleBytes(style Style, seen *shadingByteTracker) int64 {
-	var size int64
-	if style.Halftone != nil {
-		size += halftoneTreeBytes(style.Halftone, seen)
-	}
-	if style.Transfer != nil {
-		size += 64
-		for _, fn := range style.Transfer.functions {
-			if fn != nil {
-				size += gradientFunctionMemoryBytes(fn.function, seen)
-			}
-		}
-	}
-	if style.SoftMask != nil {
-		size += 256 + int64(len(style.SoftMask.Backdrop))*8 + colorSpaceMemoryBytes(style.SoftMask.ColorSpace, seen) + gradientFunctionMemoryBytes(style.SoftMask.transfer, seen)
-	}
-	if style.ColorConversion.BlackGeneration != nil {
-		size += gradientFunctionMemoryBytes(style.ColorConversion.BlackGeneration.function, seen)
-	}
-	if style.ColorConversion.UndercolorRemoval != nil {
-		size += gradientFunctionMemoryBytes(style.ColorConversion.UndercolorRemoval.function, seen)
-	}
-	return size
-}
-
-// halftoneTreeBytes 按指针去重递归估算网屏及复合子网屏的完整内存占用
-// 入参: h 网屏定义, seen 节点去重表
-// 返回: int64 估算字节数
-func halftoneTreeBytes(h *Halftone, seen *shadingByteTracker) int64 {
-	if h == nil {
-		return 0
-	}
-	if seen.halftones == nil {
-		seen.halftones = make(map[*Halftone]bool)
-	}
-	if seen.halftones[h] {
-		return 0
-	}
-	seen.halftones[h] = true
-	return halftoneMemoryBytesSeen(h, seen.halftones)
-}
-
-// colorSpaceMemoryBytes 按指针去重估算颜色空间所持ICC配置及其备用空间的内存占用
-// 入参: space 颜色空间, seen 节点去重表
-// 返回: int64 估算字节数
-func colorSpaceMemoryBytes(space *ColorSpace, seen *shadingByteTracker) int64 {
-	if space == nil || space.profile == nil {
-		return 0
-	}
-	return iccProfileMemoryBytes(space.profile, seen)
-}
-
-// imagePaletteBytes 按指针去重估算索引色调色板及其基础空间和色料定义的内存占用
-// 入参: p 索引色调色板, seen 节点去重表
-// 返回: int64 估算字节数
-func imagePaletteBytes(p *imagePalette, seen *shadingByteTracker) int64 {
-	if p == nil {
-		return 0
-	}
-	if seen.palettes == nil {
-		seen.palettes = make(map[*imagePalette]bool)
-	}
-	if seen.palettes[p] {
-		return 0
-	}
-	seen.palettes[p] = true
-	size := int64(128) + int64(len(p.values))*32 + int64(len(p.colors))*8 + int64(len(p.tints))*24
-	for _, tint := range p.tints {
-		size += int64(len(tint)) * 8
-	}
-	size += colorSpaceMemoryBytes(p.space, seen) + colorantSpaceBytes(p.colorants, seen)
-	if p.process != nil {
-		size += colorSpaceMemoryBytes(p.process.Space, seen) + int64(len(p.process.Channels))*8
-	}
-	return size
-}
-
-// deviceNMemoryBytes 估算专色空间及其采样表、计算器、嵌套备用与色料定义的内存占用
-// 入参: tint 专色空间定义
-// 返回: int64 估算字节数
-func deviceNMemoryBytes(tint *deviceNSpace) int64 {
-	return tintMemoryBytes(tint, &shadingByteTracker{})
-}
-
-// separationMemoryBytes 估算分色空间及其备用变换和色料定义的内存占用
-// 入参: s 分色空间定义
-// 返回: int64 估算字节数
-func separationMemoryBytes(s *separationSpace) int64 {
-	return separationSpaceBytes(s, &shadingByteTracker{})
-}
-
-// gradientFunctionMemoryBytes 按指针去重估算一维渐变函数及其关联色料空间的内存占用
-// 入参: f 渐变函数, seen 节点去重表
-// 返回: int64 估算字节数
-func gradientFunctionMemoryBytes(f *gradientFunction, seen *shadingByteTracker) int64 {
-	if f == nil {
-		return 0
-	}
-	if seen.functions == nil {
-		seen.functions = make(map[*gradientFunction]bool)
-	}
-	if seen.functions[f] {
-		return 0
-	}
-	seen.functions[f] = true
-	return max(int64(128), f.bytes) + colorantSpaceBytes(f.colorants, seen)
-}
-
-// gradientVectorMemoryBytes 按指针去重估算多分量渐变函数的内存占用
-// 入参: v 多分量渐变函数, seen 节点去重表
-// 返回: int64 估算字节数
-func gradientVectorMemoryBytes(v *gradientVector, seen *shadingByteTracker) int64 {
-	if v == nil {
-		return 0
-	}
-	if seen.vectors == nil {
-		seen.vectors = make(map[*gradientVector]bool)
-	}
-	if seen.vectors[v] {
-		return 0
-	}
-	seen.vectors[v] = true
-	size := max(int64(128), v.bytes)
-	if v.scalar != nil {
-		if seen.functions == nil {
-			seen.functions = make(map[*gradientFunction]bool)
-		}
-		if !seen.functions[v.scalar] {
-			seen.functions[v.scalar] = true
-			if v.bytes == 0 {
-				size += v.scalar.bytes
-			}
-			size += colorantSpaceBytes(v.scalar.colorants, seen)
-		}
-	}
-	return size
-}
-
-// tintMemoryBytes 按指针去重估算专色空间及其采样表、计算器、嵌套备用与色料定义内存
-// 入参: tint 专色空间定义, seen 节点去重表
-// 返回: int64 估算字节数
-func tintMemoryBytes(tint *deviceNSpace, seen *shadingByteTracker) int64 {
-	if tint == nil {
-		return 0
-	}
-	if seen.tints == nil {
-		seen.tints = make(map[*deviceNSpace]bool)
-	}
-	if seen.tints[tint] {
-		return 0
-	}
-	seen.tints[tint] = true
-	size := int64(256) + int64(len(tint.input)+len(tint.output))*8 + int64(len(tint.processInputs))*8
-	for _, expr := range tint.expressions {
-		size += 24 + int64(len(expr))*8
-	}
-	size += colorSpaceMemoryBytes(tint.alternate, seen) + gradientFunctionMemoryBytes(tint.transform, seen)
-	if tint.program != nil {
-		if seen.programs == nil {
-			seen.programs = make(map[*calculatorFunction]bool)
-		}
-		if !seen.programs[tint.program] {
-			seen.programs[tint.program] = true
-			size += calculatorProgramBytes(tint.program)
-		}
-	}
-	if tint.sampled != nil {
-		if seen.sampled == nil {
-			seen.sampled = make(map[*sampledFunction]bool)
-		}
-		if !seen.sampled[tint.sampled] {
-			seen.sampled[tint.sampled] = true
-			size += sampledMemoryBytes(tint.sampled)
-		}
-	}
-	if tint.process != nil {
-		size += colorSpaceMemoryBytes(tint.process.Space, seen) + int64(len(tint.process.Channels))*8
-	}
-	return size + tintAlternateBytes(tint.nested, seen) + colorantSpaceBytes(tint.colorants, seen)
-}
-
-// separationSpaceBytes 按指针去重估算分色空间及其备用变换和色料定义内存
-// 入参: s 分色空间定义, seen 节点去重表
-// 返回: int64 估算字节数
-func separationSpaceBytes(s *separationSpace, seen *shadingByteTracker) int64 {
-	if s == nil {
-		return 0
-	}
-	if seen.separations == nil {
-		seen.separations = make(map[*separationSpace]bool)
-	}
-	if seen.separations[s] {
-		return 0
-	}
-	seen.separations[s] = true
-	return 256 + colorSpaceMemoryBytes(s.space, seen) + iccProfileMemoryBytes(s.icc, seen) + gradientFunctionMemoryBytes(s.transform, seen) + tintAlternateBytes(s.nested, seen) + colorantSpaceBytes(s.colorants, seen)
-}
-
-// colorantSpaceBytes 按指针去重估算色料空间及其独立过程色与专色表内存
-// 入参: cs 色料空间定义, seen 节点去重表
-// 返回: int64 估算字节数
-func colorantSpaceBytes(cs *ColorantSpace, seen *shadingByteTracker) int64 {
-	if cs == nil {
-		return 0
-	}
-	if seen.colorants == nil {
-		seen.colorants = make(map[*ColorantSpace]bool)
-	}
-	if seen.colorants[cs] {
-		return 0
-	}
-	seen.colorants[cs] = true
-	size := int64(128) + int64(len(cs.Names))*16
-	if cs.Process != nil {
-		size += colorSpaceMemoryBytes(cs.Process.Space, seen)
-	}
-	size += separationSpaceBytes(cs.separation, seen) + tintMemoryBytes(cs.tint, seen)
-	for _, spot := range cs.spots {
-		size += separationSpaceBytes(spot, seen)
-	}
-	return size
-}
-
-// tintAlternateBytes 按指针去重估算嵌套备用颜色空间的内存占用
-// 入参: alt 嵌套备用空间, seen 节点去重表
-// 返回: int64 估算字节数
-func tintAlternateBytes(alt *tintAlternate, seen *shadingByteTracker) int64 {
-	if alt == nil {
-		return 0
-	}
-	if seen.alternates == nil {
-		seen.alternates = make(map[*tintAlternate]bool)
-	}
-	if seen.alternates[alt] {
-		return 0
-	}
-	seen.alternates[alt] = true
-	return 128 + colorSpaceMemoryBytes(alt.space, seen) + separationSpaceBytes(alt.separation, seen) + tintMemoryBytes(alt.deviceN, seen)
-}
-
 // shadingPattern 读取定义时的状态，仅解释影响sh的内部参数
 // 入参: name 图案资源名
 // 返回: Paint 图案画刷, error 状态或着色错误
@@ -3162,49 +3291,6 @@ func (p *pageInterpreter) shadingPattern(name Name) (Paint, error) {
 	return result, nil
 }
 
-// gradientRatio 缩放参数，避免中间乘除溢出，超出有限范围时保留端点方向
-// 入参: value 参数, numerator 分子尺度, denominator 非零分母尺度
-// 返回: float64 有限参数，非法参数仍返回NaN
-func gradientRatio(value, numerator, denominator float64) float64 {
-	if numerator == denominator {
-		return gradientFinite(value)
-	}
-	product := value * numerator
-	if product == 0 && value == 0 {
-		return value
-	}
-	if product != 0 && !math.IsInf(product, 0) {
-		if result := product / denominator; result != 0 && !math.IsInf(result, 0) {
-			return result
-		}
-	}
-	v, ve := math.Frexp(value)
-	n, ne := math.Frexp(numerator)
-	d, de := math.Frexp(denominator)
-	return gradientFinite(math.Ldexp(v*n/d, ve+ne-de))
-}
-
-// gradientFinite 保留参数符号，确保延伸颜色可以按有限端点求值
-// 入参: value 参数
-// 返回: float64 参数，溢出时取同方向的最大有限值
-func gradientFinite(value float64) float64 {
-	if math.IsInf(value, 0) {
-		return math.Copysign(math.MaxFloat64, value)
-	}
-	return value
-}
-
-// gradientCoordinate 缩放坐标差，跨有限端点溢出时先缩放端点
-// 入参: value 坐标, origin 原点, scale 非零尺度
-// 返回: float64 缩放后的坐标差
-func gradientCoordinate(value, origin, scale float64) float64 {
-	difference := value - origin
-	if math.IsInf(difference, 0) {
-		return value/scale - origin/scale
-	}
-	return difference / scale
-}
-
 // PreparePosition 准备轴向参数求值，不近似颜色函数或应用BBox
 // 返回: GradientPosition 只读几何, error 非有限坐标
 func (g *AxialGradient) PreparePosition() (GradientPosition, error) {
@@ -3338,92 +3424,6 @@ func (g GradientPosition) PositionAt(point Point) (float64, bool) {
 // 返回: bool 是否可着色
 func (g GradientPosition) accept(position float64) bool {
 	return !math.IsNaN(position) && !math.IsInf(position, 0) && (position >= 0 || g.extend[0]) && (position <= 1 || g.extend[1])
-}
-
-// projectedTintStops 单遍提取全部输出分量的精确断点，超限或非有限时返回nil退回按需求值
-// 入参: ctx 取消上下文, f 着色函数, limit 跨通道总断点预算
-// 返回: [][]GradientStop 各分量线性分段, int 累计断点数, error 取消错误
-func projectedTintStops(ctx context.Context, f *tintFunction, limit int) ([][]GradientStop, int, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, 0, err
-	}
-	var positions []float64
-	if f.sampled {
-		positions = sampledGradientPositions(ctx, f, min(maxGradientLinearStops, limit/f.channels))
-		if err := ctx.Err(); err != nil {
-			return nil, 0, err
-		}
-		if len(positions) == 0 {
-			return nil, 0, nil
-		}
-	} else {
-		if f.exponent == 1 {
-			for c := 0; c < f.channels; c++ {
-				if math.IsInf(f.values[2*c+1]-f.values[2*c], 0) {
-					return nil, 0, nil
-				}
-			}
-		}
-		positions = []float64{f.domain[0], f.domain[1]}
-	}
-	if len(positions) > limit/f.channels {
-		return nil, 0, nil
-	}
-	raw := *f
-	raw.values = slices.Clone(f.values)
-	raw.outputRange = nil
-	if f.sampled {
-		for c := 0; c < f.channels; c++ {
-			raw.values[2*c], raw.values[2*c+1] = math.Inf(-1), math.Inf(1)
-		}
-	}
-	backing := make([]GradientStop, len(positions)*f.channels)
-	all := make([][]GradientStop, f.channels)
-	for c := range all {
-		all[c] = backing[c*len(positions) : (c+1)*len(positions)]
-	}
-	values := make([]float64, f.channels)
-	for i, x := range positions {
-		if i&255 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, 0, err
-			}
-		}
-		pos := functionPosition(x, f.domain[0], f.domain[1])
-		if !finiteFloat(pos) || i > 0 && pos <= all[0][i-1].Position {
-			return nil, 0, nil
-		}
-		raw.colorInto(x, values)
-		for c := 0; c < f.channels; c++ {
-			if !finiteFloat(values[c]) {
-				return nil, 0, nil
-			}
-			all[c][i] = GradientStop{Position: pos, Values: [4]float64{values[c]}}
-		}
-	}
-	limits := f.outputRange
-	if f.sampled {
-		limits = f.values
-	}
-	total := 0
-	for c := range all {
-		if c&255 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, 0, err
-			}
-		}
-		if limits != nil {
-			all[c] = clipGradientValues(all[c], limits[2*c:2*c+2])
-		}
-		if len(all[c]) == 0 || len(all[c]) > limit-total {
-			return nil, 0, nil
-		}
-		total += len(all[c])
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, 0, err
-	}
-	return all, total, nil
 }
 
 // readGradientVectorContext 在取消上下文内解析多分量采样、指数、拼接及计算器函数

@@ -240,25 +240,6 @@ func colorParseICCLimit(r *Reader) int64 {
 	return limit
 }
 
-// reserveICC 将新增独立ICC配置的近似驻留内存计入单次颜色空间解析预算
-// 入参: r 文档阅读器, space 已解析ICC配置
-// 返回: error 超出驻留预算时返回包装ErrStreamLimitExceeded的错误
-func (s *colorParseState) reserveICC(r *Reader, space *iccColorSpace) error {
-	if space == nil {
-		return nil
-	}
-	if s.iccSeen == nil {
-		s.iccSeen = &shadingByteTracker{}
-	}
-	size := iccProfileMemoryBytes(space, s.iccSeen)
-	limit := colorParseICCLimit(r)
-	if size > limit-s.iccBytes {
-		return fmt.Errorf("%w: ICC color space memory limit exceeded", ErrStreamLimitExceeded)
-	}
-	s.iccBytes += size
-	return nil
-}
-
 // consumeColorParseNode 复用或建立单次颜色空间解析状态并扣减节点预算
 // 入参: ctx 取消上下文
 // 返回: context.Context 携带解析状态的上下文, *colorParseState 解析状态, error 取消或预算超限错误
@@ -768,6 +749,407 @@ func iccCurveDirection(samples []uint16) int8 {
 	return direction
 }
 
+// iccProfileCacheBytes 估算单个已解析ICC配置及其备用空间在缓存中占用的近似字节数
+// 入参: space 已解析的ICC配置
+// 返回: int64 估算字节数
+func iccProfileCacheBytes(space *iccColorSpace) int64 {
+	return iccProfileMemoryBytes(space, &shadingByteTracker{})
+}
+
+// iccProfileMemoryBytes 按指针去重估算ICC配置及其嵌套备用空间的近似内存占用
+// 入参: space 已解析的ICC配置, seen 节点去重表
+// 返回: int64 估算字节数
+func iccProfileMemoryBytes(space *iccColorSpace, seen *shadingByteTracker) int64 {
+	if space == nil {
+		return 0
+	}
+	if seen.profiles == nil {
+		seen.profiles = make(map[*iccColorSpace]bool)
+	}
+	if seen.profiles[space] {
+		return 0
+	}
+	seen.profiles[space] = true
+	size := int64(256) + int64(len(space.data))
+	if space.rgb != nil {
+		seenSamples := make(map[*uint16]bool, len(space.rgb.curves))
+		for _, curve := range space.rgb.curves {
+			if len(curve.samples) > 0 && !seenSamples[&curve.samples[0]] {
+				seenSamples[&curve.samples[0]] = true
+				size += int64(len(curve.samples)) * 2
+			}
+		}
+	}
+	if space.gray != nil {
+		size += int64(len(space.gray.curve.samples)) * 2
+	}
+	if space.lut != nil {
+		seenLUT := make(map[*iccLUT]bool, len(space.lut.toPCS))
+		for _, lut := range space.lut.toPCS {
+			if lut == nil || seenLUT[lut] {
+				continue
+			}
+			seenLUT[lut] = true
+			size += iccLUTMemoryBytes(lut)
+		}
+	}
+	seenProc := make(map[*iccProcessElements]bool, len(space.toFloat))
+	for _, proc := range space.toFloat {
+		if proc == nil || seenProc[proc] {
+			continue
+		}
+		seenProc[proc] = true
+		size += iccProcessMemoryBytes(proc)
+	}
+	if space.inverse != nil {
+		if space.inverse.ready.Load() {
+			size += space.inverse.initBytes
+		} else {
+			size += space.inverse.tagBytes
+		}
+	}
+	if space.alternate != nil {
+		size += colorSpaceMemoryBytes(space.alternateBlending, seen) + separationSpaceBytes(space.alternate.separation, seen) + tintMemoryBytes(space.alternate.deviceN, seen) + imagePaletteBytes(space.alternate.palette, seen)
+	}
+	return size
+}
+
+// iccLUTMemoryBytes 估算单个ICC查找表或其多阶段管线的近似内存字节数
+// 入参: lut 查找表定义
+// 返回: int64 估算字节数
+func iccLUTMemoryBytes(lut *iccLUT) int64 {
+	var size int64
+	if lut.pipeline != nil {
+		p := lut.pipeline
+		size += int64(len(p.values)+len(p.matrix)+len(p.grid)) * 8
+		seenSamples := make(map[*uint16]bool)
+		seenParams := make(map[*float64]bool)
+		for _, set := range [][]iccToneCurve{p.a, p.b, p.m} {
+			for _, curve := range set {
+				if len(curve.samples) > 0 && !seenSamples[&curve.samples[0]] {
+					seenSamples[&curve.samples[0]] = true
+					size += int64(len(curve.samples)) * 2
+				}
+				if len(curve.parameters) > 0 && !seenParams[&curve.parameters[0]] {
+					seenParams[&curve.parameters[0]] = true
+					size += int64(len(curve.parameters)) * 8
+				}
+			}
+		}
+		return size
+	}
+	size += int64(len(lut.values)) * 8
+	for _, curve := range lut.input {
+		size += int64(len(curve)) * 8
+	}
+	for _, curve := range lut.output {
+		size += int64(len(curve)) * 8
+	}
+	return size
+}
+
+// iccProcessMemoryBytes 估算单个ICC浮点多阶段变换去重后的近似内存字节数
+// 入参: proc 浮点多阶段变换
+// 返回: int64 估算字节数
+func iccProcessMemoryBytes(proc *iccProcessElements) int64 {
+	var size int64
+	seenValues := make(map[*float64]bool)
+	seenBreaks := make(map[*float64]bool)
+	seenSeg := make(map[*iccCurveSegment]bool)
+	for _, elem := range proc.elements {
+		if len(elem.values) > 0 && !seenValues[&elem.values[0]] {
+			seenValues[&elem.values[0]] = true
+			size += int64(len(elem.values)) * 8
+		}
+		for _, curve := range elem.curves {
+			if len(curve.breaks) > 0 && !seenBreaks[&curve.breaks[0]] {
+				seenBreaks[&curve.breaks[0]] = true
+				size += int64(len(curve.breaks)) * 8
+			}
+			if len(curve.segments) > 0 && !seenSeg[&curve.segments[0]] {
+				seenSeg[&curve.segments[0]] = true
+				for _, seg := range curve.segments {
+					size += int64(len(seg.parameters)+len(seg.samples)) * 8
+				}
+			}
+		}
+	}
+	return size
+}
+
+// iccIntentSlot 将规范渲染意图映射为4槽缓存下标
+// 入参: intent 渲染意图
+// 返回: int 槽位下标0..3, bool 是否有效
+func iccIntentSlot(intent Name) (int, bool) {
+	switch intent {
+	case "", "RelativeColorimetric":
+		return 1, true
+	case "Perceptual":
+		return 0, true
+	case "Saturation":
+		return 2, true
+	case "AbsoluteColorimetric":
+		return 3, true
+	default:
+		return 0, false
+	}
+}
+
+// validateICCSourceHeader 按PDF要求校验源配置类别、模型与分量数
+// 入参: data 配置数据, count PDF声明的分量数
+// 返回: error 配置格式或声明冲突
+func validateICCSourceHeader(data []byte, count int) error {
+	if len(data) < 132 || string(data[36:40]) != "acsp" || uint64(binary.BigEndian.Uint32(data)) != uint64(len(data)) {
+		return fmt.Errorf("invalid ICC profile header")
+	}
+	switch string(data[12:16]) {
+	case "scnr", "mntr", "prtr", "spac":
+	default:
+		return errICCSourceProfileClass
+	}
+	model := string(data[16:20])
+	components := map[string]int{"GRAY": 1, "RGB ": 3, "CMYK": 4, "Lab ": 3}[model]
+	if components == 0 || components != count {
+		return fmt.Errorf("invalid ICC source profile components")
+	}
+	if string(data[20:24]) != "XYZ " && string(data[20:24]) != "Lab " {
+		return fmt.Errorf("invalid ICC profile connection space")
+	}
+	return nil
+}
+
+// iccReserveBytes 从ICC查找表预算中扣减指定字节数
+// 入参: budget 剩余字节预算指针, size 新增字节数
+// 返回: error 超出预算时返回包装ErrStreamLimitExceeded的错误
+func iccReserveBytes(budget *int64, size int64) error {
+	if size < 0 || size > *budget {
+		return fmt.Errorf("%w: ICC lookup table memory limit exceeded", ErrStreamLimitExceeded)
+	}
+	*budget -= size
+	return nil
+}
+
+// iccReserveLUTBytes 从ICC查找表预算中扣减指定数量float64元素的内存字节
+// 入参: budget 剩余字节预算指针, elements 新增float64元素数
+// 返回: error 超出预算时返回包装ErrStreamLimitExceeded的错误
+func iccReserveLUTBytes(budget *int64, elements int64) error {
+	if elements < 0 || elements > math.MaxInt64/8 {
+		return fmt.Errorf("%w: ICC lookup table memory limit exceeded", ErrStreamLimitExceeded)
+	}
+	return iccReserveBytes(budget, elements*8)
+}
+
+// parseICCLUTSpace 读取ICC源空间的正向查找表，共享标签去重并受累计内存预算约束
+// 入参: data 配置文件数据, tags 已校验的标签, budget 剩余查找表字节预算指针
+// 返回: *iccLUTSpace 颜色变换, error 格式、能力或预算错误
+func parseICCLUTSpace(data []byte, tags map[string][]byte, budget *int64) (*iccLUTSpace, error) {
+	s := &iccLUTSpace{pcs: string(data[20:24])}
+	switch string(data[16:20]) {
+	case "GRAY":
+		s.components = 1
+	case "RGB ", "Lab ":
+		s.components = 3
+	case "CMYK":
+		s.components = 4
+	default:
+		return nil, &UnsupportedError{Feature: "ICC lookup table color model"}
+	}
+	for i := range s.toPCS {
+		name := fmt.Sprintf("A2B%d", i)
+		if tag := tags[name]; tag != nil {
+			for j := 0; j < i; j++ {
+				if sameICCTag(tag, tags[fmt.Sprintf("A2B%d", j)]) {
+					s.toPCS[i] = s.toPCS[j]
+					break
+				}
+			}
+			if s.toPCS[i] != nil {
+				continue
+			}
+			lut, err := iccLookupTransform(tag, s.components, 3, s.pcs, false, budget)
+			if err != nil {
+				return nil, fmt.Errorf("ICC %s: %w", name, err)
+			}
+			s.toPCS[i] = lut
+		}
+	}
+	if s.toPCS[0] == nil {
+		return nil, fmt.Errorf("missing ICC A2B0 transform")
+	}
+	return s, nil
+}
+
+// iccLookupTransform 在给定字节预算内按变换方向校验查找表通道、PCS编码及矩阵
+// 入参: data 标签数据, input 输入通道, output 输出通道, pcs 连接空间, inverse 是否逆向, budget 剩余字节预算指针
+// 返回: *iccLUT 查找表, error 无效变换或预算错误
+func iccLookupTransform(data []byte, input, output int, pcs string, inverse bool, budget *int64) (*iccLUT, error) {
+	if len(data) >= 4 && (string(data[:4]) == "mAB " && inverse || string(data[:4]) == "mBA " && !inverse) {
+		return nil, fmt.Errorf("invalid ICC lookup direction")
+	}
+	lut, err := parseICCLUT(data, budget)
+	if err != nil {
+		return nil, err
+	}
+	if len(lut.input) != input || len(lut.output) != output {
+		return nil, fmt.Errorf("invalid ICC lookup channels")
+	}
+	if pcs == "XYZ " && lut.precision == 8 {
+		return nil, &UnsupportedError{Feature: "8-bit ICC XYZ encoding"}
+	}
+	if lut.pipeline == nil && (!inverse || pcs != "XYZ ") && lut.matrix != [9]float64{1, 0, 0, 0, 1, 0, 0, 0, 1} {
+		return nil, fmt.Errorf("invalid ICC lookup matrix")
+	}
+	return lut, nil
+}
+
+// parseICCLUT 解析ICC查找表及多阶段变换，按实际数据长度校验维数并约束展开内存
+// 入参: data 标签数据, budget 剩余字节预算指针
+// 返回: *iccLUT 查找表, error 格式或预算错误
+func parseICCLUT(data []byte, budget *int64) (*iccLUT, error) {
+	if len(data) >= 4 && (string(data[:4]) == "mAB " || string(data[:4]) == "mBA ") {
+		return parseICCPipeline(data, budget)
+	}
+	if len(data) < 48 {
+		return nil, fmt.Errorf("invalid ICC lookup table header")
+	}
+	s := &iccLUT{grid: int(data[10]), precision: 8}
+	width, offset, input, output := 1, 48, 256, 256
+	switch string(data[:4]) {
+	case "mft1":
+	case "mft2":
+		if len(data) < 52 {
+			return nil, fmt.Errorf("invalid ICC lookup table header")
+		}
+		width, offset, s.precision = 2, 52, 16
+		input, output = int(binary.BigEndian.Uint16(data[48:])), int(binary.BigEndian.Uint16(data[50:]))
+		if input < 2 || input > 4096 || output < 2 || output > 4096 {
+			return nil, fmt.Errorf("invalid ICC lookup curve size")
+		}
+	default:
+		return nil, &UnsupportedError{Feature: "ICC lookup table type " + string(data[:4])}
+	}
+	in, out := int(data[8]), int(data[9])
+	if in < 1 || in > 4 || out < 1 || out > 4 || s.grid < 2 {
+		return nil, fmt.Errorf("invalid ICC lookup dimensions")
+	}
+	count := out
+	for i := 0; i < in; i++ {
+		if count > (len(data)-offset)/width/s.grid {
+			return nil, fmt.Errorf("truncated ICC lookup grid")
+		}
+		count *= s.grid
+	}
+	if input*in+count+output*out > (len(data)-offset)/width {
+		return nil, fmt.Errorf("truncated ICC lookup table")
+	}
+	if err := iccReserveLUTBytes(budget, int64(input)*int64(in)+int64(count)+int64(output)*int64(out)); err != nil {
+		return nil, err
+	}
+	for i := range s.matrix {
+		s.matrix[i] = float64(int32(binary.BigEndian.Uint32(data[12+4*i:]))) / 65536
+	}
+	read := func(count int) []float64 {
+		values := make([]float64, count)
+		for i := range values {
+			if width == 1 {
+				values[i] = float64(data[offset]) / 255
+			} else {
+				values[i] = float64(binary.BigEndian.Uint16(data[offset:])) / 65535
+			}
+			offset += width
+		}
+		return values
+	}
+	s.input = make([][]float64, in)
+	s.inputIdentity = true
+	for i := range s.input {
+		s.input[i] = read(input)
+		if !iccIdentityCurve(s.input[i]) {
+			s.inputIdentity = false
+		}
+	}
+	s.values = read(count)
+	s.output = make([][]float64, out)
+	s.outputIdentity = true
+	for i := range s.output {
+		s.output[i] = read(output)
+		if !iccIdentityCurve(s.output[i]) {
+			s.outputIdentity = false
+		}
+	}
+	return s, nil
+}
+
+// iccIdentityCurve 判断查找表曲线是否为恒等映射
+// 入参: curve 查找表曲线
+// 返回: bool 是否恒等
+func iccIdentityCurve(curve []float64) bool {
+	return len(curve) == 2 && curve[0] == 0 && curve[1] == 1
+}
+
+// iccLookupCurve 线性插值输入或输出表，允许非单调曲线
+// 入参: curve 查找表, x 单位输入
+// 返回: float64 插值结果
+func iccLookupCurve(curve []float64, x float64) float64 {
+	if !(x > 0) {
+		return curve[0]
+	}
+	if x >= 1 {
+		return curve[len(curve)-1]
+	}
+	x *= float64(len(curve) - 1)
+	i := min(int(x), len(curve)-2)
+	return curve[i] + (x-float64(i))*(curve[i+1]-curve[i])
+}
+
+// iccIntentIndex 选择ICC查找表的渲染意图
+// 入参: intent PDF渲染意图
+// 返回: int 标签序号, error 未支持的意图
+func iccIntentIndex(intent Name) (int, error) {
+	switch intent {
+	case "", "RelativeColorimetric":
+		return 1, nil
+	case "Perceptual":
+		return 0, nil
+	case "Saturation":
+		return 2, nil
+	default:
+		return 0, &UnsupportedError{Feature: "ICC rendering intent " + string(intent)}
+	}
+}
+
+// iccXYZRGB 将D50色度适应到D65并编码为sRGB
+// 入参: xyz D50色度
+// 返回: [3]float64 单位sRGB分量
+func iccXYZRGB(xyz [3]float64) [3]float64 {
+	m := iccD50ToLinearSRGB
+	table := srgbHighPrecTable()
+	return [3]float64{
+		srgbEncodeLinear(table, m[0]*xyz[0]+m[1]*xyz[1]+m[2]*xyz[2]),
+		srgbEncodeLinear(table, m[3]*xyz[0]+m[4]*xyz[1]+m[5]*xyz[2]),
+		srgbEncodeLinear(table, m[6]*xyz[0]+m[7]*xyz[1]+m[8]*xyz[2]),
+	}
+}
+
+// reserveICC 将新增独立ICC配置的近似驻留内存计入单次颜色空间解析预算
+// 入参: r 文档阅读器, space 已解析ICC配置
+// 返回: error 超出驻留预算时返回包装ErrStreamLimitExceeded的错误
+func (s *colorParseState) reserveICC(r *Reader, space *iccColorSpace) error {
+	if space == nil {
+		return nil
+	}
+	if s.iccSeen == nil {
+		s.iccSeen = &shadingByteTracker{}
+	}
+	size := iccProfileMemoryBytes(space, s.iccSeen)
+	limit := colorParseICCLimit(r)
+	if size > limit-s.iccBytes {
+		return fmt.Errorf("%w: ICC color space memory limit exceeded", ErrStreamLimitExceeded)
+	}
+	s.iccBytes += size
+	return nil
+}
+
 // ICCSource 返回ICC源模型及实际分量范围，不分配配置副本
 // 返回: Name GRAY、RGB、CMYK或Lab，非ICC空间为空, [8]float64 各分量的上下限
 func (s *ColorSpace) ICCSource() (Name, [8]float64) {
@@ -1073,134 +1455,6 @@ func (r *Reader) readICCProfileData(ctx context.Context, data []byte, count int)
 	return space, nil
 }
 
-// iccProfileCacheBytes 估算单个已解析ICC配置及其备用空间在缓存中占用的近似字节数
-// 入参: space 已解析的ICC配置
-// 返回: int64 估算字节数
-func iccProfileCacheBytes(space *iccColorSpace) int64 {
-	return iccProfileMemoryBytes(space, &shadingByteTracker{})
-}
-
-// iccProfileMemoryBytes 按指针去重估算ICC配置及其嵌套备用空间的近似内存占用
-// 入参: space 已解析的ICC配置, seen 节点去重表
-// 返回: int64 估算字节数
-func iccProfileMemoryBytes(space *iccColorSpace, seen *shadingByteTracker) int64 {
-	if space == nil {
-		return 0
-	}
-	if seen.profiles == nil {
-		seen.profiles = make(map[*iccColorSpace]bool)
-	}
-	if seen.profiles[space] {
-		return 0
-	}
-	seen.profiles[space] = true
-	size := int64(256) + int64(len(space.data))
-	if space.rgb != nil {
-		seenSamples := make(map[*uint16]bool, len(space.rgb.curves))
-		for _, curve := range space.rgb.curves {
-			if len(curve.samples) > 0 && !seenSamples[&curve.samples[0]] {
-				seenSamples[&curve.samples[0]] = true
-				size += int64(len(curve.samples)) * 2
-			}
-		}
-	}
-	if space.gray != nil {
-		size += int64(len(space.gray.curve.samples)) * 2
-	}
-	if space.lut != nil {
-		seenLUT := make(map[*iccLUT]bool, len(space.lut.toPCS))
-		for _, lut := range space.lut.toPCS {
-			if lut == nil || seenLUT[lut] {
-				continue
-			}
-			seenLUT[lut] = true
-			size += iccLUTMemoryBytes(lut)
-		}
-	}
-	seenProc := make(map[*iccProcessElements]bool, len(space.toFloat))
-	for _, proc := range space.toFloat {
-		if proc == nil || seenProc[proc] {
-			continue
-		}
-		seenProc[proc] = true
-		size += iccProcessMemoryBytes(proc)
-	}
-	if space.inverse != nil {
-		if space.inverse.ready.Load() {
-			size += space.inverse.initBytes
-		} else {
-			size += space.inverse.tagBytes
-		}
-	}
-	if space.alternate != nil {
-		size += colorSpaceMemoryBytes(space.alternateBlending, seen) + separationSpaceBytes(space.alternate.separation, seen) + tintMemoryBytes(space.alternate.deviceN, seen) + imagePaletteBytes(space.alternate.palette, seen)
-	}
-	return size
-}
-
-// iccLUTMemoryBytes 估算单个ICC查找表或其多阶段管线的近似内存字节数
-// 入参: lut 查找表定义
-// 返回: int64 估算字节数
-func iccLUTMemoryBytes(lut *iccLUT) int64 {
-	var size int64
-	if lut.pipeline != nil {
-		p := lut.pipeline
-		size += int64(len(p.values)+len(p.matrix)+len(p.grid)) * 8
-		seenSamples := make(map[*uint16]bool)
-		seenParams := make(map[*float64]bool)
-		for _, set := range [][]iccToneCurve{p.a, p.b, p.m} {
-			for _, curve := range set {
-				if len(curve.samples) > 0 && !seenSamples[&curve.samples[0]] {
-					seenSamples[&curve.samples[0]] = true
-					size += int64(len(curve.samples)) * 2
-				}
-				if len(curve.parameters) > 0 && !seenParams[&curve.parameters[0]] {
-					seenParams[&curve.parameters[0]] = true
-					size += int64(len(curve.parameters)) * 8
-				}
-			}
-		}
-		return size
-	}
-	size += int64(len(lut.values)) * 8
-	for _, curve := range lut.input {
-		size += int64(len(curve)) * 8
-	}
-	for _, curve := range lut.output {
-		size += int64(len(curve)) * 8
-	}
-	return size
-}
-
-// iccProcessMemoryBytes 估算单个ICC浮点多阶段变换去重后的近似内存字节数
-// 入参: proc 浮点多阶段变换
-// 返回: int64 估算字节数
-func iccProcessMemoryBytes(proc *iccProcessElements) int64 {
-	var size int64
-	seenValues := make(map[*float64]bool)
-	seenBreaks := make(map[*float64]bool)
-	seenSeg := make(map[*iccCurveSegment]bool)
-	for _, elem := range proc.elements {
-		if len(elem.values) > 0 && !seenValues[&elem.values[0]] {
-			seenValues[&elem.values[0]] = true
-			size += int64(len(elem.values)) * 8
-		}
-		for _, curve := range elem.curves {
-			if len(curve.breaks) > 0 && !seenBreaks[&curve.breaks[0]] {
-				seenBreaks[&curve.breaks[0]] = true
-				size += int64(len(curve.breaks)) * 8
-			}
-			if len(curve.segments) > 0 && !seenSeg[&curve.segments[0]] {
-				seenSeg[&curve.segments[0]] = true
-				for _, seg := range curve.segments {
-					size += int64(len(seg.parameters)+len(seg.samples)) * 8
-				}
-			}
-		}
-	}
-	return size
-}
-
 // iccRanges 读取PDF声明的源分量范围，缺省或单位范围不分配配置副本
 // 入参: object 范围数组, count 源分量数
 // 返回: *[8]float64 分量范围，单位范围为nil, error 无效范围
@@ -1349,24 +1603,6 @@ func (s *iccColorSpace) color(values []float64, intent Name) ([3]float64, error)
 		srgbEncodeLinear(table, lg),
 		srgbEncodeLinear(table, lb),
 	}, nil
-}
-
-// iccIntentSlot 将规范渲染意图映射为4槽缓存下标
-// 入参: intent 渲染意图
-// 返回: int 槽位下标0..3, bool 是否有效
-func iccIntentSlot(intent Name) (int, bool) {
-	switch intent {
-	case "", "RelativeColorimetric":
-		return 1, true
-	case "Perceptual":
-		return 0, true
-	case "Saturation":
-		return 2, true
-	case "AbsoluteColorimetric":
-		return 3, true
-	default:
-		return 0, false
-	}
 }
 
 // cachedRGBFastLUT 按意图懒缓存并返回3通道矩阵曲线ICC的预乘单矩阵快速变换器
@@ -2931,29 +3167,6 @@ func (c iccToneCurve) evaluate(value float64) float64 {
 	return v
 }
 
-// validateICCSourceHeader 按PDF要求校验源配置类别、模型与分量数
-// 入参: data 配置数据, count PDF声明的分量数
-// 返回: error 配置格式或声明冲突
-func validateICCSourceHeader(data []byte, count int) error {
-	if len(data) < 132 || string(data[36:40]) != "acsp" || uint64(binary.BigEndian.Uint32(data)) != uint64(len(data)) {
-		return fmt.Errorf("invalid ICC profile header")
-	}
-	switch string(data[12:16]) {
-	case "scnr", "mntr", "prtr", "spac":
-	default:
-		return errICCSourceProfileClass
-	}
-	model := string(data[16:20])
-	components := map[string]int{"GRAY": 1, "RGB ": 3, "CMYK": 4, "Lab ": 3}[model]
-	if components == 0 || components != count {
-		return fmt.Errorf("invalid ICC source profile components")
-	}
-	if string(data[20:24]) != "XYZ " && string(data[20:24]) != "Lab " {
-		return fmt.Errorf("invalid ICC profile connection space")
-	}
-	return nil
-}
-
 // remapICCAlternate 仅重映射实际使用的备用设备色，保留原流与源范围
 // 入参: ctx 取消上下文, object ICCBased数组, resources 当前资源, remap 是否替换设备色, depth 嵌套深度, state 重映射状态
 // 返回: Object 有效ICC定义, error 配置、资源、预算或取消错误
@@ -3530,219 +3743,6 @@ func (s *iccColorSpace) alternateFromXYZ(xyz [3]float64, intent Name) ([4]float6
 	}
 	rgb := iccXYZRGB(xyz)
 	return s.alternateBlending.Convert(rgb[:], &ColorSpace{Model: "DeviceRGB"}, intent)
-}
-
-// iccReserveBytes 从ICC查找表预算中扣减指定字节数
-// 入参: budget 剩余字节预算指针, size 新增字节数
-// 返回: error 超出预算时返回包装ErrStreamLimitExceeded的错误
-func iccReserveBytes(budget *int64, size int64) error {
-	if size < 0 || size > *budget {
-		return fmt.Errorf("%w: ICC lookup table memory limit exceeded", ErrStreamLimitExceeded)
-	}
-	*budget -= size
-	return nil
-}
-
-// iccReserveLUTBytes 从ICC查找表预算中扣减指定数量float64元素的内存字节
-// 入参: budget 剩余字节预算指针, elements 新增float64元素数
-// 返回: error 超出预算时返回包装ErrStreamLimitExceeded的错误
-func iccReserveLUTBytes(budget *int64, elements int64) error {
-	if elements < 0 || elements > math.MaxInt64/8 {
-		return fmt.Errorf("%w: ICC lookup table memory limit exceeded", ErrStreamLimitExceeded)
-	}
-	return iccReserveBytes(budget, elements*8)
-}
-
-// parseICCLUTSpace 读取ICC源空间的正向查找表，共享标签去重并受累计内存预算约束
-// 入参: data 配置文件数据, tags 已校验的标签, budget 剩余查找表字节预算指针
-// 返回: *iccLUTSpace 颜色变换, error 格式、能力或预算错误
-func parseICCLUTSpace(data []byte, tags map[string][]byte, budget *int64) (*iccLUTSpace, error) {
-	s := &iccLUTSpace{pcs: string(data[20:24])}
-	switch string(data[16:20]) {
-	case "GRAY":
-		s.components = 1
-	case "RGB ", "Lab ":
-		s.components = 3
-	case "CMYK":
-		s.components = 4
-	default:
-		return nil, &UnsupportedError{Feature: "ICC lookup table color model"}
-	}
-	for i := range s.toPCS {
-		name := fmt.Sprintf("A2B%d", i)
-		if tag := tags[name]; tag != nil {
-			for j := 0; j < i; j++ {
-				if sameICCTag(tag, tags[fmt.Sprintf("A2B%d", j)]) {
-					s.toPCS[i] = s.toPCS[j]
-					break
-				}
-			}
-			if s.toPCS[i] != nil {
-				continue
-			}
-			lut, err := iccLookupTransform(tag, s.components, 3, s.pcs, false, budget)
-			if err != nil {
-				return nil, fmt.Errorf("ICC %s: %w", name, err)
-			}
-			s.toPCS[i] = lut
-		}
-	}
-	if s.toPCS[0] == nil {
-		return nil, fmt.Errorf("missing ICC A2B0 transform")
-	}
-	return s, nil
-}
-
-// iccLookupTransform 在给定字节预算内按变换方向校验查找表通道、PCS编码及矩阵
-// 入参: data 标签数据, input 输入通道, output 输出通道, pcs 连接空间, inverse 是否逆向, budget 剩余字节预算指针
-// 返回: *iccLUT 查找表, error 无效变换或预算错误
-func iccLookupTransform(data []byte, input, output int, pcs string, inverse bool, budget *int64) (*iccLUT, error) {
-	if len(data) >= 4 && (string(data[:4]) == "mAB " && inverse || string(data[:4]) == "mBA " && !inverse) {
-		return nil, fmt.Errorf("invalid ICC lookup direction")
-	}
-	lut, err := parseICCLUT(data, budget)
-	if err != nil {
-		return nil, err
-	}
-	if len(lut.input) != input || len(lut.output) != output {
-		return nil, fmt.Errorf("invalid ICC lookup channels")
-	}
-	if pcs == "XYZ " && lut.precision == 8 {
-		return nil, &UnsupportedError{Feature: "8-bit ICC XYZ encoding"}
-	}
-	if lut.pipeline == nil && (!inverse || pcs != "XYZ ") && lut.matrix != [9]float64{1, 0, 0, 0, 1, 0, 0, 0, 1} {
-		return nil, fmt.Errorf("invalid ICC lookup matrix")
-	}
-	return lut, nil
-}
-
-// parseICCLUT 解析ICC查找表及多阶段变换，按实际数据长度校验维数并约束展开内存
-// 入参: data 标签数据, budget 剩余字节预算指针
-// 返回: *iccLUT 查找表, error 格式或预算错误
-func parseICCLUT(data []byte, budget *int64) (*iccLUT, error) {
-	if len(data) >= 4 && (string(data[:4]) == "mAB " || string(data[:4]) == "mBA ") {
-		return parseICCPipeline(data, budget)
-	}
-	if len(data) < 48 {
-		return nil, fmt.Errorf("invalid ICC lookup table header")
-	}
-	s := &iccLUT{grid: int(data[10]), precision: 8}
-	width, offset, input, output := 1, 48, 256, 256
-	switch string(data[:4]) {
-	case "mft1":
-	case "mft2":
-		if len(data) < 52 {
-			return nil, fmt.Errorf("invalid ICC lookup table header")
-		}
-		width, offset, s.precision = 2, 52, 16
-		input, output = int(binary.BigEndian.Uint16(data[48:])), int(binary.BigEndian.Uint16(data[50:]))
-		if input < 2 || input > 4096 || output < 2 || output > 4096 {
-			return nil, fmt.Errorf("invalid ICC lookup curve size")
-		}
-	default:
-		return nil, &UnsupportedError{Feature: "ICC lookup table type " + string(data[:4])}
-	}
-	in, out := int(data[8]), int(data[9])
-	if in < 1 || in > 4 || out < 1 || out > 4 || s.grid < 2 {
-		return nil, fmt.Errorf("invalid ICC lookup dimensions")
-	}
-	count := out
-	for i := 0; i < in; i++ {
-		if count > (len(data)-offset)/width/s.grid {
-			return nil, fmt.Errorf("truncated ICC lookup grid")
-		}
-		count *= s.grid
-	}
-	if input*in+count+output*out > (len(data)-offset)/width {
-		return nil, fmt.Errorf("truncated ICC lookup table")
-	}
-	if err := iccReserveLUTBytes(budget, int64(input)*int64(in)+int64(count)+int64(output)*int64(out)); err != nil {
-		return nil, err
-	}
-	for i := range s.matrix {
-		s.matrix[i] = float64(int32(binary.BigEndian.Uint32(data[12+4*i:]))) / 65536
-	}
-	read := func(count int) []float64 {
-		values := make([]float64, count)
-		for i := range values {
-			if width == 1 {
-				values[i] = float64(data[offset]) / 255
-			} else {
-				values[i] = float64(binary.BigEndian.Uint16(data[offset:])) / 65535
-			}
-			offset += width
-		}
-		return values
-	}
-	s.input = make([][]float64, in)
-	s.inputIdentity = true
-	for i := range s.input {
-		s.input[i] = read(input)
-		if !iccIdentityCurve(s.input[i]) {
-			s.inputIdentity = false
-		}
-	}
-	s.values = read(count)
-	s.output = make([][]float64, out)
-	s.outputIdentity = true
-	for i := range s.output {
-		s.output[i] = read(output)
-		if !iccIdentityCurve(s.output[i]) {
-			s.outputIdentity = false
-		}
-	}
-	return s, nil
-}
-
-// iccIdentityCurve 判断查找表曲线是否为恒等映射
-// 入参: curve 查找表曲线
-// 返回: bool 是否恒等
-func iccIdentityCurve(curve []float64) bool {
-	return len(curve) == 2 && curve[0] == 0 && curve[1] == 1
-}
-
-// iccLookupCurve 线性插值输入或输出表，允许非单调曲线
-// 入参: curve 查找表, x 单位输入
-// 返回: float64 插值结果
-func iccLookupCurve(curve []float64, x float64) float64 {
-	if !(x > 0) {
-		return curve[0]
-	}
-	if x >= 1 {
-		return curve[len(curve)-1]
-	}
-	x *= float64(len(curve) - 1)
-	i := min(int(x), len(curve)-2)
-	return curve[i] + (x-float64(i))*(curve[i+1]-curve[i])
-}
-
-// iccIntentIndex 选择ICC查找表的渲染意图
-// 入参: intent PDF渲染意图
-// 返回: int 标签序号, error 未支持的意图
-func iccIntentIndex(intent Name) (int, error) {
-	switch intent {
-	case "", "RelativeColorimetric":
-		return 1, nil
-	case "Perceptual":
-		return 0, nil
-	case "Saturation":
-		return 2, nil
-	default:
-		return 0, &UnsupportedError{Feature: "ICC rendering intent " + string(intent)}
-	}
-}
-
-// iccXYZRGB 将D50色度适应到D65并编码为sRGB
-// 入参: xyz D50色度
-// 返回: [3]float64 单位sRGB分量
-func iccXYZRGB(xyz [3]float64) [3]float64 {
-	m := iccD50ToLinearSRGB
-	table := srgbHighPrecTable()
-	return [3]float64{
-		srgbEncodeLinear(table, m[0]*xyz[0]+m[1]*xyz[1]+m[2]*xyz[2]),
-		srgbEncodeLinear(table, m[3]*xyz[0]+m[4]*xyz[1]+m[5]*xyz[2]),
-		srgbEncodeLinear(table, m[6]*xyz[0]+m[7]*xyz[1]+m[8]*xyz[2]),
-	}
 }
 
 // evaluate 按矩阵、输入表、多维线性插值和输出表求值

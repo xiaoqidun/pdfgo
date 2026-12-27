@@ -1706,7 +1706,11 @@ func computeCatmullRomHorizRow(ctx context.Context, dst [][4]float64, src image.
 				scratch.row8 = make([]byte, srcW*4)
 			}
 			row := scratch.row8[:srcW*4]
-			if s.writeRowRGBA8(row, y, false) {
+			okRow, err := s.writeRowRGBA8(ctx, row, y, false)
+			if err != nil {
+				return err
+			}
+			if okRow {
 				if cap(scratch.premul) < srcW*4 {
 					scratch.premul = make([]uint16, srcW*4)
 				}
@@ -2496,7 +2500,7 @@ func imageOpaqueContext(ctx context.Context, source image.Image) (bool, error) {
 	return true, ctx.Err()
 }
 
-// imageNRGBA64At 优先使用直接采样Interface，保留透明像素的隐藏颜色
+// imageNRGBA64At 优先使用直接采样接口，保留透明像素的隐藏颜色
 // 入参: source 图像, x 横向坐标, y 纵向坐标
 // 返回: color.NRGBA64 非预乘颜色
 func imageNRGBA64At(source image.Image, x, y int) color.NRGBA64 {
@@ -2709,9 +2713,16 @@ func newImageResampleRowReader(r *imageResample, channels int, allowNRGBA bool) 
 	return rr
 }
 
-// readGraySourceRow8 将任意灰度源图像的指定行批量读取为8位通道值
-// 入参: src 源灰度图像, dst 目标切片（长度不少于源宽）, sy 源行绝对坐标
-func readGraySourceRow8(src image.Image, dst []byte, sy int) {
+// readGraySourceRow8 将任意灰度源图像的指定行批量读取为8位通道值，JPX路径透传上下文并传播错误
+// 入参: ctx 取消上下文, src 源灰度图像, dst 目标切片（长度不少于源宽）, sy 源行绝对坐标
+// 返回: error 解码或取消错误
+func readGraySourceRow8(ctx context.Context, src image.Image, dst []byte, sy int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	b := src.Bounds()
 	w := b.Dx()
 	out := dst[:w]
@@ -2793,8 +2804,12 @@ func readGraySourceRow8(src image.Image, dst []byte, sy int) {
 			out[x] = uint8((v + 128) / 257)
 		}
 	case *jpxSampleImage:
-		if ok, err := s.readRowPacked8(context.Background(), out, sy, false, nil); err == nil && ok {
-			return
+		ok, err := s.readRowPacked8(ctx, out, sy, false, nil)
+		if err != nil {
+			return err
+		}
+		if ok {
+			return nil
 		}
 		for x := range w {
 			v := imageRGBA64At(s, b.Min.X+x, sy).R
@@ -2806,6 +2821,7 @@ func readGraySourceRow8(src image.Image, dst []byte, sy int) {
 			out[x] = uint8((uint32(v) + 128) / 257)
 		}
 	}
+	return nil
 }
 
 // imageBufferLimit 取得缓冲长度上限，WASM的线性内存范围独立于整数位宽
@@ -4750,7 +4766,7 @@ func (s *mappedGrayImage) Gray16At(x, y int) color.Gray16 {
 	return color.Gray16{Y: s.lookup[packedSample(line, int64(x-s.source.rect.Min.X), s.source.depth)]}
 }
 
-// NRGBA64At 直接读取非预乘颜色，避免逐像素颜色Interface转换
+// NRGBA64At 直接读取非预乘颜色，避免逐像素颜色接口转换
 // 入参: x 横向坐标, y 纵向坐标
 // 返回: color.NRGBA64 非预乘颜色
 func (s *mappedGrayImage) NRGBA64At(x, y int) color.NRGBA64 {
@@ -5078,11 +5094,18 @@ func (s *imageResample) RGBA64At(x, y int) color.RGBA64 {
 }
 
 // WriteAlphaRow8 批量输出重采样遮罩指定行的8位Alpha覆盖率，同尺寸直拷、异尺寸按行最近邻或双线性重采样
-// 入参: dst 目标字节切片（长度不少于目标宽）, y 输出行坐标, inverted 是否反相遮罩
-func (s *imageResample) WriteAlphaRow8(dst []byte, y int, inverted bool) {
+// 入参: ctx 取消上下文, dst 目标字节切片（长度不少于目标宽）, y 输出行坐标, inverted 是否反相遮罩
+// 返回: error 解码或取消错误
+func (s *imageResample) WriteAlphaRow8(ctx context.Context, dst []byte, y int, inverted bool) error {
 	dstW := s.bounds.Dx()
 	if dstW <= 0 || len(dst) < dstW {
-		return
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	out := dst[:dstW]
 	if y < s.bounds.Min.Y || y >= s.bounds.Max.Y {
@@ -5093,18 +5116,20 @@ func (s *imageResample) WriteAlphaRow8(dst []byte, y int, inverted bool) {
 		} else {
 			clear(out)
 		}
-		return
+		return nil
 	}
 	b := s.source.Bounds()
 	srcW, srcH := b.Dx(), b.Dy()
 	if b == s.bounds {
-		readGraySourceRow8(s.source, out, y)
+		if err := readGraySourceRow8(ctx, s.source, out, y); err != nil {
+			return err
+		}
 		if inverted {
 			for i, v := range out {
 				out[i] = ^v
 			}
 		}
-		return
+		return nil
 	}
 	syF := (float64(y-s.bounds.Min.Y)+.5)*float64(srcH)/float64(s.bounds.Dy()) - .5
 	var stackA, stackB [2048]byte
@@ -5117,7 +5142,9 @@ func (s *imageResample) WriteAlphaRow8(dst []byte, y int, inverted bool) {
 	scaleX := float64(srcW) / float64(dstW)
 	if !s.interpolate {
 		sy := b.Min.Y + min(srcH-1, max(0, int(math.Floor(syF+.5))))
-		readGraySourceRow8(s.source, row0, sy)
+		if err := readGraySourceRow8(ctx, s.source, row0, sy); err != nil {
+			return err
+		}
 		if inverted {
 			for x := range dstW {
 				sx := min(srcW-1, max(0, int(math.Floor((float64(x)+.5)*scaleX))))
@@ -5129,13 +5156,15 @@ func (s *imageResample) WriteAlphaRow8(dst []byte, y int, inverted bool) {
 				out[x] = row0[sx]
 			}
 		}
-		return
+		return nil
 	}
 	y0 := int(math.Floor(syF))
 	fy := syF - float64(y0)
 	sy0 := b.Min.Y + min(srcH-1, max(0, y0))
 	sy1 := b.Min.Y + min(srcH-1, max(0, y0+1))
-	readGraySourceRow8(s.source, row0, sy0)
+	if err := readGraySourceRow8(ctx, s.source, row0, sy0); err != nil {
+		return err
+	}
 	var row1 []byte
 	if sy1 == sy0 {
 		row1 = row0
@@ -5145,7 +5174,9 @@ func (s *imageResample) WriteAlphaRow8(dst []byte, y int, inverted bool) {
 		} else {
 			row1 = make([]byte, srcW)
 		}
-		readGraySourceRow8(s.source, row1, sy1)
+		if err := readGraySourceRow8(ctx, s.source, row1, sy1); err != nil {
+			return err
+		}
 	}
 	wy0, wy1 := 1-fy, fy
 	for x := range dstW {
@@ -5162,6 +5193,7 @@ func (s *imageResample) WriteAlphaRow8(dst []byte, y int, inverted bool) {
 		}
 		out[x] = a
 	}
+	return nil
 }
 
 // readSourceRow 按底层源图像具体类型整行提取8位1/3/4通道紧凑字节
@@ -5179,8 +5211,7 @@ func (rr *imageResampleRowReader) readSourceRow(ctx context.Context, dst []byte,
 				return nil
 			}
 		}
-		readGraySourceRow8(rr.rawSource, dst[:w], sy)
-		return nil
+		return readGraySourceRow8(ctx, rr.rawSource, dst[:w], sy)
 	case 3:
 		out := dst[:w*3]
 		switch s := rr.rawSource.(type) {

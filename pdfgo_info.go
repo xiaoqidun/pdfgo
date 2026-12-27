@@ -82,6 +82,190 @@ type outputIntentReadState struct {
 	profiles     map[Reference]outputIntentProfile
 }
 
+// isFatalReaderError 判断错误是否为不可恢复的读取、解密、认证、关闭或取消错误
+// 入参: err 待判定错误
+// 返回: bool 是否必须向上传递
+func isFatalReaderError(err error) bool {
+	var read *ReadError
+	var security *objectSecurityError
+	return errors.As(err, &read) || errors.As(err, &security) || errors.Is(err, ErrPassword) || errors.Is(err, ErrStreamLimitExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrClosed)
+}
+
+// ParseDate 解析PDF日期，省略字段使用标准默认值，接受Adobe规范的结尾时区引号
+// 入参: value 已解码的PDF日期字符串
+// 返回: time.Time 保留当地时间和时区的日期, error 日期语法或取值错误
+func ParseDate(value string) (time.Time, error) {
+	invalid := func() (time.Time, error) { return time.Time{}, fmt.Errorf("invalid PDF date") }
+	if !strings.HasPrefix(value, "D:") {
+		return invalid()
+	}
+	value = value[2:]
+	parts := [6]int{0, 1, 1, 0, 0, 0}
+	for i, length := range [6]int{4, 2, 2, 2, 2, 2} {
+		if i > 0 && (len(value) == 0 || value[0] == '+' || value[0] == '-' || value[0] == 'Z') {
+			break
+		}
+		if len(value) < length {
+			return invalid()
+		}
+		n := 0
+		for j := 0; j < length; j++ {
+			if value[j] < '0' || value[j] > '9' {
+				return invalid()
+			}
+			n = n*10 + int(value[j]-'0')
+		}
+		parts[i], value = n, value[length:]
+	}
+	location := time.UTC
+	if value != "" {
+		sign := value[0]
+		if sign != '+' && sign != '-' && sign != 'Z' {
+			return invalid()
+		}
+		value = value[1:]
+		hour, minute := 0, 0
+		if value != "" {
+			if len(value) < 2 || value[0] < '0' || value[0] > '9' || value[1] < '0' || value[1] > '9' {
+				return invalid()
+			}
+			hour, value = int(value[0]-'0')*10+int(value[1]-'0'), value[2:]
+			if value != "" {
+				if value[0] != '\'' {
+					return invalid()
+				}
+				value = value[1:]
+				if value != "" {
+					if len(value) == 3 && value[2] == '\'' {
+						value = value[:2]
+					}
+					if len(value) != 2 || value[0] < '0' || value[0] > '9' || value[1] < '0' || value[1] > '9' {
+						return invalid()
+					}
+					minute = int(value[0]-'0')*10 + int(value[1]-'0')
+				}
+			}
+		}
+		if hour > 23 || minute > 59 || sign == 'Z' && (hour != 0 || minute != 0) {
+			return invalid()
+		}
+		offset := hour*3600 + minute*60
+		if sign == '-' {
+			offset = -offset
+		}
+		if offset != 0 {
+			location = time.FixedZone("", offset)
+		}
+	}
+	date := time.Date(parts[0], time.Month(parts[1]), parts[2], parts[3], parts[4], parts[5], 0, location)
+	if date.Year() != parts[0] || int(date.Month()) != parts[1] || date.Day() != parts[2] || date.Hour() != parts[3] || date.Minute() != parts[4] || date.Second() != parts[5] {
+		return invalid()
+	}
+	return date, nil
+}
+
+// FormatDate 按ISO 32000-1日期语法将时间格式化为标准PDF日期字符串
+// 入参: value 待格式化时间（零值返回空字符串）
+// 返回: string PDF日期字符串
+func FormatDate(value time.Time) string {
+	if value.IsZero() {
+		return ""
+	}
+	_, offset := value.Zone()
+	base := "D:" + value.Format("20060102150405")
+	if offset == 0 {
+		return base + "Z"
+	}
+	sign := '+'
+	if offset < 0 {
+		sign = '-'
+		offset = -offset
+	}
+	return fmt.Sprintf("%s%c%02d'%02d'", base, sign, offset/3600, (offset%3600)/60)
+}
+
+// EncodeTextString 将Unicode文字编码为PDFDocEncoding或带字节序标记的UTF-16BE
+// 入参: value UTF-8文字
+// 返回: String PDF文本串, error 无效UTF-8编码
+func EncodeTextString(value string) (String, error) {
+	if !utf8.ValidString(value) {
+		return nil, fmt.Errorf("invalid UTF-8 text string")
+	}
+	ascii := true
+	for _, code := range []byte(value) {
+		if code < 0x20 && code != '\t' && code != '\n' && code != '\r' || code >= 0x7f {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return String(value), nil
+	}
+	result := String{0xfe, 0xff}
+	for _, unit := range utf16.Encode([]rune(value)) {
+		result = append(result, byte(unit>>8), byte(unit))
+	}
+	return result, nil
+}
+
+// DecodeTextString 按PDF标准表D.2及Unicode文本串编码读取文字
+// 入参: value PDF字符串
+// 返回: string Unicode文字, error 无效编码
+func DecodeTextString(value String) (string, error) {
+	data := []byte(value)
+	if bytes.HasPrefix(data, []byte{0xfe, 0xff}) {
+		if len(data) == 2 {
+			return "", nil
+		}
+		return unicodeBytes(data[2:])
+	}
+	if bytes.HasPrefix(data, []byte{0xff, 0xfe}) {
+		body := data[2:]
+		if len(body) == 0 {
+			return "", nil
+		}
+		if len(body)%2 != 0 {
+			return "", fmt.Errorf("invalid UTF-16 text string")
+		}
+		converted := make([]byte, len(body))
+		for i := 0; i < len(body); i += 2 {
+			converted[i], converted[i+1] = body[i+1], body[i]
+		}
+		return unicodeBytes(converted)
+	}
+	if bytes.HasPrefix(data, []byte{0xef, 0xbb, 0xbf}) {
+		if !utf8.Valid(data[3:]) {
+			return "", fmt.Errorf("invalid UTF-8 text string")
+		}
+		return string(data[3:]), nil
+	}
+	ascii := true
+	for _, code := range data {
+		if code < 0x20 && code != '\t' && code != '\n' && code != '\r' || code >= 0x7f {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return string(data), nil
+	}
+	runes := make([]rune, 0, len(data))
+	for _, code := range data {
+		if code < 0x18 && code != '\t' && code != '\n' && code != '\r' {
+			return "", fmt.Errorf("undefined PDFDocEncoding byte %02x", code)
+		}
+		if mapped, ok := pdfDocCharacters[code]; ok {
+			if mapped == 0 {
+				return "", fmt.Errorf("undefined PDFDocEncoding byte %02x", code)
+			}
+			runes = append(runes, mapped)
+		} else {
+			runes = append(runes, rune(code))
+		}
+	}
+	return string(runes), nil
+}
+
 // consumeProfile 累计输出意图ICC配置逻辑字节数，超过上限时返回超限错误
 // 入参: size 新增配置字节数
 // 返回: error 超限错误
@@ -351,15 +535,6 @@ func (r *Reader) Info() (DocumentInfo, error) {
 	return result, nil
 }
 
-// isFatalReaderError 判断错误是否为不可恢复的读取、解密、认证、关闭或取消错误
-// 入参: err 待判定错误
-// 返回: bool 是否必须向上传递
-func isFatalReaderError(err error) bool {
-	var read *ReadError
-	var security *objectSecurityError
-	return errors.As(err, &read) || errors.As(err, &security) || errors.Is(err, ErrPassword) || errors.Is(err, ErrStreamLimitExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrClosed)
-}
-
 // recoverAuxiliary 报告辅助信息错误，输入读取、解密、认证、关闭及取消错误继续传递
 // 入参: err 辅助信息错误
 // 返回: bool 是否已记录并允许继续
@@ -404,179 +579,4 @@ func (r *Reader) ReadMetadata(object Object) (*Stream, error) {
 		}
 	}
 	return stream, nil
-}
-
-// ParseDate 解析PDF日期，省略字段使用标准默认值，接受Adobe规范的结尾时区引号
-// 入参: value 已解码的PDF日期字符串
-// 返回: time.Time 保留当地时间和时区的日期, error 日期语法或取值错误
-func ParseDate(value string) (time.Time, error) {
-	invalid := func() (time.Time, error) { return time.Time{}, fmt.Errorf("invalid PDF date") }
-	if !strings.HasPrefix(value, "D:") {
-		return invalid()
-	}
-	value = value[2:]
-	parts := [6]int{0, 1, 1, 0, 0, 0}
-	for i, length := range [6]int{4, 2, 2, 2, 2, 2} {
-		if i > 0 && (len(value) == 0 || value[0] == '+' || value[0] == '-' || value[0] == 'Z') {
-			break
-		}
-		if len(value) < length {
-			return invalid()
-		}
-		n := 0
-		for j := 0; j < length; j++ {
-			if value[j] < '0' || value[j] > '9' {
-				return invalid()
-			}
-			n = n*10 + int(value[j]-'0')
-		}
-		parts[i], value = n, value[length:]
-	}
-	location := time.UTC
-	if value != "" {
-		sign := value[0]
-		if sign != '+' && sign != '-' && sign != 'Z' {
-			return invalid()
-		}
-		value = value[1:]
-		hour, minute := 0, 0
-		if value != "" {
-			if len(value) < 2 || value[0] < '0' || value[0] > '9' || value[1] < '0' || value[1] > '9' {
-				return invalid()
-			}
-			hour, value = int(value[0]-'0')*10+int(value[1]-'0'), value[2:]
-			if value != "" {
-				if value[0] != '\'' {
-					return invalid()
-				}
-				value = value[1:]
-				if value != "" {
-					if len(value) == 3 && value[2] == '\'' {
-						value = value[:2]
-					}
-					if len(value) != 2 || value[0] < '0' || value[0] > '9' || value[1] < '0' || value[1] > '9' {
-						return invalid()
-					}
-					minute = int(value[0]-'0')*10 + int(value[1]-'0')
-				}
-			}
-		}
-		if hour > 23 || minute > 59 || sign == 'Z' && (hour != 0 || minute != 0) {
-			return invalid()
-		}
-		offset := hour*3600 + minute*60
-		if sign == '-' {
-			offset = -offset
-		}
-		if offset != 0 {
-			location = time.FixedZone("", offset)
-		}
-	}
-	date := time.Date(parts[0], time.Month(parts[1]), parts[2], parts[3], parts[4], parts[5], 0, location)
-	if date.Year() != parts[0] || int(date.Month()) != parts[1] || date.Day() != parts[2] || date.Hour() != parts[3] || date.Minute() != parts[4] || date.Second() != parts[5] {
-		return invalid()
-	}
-	return date, nil
-}
-
-// FormatDate 按ISO 32000-1日期语法将时间格式化为标准PDF日期字符串
-// 入参: value 待格式化时间（零值返回空字符串）
-// 返回: string PDF日期字符串
-func FormatDate(value time.Time) string {
-	if value.IsZero() {
-		return ""
-	}
-	_, offset := value.Zone()
-	base := "D:" + value.Format("20060102150405")
-	if offset == 0 {
-		return base + "Z"
-	}
-	sign := '+'
-	if offset < 0 {
-		sign = '-'
-		offset = -offset
-	}
-	return fmt.Sprintf("%s%c%02d'%02d'", base, sign, offset/3600, (offset%3600)/60)
-}
-
-// EncodeTextString 将Unicode文字编码为PDFDocEncoding或带字节序标记的UTF-16BE
-// 入参: value UTF-8文字
-// 返回: String PDF文本串, error 无效UTF-8编码
-func EncodeTextString(value string) (String, error) {
-	if !utf8.ValidString(value) {
-		return nil, fmt.Errorf("invalid UTF-8 text string")
-	}
-	ascii := true
-	for _, code := range []byte(value) {
-		if code < 0x20 && code != '\t' && code != '\n' && code != '\r' || code >= 0x7f {
-			ascii = false
-			break
-		}
-	}
-	if ascii {
-		return String(value), nil
-	}
-	result := String{0xfe, 0xff}
-	for _, unit := range utf16.Encode([]rune(value)) {
-		result = append(result, byte(unit>>8), byte(unit))
-	}
-	return result, nil
-}
-
-// DecodeTextString 按PDF标准表D.2及Unicode文本串编码读取文字
-// 入参: value PDF字符串
-// 返回: string Unicode文字, error 无效编码
-func DecodeTextString(value String) (string, error) {
-	data := []byte(value)
-	if bytes.HasPrefix(data, []byte{0xfe, 0xff}) {
-		if len(data) == 2 {
-			return "", nil
-		}
-		return unicodeBytes(data[2:])
-	}
-	if bytes.HasPrefix(data, []byte{0xff, 0xfe}) {
-		body := data[2:]
-		if len(body) == 0 {
-			return "", nil
-		}
-		if len(body)%2 != 0 {
-			return "", fmt.Errorf("invalid UTF-16 text string")
-		}
-		converted := make([]byte, len(body))
-		for i := 0; i < len(body); i += 2 {
-			converted[i], converted[i+1] = body[i+1], body[i]
-		}
-		return unicodeBytes(converted)
-	}
-	if bytes.HasPrefix(data, []byte{0xef, 0xbb, 0xbf}) {
-		if !utf8.Valid(data[3:]) {
-			return "", fmt.Errorf("invalid UTF-8 text string")
-		}
-		return string(data[3:]), nil
-	}
-	ascii := true
-	for _, code := range data {
-		if code < 0x20 && code != '\t' && code != '\n' && code != '\r' || code >= 0x7f {
-			ascii = false
-			break
-		}
-	}
-	if ascii {
-		return string(data), nil
-	}
-	runes := make([]rune, 0, len(data))
-	for _, code := range data {
-		if code < 0x18 && code != '\t' && code != '\n' && code != '\r' {
-			return "", fmt.Errorf("undefined PDFDocEncoding byte %02x", code)
-		}
-		if mapped, ok := pdfDocCharacters[code]; ok {
-			if mapped == 0 {
-				return "", fmt.Errorf("undefined PDFDocEncoding byte %02x", code)
-			}
-			runes = append(runes, mapped)
-		} else {
-			runes = append(runes, rune(code))
-		}
-	}
-	return string(runes), nil
 }

@@ -1109,7 +1109,9 @@ func buildAES128Encryption(userPass, ownerPass []byte, perms uint32, encryptMeta
 		return nil, fmt.Errorf("owner password unsupported by AES-128 encryption; use AES-256 for Unicode passwords")
 	}
 	defer clear(oPass)
-	oDigest := md5.Sum(padPassword(oPass))
+	paddedO := padPassword(oPass)
+	oDigest := md5.Sum(paddedO)
+	clear(paddedO)
 	for range 50 {
 		oDigest = md5.Sum(oDigest[:])
 	}
@@ -1125,7 +1127,9 @@ func buildAES128Encryption(userPass, ownerPass []byte, perms uint32, encryptMeta
 		c.XORKeyStream(oEntry, oEntry)
 	}
 	h := md5.New()
-	h.Write(padPassword(uPass))
+	paddedU := padPassword(uPass)
+	h.Write(paddedU)
+	clear(paddedU)
 	h.Write(oEntry)
 	var pBytes [4]byte
 	binary.LittleEndian.PutUint32(pBytes[:], perms)
@@ -1135,9 +1139,11 @@ func buildAES128Encryption(userPass, ownerPass []byte, perms uint32, encryptMeta
 		h.Write([]byte{0xFF, 0xFF, 0xFF, 0xFF})
 	}
 	digest := h.Sum(nil)
+	defer clear(digest)
 	for range 50 {
 		sum := md5.Sum(digest[:16])
-		digest = sum[:]
+		copy(digest[:16], sum[:])
+		clear(sum[:])
 	}
 	fileKey := bytes.Clone(digest[:16])
 	h.Reset()
@@ -1197,42 +1203,67 @@ func buildAES128Encryption(userPass, ownerPass []byte, perms uint32, encryptMeta
 	}, nil
 }
 
-// stripLeadingCryptFilter 剥离流字典中来自旧加密方案的首层Crypt过滤器及对应参数，不修改调用方字典
-// 入参: dict 原始流字典
-// 返回: Dictionary 剥离后的流字典
-func stripLeadingCryptFilter(dict Dictionary) Dictionary {
+// stripLeadingCryptFilter 剥离流字典中来自旧加密方案的首层Crypt过滤器及对应参数，先解析间接引用且不修改调用方字典
+// 入参: r 可选阅读器用于解析间接Filter或DecodeParms引用, dict 原始流字典
+// 返回: Dictionary 剥离后的流字典, error 解析错误
+func stripLeadingCryptFilter(r *Reader, dict Dictionary) (Dictionary, error) {
 	if dict == nil {
-		return nil
+		return nil, nil
 	}
-	switch f := dict["Filter"].(type) {
+	resolveObj := func(obj Object) (Object, error) {
+		if r == nil || obj == nil {
+			return obj, nil
+		}
+		return r.Resolve(obj)
+	}
+	filterObj, err := resolveObj(dict["Filter"])
+	if err != nil {
+		return nil, err
+	}
+	switch f := filterObj.(type) {
 	case Name:
 		if f != Name("Crypt") {
-			return dict
+			return dict, nil
 		}
 		cloned := maps.Clone(dict)
 		delete(cloned, "Filter")
 		delete(cloned, "DecodeParms")
-		return cloned
+		return cloned, nil
 	case Array:
-		if len(f) == 0 || f[0] != Name("Crypt") {
-			return dict
+		if len(f) == 0 {
+			return dict, nil
+		}
+		first, err := resolveObj(f[0])
+		if err != nil {
+			return nil, err
+		}
+		if first != Name("Crypt") {
+			return dict, nil
 		}
 		cloned := maps.Clone(dict)
 		rest := f[1:]
 		if len(rest) == 0 {
 			delete(cloned, "Filter")
 			delete(cloned, "DecodeParms")
-			return cloned
+			return cloned, nil
 		}
 		if len(rest) == 1 {
 			cloned["Filter"] = rest[0]
 		} else {
 			cloned["Filter"] = slices.Clone(rest)
 		}
-		if parms, ok := cloned["DecodeParms"].(Array); ok && len(parms) > 1 {
+		parmsObj, err := resolveObj(dict["DecodeParms"])
+		if err != nil {
+			return nil, err
+		}
+		if parms, ok := parmsObj.(Array); ok && len(parms) > 1 {
 			rem := parms[1:]
 			if len(rest) == 1 {
-				if rem[0] == nil {
+				rem0, err := resolveObj(rem[0])
+				if err != nil {
+					return nil, err
+				}
+				if rem0 == nil {
 					delete(cloned, "DecodeParms")
 				} else {
 					cloned["DecodeParms"] = rem[0]
@@ -1243,9 +1274,9 @@ func stripLeadingCryptFilter(dict Dictionary) Dictionary {
 		} else {
 			delete(cloned, "DecodeParms")
 		}
-		return cloned
+		return cloned, nil
 	default:
-		return dict
+		return dict, nil
 	}
 }
 
@@ -1697,7 +1728,9 @@ func (r *Reader) openSecurity(password []byte, utf8Password bool) error {
 	s.info.Permissions = uint32(permissions)
 	n := int(length / 8)
 	key := s.authenticateUser(password, owner, user, id, n)
-	ownerKey := md5.Sum(padPassword(password))
+	paddedPass := padPassword(password)
+	ownerKey := md5.Sum(paddedPass)
+	clear(paddedPass)
 	if revision >= 3 {
 		for range 50 {
 			ownerKey = md5.Sum(ownerKey[:])
@@ -2098,7 +2131,9 @@ func (s *standardSecurity) encryptObjectStringsDepth(value Object, ref Reference
 // 返回: []byte 文件密钥，认证失败时为nil
 func (s *standardSecurity) authenticateUser(password, owner, user, id []byte, n int) []byte {
 	h := md5.New()
-	h.Write(padPassword(password))
+	padded := padPassword(password)
+	h.Write(padded)
+	clear(padded)
 	h.Write(owner)
 	var p [4]byte
 	binary.LittleEndian.PutUint32(p[:], s.info.Permissions)
@@ -2108,10 +2143,12 @@ func (s *standardSecurity) authenticateUser(password, owner, user, id []byte, n 
 		h.Write([]byte{255, 255, 255, 255})
 	}
 	digest := h.Sum(nil)
+	defer clear(digest)
 	if s.info.Revision >= 3 {
 		for range 50 {
 			sum := md5.Sum(digest[:n])
-			digest = sum[:]
+			copy(digest[:len(sum)], sum[:])
+			clear(sum[:])
 		}
 	}
 	key := bytes.Clone(digest[:n])

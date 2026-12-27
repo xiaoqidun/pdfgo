@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"strconv"
 	"sync"
@@ -320,8 +321,9 @@ type iccRefCacheEntry struct {
 	isV5  bool
 }
 
-// readerSharedCache 保存可跨Fork安全共享的字体、分片对象流及ICC配置缓存
+// readerSharedCache 保存可跨Fork安全共享的字体、分片对象流、ICC配置缓存及诊断回调互斥锁
 type readerSharedCache struct {
+	warnMu            sync.Mutex
 	fontMu            sync.RWMutex
 	fonts             map[fontCacheKey]*sharedFontNode
 	fontHand          *sharedFontNode
@@ -1329,7 +1331,7 @@ func (r *Reader) loadCrossReferences() error {
 			return fmt.Errorf("cyclic cross-reference chain")
 		}
 		visited[offset] = true
-		trailer, entries, actual, rebased, err := r.readXref(offset, maxXrefEntries-totalEntries, rebaseBase == 0)
+		trailer, entries, actual, rebased, err := r.readXref(offset, r.remainingXrefLimit(totalEntries), rebaseBase == 0)
 		if err != nil {
 			return err
 		}
@@ -1360,7 +1362,7 @@ func (r *Reader) loadCrossReferences() error {
 				return fmt.Errorf("cyclic hybrid cross-reference")
 			}
 			visited[int64(hybrid)] = true
-			_, supplement, err := r.readXrefStream(int64(hybrid), maxXrefEntries-totalEntries)
+			_, supplement, err := r.readXrefStream(int64(hybrid), r.remainingXrefLimit(totalEntries))
 			if err != nil {
 				return err
 			}
@@ -1433,7 +1435,7 @@ func (r *Reader) scanCrossReferences() (map[int64]xrefEntry, Dictionary, error) 
 		return r.recoveryIndex, r.Trailer, nil
 	}
 	r.recoveryTried = true
-	if r.size > readerRecoveryLimit {
+	if maxScan := r.recoveryScanLimit(); maxScan > 0 && r.size > maxScan {
 		return nil, nil, fmt.Errorf("cross-reference recovery scan limit exceeded")
 	}
 	index := map[int64]xrefEntry{}
@@ -1448,6 +1450,8 @@ func (r *Reader) scanCrossReferences() (map[int64]xrefEntry, Dictionary, error) 
 	var objectStreams []Reference
 	var catalog Reference
 	var offset, xrefEntries int64
+	entryLimit := r.recoveryEntryLimit()
+	tableTokenLimit := entryLimit * 5
 	for offset < r.size {
 		var token string
 		var ref Reference
@@ -1505,7 +1509,7 @@ func (r *Reader) scanCrossReferences() (map[int64]xrefEntry, Dictionary, error) 
 			break
 		}
 		if token == "xref" {
-			xrefTrailer, entries, xrefErr := r.readXrefAt(start, maxXrefEntries-xrefEntries)
+			xrefTrailer, entries, xrefErr := r.readXrefAt(start, r.remainingXrefLimit(xrefEntries))
 			if xrefErr != nil && !readerStructuralError(xrefErr) {
 				return nil, nil, xrefErr
 			}
@@ -1520,8 +1524,8 @@ func (r *Reader) scanCrossReferences() (map[int64]xrefEntry, Dictionary, error) 
 				}
 			}
 			tableStart := end
-			err := r.parseAt(tableStart, func(p *objectParser) error {
-				for count := 0; count < 1000000; count++ {
+			err := r.parseAtBuffered(tableStart, true, func(p *objectParser) error {
+				for count := int64(0); tableTokenLimit <= 0 || count < tableTokenLimit; count++ {
 					if p.pos >= 8192 {
 						p.compact()
 					}
@@ -1579,7 +1583,7 @@ func (r *Reader) scanCrossReferences() (map[int64]xrefEntry, Dictionary, error) 
 			}
 			continue
 		}
-		if seen[ref] || len(index) >= 1000000 {
+		if seen[ref] || (entryLimit > 0 && int64(len(index)) >= entryLimit) {
 			return nil, nil, fmt.Errorf("ambiguous or excessive recovery objects")
 		}
 		seen[ref] = true
@@ -1617,7 +1621,7 @@ func (r *Reader) scanCrossReferences() (map[int64]xrefEntry, Dictionary, error) 
 				}
 				end = next
 				if dict["Type"] == Name("XRef") {
-					_, entries, err := r.readXrefStream(start, maxXrefEntries-xrefEntries)
+					_, entries, err := r.readXrefStream(start, r.remainingXrefLimit(xrefEntries))
 					if err != nil {
 						if !readerStructuralError(err) {
 							return nil, nil, err
@@ -1697,7 +1701,10 @@ func (r *Reader) rebuildCompressedEntries(index map[int64]xrefEntry, trailer Dic
 	local.recoveryIndex, local.recoveryTried = index, true
 	clear(local.objectStreams[:])
 	candidates := map[int64]xrefEntry{}
-	remaining := int64(readerRecoveryLimit)
+	remaining := r.maxStreamBytes
+	if remaining == 0 {
+		remaining = defaultMaxStreamBytes
+	}
 	seen := map[Reference]bool{}
 	for _, ref := range containers {
 		entry := index[ref.Number]
@@ -1705,14 +1712,20 @@ func (r *Reader) rebuildCompressedEntries(index map[int64]xrefEntry, trailer Dic
 			continue
 		}
 		seen[ref] = true
-		if remaining <= 0 {
+		if remaining == 0 {
 			return fmt.Errorf("object stream recovery %w", ErrStreamLimitExceeded)
 		}
-		stream, err := local.readObjectStreamLimit(ref, remaining)
+		limitArg := remaining
+		if limitArg < 0 {
+			limitArg = 0
+		}
+		stream, err := local.readObjectStreamLimit(ref, limitArg)
 		if err != nil {
 			return err
 		}
-		remaining -= stream.bytes
+		if remaining > 0 {
+			remaining = max(0, remaining-stream.bytes)
+		}
 		for i, id := range stream.ids {
 			if _, exists := index[id]; exists {
 				continue
@@ -1736,6 +1749,7 @@ func (r *Reader) rebuildCompressedEntries(index map[int64]xrefEntry, trailer Dic
 func (r *Reader) recoveryLengths() (map[Reference]Integer, error) {
 	values := map[Reference]Integer{}
 	positions := map[Reference]int64{}
+	entryLimit := r.recoveryEntryLimit()
 	for offset := int64(0); offset < r.size; {
 		data, err := r.readRange(offset, min(int64(65536), r.size-offset))
 		if err != nil {
@@ -1757,7 +1771,7 @@ func (r *Reader) recoveryLengths() (map[Reference]Integer, error) {
 			}
 			ref := Reference{number, generation}
 			at := offset + int64(pos)
-			if len(positions) >= 1000000 {
+			if entryLimit > 0 && int64(len(positions)) >= entryLimit {
 				return nil, fmt.Errorf("stream length recovery candidate limit exceeded")
 			}
 			if previous, ok := positions[ref]; ok && previous != at {
@@ -1796,6 +1810,45 @@ func (r *Reader) parseAt(offset int64, parse func(*objectParser) error) error {
 	return r.parseAtBuffered(offset, false, parse)
 }
 
+// parseWindowLimit 按流上限配置计算单个对象或交叉引用表的解析窗口大小，负值与流式交叉引用读取不设硬封顶
+// 入参: avail 文件剩余可读字节数, streamBufio 是否启用滑动缓冲流式读取
+// 返回: int64 允许解析窗口字节数
+func (r *Reader) parseWindowLimit(avail int64, streamBufio bool) int64 {
+	if streamBufio || r.maxStreamBytes < 0 {
+		return avail
+	}
+	capLimit := max(int64(readerRecoveryLimit), r.maxStreamBytes)
+	return min(avail, capLimit)
+}
+
+// recoveryScanLimit 按流上限配置计算损坏文件全盘扫描上限，负值返回-1表示不限制
+// 返回: int64 最大允许扫描文件字节数（-1为不限）
+func (r *Reader) recoveryScanLimit() int64 {
+	if r.maxStreamBytes < 0 {
+		return -1
+	}
+	return max(int64(readerRecoveryLimit), r.maxStreamBytes)
+}
+
+// recoveryEntryLimit 按流上限配置返回交叉引用条目及损坏恢复对象数上限，配置MaxStreamBytes<0时返回0表示不限制
+// 返回: int64 最大条目数，0表示不限制
+func (r *Reader) recoveryEntryLimit() int64 {
+	if r.maxStreamBytes < 0 {
+		return 0
+	}
+	return maxXrefEntries
+}
+
+// remainingXrefLimit 计算剩余可加载交叉引用条目预算，不限制时返回平台最大有符号整数减去已加载数
+// 入参: loaded 已加载条目数
+// 返回: int64 剩余条目上限
+func (r *Reader) remainingXrefLimit(loaded int64) int64 {
+	if limit := r.recoveryEntryLimit(); limit > 0 {
+		return limit - loaded
+	}
+	return math.MaxInt64 - loaded
+}
+
 // parseAtBuffered 执行流式增量解析，常规路径池化状态与初始缓冲并直读ReaderAt，大区段启用32KiB池化bufio.Reader
 // 入参: offset 起始字节偏移, streamBufio 是否启用bufio流式预读, parse 解析回调
 // 返回: error 读取或解析错误
@@ -1803,7 +1856,7 @@ func (r *Reader) parseAtBuffered(offset int64, streamBufio bool, parse func(*obj
 	if offset < 0 || offset >= r.size {
 		return fmt.Errorf("object offset outside file")
 	}
-	remaining := min(r.size-offset, int64(readerRecoveryLimit))
+	remaining := r.parseWindowLimit(r.size-offset, streamBufio)
 	scratch := parseAtScratchPool.Get().(*parseAtScratch)
 	p := &scratch.parser
 	*p = objectParser{final: offset+remaining == r.size}
@@ -1855,7 +1908,7 @@ func (r *Reader) indirect(offset int64) (Reference, Object, error) {
 	if offset < 0 || offset >= r.size {
 		return Reference{}, nil, fmt.Errorf("object offset outside file")
 	}
-	remaining := min(r.size-offset, int64(readerRecoveryLimit))
+	remaining := r.parseWindowLimit(r.size-offset, false)
 	scratch := parseAtScratchPool.Get().(*parseAtScratch)
 	p := &scratch.parser
 	*p = objectParser{final: offset+remaining == r.size}
@@ -2055,7 +2108,16 @@ func (r *Reader) streamExtent(start, length int64, ref Reference) (int64, int64,
 	if r.warning == nil || !readerStructuralError(original) {
 		return 0, 0, -1, original
 	}
-	limit := min(r.size, start+(16<<20))
+	limit := r.size
+	if r.maxStreamBytes >= 0 {
+		scanCap := r.maxStreamBytes
+		if scanCap == 0 {
+			scanCap = defaultMaxStreamBytes
+		}
+		if scanCap < r.size-start {
+			limit = start + scanCap
+		}
+	}
 	base := start
 	var expected Reference
 	nextPosition := int64(1<<63 - 1)

@@ -182,6 +182,115 @@ func cloneThreeDNode(node ThreeDNode) ThreeDNode {
 	return node
 }
 
+// threeDArtworkMD5 分块计算三维模型解码数据的MD5摘要并响应取消
+// 入参: ctx 取消上下文, data 解码后的模型字节
+// 返回: [16]byte 校验和, error 哈希或取消错误
+func threeDArtworkMD5(ctx context.Context, data []byte) ([16]byte, error) {
+	var result [16]byte
+	hash := md5.New()
+	for len(data) != 0 {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		n := min(len(data), 1<<20)
+		if _, err := hash.Write(data[:n]); err != nil {
+			return result, err
+		}
+		data = data[n:]
+	}
+	copy(result[:], hash.Sum(nil))
+	return result, ctx.Err()
+}
+
+// threeDMeasurementTextBytes 计算三维测量对象中全部已解码文本字段的总字节数
+// 入参: m 三维测量参数
+// 返回: int64 文本总字节数
+func threeDMeasurementTextBytes(m ThreeDMeasurement) int64 {
+	total := int64(len(m.Name)) + int64(len(m.UserText))
+	for _, part := range m.Parts {
+		if part != nil {
+			total += int64(len(*part))
+		}
+	}
+	if m.Units != nil {
+		total += int64(len(*m.Units))
+	}
+	return total
+}
+
+// cloneThreeDMeasurement 复制三维测量对象中的指针字段并共享不可变字符串和源字典
+// 入参: m 源三维测量参数
+// 返回: ThreeDMeasurement 克隆后的三维测量参数
+func cloneThreeDMeasurement(m ThreeDMeasurement) ThreeDMeasurement {
+	if m.Plane != nil {
+		v := *m.Plane
+		m.Plane = &v
+	}
+	for i, anchor := range m.Anchors {
+		if anchor != nil {
+			v := *anchor
+			m.Anchors[i] = &v
+		}
+	}
+	for i, part := range m.Parts {
+		if part != nil {
+			v := *part
+			m.Parts[i] = &v
+		}
+	}
+	for i, dir := range m.Directions {
+		if dir != nil {
+			v := *dir
+			m.Directions[i] = &v
+		}
+	}
+	if m.TextX != nil {
+		v := *m.TextX
+		m.TextX = &v
+	}
+	if m.TextY != nil {
+		v := *m.TextY
+		m.TextY = &v
+	}
+	if m.TextBox != nil {
+		v := *m.TextBox
+		m.TextBox = &v
+	}
+	if m.Value != nil {
+		v := *m.Value
+		m.Value = &v
+	}
+	if m.Units != nil {
+		v := *m.Units
+		m.Units = &v
+	}
+	return m
+}
+
+// threeDBinding 计算视口或注解区域的绑定倍率
+// 入参: binding 绑定方式, box 目标区域
+// 返回: float64 倍率, error 方式或尺寸错误
+func threeDBinding(binding Name, box Rectangle) (float64, error) {
+	if binding == "Absolute" {
+		return 1, nil
+	}
+	w, h := box.XMax-box.XMin, box.YMax-box.YMin
+	if math.IsNaN(w) || math.IsNaN(h) || math.IsInf(w, 0) || math.IsInf(h, 0) || w <= 0 || h <= 0 {
+		return 0, fmt.Errorf("invalid 3D binding dimensions")
+	}
+	switch binding {
+	case "W":
+		return w, nil
+	case "H":
+		return h, nil
+	case "Min":
+		return min(w, h), nil
+	case "Max":
+		return max(w, h), nil
+	}
+	return 0, fmt.Errorf("invalid 3D binding")
+}
+
 // ReadThreeDPresentation 按PDF标准表304及表308读取生效的视图内容，不执行脚本
 // 入参: object 视图字典或引用
 // 返回: ThreeDPresentation 呈现参数, error 类型、引用或超限错误
@@ -787,26 +896,6 @@ func (r *Reader) ThreeDArtworkChecksum(ctx context.Context, stream *Stream) ([16
 	return threeDArtworkMD5(ctx, data)
 }
 
-// threeDArtworkMD5 分块计算三维模型解码数据的MD5摘要并响应取消
-// 入参: ctx 取消上下文, data 解码后的模型字节
-// 返回: [16]byte 校验和, error 哈希或取消错误
-func threeDArtworkMD5(ctx context.Context, data []byte) ([16]byte, error) {
-	var result [16]byte
-	hash := md5.New()
-	for len(data) != 0 {
-		if err := ctx.Err(); err != nil {
-			return result, err
-		}
-		n := min(len(data), 1<<20)
-		if _, err := hash.Write(data[:n]); err != nil {
-			return result, err
-		}
-		data = data[n:]
-	}
-	copy(result[:], hash.Sum(nil))
-	return result, ctx.Err()
-}
-
 // MatchesView 比较同一Reader内的视图对象身份，优先按引用核对缓存字典且不合并参数相同的不同视图
 // 入参: view 当前选定视图
 // 返回: bool 是否为绑定视图
@@ -984,71 +1073,6 @@ func (r *Reader) threeDAnnotationNames(ctx context.Context, annotations []Annota
 		names[name] = append(names[name], annotation)
 	}
 	return names, nil
-}
-
-// threeDMeasurementTextBytes 计算三维测量对象中全部已解码文本字段的总字节数
-// 入参: m 三维测量参数
-// 返回: int64 文本总字节数
-func threeDMeasurementTextBytes(m ThreeDMeasurement) int64 {
-	total := int64(len(m.Name)) + int64(len(m.UserText))
-	for _, part := range m.Parts {
-		if part != nil {
-			total += int64(len(*part))
-		}
-	}
-	if m.Units != nil {
-		total += int64(len(*m.Units))
-	}
-	return total
-}
-
-// cloneThreeDMeasurement 复制三维测量对象中的指针字段并共享不可变字符串和源字典
-// 入参: m 源三维测量参数
-// 返回: ThreeDMeasurement 克隆后的三维测量参数
-func cloneThreeDMeasurement(m ThreeDMeasurement) ThreeDMeasurement {
-	if m.Plane != nil {
-		v := *m.Plane
-		m.Plane = &v
-	}
-	for i, anchor := range m.Anchors {
-		if anchor != nil {
-			v := *anchor
-			m.Anchors[i] = &v
-		}
-	}
-	for i, part := range m.Parts {
-		if part != nil {
-			v := *part
-			m.Parts[i] = &v
-		}
-	}
-	for i, dir := range m.Directions {
-		if dir != nil {
-			v := *dir
-			m.Directions[i] = &v
-		}
-	}
-	if m.TextX != nil {
-		v := *m.TextX
-		m.TextX = &v
-	}
-	if m.TextY != nil {
-		v := *m.TextY
-		m.TextY = &v
-	}
-	if m.TextBox != nil {
-		v := *m.TextBox
-		m.TextBox = &v
-	}
-	if m.Value != nil {
-		v := *m.Value
-		m.Value = &v
-	}
-	if m.Units != nil {
-		v := *m.Units
-		m.Units = &v
-	}
-	return m
 }
 
 // ReadThreeDMeasurements 读取视图的MA数组，取消或解析失败时不返回部分结果
@@ -1555,30 +1579,6 @@ func (r *Reader) readThreeDNode(ctx context.Context, object Object, budget *text
 		result.Matrix = &matrix
 	}
 	return result, ctx.Err()
-}
-
-// threeDBinding 计算视口或注解区域的绑定倍率
-// 入参: binding 绑定方式, box 目标区域
-// 返回: float64 倍率, error 方式或尺寸错误
-func threeDBinding(binding Name, box Rectangle) (float64, error) {
-	if binding == "Absolute" {
-		return 1, nil
-	}
-	w, h := box.XMax-box.XMin, box.YMax-box.YMin
-	if math.IsNaN(w) || math.IsNaN(h) || math.IsInf(w, 0) || math.IsInf(h, 0) || w <= 0 || h <= 0 {
-		return 0, fmt.Errorf("invalid 3D binding dimensions")
-	}
-	switch binding {
-	case "W":
-		return w, nil
-	case "H":
-		return h, nil
-	case "Min":
-		return min(w, h), nil
-	case "Max":
-		return max(w, h), nil
-	}
-	return 0, fmt.Errorf("invalid 3D binding")
 }
 
 // ScaleFactor 按PDF标准表305计算投影倍率，不按模型包围盒重新适配

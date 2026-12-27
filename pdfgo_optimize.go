@@ -2132,6 +2132,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 			wr := r.workerReader(sharedWarning)
 			go func() {
 				defer wg.Done()
+				defer wr.clearSecurityKey()
 				for job := range taskCh {
 					wr.executeStreamJob(workCtx, job)
 					if job.err != nil {
@@ -2547,6 +2548,13 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		return report, err
 	}
 	return report, progress("write", len(refs), len(refs))
+}
+
+// clearSecurityKey 安全擦除工作阅读器克隆的文件加密主密钥
+func (r *Reader) clearSecurityKey() {
+	if r != nil && r.security != nil {
+		clear(r.security.key)
+	}
 }
 
 // workerReader 创建共享底层数据与安全缓存的工作阅读器副本，共享无锁xref快照并固定解码并发为1以防竞态与过度订阅
@@ -3859,7 +3867,10 @@ func (w *pdfOutput) appendObject(value Object, ref Reference, depth int, encrypt
 			var name Name
 			var err error
 			if w.reencrypt {
-				dict = stripLeadingCryptFilter(dict)
+				dict, err = stripLeadingCryptFilter(w.reader, dict)
+				if err != nil {
+					return err
+				}
 				if dict["F"] != nil || (streamType == Name("Metadata") && !w.security.encryptMetadata) {
 					name = "Identity"
 				} else {

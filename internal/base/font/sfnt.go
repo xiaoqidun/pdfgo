@@ -679,24 +679,6 @@ func selectCmapSubtable(cmap []byte) ([]byte, bool) {
 	return best, symbolic
 }
 
-// lookupRune 在cmap子表中查找Unicode码点对应的字形编号
-// 入参: r Unicode码点
-// 返回: uint16 字形编号, bool 是否找到非零字形
-func (s *sfntFace) lookupRune(r rune) (uint16, bool) {
-	if len(s.cmap) < 4 || r < 0 {
-		return 0, false
-	}
-	if gid, ok := lookupCmapSubtable(s.cmap, uint32(r)); ok && gid != 0 && (s.numGlyphs <= 0 || int(gid) < s.numGlyphs) {
-		return gid, true
-	}
-	if s.cmapSymbolic && r <= 0xFF {
-		if gid, ok := lookupCmapSubtable(s.cmap, 0xF000+uint32(r)); ok && gid != 0 && (s.numGlyphs <= 0 || int(gid) < s.numGlyphs) {
-			return gid, true
-		}
-	}
-	return 0, false
-}
-
 // lookupCmapSubtable 按cmap子表格式0/4/6/12查找码点
 // 入参: sub 子表字节, code Unicode码点
 // 返回: uint16 字形编号, bool 是否命中
@@ -792,92 +774,6 @@ func lookupCmapSubtable(sub []byte, code uint32) (uint16, bool) {
 		}
 	}
 	return 0, false
-}
-
-// lookupName 从post表按字形名称查找字形编号
-// 入参: name 字形名称
-// 返回: uint16 字形编号, bool 是否存在
-func (s *sfntFace) lookupName(name string) (uint16, bool) {
-	if s.postNames == nil {
-		return 0, false
-	}
-	gid, ok := s.postNames[name]
-	return gid, ok
-}
-
-// advance 查询hmtx表中的字形前进宽度（设计单位）
-// 入参: gid 字形编号
-// 返回: float64 宽度, bool 是否有效
-func (s *sfntFace) advance(gid uint16) (float64, bool) {
-	if len(s.hmtx) < 4 || s.numHMetrics <= 0 {
-		return 0, false
-	}
-	idx := int(gid)
-	if idx >= s.numHMetrics {
-		idx = s.numHMetrics - 1
-	}
-	if idx*4+2 > len(s.hmtx) {
-		return 0, false
-	}
-	return float64(binary.BigEndian.Uint16(s.hmtx[idx*4:])), true
-}
-
-// outline 解码TrueType字形轮廓并按字体矩阵变换到1-EM空间
-// 入参: gid 字形编号, mat 字体矩阵
-// 返回: gfxgo.Path 矢量轮廓, error 解码错误
-func (s *sfntFace) outline(gid uint16, mat [6]float64) (gfxgo.Path, error) {
-	var pb gfxgo.PathBuilder
-	var budget ttBudget
-	if err := s.appendGlyph(&pb, gid, [6]float64{1, 0, 0, 1, 0, 0}, mat, 0, &budget); err != nil {
-		return gfxgo.Path{}, err
-	}
-	return pb.Build(), nil
-}
-
-// hasActive 判断字形编号是否已在当前递归调用链中
-// 入参: gid 字形编号
-// 返回: bool 是否存在循环引用
-func (b *ttBudget) hasActive(gid uint16) bool {
-	for i := 0; i < b.activeLen; i++ {
-		if b.active[i] == gid {
-			return true
-		}
-	}
-	return false
-}
-
-// appendGlyph 递归展开简单或复合TrueType字形到PathBuilder
-// 入参: pb 路径构造器, gid 字形编号, compMat 组件局部矩阵, fontMat 字体矩阵, depth 递归深度, budget 资源预算
-// 返回: error 解码错误
-func (s *sfntFace) appendGlyph(pb *gfxgo.PathBuilder, gid uint16, compMat, fontMat [6]float64, depth int, budget *ttBudget) error {
-	if depth >= ttMaxDepth || budget.hasActive(gid) {
-		return nil
-	}
-	if int(gid)+1 >= len(s.loca) {
-		return nil
-	}
-	start := s.loca[gid]
-	end := s.loca[gid+1]
-	if end <= start || uint64(end) > uint64(len(s.glyf)) || end-start < 10 {
-		return nil
-	}
-	raw := s.glyf[start:end]
-	numContours := int(int16(binary.BigEndian.Uint16(raw[0:2])))
-	if numContours == 0 {
-		return nil
-	}
-	if numContours > 0 {
-		pts, endPts, err := decodeSimpleGlyph(raw, numContours, budget)
-		if err != nil {
-			return err
-		}
-		emitTrueTypeContours(pb, pts, endPts, compMat, fontMat)
-		return nil
-	}
-	budget.active[budget.activeLen] = gid
-	budget.activeLen++
-	defer func() { budget.activeLen-- }()
-	return s.decodeCompositeGlyph(pb, raw[10:], compMat, fontMat, depth, budget)
 }
 
 // decodeSimpleGlyph 解码单个TrueType简单字形的点列和轮廓终点索引
@@ -985,89 +881,6 @@ func decodeSimpleGlyph(raw []byte, numContours int, budget *ttBudget) ([]ttPoint
 		pts[i].y = curY
 	}
 	return pts, endPts, nil
-}
-
-// decodeCompositeGlyph 解码TrueType复合字形并递归绘制子组件
-// 入参: pb 路径构造器, raw 组件数据区, parentMat 父组件矩阵, fontMat 字体矩阵, depth 递归深度, budget 资源预算
-// 返回: error 解码错误
-func (s *sfntFace) decodeCompositeGlyph(pb *gfxgo.PathBuilder, raw []byte, parentMat, fontMat [6]float64, depth int, budget *ttBudget) error {
-	pos := 0
-	for {
-		if pos+4 > len(raw) {
-			return nil
-		}
-		budget.components++
-		if budget.components > ttMaxComponents {
-			return fmt.Errorf("TrueType component limit exceeded")
-		}
-		flags := binary.BigEndian.Uint16(raw[pos:])
-		subGID := binary.BigEndian.Uint16(raw[pos+2:])
-		pos += 4
-		var arg1, arg2 int
-		if flags&0x0001 != 0 {
-			if pos+4 > len(raw) {
-				return nil
-			}
-			arg1 = int(int16(binary.BigEndian.Uint16(raw[pos:])))
-			arg2 = int(int16(binary.BigEndian.Uint16(raw[pos+2:])))
-			pos += 4
-		} else {
-			if pos+2 > len(raw) {
-				return nil
-			}
-			if flags&0x0002 != 0 {
-				arg1 = int(int8(raw[pos]))
-				arg2 = int(int8(raw[pos+1]))
-			} else {
-				arg1 = int(raw[pos])
-				arg2 = int(raw[pos+1])
-			}
-			pos += 2
-		}
-		m := [6]float64{1, 0, 0, 1, 0, 0}
-		if flags&0x0002 != 0 {
-			m[4] = float64(arg1)
-			m[5] = float64(arg2)
-		}
-		switch {
-		case flags&0x0008 != 0:
-			if pos+2 > len(raw) {
-				return nil
-			}
-			sc := float64(int16(binary.BigEndian.Uint16(raw[pos:]))) / 16384.0
-			pos += 2
-			m[0], m[3] = sc, sc
-		case flags&0x0040 != 0:
-			if pos+4 > len(raw) {
-				return nil
-			}
-			m[0] = float64(int16(binary.BigEndian.Uint16(raw[pos:]))) / 16384.0
-			m[3] = float64(int16(binary.BigEndian.Uint16(raw[pos+2:]))) / 16384.0
-			pos += 4
-		case flags&0x0080 != 0:
-			if pos+8 > len(raw) {
-				return nil
-			}
-			m[0] = float64(int16(binary.BigEndian.Uint16(raw[pos:]))) / 16384.0
-			m[1] = float64(int16(binary.BigEndian.Uint16(raw[pos+2:]))) / 16384.0
-			m[2] = float64(int16(binary.BigEndian.Uint16(raw[pos+4:]))) / 16384.0
-			m[3] = float64(int16(binary.BigEndian.Uint16(raw[pos+6:]))) / 16384.0
-			pos += 8
-		}
-		if flags&0x0800 != 0 && flags&0x0002 != 0 {
-			tx, ty := m[4], m[5]
-			m[4] = m[0]*tx + m[2]*ty
-			m[5] = m[1]*tx + m[3]*ty
-		}
-		combined := mulAffine(parentMat, m)
-		if err := s.appendGlyph(pb, subGID, combined, fontMat, depth+1, budget); err != nil {
-			return err
-		}
-		if flags&0x0020 == 0 {
-			break
-		}
-	}
-	return nil
 }
 
 // mulAffine 计算两个2x3仿射矩阵的乘积a*b
@@ -1299,4 +1112,191 @@ func runeToGlyphName(r rune) string {
 		}
 	}
 	return ""
+}
+
+// lookupRune 在cmap子表中查找Unicode码点对应的字形编号
+// 入参: r Unicode码点
+// 返回: uint16 字形编号, bool 是否找到非零字形
+func (s *sfntFace) lookupRune(r rune) (uint16, bool) {
+	if len(s.cmap) < 4 || r < 0 {
+		return 0, false
+	}
+	if gid, ok := lookupCmapSubtable(s.cmap, uint32(r)); ok && gid != 0 && (s.numGlyphs <= 0 || int(gid) < s.numGlyphs) {
+		return gid, true
+	}
+	if s.cmapSymbolic && r <= 0xFF {
+		if gid, ok := lookupCmapSubtable(s.cmap, 0xF000+uint32(r)); ok && gid != 0 && (s.numGlyphs <= 0 || int(gid) < s.numGlyphs) {
+			return gid, true
+		}
+	}
+	return 0, false
+}
+
+// lookupName 从post表按字形名称查找字形编号
+// 入参: name 字形名称
+// 返回: uint16 字形编号, bool 是否存在
+func (s *sfntFace) lookupName(name string) (uint16, bool) {
+	if s.postNames == nil {
+		return 0, false
+	}
+	gid, ok := s.postNames[name]
+	return gid, ok
+}
+
+// advance 查询hmtx表中的字形前进宽度（设计单位）
+// 入参: gid 字形编号
+// 返回: float64 宽度, bool 是否有效
+func (s *sfntFace) advance(gid uint16) (float64, bool) {
+	if len(s.hmtx) < 4 || s.numHMetrics <= 0 {
+		return 0, false
+	}
+	idx := int(gid)
+	if idx >= s.numHMetrics {
+		idx = s.numHMetrics - 1
+	}
+	if idx*4+2 > len(s.hmtx) {
+		return 0, false
+	}
+	return float64(binary.BigEndian.Uint16(s.hmtx[idx*4:])), true
+}
+
+// outline 解码TrueType字形轮廓并按字体矩阵变换到1-EM空间
+// 入参: gid 字形编号, mat 字体矩阵
+// 返回: gfxgo.Path 矢量轮廓, error 解码错误
+func (s *sfntFace) outline(gid uint16, mat [6]float64) (gfxgo.Path, error) {
+	var pb gfxgo.PathBuilder
+	var budget ttBudget
+	if err := s.appendGlyph(&pb, gid, [6]float64{1, 0, 0, 1, 0, 0}, mat, 0, &budget); err != nil {
+		return gfxgo.Path{}, err
+	}
+	return pb.Build(), nil
+}
+
+// hasActive 判断字形编号是否已在当前递归调用链中
+// 入参: gid 字形编号
+// 返回: bool 是否存在循环引用
+func (b *ttBudget) hasActive(gid uint16) bool {
+	for i := 0; i < b.activeLen; i++ {
+		if b.active[i] == gid {
+			return true
+		}
+	}
+	return false
+}
+
+// appendGlyph 递归展开简单或复合TrueType字形到PathBuilder
+// 入参: pb 路径构造器, gid 字形编号, compMat 组件局部矩阵, fontMat 字体矩阵, depth 递归深度, budget 资源预算
+// 返回: error 解码错误
+func (s *sfntFace) appendGlyph(pb *gfxgo.PathBuilder, gid uint16, compMat, fontMat [6]float64, depth int, budget *ttBudget) error {
+	if depth >= ttMaxDepth || budget.hasActive(gid) {
+		return nil
+	}
+	if int(gid)+1 >= len(s.loca) {
+		return nil
+	}
+	start := s.loca[gid]
+	end := s.loca[gid+1]
+	if end <= start || uint64(end) > uint64(len(s.glyf)) || end-start < 10 {
+		return nil
+	}
+	raw := s.glyf[start:end]
+	numContours := int(int16(binary.BigEndian.Uint16(raw[0:2])))
+	if numContours == 0 {
+		return nil
+	}
+	if numContours > 0 {
+		pts, endPts, err := decodeSimpleGlyph(raw, numContours, budget)
+		if err != nil {
+			return err
+		}
+		emitTrueTypeContours(pb, pts, endPts, compMat, fontMat)
+		return nil
+	}
+	budget.active[budget.activeLen] = gid
+	budget.activeLen++
+	defer func() { budget.activeLen-- }()
+	return s.decodeCompositeGlyph(pb, raw[10:], compMat, fontMat, depth, budget)
+}
+
+// decodeCompositeGlyph 解码TrueType复合字形并递归绘制子组件
+// 入参: pb 路径构造器, raw 组件数据区, parentMat 父组件矩阵, fontMat 字体矩阵, depth 递归深度, budget 资源预算
+// 返回: error 解码错误
+func (s *sfntFace) decodeCompositeGlyph(pb *gfxgo.PathBuilder, raw []byte, parentMat, fontMat [6]float64, depth int, budget *ttBudget) error {
+	pos := 0
+	for {
+		if pos+4 > len(raw) {
+			return nil
+		}
+		budget.components++
+		if budget.components > ttMaxComponents {
+			return fmt.Errorf("TrueType component limit exceeded")
+		}
+		flags := binary.BigEndian.Uint16(raw[pos:])
+		subGID := binary.BigEndian.Uint16(raw[pos+2:])
+		pos += 4
+		var arg1, arg2 int
+		if flags&0x0001 != 0 {
+			if pos+4 > len(raw) {
+				return nil
+			}
+			arg1 = int(int16(binary.BigEndian.Uint16(raw[pos:])))
+			arg2 = int(int16(binary.BigEndian.Uint16(raw[pos+2:])))
+			pos += 4
+		} else {
+			if pos+2 > len(raw) {
+				return nil
+			}
+			if flags&0x0002 != 0 {
+				arg1 = int(int8(raw[pos]))
+				arg2 = int(int8(raw[pos+1]))
+			} else {
+				arg1 = int(raw[pos])
+				arg2 = int(raw[pos+1])
+			}
+			pos += 2
+		}
+		m := [6]float64{1, 0, 0, 1, 0, 0}
+		if flags&0x0002 != 0 {
+			m[4] = float64(arg1)
+			m[5] = float64(arg2)
+		}
+		switch {
+		case flags&0x0008 != 0:
+			if pos+2 > len(raw) {
+				return nil
+			}
+			sc := float64(int16(binary.BigEndian.Uint16(raw[pos:]))) / 16384.0
+			pos += 2
+			m[0], m[3] = sc, sc
+		case flags&0x0040 != 0:
+			if pos+4 > len(raw) {
+				return nil
+			}
+			m[0] = float64(int16(binary.BigEndian.Uint16(raw[pos:]))) / 16384.0
+			m[3] = float64(int16(binary.BigEndian.Uint16(raw[pos+2:]))) / 16384.0
+			pos += 4
+		case flags&0x0080 != 0:
+			if pos+8 > len(raw) {
+				return nil
+			}
+			m[0] = float64(int16(binary.BigEndian.Uint16(raw[pos:]))) / 16384.0
+			m[1] = float64(int16(binary.BigEndian.Uint16(raw[pos+2:]))) / 16384.0
+			m[2] = float64(int16(binary.BigEndian.Uint16(raw[pos+4:]))) / 16384.0
+			m[3] = float64(int16(binary.BigEndian.Uint16(raw[pos+6:]))) / 16384.0
+			pos += 8
+		}
+		if flags&0x0800 != 0 && flags&0x0002 != 0 {
+			tx, ty := m[4], m[5]
+			m[4] = m[0]*tx + m[2]*ty
+			m[5] = m[1]*tx + m[3]*ty
+		}
+		combined := mulAffine(parentMat, m)
+		if err := s.appendGlyph(pb, subGID, combined, fontMat, depth+1, budget); err != nil {
+			return err
+		}
+		if flags&0x0020 == 0 {
+			break
+		}
+	}
+	return nil
 }

@@ -28,7 +28,7 @@ import (
 	"strings"
 )
 
-// contentArgKind 表示内容流值类型操作数的具体类型，消除数值、名称、字节串与TJ数组的Interface装箱
+// contentArgKind 表示内容流值类型操作数的具体类型，消除数值、名称、字节串与TJ数组的接口装箱
 const (
 	contentArgObj uint8 = iota
 	contentArgInt
@@ -98,7 +98,7 @@ func WalkOperations(ctx context.Context, data []byte, visit func(Operation) erro
 	return walkOperations(ctx, data, visit, nil, nil, false)
 }
 
-// contentArgsNumbersInto 将值类型操作数切片批量提取至目标float64切片，零堆分配与Interface拆箱
+// contentArgsNumbersInto 将值类型操作数切片批量提取至目标float64切片，零堆分配与接口拆箱
 // 入参: args 值类型操作数切片, dst 目标数值切片
 // 返回: error 数量不匹配或非数字错误
 func contentArgsNumbersInto(args []contentArg, dst []float64) error {
@@ -127,7 +127,7 @@ func contentArgsNumbersInto(args []contentArg, dst []float64) error {
 	return nil
 }
 
-// contentArgFromObject 将Object Interface转换为值类型操作数
+// contentArgFromObject 将Object接口转换为值类型操作数
 // 入参: obj PDF对象
 // 返回: contentArg 值类型操作数
 func contentArgFromObject(obj Object) contentArg {
@@ -1479,7 +1479,7 @@ func inlineJPEGLength(ctx context.Context, data []byte) (int, error) {
 	return 0, io.ErrUnexpectedEOF
 }
 
-// toObject 将值类型操作数按需转换为Object Interface，仅在公开API或复杂操作符路径使用
+// toObject 将值类型操作数按需转换为Object接口，仅在公开API或复杂操作符路径使用
 // 返回: Object PDF对象
 func (a contentArg) toObject() Object {
 	switch a.kind {
@@ -1516,7 +1516,7 @@ func (a contentArg) toObject() Object {
 	}
 }
 
-// asBytes 从值类型操作数提取原始字符串字节切片，零Interface拆箱
+// asBytes 从值类型操作数提取原始字符串字节切片，零接口拆箱
 // 返回: []byte 字节切片, bool 是否为字符串类型
 func (a contentArg) asBytes() ([]byte, bool) {
 	if a.kind == contentArgBytes {
@@ -1529,7 +1529,7 @@ func (a contentArg) asBytes() ([]byte, bool) {
 	return nil, false
 }
 
-// number 从值类型操作数读取有限浮点数，零Interface拆箱
+// number 从值类型操作数读取有限浮点数，零接口拆箱
 // 返回: float64 有限数值, error 非数字或非有限错误
 func (a contentArg) number() (float64, error) {
 	switch a.kind {
@@ -1547,7 +1547,7 @@ func (a contentArg) number() (float64, error) {
 	}
 }
 
-// asName 从值类型操作数提取Name对象，零Interface拆箱
+// asName 从值类型操作数提取Name对象，零接口拆箱
 // 返回: Name 名称, bool 是否为名称类型
 func (a contentArg) asName() (Name, bool) {
 	if a.kind == contentArgName {

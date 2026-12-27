@@ -980,6 +980,9 @@ func formStateHash(s *graphicsState, blending *ColorSpace) uint64 {
 			mix(uint64(blending.Model[i]))
 		}
 	}
+	if ex.colorConversion.BlackGeneration != nil || ex.colorConversion.UndercolorRemoval != nil {
+		return 0
+	}
 	if h == 0 {
 		return 1
 	}
@@ -2273,7 +2276,7 @@ func (p *pageInterpreter) numArg6(opName string, a []contentArg, offset int64) (
 	return out, true, nil
 }
 
-// operationArgs 直接消费值类型操作数栈执行内容操作，热路径零Interface装箱与零栈逃逸
+// operationArgs 直接消费值类型操作数栈执行内容操作，热路径零接口装箱与零栈逃逸
 // 入参: opName 操作符名称, a 值类型操作数切片, offset 流字节偏移
 // 返回: error 错误信息
 func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset int64) error {

@@ -105,37 +105,6 @@ type TransferFunction struct {
 	cachedLUT atomic.Pointer[transferLUT]
 }
 
-// rgbLUT 无锁懒构建并复用256x3不可变RGB查找表，消除重复求值
-// 返回: *transferLUT 只读查找表指针
-func (f *TransferFunction) rgbLUT() *transferLUT {
-	if cached := f.cachedLUT.Load(); cached != nil {
-		return cached
-	}
-	built := new(transferLUT)
-	for i := range 256 {
-		v := float64(i) / 255.0
-		if out, err := f.Evaluate(v, 0); err == nil {
-			built.r[i] = uint8(math.Round(clampUnit(out) * 255))
-		} else {
-			built.r[i] = uint8(i)
-		}
-		if out, err := f.Evaluate(v, 1); err == nil {
-			built.g[i] = uint8(math.Round(clampUnit(out) * 255))
-		} else {
-			built.g[i] = uint8(i)
-		}
-		if out, err := f.Evaluate(v, 2); err == nil {
-			built.b[i] = uint8(math.Round(clampUnit(out) * 255))
-		} else {
-			built.b[i] = uint8(i)
-		}
-	}
-	if f.cachedLUT.CompareAndSwap(nil, built) {
-		return built
-	}
-	return f.cachedLUT.Load()
-}
-
 // overprintComponent 移除兼容套印隐式非隔离组的背景贡献，保留未标记通道
 // 入参: backdrop 背景分量, alpha 背景透明度, white 无色料值
 // 返回: float64 供当前混合模式使用的组分量
@@ -263,6 +232,333 @@ func separableBlend(backdrop, source float64, mode Name) float64 {
 		return backdrop + source - 2*backdrop*source
 	}
 	return source
+}
+
+// NewColorantGroup 建立组混合定义，不将设备专色转换为组过程色
+// 入参: space 组空间，nil继承设备或使用设备RGB, device 输出设备，nil仅处理过程色
+// 返回: *ColorantGroup 组定义, error 空间或设备错误
+func NewColorantGroup(space *ColorSpace, device *ColorantDevice) (*ColorantGroup, error) {
+	if space == nil {
+		space = &ColorSpace{Model: "DeviceRGB"}
+		if device != nil {
+			space = device.space
+		}
+	}
+	group := &ColorantGroup{Space: space, Device: device}
+	if err := group.validate("Normal"); err != nil {
+		return nil, err
+	}
+	return group, nil
+}
+
+// colorantUnit 判断透明参数或色料值是否在有限单位范围
+// 入参: value 待校验值
+// 返回: bool 是否有效
+func colorantUnit(value float64) bool {
+	return value >= 0 && value <= 1
+}
+
+// colorantPremultiplied 读取预乘分量，透明颜色不参与计算
+// 入参: pixel 像素, component 通道下标
+// 返回: float64 预乘分量
+func colorantPremultiplied(pixel ColorantPixel, component int) float64 {
+	if pixel.Alpha == 0 {
+		return 0
+	}
+	return pixel.Values[component] * pixel.Alpha
+}
+
+// colorantGroupComponent 移除初始背景贡献并还原单位组颜色
+// 入参: initial 初始背景, result 累计结果, component 通道下标
+// 返回: float64 组分量
+func colorantGroupComponent(initial, result ColorantPixel, component int) float64 {
+	if initial.Alpha == 0 && result.Alpha == result.Effect {
+		return result.Values[component]
+	}
+	return math.Max(0, math.Min(1, (colorantPremultiplied(result, component)-colorantPremultiplied(initial, component)*(1-result.Effect))/result.Effect))
+}
+
+// colorantSpotBlend 按减色规则混合专色，指定模式按标准替换为Normal
+// 入参: backdrop 背景浓度, source 源浓度, mode 过程色混合模式
+// 返回: float64 专色混合浓度
+func colorantSpotBlend(backdrop, source float64, mode Name) float64 {
+	switch mode {
+	case "", "Normal", "Compatible", "Difference", "Exclusion", "Hue", "Saturation", "Color", "Luminosity":
+		return source
+	}
+	return 1 - separableBlend(1-backdrop, 1-source, mode)
+}
+
+// parseICCProcessElements 按ICC.1第10.16节读取浮点多阶段变换
+// 入参: data 标签数据
+// 返回: *iccProcessElements 变换, error 格式或类型错误
+func parseICCProcessElements(data []byte) (*iccProcessElements, error) {
+	if len(data) < 16 || string(data[:4]) != "mpet" {
+		return nil, fmt.Errorf("invalid ICC process header")
+	}
+	s := &iccProcessElements{input: int(binary.BigEndian.Uint16(data[8:])), output: int(binary.BigEndian.Uint16(data[10:]))}
+	if s.input == 0 || s.output == 0 {
+		return nil, fmt.Errorf("invalid ICC process channels")
+	}
+	count := uint64(binary.BigEndian.Uint32(data[12:]))
+	if count > maxICCProcessElements {
+		return nil, fmt.Errorf("ICC process element count exceeds limit")
+	}
+	blocks, err := iccProcessBlocks(data, 16, count)
+	if err != nil {
+		return nil, err
+	}
+	channels := s.input
+	s.channels = max(s.input, s.output)
+	shared := make(map[*byte]iccProcessElement)
+	budget := 0
+	for _, block := range blocks {
+		e, found := shared[&block[0]]
+		if !found {
+			e, err = parseICCProcessElement(block)
+			if err != nil {
+				return nil, err
+			}
+			shared[&block[0]] = e
+		}
+		if e.input != channels {
+			return nil, fmt.Errorf("inconsistent ICC process channels")
+		}
+		cost := e.evalCost()
+		if cost <= 0 || cost > maxICCProcessBudget-budget {
+			return nil, fmt.Errorf("ICC process evaluation complexity exceeds limit")
+		}
+		budget += cost
+		channels = e.output
+		s.channels = max(s.channels, channels)
+		s.elements = append(s.elements, e)
+	}
+	if channels != s.output {
+		return nil, fmt.Errorf("inconsistent ICC process output")
+	}
+	return s, nil
+}
+
+// iccProcessBlocks 校验位置表和共享数据边界，拒绝部分重叠
+// 入参: data 容器数据, start 位置表起点, count 数据块数
+// 返回: [][]byte 顺序数据块, error 边界错误
+func iccProcessBlocks(data []byte, start int, count uint64) ([][]byte, error) {
+	if count == 0 || count > uint64(len(data)-start)/8 {
+		return nil, fmt.Errorf("invalid ICC process position table")
+	}
+	end := uint64(start) + 8*count
+	positions := make([][2]uint64, int(count))
+	blocks := make([][]byte, int(count))
+	for n := range blocks {
+		entry := data[start+8*n:]
+		offset, size := uint64(binary.BigEndian.Uint32(entry)), uint64(binary.BigEndian.Uint32(entry[4:]))
+		if offset < end || offset%4 != 0 || offset > uint64(len(data)) || size < 12 || size > uint64(len(data))-offset {
+			return nil, fmt.Errorf("invalid ICC process bounds")
+		}
+		positions[n] = [2]uint64{offset, offset + size}
+		blocks[n] = data[offset : offset+size]
+	}
+	sort.Slice(positions, func(i, j int) bool { return positions[i][0] < positions[j][0] })
+	for n := 1; n < len(positions); n++ {
+		if positions[n][0] < positions[n-1][1] && positions[n] != positions[n-1] {
+			return nil, fmt.Errorf("overlapping ICC process data")
+		}
+	}
+	return blocks, nil
+}
+
+// parseICCProcessElement 读取单个浮点处理元素
+// 入参: data 元素数据
+// 返回: iccProcessElement 元素, error 格式或类型错误
+func parseICCProcessElement(data []byte) (iccProcessElement, error) {
+	e := iccProcessElement{kind: string(data[:4]), input: int(binary.BigEndian.Uint16(data[8:])), output: int(binary.BigEndian.Uint16(data[10:]))}
+	if e.input == 0 || e.output == 0 {
+		return e, fmt.Errorf("invalid ICC process element channels")
+	}
+	var err error
+	switch e.kind {
+	case "cvst":
+		if e.input != e.output {
+			return e, fmt.Errorf("invalid ICC curve set channels")
+		}
+		blocks, err := iccProcessBlocks(data, 12, uint64(e.input))
+		if err != nil {
+			return e, err
+		}
+		e.curves = make([]iccSegmentedCurve, e.input)
+		shared := make(map[*byte]iccSegmentedCurve)
+		for n, block := range blocks {
+			curve, found := shared[&block[0]]
+			if !found {
+				curve, err = parseICCSegmentedCurve(block)
+				if err != nil {
+					return e, err
+				}
+				shared[&block[0]] = curve
+			}
+			e.curves[n] = curve
+		}
+	case "matf":
+		e.values, err = iccFloatNumbers(data[12:], uint64(e.output)*(uint64(e.input)+1))
+	case "clut":
+		if e.input > 16 || len(data) < 28 {
+			return e, fmt.Errorf("invalid ICC process grid header")
+		}
+		count := uint64(e.output)
+		e.grid = make([]int, e.input)
+		for n := range e.grid {
+			e.grid[n] = int(data[12+n])
+			if e.grid[n] < 2 || count > uint64(len(data)-28)/4/uint64(e.grid[n]) {
+				return e, fmt.Errorf("invalid ICC process grid dimensions")
+			}
+			count *= uint64(e.grid[n])
+		}
+		e.values, err = iccFloatNumbers(data[28:], count)
+	case "bACS", "eACS":
+		if e.input != e.output || len(data) < 16 {
+			return e, fmt.Errorf("invalid ICC process expansion element")
+		}
+	default:
+		return e, &UnsupportedError{Feature: "ICC process element " + e.kind}
+	}
+	return e, err
+}
+
+// iccFloatNumbers 读取有限的IEEE754单精度数据
+// 入参: data 数据, count 分量数
+// 返回: []float64 分量, error 长度或数值错误
+func iccFloatNumbers(data []byte, count uint64) ([]float64, error) {
+	if count > uint64(len(data))/4 {
+		return nil, fmt.Errorf("truncated ICC floating point data")
+	}
+	values := make([]float64, int(count))
+	for n := range values {
+		values[n] = float64(math.Float32frombits(binary.BigEndian.Uint32(data[4*n:])))
+		if math.IsNaN(values[n]) || math.IsInf(values[n], 0) {
+			return nil, fmt.Errorf("invalid ICC floating point value")
+		}
+	}
+	return values, nil
+}
+
+// parseICCSegmentedCurve 读取ICC浮点曲线和不递减断点
+// 入参: data 曲线数据
+// 返回: iccSegmentedCurve 曲线, error 格式错误
+func parseICCSegmentedCurve(data []byte) (iccSegmentedCurve, error) {
+	var c iccSegmentedCurve
+	if len(data) < 12 || string(data[:4]) != "curf" {
+		return c, fmt.Errorf("invalid ICC segmented curve header")
+	}
+	count := int(binary.BigEndian.Uint16(data[8:]))
+	if count == 0 || count-1 > (len(data)-12)/4 {
+		return c, fmt.Errorf("invalid ICC segmented curve count")
+	}
+	var err error
+	c.breaks, err = iccFloatNumbers(data[12:], uint64(count-1))
+	if err != nil {
+		return c, err
+	}
+	for n := 1; n < len(c.breaks); n++ {
+		if c.breaks[n] < c.breaks[n-1] {
+			return c, fmt.Errorf("invalid ICC curve break points")
+		}
+	}
+	data = data[12+4*(count-1):]
+	for n := 0; n < count; n++ {
+		if len(data) < 12 {
+			return c, fmt.Errorf("truncated ICC curve segment")
+		}
+		s := iccCurveSegment{lower: math.Inf(-1), upper: math.Inf(1)}
+		if n > 0 {
+			s.lower = c.breaks[n-1]
+		}
+		if n < count-1 {
+			s.upper = c.breaks[n]
+		}
+		length := 12
+		switch string(data[:4]) {
+		case "parf":
+			s.function = binary.BigEndian.Uint16(data[8:])
+			counts := [...]uint64{4, 5, 5}
+			if int(s.function) >= len(counts) {
+				return c, &UnsupportedError{Feature: "ICC curve segment function"}
+			}
+			s.parameters, err = iccFloatNumbers(data[12:], counts[s.function])
+			length += 4 * int(counts[s.function])
+		case "samf":
+			if n == 0 || n == count-1 {
+				return c, fmt.Errorf("sampled ICC curve endpoint segment")
+			}
+			size := uint64(binary.BigEndian.Uint32(data[8:]))
+			if size == 0 {
+				return c, fmt.Errorf("empty ICC curve sample segment")
+			}
+			s.samples, err = iccFloatNumbers(data[12:], size)
+			if err == nil {
+				length += 4 * int(size)
+				s.initial = c.segments[n-1].evaluate(s.lower)
+				if math.IsNaN(s.initial) || math.IsInf(s.initial, 0) || math.Abs(s.initial) > math.MaxFloat32 {
+					return c, fmt.Errorf("undefined ICC curve sample start")
+				}
+			}
+		default:
+			return c, &UnsupportedError{Feature: "ICC curve segment " + string(data[:4])}
+		}
+		if err != nil {
+			return c, err
+		}
+		c.segments = append(c.segments, s)
+		data = data[length:]
+	}
+	return c, nil
+}
+
+// transferChannel 区分标准主色通道及非主色的灰度回退
+// 入参: colorant 原生分量名称
+// 返回: int 传递通道, bool 是否标准主色
+func transferChannel(colorant Name) (int, bool) {
+	switch colorant {
+	case "Red", "Cyan":
+		return 0, true
+	case "Green", "Magenta":
+		return 1, true
+	case "Blue", "Yellow":
+		return 2, true
+	case "Gray", "Black":
+		return 3, true
+	}
+	return 3, false
+}
+
+// rgbLUT 无锁懒构建并复用256x3不可变RGB查找表，消除重复求值
+// 返回: *transferLUT 只读查找表指针
+func (f *TransferFunction) rgbLUT() *transferLUT {
+	if cached := f.cachedLUT.Load(); cached != nil {
+		return cached
+	}
+	built := new(transferLUT)
+	for i := range 256 {
+		v := float64(i) / 255.0
+		if out, err := f.Evaluate(v, 0); err == nil {
+			built.r[i] = uint8(math.Round(clampUnit(out) * 255))
+		} else {
+			built.r[i] = uint8(i)
+		}
+		if out, err := f.Evaluate(v, 1); err == nil {
+			built.g[i] = uint8(math.Round(clampUnit(out) * 255))
+		} else {
+			built.g[i] = uint8(i)
+		}
+		if out, err := f.Evaluate(v, 2); err == nil {
+			built.b[i] = uint8(math.Round(clampUnit(out) * 255))
+		} else {
+			built.b[i] = uint8(i)
+		}
+	}
+	if f.cachedLUT.CompareAndSwap(nil, built) {
+		return built
+	}
+	return f.cachedLUT.Load()
 }
 
 // Blend 按PDF标准混合同空间单位分量，四色在加色补色中计算，不执行空间转换
@@ -437,61 +733,6 @@ func (s *ColorSpace) blend(backdrop, source [4]float64, mode Name) [4]float64 {
 		}
 	}
 	return result
-}
-
-// NewColorantGroup 建立组混合定义，不将设备专色转换为组过程色
-// 入参: space 组空间，nil继承设备或使用设备RGB, device 输出设备，nil仅处理过程色
-// 返回: *ColorantGroup 组定义, error 空间或设备错误
-func NewColorantGroup(space *ColorSpace, device *ColorantDevice) (*ColorantGroup, error) {
-	if space == nil {
-		space = &ColorSpace{Model: "DeviceRGB"}
-		if device != nil {
-			space = device.space
-		}
-	}
-	group := &ColorantGroup{Space: space, Device: device}
-	if err := group.validate("Normal"); err != nil {
-		return nil, err
-	}
-	return group, nil
-}
-
-// colorantUnit 判断透明参数或色料值是否在有限单位范围
-// 入参: value 待校验值
-// 返回: bool 是否有效
-func colorantUnit(value float64) bool {
-	return value >= 0 && value <= 1
-}
-
-// colorantPremultiplied 读取预乘分量，透明颜色不参与计算
-// 入参: pixel 像素, component 通道下标
-// 返回: float64 预乘分量
-func colorantPremultiplied(pixel ColorantPixel, component int) float64 {
-	if pixel.Alpha == 0 {
-		return 0
-	}
-	return pixel.Values[component] * pixel.Alpha
-}
-
-// colorantGroupComponent 移除初始背景贡献并还原单位组颜色
-// 入参: initial 初始背景, result 累计结果, component 通道下标
-// 返回: float64 组分量
-func colorantGroupComponent(initial, result ColorantPixel, component int) float64 {
-	if initial.Alpha == 0 && result.Alpha == result.Effect {
-		return result.Values[component]
-	}
-	return math.Max(0, math.Min(1, (colorantPremultiplied(result, component)-colorantPremultiplied(initial, component)*(1-result.Effect))/result.Effect))
-}
-
-// colorantSpotBlend 按减色规则混合专色，指定模式按标准替换为Normal
-// 入参: backdrop 背景浓度, source 源浓度, mode 过程色混合模式
-// 返回: float64 专色混合浓度
-func colorantSpotBlend(backdrop, source float64, mode Name) float64 {
-	switch mode {
-	case "", "Normal", "Compatible", "Difference", "Exclusion", "Hue", "Saturation", "Color", "Luminosity":
-		return source
-	}
-	return 1 - separableBlend(1-backdrop, 1-source, mode)
 }
 
 // Components 返回组过程色及设备专色的总分量数
@@ -870,56 +1111,6 @@ func (g *ColorantGroup) sameDevice(source *ColorantGroup) bool {
 	return true
 }
 
-// parseICCProcessElements 按ICC.1第10.16节读取浮点多阶段变换
-// 入参: data 标签数据
-// 返回: *iccProcessElements 变换, error 格式或类型错误
-func parseICCProcessElements(data []byte) (*iccProcessElements, error) {
-	if len(data) < 16 || string(data[:4]) != "mpet" {
-		return nil, fmt.Errorf("invalid ICC process header")
-	}
-	s := &iccProcessElements{input: int(binary.BigEndian.Uint16(data[8:])), output: int(binary.BigEndian.Uint16(data[10:]))}
-	if s.input == 0 || s.output == 0 {
-		return nil, fmt.Errorf("invalid ICC process channels")
-	}
-	count := uint64(binary.BigEndian.Uint32(data[12:]))
-	if count > maxICCProcessElements {
-		return nil, fmt.Errorf("ICC process element count exceeds limit")
-	}
-	blocks, err := iccProcessBlocks(data, 16, count)
-	if err != nil {
-		return nil, err
-	}
-	channels := s.input
-	s.channels = max(s.input, s.output)
-	shared := make(map[*byte]iccProcessElement)
-	budget := 0
-	for _, block := range blocks {
-		e, found := shared[&block[0]]
-		if !found {
-			e, err = parseICCProcessElement(block)
-			if err != nil {
-				return nil, err
-			}
-			shared[&block[0]] = e
-		}
-		if e.input != channels {
-			return nil, fmt.Errorf("inconsistent ICC process channels")
-		}
-		cost := e.evalCost()
-		if cost <= 0 || cost > maxICCProcessBudget-budget {
-			return nil, fmt.Errorf("ICC process evaluation complexity exceeds limit")
-		}
-		budget += cost
-		channels = e.output
-		s.channels = max(s.channels, channels)
-		s.elements = append(s.elements, e)
-	}
-	if channels != s.output {
-		return nil, fmt.Errorf("inconsistent ICC process output")
-	}
-	return s, nil
-}
-
 // evalCost 估算单个ICC浮点处理元素的单次求值运算代价
 // 返回: int 估算步数，超限时返回零
 func (e iccProcessElement) evalCost() int {
@@ -943,108 +1134,6 @@ func (e iccProcessElement) evalCost() int {
 	default:
 		return max(e.input, 1)
 	}
-}
-
-// iccProcessBlocks 校验位置表和共享数据边界，拒绝部分重叠
-// 入参: data 容器数据, start 位置表起点, count 数据块数
-// 返回: [][]byte 顺序数据块, error 边界错误
-func iccProcessBlocks(data []byte, start int, count uint64) ([][]byte, error) {
-	if count == 0 || count > uint64(len(data)-start)/8 {
-		return nil, fmt.Errorf("invalid ICC process position table")
-	}
-	end := uint64(start) + 8*count
-	positions := make([][2]uint64, int(count))
-	blocks := make([][]byte, int(count))
-	for n := range blocks {
-		entry := data[start+8*n:]
-		offset, size := uint64(binary.BigEndian.Uint32(entry)), uint64(binary.BigEndian.Uint32(entry[4:]))
-		if offset < end || offset%4 != 0 || offset > uint64(len(data)) || size < 12 || size > uint64(len(data))-offset {
-			return nil, fmt.Errorf("invalid ICC process bounds")
-		}
-		positions[n] = [2]uint64{offset, offset + size}
-		blocks[n] = data[offset : offset+size]
-	}
-	sort.Slice(positions, func(i, j int) bool { return positions[i][0] < positions[j][0] })
-	for n := 1; n < len(positions); n++ {
-		if positions[n][0] < positions[n-1][1] && positions[n] != positions[n-1] {
-			return nil, fmt.Errorf("overlapping ICC process data")
-		}
-	}
-	return blocks, nil
-}
-
-// parseICCProcessElement 读取单个浮点处理元素
-// 入参: data 元素数据
-// 返回: iccProcessElement 元素, error 格式或类型错误
-func parseICCProcessElement(data []byte) (iccProcessElement, error) {
-	e := iccProcessElement{kind: string(data[:4]), input: int(binary.BigEndian.Uint16(data[8:])), output: int(binary.BigEndian.Uint16(data[10:]))}
-	if e.input == 0 || e.output == 0 {
-		return e, fmt.Errorf("invalid ICC process element channels")
-	}
-	var err error
-	switch e.kind {
-	case "cvst":
-		if e.input != e.output {
-			return e, fmt.Errorf("invalid ICC curve set channels")
-		}
-		blocks, err := iccProcessBlocks(data, 12, uint64(e.input))
-		if err != nil {
-			return e, err
-		}
-		e.curves = make([]iccSegmentedCurve, e.input)
-		shared := make(map[*byte]iccSegmentedCurve)
-		for n, block := range blocks {
-			curve, found := shared[&block[0]]
-			if !found {
-				curve, err = parseICCSegmentedCurve(block)
-				if err != nil {
-					return e, err
-				}
-				shared[&block[0]] = curve
-			}
-			e.curves[n] = curve
-		}
-	case "matf":
-		e.values, err = iccFloatNumbers(data[12:], uint64(e.output)*(uint64(e.input)+1))
-	case "clut":
-		if e.input > 16 || len(data) < 28 {
-			return e, fmt.Errorf("invalid ICC process grid header")
-		}
-		count := uint64(e.output)
-		e.grid = make([]int, e.input)
-		for n := range e.grid {
-			e.grid[n] = int(data[12+n])
-			if e.grid[n] < 2 || count > uint64(len(data)-28)/4/uint64(e.grid[n]) {
-				return e, fmt.Errorf("invalid ICC process grid dimensions")
-			}
-			count *= uint64(e.grid[n])
-		}
-		e.values, err = iccFloatNumbers(data[28:], count)
-	case "bACS", "eACS":
-		if e.input != e.output || len(data) < 16 {
-			return e, fmt.Errorf("invalid ICC process expansion element")
-		}
-	default:
-		return e, &UnsupportedError{Feature: "ICC process element " + e.kind}
-	}
-	return e, err
-}
-
-// iccFloatNumbers 读取有限的IEEE754单精度数据
-// 入参: data 数据, count 分量数
-// 返回: []float64 分量, error 长度或数值错误
-func iccFloatNumbers(data []byte, count uint64) ([]float64, error) {
-	if count > uint64(len(data))/4 {
-		return nil, fmt.Errorf("truncated ICC floating point data")
-	}
-	values := make([]float64, int(count))
-	for n := range values {
-		values[n] = float64(math.Float32frombits(binary.BigEndian.Uint32(data[4*n:])))
-		if math.IsNaN(values[n]) || math.IsInf(values[n], 0) {
-			return nil, fmt.Errorf("invalid ICC floating point value")
-		}
-	}
-	return values, nil
 }
 
 // evaluate 顺序执行浮点元素，不截断中间结果
@@ -1129,78 +1218,6 @@ func (e *iccProcessElement) lookup(input, output []float64) error {
 		}
 	}
 	return nil
-}
-
-// parseICCSegmentedCurve 读取ICC浮点曲线和不递减断点
-// 入参: data 曲线数据
-// 返回: iccSegmentedCurve 曲线, error 格式错误
-func parseICCSegmentedCurve(data []byte) (iccSegmentedCurve, error) {
-	var c iccSegmentedCurve
-	if len(data) < 12 || string(data[:4]) != "curf" {
-		return c, fmt.Errorf("invalid ICC segmented curve header")
-	}
-	count := int(binary.BigEndian.Uint16(data[8:]))
-	if count == 0 || count-1 > (len(data)-12)/4 {
-		return c, fmt.Errorf("invalid ICC segmented curve count")
-	}
-	var err error
-	c.breaks, err = iccFloatNumbers(data[12:], uint64(count-1))
-	if err != nil {
-		return c, err
-	}
-	for n := 1; n < len(c.breaks); n++ {
-		if c.breaks[n] < c.breaks[n-1] {
-			return c, fmt.Errorf("invalid ICC curve break points")
-		}
-	}
-	data = data[12+4*(count-1):]
-	for n := 0; n < count; n++ {
-		if len(data) < 12 {
-			return c, fmt.Errorf("truncated ICC curve segment")
-		}
-		s := iccCurveSegment{lower: math.Inf(-1), upper: math.Inf(1)}
-		if n > 0 {
-			s.lower = c.breaks[n-1]
-		}
-		if n < count-1 {
-			s.upper = c.breaks[n]
-		}
-		length := 12
-		switch string(data[:4]) {
-		case "parf":
-			s.function = binary.BigEndian.Uint16(data[8:])
-			counts := [...]uint64{4, 5, 5}
-			if int(s.function) >= len(counts) {
-				return c, &UnsupportedError{Feature: "ICC curve segment function"}
-			}
-			s.parameters, err = iccFloatNumbers(data[12:], counts[s.function])
-			length += 4 * int(counts[s.function])
-		case "samf":
-			if n == 0 || n == count-1 {
-				return c, fmt.Errorf("sampled ICC curve endpoint segment")
-			}
-			size := uint64(binary.BigEndian.Uint32(data[8:]))
-			if size == 0 {
-				return c, fmt.Errorf("empty ICC curve sample segment")
-			}
-			s.samples, err = iccFloatNumbers(data[12:], size)
-			if err == nil {
-				length += 4 * int(size)
-				s.initial = c.segments[n-1].evaluate(s.lower)
-				if math.IsNaN(s.initial) || math.IsInf(s.initial, 0) || math.Abs(s.initial) > math.MaxFloat32 {
-					return c, fmt.Errorf("undefined ICC curve sample start")
-				}
-			}
-		default:
-			return c, &UnsupportedError{Feature: "ICC curve segment " + string(data[:4])}
-		}
-		if err != nil {
-			return c, err
-		}
-		c.segments = append(c.segments, s)
-		data = data[length:]
-	}
-	return c, nil
 }
 
 // evaluate 选择首个包含输入的曲线段，不截断输入输出
@@ -1398,23 +1415,6 @@ func (p *ColorantProcess) Convert(tints []float64) ([4]float64, error) {
 		}
 	}
 	return values, nil
-}
-
-// transferChannel 区分标准主色通道及非主色的灰度回退
-// 入参: colorant 原生分量名称
-// 返回: int 传递通道, bool 是否标准主色
-func transferChannel(colorant Name) (int, bool) {
-	switch colorant {
-	case "Red", "Cyan":
-		return 0, true
-	case "Green", "Magenta":
-		return 1, true
-	case "Blue", "Yellow":
-		return 2, true
-	case "Gray", "Black":
-		return 3, true
-	}
-	return 3, false
 }
 
 // ReadTransferFunction 解析单函数或四通道数组，恒等函数返回空值

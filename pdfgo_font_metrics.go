@@ -542,6 +542,45 @@ func readCFFFontMetrics(ctx context.Context, data []byte) (*cffFontMetrics, erro
 	return metrics, ctx.Err()
 }
 
+// readTTFFontMetrics 读取TrueType的head、hhea与hmtx表用于缺失Widths时的字宽回退
+// 入参: ctx 取消上下文, data 内嵌TrueType程序
+// 返回: *ttfFontMetrics 水平度量表, error 表缺失、截断或取消错误
+func readTTFFontMetrics(ctx context.Context, data []byte) (*ttfFontMetrics, error) {
+	head, err := fontTableContext(ctx, data, "head")
+	if err != nil {
+		return nil, err
+	}
+	if len(head) < 54 {
+		return nil, fmt.Errorf("missing or truncated TrueType head table")
+	}
+	unitsPerEm := binary.BigEndian.Uint16(head[18:20])
+	if unitsPerEm == 0 {
+		return nil, fmt.Errorf("invalid TrueType unitsPerEm")
+	}
+	hhea, err := fontTableContext(ctx, data, "hhea")
+	if err != nil {
+		return nil, err
+	}
+	if len(hhea) < 36 {
+		return nil, fmt.Errorf("missing or truncated TrueType hhea table")
+	}
+	numHMetrics := int(binary.BigEndian.Uint16(hhea[34:36]))
+	if numHMetrics == 0 {
+		return nil, fmt.Errorf("invalid TrueType numberOfHMetrics")
+	}
+	hmtx, err := fontTableContext(ctx, data, "hmtx")
+	if err != nil {
+		return nil, err
+	}
+	if len(hmtx) < numHMetrics*4 {
+		return nil, fmt.Errorf("missing or truncated TrueType hmtx table")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &ttfFontMetrics{unitsPerEm: unitsPerEm, numHMetrics: numHMetrics, hmtx: hmtx}, nil
+}
+
 // add 记录一条CID度量范围并顺手合并尾部相邻同值范围
 // 入参: first 起始CID, last 结束CID, value 度量
 func (b *cidMetricBuilder[T]) add(first, last uint32, value T) {
@@ -967,45 +1006,6 @@ func (m *cffFontMetrics) type2Width(ctx context.Context, data []byte, args *[]fl
 		}
 	}
 	return 0, false, fmt.Errorf("incomplete CFF glyph metrics")
-}
-
-// readTTFFontMetrics 读取TrueType的head、hhea与hmtx表用于缺失Widths时的字宽回退
-// 入参: ctx 取消上下文, data 内嵌TrueType程序
-// 返回: *ttfFontMetrics 水平度量表, error 表缺失、截断或取消错误
-func readTTFFontMetrics(ctx context.Context, data []byte) (*ttfFontMetrics, error) {
-	head, err := fontTableContext(ctx, data, "head")
-	if err != nil {
-		return nil, err
-	}
-	if len(head) < 54 {
-		return nil, fmt.Errorf("missing or truncated TrueType head table")
-	}
-	unitsPerEm := binary.BigEndian.Uint16(head[18:20])
-	if unitsPerEm == 0 {
-		return nil, fmt.Errorf("invalid TrueType unitsPerEm")
-	}
-	hhea, err := fontTableContext(ctx, data, "hhea")
-	if err != nil {
-		return nil, err
-	}
-	if len(hhea) < 36 {
-		return nil, fmt.Errorf("missing or truncated TrueType hhea table")
-	}
-	numHMetrics := int(binary.BigEndian.Uint16(hhea[34:36]))
-	if numHMetrics == 0 {
-		return nil, fmt.Errorf("invalid TrueType numberOfHMetrics")
-	}
-	hmtx, err := fontTableContext(ctx, data, "hmtx")
-	if err != nil {
-		return nil, err
-	}
-	if len(hmtx) < numHMetrics*4 {
-		return nil, fmt.Errorf("missing or truncated TrueType hmtx table")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return &ttfFontMetrics{unitsPerEm: unitsPerEm, numHMetrics: numHMetrics, hmtx: hmtx}, nil
 }
 
 // glyphWidth 按字形编号从hmtx换算千分之一横向字宽

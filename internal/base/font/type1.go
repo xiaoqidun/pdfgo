@@ -386,6 +386,17 @@ func t1BinStart(tok string) bool {
 	return tok == "RD" || tok == "-|"
 }
 
+// t1Delim 判断字节是否为PostScript词法分隔符
+// 入参: b 字节值
+// 返回: bool 是否为分隔符
+func t1Delim(b byte) bool {
+	switch b {
+	case '[', ']', '{', '}', '%', '(', ')', '/', '<', '>':
+		return true
+	}
+	return false
+}
+
 // next 读取下一个PostScript词项
 // 返回: string 词项
 func (s *t1Scanner) next() string {
@@ -436,17 +447,6 @@ func (s *t1Scanner) next() string {
 		s.pos++
 	}
 	return string(s.data[start:s.pos])
-}
-
-// t1Delim 判断字节是否为PostScript词法分隔符
-// 入参: b 字节值
-// 返回: bool 是否为分隔符
-func t1Delim(b byte) bool {
-	switch b {
-	case '[', ']', '{', '}', '%', '(', ')', '/', '<', '>':
-		return true
-	}
-	return false
 }
 
 // binary 跳过单个空白后读取指定长度二进制数据

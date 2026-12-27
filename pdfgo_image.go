@@ -1072,7 +1072,9 @@ func decodeImageRowsFastLUT1D8(ctx context.Context, out8 *image.NRGBA, streamEnc
 			if err := prepareImageRows(ctx, mask, y, y+1); err != nil {
 				return false, err
 			}
-			mask.WriteAlphaRow8(alphaBuf, y, inverted)
+			if err := mask.WriteAlphaRow8(ctx, alphaBuf, y, inverted); err != nil {
+				return false, err
+			}
 		}
 		var sRow []byte
 		if srcGray != nil {
@@ -1255,7 +1257,9 @@ func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, streamEnc
 				if err := prepareImageRows(ctx, mask, y, y+1); err != nil {
 					return false, err
 				}
-				mask.WriteAlphaRow8(alphaBuf, y, inverted)
+				if err := mask.WriteAlphaRow8(ctx, alphaBuf, y, inverted); err != nil {
+					return false, err
+				}
 			}
 			var srcRow []byte
 			if cmykImg != nil {
@@ -1351,7 +1355,9 @@ func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, streamEnc
 			if err := prepareImageRows(ctx, mask, y, y+1); err != nil {
 				return false, err
 			}
-			mask.WriteAlphaRow8(alphaBuf, y, inverted)
+			if err := mask.WriteAlphaRow8(ctx, alphaBuf, y, inverted); err != nil {
+				return false, err
+			}
 		}
 		var jpxRow []byte
 		if jpxSrc != nil {
@@ -1821,7 +1827,9 @@ func decodeImageRowsSRGBRow8(ctx context.Context, out8 *image.NRGBA, streamEnc *
 			if err := prepareImageRows(ctx, mask, y, y+1); err != nil {
 				return false, err
 			}
-			mask.WriteAlphaRow8(maskRow, y, inverted)
+			if err := mask.WriteAlphaRow8(ctx, maskRow, y, inverted); err != nil {
+				return false, err
+			}
 		}
 		if hasAlpha || len(matte) != 0 {
 			for i := range alphaRow {
@@ -1852,7 +1860,9 @@ func decodeImageRowsSRGBRow8(ctx context.Context, out8 *image.NRGBA, streamEnc *
 						break
 					}
 				}
-				readGraySourceRow8(samples, srcRow, bounds.Min.Y+y)
+				if err := readGraySourceRow8(ctx, samples, srcRow, bounds.Min.Y+y); err != nil {
+					return false, err
+				}
 				if embedded {
 					for x := range w {
 						alphaRow[x] = uint8(imageNRGBA64At(samples, x, y).A >> 8)
@@ -4402,7 +4412,8 @@ func (i *Image) decodeSamplesRowsOwnedContext(ctx context.Context, size image.Po
 			if !ok || uint64(info.Width) != uint64(bounds.Dx()) || (info.Height != 0xFFFFFFFF && uint64(info.Height) != uint64(bounds.Dy())) {
 				return nil, sampleLease{}, fmt.Errorf("JBIG2 decoded dimensions differ from coded page information")
 			}
-			if bounds.Dx() <= 0 || bounds.Dy() <= 0 || bounds.Dx() > jpegRecoveryPixelLimit/bounds.Dy() {
+			pixelLimit := imageRecoveryPixelLimit(maxBytes)
+			if bounds.Dx() <= 0 || bounds.Dy() <= 0 || int64(bounds.Dx()) > pixelLimit/int64(bounds.Dy()) {
 				return nil, sampleLease{}, fmt.Errorf("JBIG2 dimension recovery exceeds sample budget")
 			}
 			if err := jbig2SinglePageContext(ctx, data); err != nil {
@@ -4662,15 +4673,29 @@ func (i *Image) jbig2GlobalsParsed(ctx context.Context, obj Object, opts *jbig2.
 	return parsed, nil
 }
 
-// jbig2DecodeOptions 构造带Context取消与流像素内存上限的JBIG2解码选项
-// 入参: ctx 取消Context, maxBytes 流解压字节上限
+// jbig2DecodeOptions 构造带上下文取消与流像素内存上限的JBIG2解码选项
+// 入参: ctx 取消上下文, maxBytes 生效流解压字节上限（非正值表示继承或放开限制）
 // 返回: *jbig2.DecodeOptions 解码选项
 func (i *Image) jbig2DecodeOptions(ctx context.Context, maxBytes int64) *jbig2.DecodeOptions {
 	streamMax, _ := effectiveStreamLimits(i.reader, i.Stream)
-	if maxBytes <= 0 || streamMax > 0 && streamMax < maxBytes {
+	if maxBytes == 0 {
+		maxBytes = streamMax
+	} else if maxBytes > 0 && streamMax > 0 && streamMax < maxBytes {
 		maxBytes = streamMax
 	}
 	platformLimit := uint64(imageBufferLimit())
+	if maxBytes <= 0 {
+		return &jbig2.DecodeOptions{
+			Context: ctx,
+			Limits: jbig2.Limits{
+				MaxInputBytes:        platformLimit,
+				MaxDecompressedBytes: platformLimit,
+				MaxSegmentBytes:      platformLimit,
+				MaxPixels:            platformLimit,
+				MaxMemoryBytes:       platformLimit,
+			},
+		}
+	}
 	var declared uint64
 	if i.Width > 0 && i.Height > 0 {
 		if uint64(i.Width) <= platformLimit/uint64(i.Height) {
@@ -4680,45 +4705,26 @@ func (i *Image) jbig2DecodeOptions(ctx context.Context, maxBytes int64) *jbig2.D
 		}
 	}
 	const strictPixelFloor uint64 = 1 << 20
-	if budget := imageCompositeBudget(maxBytes); budget > 0 {
-		limit := min(platformLimit, uint64(budget))
-		var maxPixels uint64
-		var maxMemory uint64
-		if i.Warning == nil {
-			maxPixels = min(limit, max(declared, strictPixelFloor))
-			maxMemory = min(limit, max(maxPixels*2, uint64(8<<20)))
-		} else {
-			maxPixels = min(limit, max(declared, uint64(jpegRecoveryPixelLimit)))
+	limit := min(platformLimit, uint64(imageCompositeBudget(maxBytes)))
+	var maxPixels uint64
+	var maxMemory uint64
+	if i.Warning == nil {
+		maxPixels = min(limit, max(declared, strictPixelFloor))
+		if maxPixels > math.MaxUint64/2 {
 			maxMemory = limit
+		} else {
+			maxMemory = min(limit, max(maxPixels*2, uint64(8<<20)))
 		}
-		return &jbig2.DecodeOptions{
-			Context: ctx,
-			Limits: jbig2.Limits{
-				MaxInputBytes:        limit,
-				MaxDecompressedBytes: limit,
-				MaxSegmentBytes:      limit,
-				MaxPixels:            maxPixels,
-				MaxMemoryBytes:       maxMemory,
-			},
-		}
+	} else {
+		maxPixels = min(limit, max(declared, uint64(imageRecoveryPixelLimit(maxBytes))))
+		maxMemory = limit
 	}
-	maxPixels := max(declared, uint64(jpegRecoveryPixelLimit))
-	if i.Warning == nil {
-		maxPixels = max(declared, strictPixelFloor)
-	}
-	maxPixels = min(maxPixels, min(platformLimit, uint64(1<<30)))
-	maxMemoryFloor := uint64(256 << 20)
-	if i.Warning == nil {
-		maxMemoryFloor = uint64(16 << 20)
-	}
-	maxMemory := min(platformLimit, max(maxPixels*2, maxMemoryFloor))
-	maxMemory = min(maxMemory, uint64(512<<20))
 	return &jbig2.DecodeOptions{
 		Context: ctx,
 		Limits: jbig2.Limits{
-			MaxInputBytes:        min(platformLimit, uint64(256<<20)),
-			MaxDecompressedBytes: min(platformLimit, uint64(256<<20)),
-			MaxSegmentBytes:      min(platformLimit, uint64(256<<20)),
+			MaxInputBytes:        limit,
+			MaxDecompressedBytes: limit,
+			MaxSegmentBytes:      limit,
 			MaxPixels:            maxPixels,
 			MaxMemoryBytes:       maxMemory,
 		},
@@ -6837,7 +6843,7 @@ func (s *emptySampleImage) At(x, y int) color.Color { return color.NRGBA64{} }
 // 返回: color.NRGBA64 透明颜色
 func (s *emptySampleImage) NRGBA64At(x, y int) color.NRGBA64 { return color.NRGBA64{} }
 
-// RGBA64At 返回None色料的零覆盖率预乘颜色，避免Interface装箱
+// RGBA64At 返回None色料的零覆盖率预乘颜色，避免接口装箱
 // 入参: x 横坐标, y 纵坐标
 // 返回: color.RGBA64 透明颜色
 func (s *emptySampleImage) RGBA64At(x, y int) color.RGBA64 { return color.RGBA64{} }
@@ -7111,7 +7117,7 @@ func (s *deviceSampleImage) At(x, y int) color.Color {
 	return pixel
 }
 
-// NRGBA64At 直接读取非预乘颜色，避免逐像素Interface分配
+// NRGBA64At 直接读取非预乘颜色，避免逐像素接口分配
 // 入参: x 横向坐标, y 纵向坐标
 // 返回: color.NRGBA64 像素颜色
 func (s *deviceSampleImage) NRGBA64At(x, y int) color.NRGBA64 {
@@ -7122,7 +7128,7 @@ func (s *deviceSampleImage) NRGBA64At(x, y int) color.NRGBA64 {
 	return s.combine(pixel, x, y)
 }
 
-// RGBA64At 直接返回预乘十六位颜色以实现image.RGBA64Image，彻底消除At的Interface装箱
+// RGBA64At 直接返回预乘十六位颜色以实现image.RGBA64Image，彻底消除At的接口装箱
 // 入参: x 横向坐标, y 纵向坐标
 // 返回: color.RGBA64 预乘像素颜色
 func (s *deviceSampleImage) RGBA64At(x, y int) color.RGBA64 {
@@ -7174,17 +7180,23 @@ func (s *deviceSampleImage) canWriteRowRGBA8() bool {
 	}
 }
 
-// writeRowRGBA8 为8位精确常见RGB/Gray/YCbCr/Indexed图像及同尺寸SMask/1位遮罩提供零虚调用行级合成快路
-// 入参: dst 目标4字节RGBA行缓冲, y 源行纵坐标, premul 是否输出预乘RGBA
-// 返回: bool 是否命中快路
-func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
+// writeRowRGBA8 为8位精确常见RGB/Gray/YCbCr/Indexed/JPX图像及同尺寸SMask/1位遮罩提供零虚调用行级合成快路
+// 入参: ctx 取消上下文, dst 目标4字节RGBA行缓冲, y 源行纵坐标, premul 是否输出预乘RGBA
+// 返回: bool 是否命中快路, error 解码或取消错误
+func (s *deviceSampleImage) writeRowRGBA8(ctx context.Context, dst []byte, y int, premul bool) (bool, error) {
 	if !s.byteExact || s.embedded {
-		return false
+		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	b := s.source.Bounds()
 	w := b.Dx()
 	if y < b.Min.Y || y >= b.Max.Y || len(dst) < w*4 {
-		return false
+		return false, nil
 	}
 	var maskGray *image.Gray
 	var maskPacked *packedGrayImage
@@ -7218,7 +7230,9 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 			} else {
 				alphaRow = make([]byte, w)
 			}
-			s.mask.WriteAlphaRow8(alphaRow, y, s.inverted)
+			if err := s.mask.WriteAlphaRow8(ctx, alphaRow, y, s.inverted); err != nil {
+				return false, err
+			}
 		}
 	}
 	var mRow []byte
@@ -7266,12 +7280,12 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 		palColors := s.palette.colors
 		maxIdx := len(palColors) - 1
 		if maxIdx < 0 {
-			return false
+			return false, nil
 		}
 		switch src := s.source.(type) {
 		case *image.Gray:
 			if s.maximum != 255 {
-				return false
+				return false, nil
 			}
 			sRow := src.Pix[src.PixOffset(b.Min.X, y):]
 			for x := 0; x < w; x++ {
@@ -7288,10 +7302,10 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 				}
 				writePixel(x*4, uint8(c.R>>8), uint8(c.G>>8), uint8(c.B>>8), ca)
 			}
-			return true
+			return true, nil
 		case *packedGrayImage:
 			if src.depth <= 0 || src.depth > 8 || s.maximum != float64((uint(1)<<uint(src.depth))-1) {
-				return false
+				return false, nil
 			}
 			sRow := src.data[(y-b.Min.Y)*src.stride:]
 			for x := 0; x < w; x++ {
@@ -7308,9 +7322,9 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 				}
 				writePixel(x*4, uint8(c.R>>8), uint8(c.G>>8), uint8(c.B>>8), ca)
 			}
-			return true
+			return true, nil
 		}
-		return false
+		return false, nil
 	}
 	switch src := s.source.(type) {
 	case *image.NRGBA:
@@ -7320,7 +7334,7 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 				off := x * 4
 				dst[off], dst[off+1], dst[off+2], dst[off+3] = sRow[off], sRow[off+1], sRow[off+2], 255
 			}
-			return true
+			return true, nil
 		}
 		if maskGray != nil {
 			for x := 0; x < w; x++ {
@@ -7331,14 +7345,14 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 				off := x * 4
 				writePixel(off, sRow[off], sRow[off+1], sRow[off+2], a)
 			}
-			return true
+			return true, nil
 		}
 		if alphaRow != nil {
 			for x := 0; x < w; x++ {
 				off := x * 4
 				writePixel(off, sRow[off], sRow[off+1], sRow[off+2], alphaRow[x])
 			}
-			return true
+			return true, nil
 		}
 		for x := 0; x < w; x++ {
 			a := bitA0
@@ -7348,7 +7362,7 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 			off := x * 4
 			writePixel(off, sRow[off], sRow[off+1], sRow[off+2], a)
 		}
-		return true
+		return true, nil
 	case *image.RGBA:
 		sRow := src.Pix[src.PixOffset(b.Min.X, y):]
 		if !hasMask {
@@ -7361,7 +7375,7 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 					dst[off], dst[off+1], dst[off+2], dst[off+3] = uint8(p.R>>8), uint8(p.G>>8), uint8(p.B>>8), 255
 				}
 			}
-			return true
+			return true, nil
 		}
 		for x := 0; x < w; x++ {
 			a := readMaskAlpha(x)
@@ -7375,7 +7389,7 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 			}
 			writePixel(off, r, g, bl, a)
 		}
-		return true
+		return true, nil
 	case *image.Gray:
 		sRow := src.Pix[src.PixOffset(b.Min.X, y):]
 		if !hasMask {
@@ -7384,7 +7398,7 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 				off := x * 4
 				dst[off], dst[off+1], dst[off+2], dst[off+3] = v, v, v, 255
 			}
-			return true
+			return true, nil
 		}
 		if maskGray != nil {
 			for x := 0; x < w; x++ {
@@ -7395,16 +7409,16 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 				v := sRow[x]
 				writePixel(x*4, v, v, v, a)
 			}
-			return true
+			return true, nil
 		}
 		for x := 0; x < w; x++ {
 			v := sRow[x]
 			writePixel(x*4, v, v, v, readMaskAlpha(x))
 		}
-		return true
+		return true, nil
 	case *packedGrayImage:
 		if src.depth != 1 && src.depth != 2 && src.depth != 4 && src.depth != 8 {
-			return false
+			return false, nil
 		}
 		sRow := src.data[(y-b.Min.Y)*src.stride:]
 		scale := uint8(255 / ((1 << src.depth) - 1))
@@ -7417,7 +7431,7 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 			}
 			writePixel(x*4, v, v, v, readMaskAlpha(x))
 		}
-		return true
+		return true, nil
 	case *packedRGB8Image:
 		sRow := src.data[(y-b.Min.Y)*src.stride:]
 		if !hasMask {
@@ -7425,17 +7439,17 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 				si, di := x*3, x*4
 				dst[di], dst[di+1], dst[di+2], dst[di+3] = sRow[si], sRow[si+1], sRow[si+2], 255
 			}
-			return true
+			return true, nil
 		}
 		for x := 0; x < w; x++ {
 			si, di := x*3, x*4
 			writePixel(di, sRow[si], sRow[si+1], sRow[si+2], readMaskAlpha(x))
 		}
-		return true
+		return true, nil
 	case *jpxSampleImage:
 		ch := len(src.channels)
 		if src.cmyk || src.ycc || (ch != 1 && ch != 3) || !src.channelsMax8(false) {
-			return false
+			return false, nil
 		}
 		var jpxStack [6144]byte
 		var jpxBuf []byte
@@ -7444,9 +7458,12 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 		} else {
 			jpxBuf = make([]byte, w*ch)
 		}
-		ok, err := src.readRowPacked8(context.Background(), jpxBuf, y, false, nil)
-		if err != nil || !ok {
-			return false
+		ok, err := src.readRowPacked8(ctx, jpxBuf, y, false, nil)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, nil
 		}
 		if ch == 1 {
 			if !hasMask {
@@ -7455,26 +7472,26 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 					di := x * 4
 					dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
 				}
-				return true
+				return true, nil
 			}
 			for x := 0; x < w; x++ {
 				v := jpxBuf[x]
 				writePixel(x*4, v, v, v, readMaskAlpha(x))
 			}
-			return true
+			return true, nil
 		}
 		if !hasMask {
 			for x := 0; x < w; x++ {
 				si, di := x*3, x*4
 				dst[di], dst[di+1], dst[di+2], dst[di+3] = jpxBuf[si], jpxBuf[si+1], jpxBuf[si+2], 255
 			}
-			return true
+			return true, nil
 		}
 		for x := 0; x < w; x++ {
 			si, di := x*3, x*4
 			writePixel(di, jpxBuf[si], jpxBuf[si+1], jpxBuf[si+2], readMaskAlpha(x))
 		}
-		return true
+		return true, nil
 	case *image.YCbCr:
 		yOff := src.YOffset(b.Min.X, y)
 		cOff := src.COffset(b.Min.X, y)
@@ -7496,7 +7513,7 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 				off := x * 4
 				dst[off], dst[off+1], dst[off+2], dst[off+3] = r, g, bl, 255
 			}
-			return true
+			return true, nil
 		}
 		if maskGray != nil {
 			for x := 0; x < w; x++ {
@@ -7513,7 +7530,7 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 				r, g, bl := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
 				writePixel(off, r, g, bl, a)
 			}
-			return true
+			return true, nil
 		}
 		for x := 0; x < w; x++ {
 			a := readMaskAlpha(x)
@@ -7526,9 +7543,9 @@ func (s *deviceSampleImage) writeRowRGBA8(dst []byte, y int, premul bool) bool {
 			r, g, bl := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
 			writePixel(off, r, g, bl, a)
 		}
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 // combine 将已采样颜色与索引色、内嵌透明度和显式遮罩合成
@@ -7742,7 +7759,7 @@ func (s *packedCMYKImage) At(x, y int) color.Color {
 	return s.sample(x, y)
 }
 
-// RGBA64At 直接返回转换后的十六位不透明RGB颜色，避免At的Interface装箱
+// RGBA64At 直接返回转换后的十六位不透明RGB颜色，避免At的接口装箱
 // 入参: x 横向坐标, y 纵向坐标
 // 返回: color.RGBA64 像素颜色
 func (s *packedCMYKImage) RGBA64At(x, y int) color.RGBA64 {
@@ -7753,7 +7770,7 @@ func (s *packedCMYKImage) RGBA64At(x, y int) color.RGBA64 {
 	return color.RGBA64{R: uint16(r), G: uint16(g), B: uint16(b), A: uint16(a)}
 }
 
-// sample 读取已校验边界内的打包四色，供解码循环复用而不创建color.Color Interface
+// sample 读取已校验边界内的打包四色，供解码循环复用而不创建color.Color接口
 // 入参: x 横向坐标, y 纵向坐标
 // 返回: cmykSample 原始四色分量
 func (s *packedCMYKImage) sample(x, y int) cmykSample {
@@ -7790,7 +7807,7 @@ func (s *packedGrayImage) At(x, y int) color.Color {
 	return color.Gray16{Y: uint16(value * 65535 / ((uint32(1) << s.depth) - 1))}
 }
 
-// RGBA64At 直接返回十六位灰度预乘颜色，避免At的Interface装箱
+// RGBA64At 直接返回十六位灰度预乘颜色，避免At的接口装箱
 // 入参: x 横向坐标, y 纵向坐标
 // 返回: color.RGBA64 灰度样本
 func (s *packedGrayImage) RGBA64At(x, y int) color.RGBA64 {

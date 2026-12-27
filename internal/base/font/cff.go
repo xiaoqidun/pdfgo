@@ -121,17 +121,21 @@ type cffFontDictEntry struct {
 
 // cffProgram 保存解析后的CFF 1.0字形程序及映射表
 type cffProgram struct {
-	name        string
-	cid         bool
-	fontMatrix  [6]float64
-	bbox        [4]float64
-	charStrings [][]byte
-	globalSubrs [][]byte
-	private     cffPrivate
-	fontDicts   []cffFontDictEntry
-	fdSelect    []uint8
-	nameToGID   map[string]uint16
-	cidToGID    map[uint16]uint16
+	name          string
+	cid           bool
+	rosRegistry   string
+	rosOrdering   string
+	rosSupplement int
+	fontMatrix    [6]float64
+	bbox          [4]float64
+	charStrings   [][]byte
+	globalSubrs   [][]byte
+	private       cffPrivate
+	fontDicts     []cffFontDictEntry
+	fdSelect      []uint8
+	gidToCID      []uint16
+	nameToGID     map[string]uint16
+	cidToGID      map[uint16]uint16
 }
 
 // cffParsedTable 保存单遍解析后的CFF表结构，供渲染与子集化共享复用
@@ -281,12 +285,18 @@ func parseCFFTable(data []byte, subsetMode bool) (*cffParsedTable, error) {
 	var fdRaw [][]byte
 	var fdDicts []map[int][]float64
 	if prog.cid {
+		if ros := topDict[1230]; len(ros) == 3 {
+			prog.rosRegistry = cffSIDString(uint16(ros[0]), stringsIdx)
+			prog.rosOrdering = cffSIDString(uint16(ros[1]), stringsIdx)
+			prog.rosSupplement = int(ros[2])
+		}
 		if !subsetMode {
 			charsetOff := 0
 			if v, ok := cffDictInt(topDict, 15); ok {
 				charsetOff = v
 			}
 			sids := parseCFFCharset(data, charsetOff, len(charStrings))
+			prog.gidToCID = sids
 			prog.cidToGID = make(map[uint16]uint16, len(sids))
 			for gid, cid := range sids {
 				prog.cidToGID[cid] = uint16(gid)

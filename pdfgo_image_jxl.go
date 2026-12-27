@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"math"
 	"os"
 	"sync"
 
@@ -51,22 +52,26 @@ func wrapJXLError(err error) error {
 	return err
 }
 
-// jxlLimits 按流解压预算构造jxlgo资源上限
-// 入参: maxBytes 流解压字节上限
+// jxlLimits 按生效流解压预算构造jxlgo资源上限，非正值显式放开，正值严格遵循配置预算
+// 入参: maxBytes 生效流解压字节上限（非正值表示不限制）
 // 返回: jxlgo.Limits 资源上限配置
 func jxlLimits(maxBytes int64) jxlgo.Limits {
+	if maxBytes <= 0 {
+		return jxlgo.Limits{
+			MaxInputBytes:  jxlgo.LimitsUnlimited,
+			MaxPixels:      jxlgo.LimitsUnlimited,
+			MaxMemoryBytes: jxlgo.LimitsUnlimited,
+		}
+	}
 	platformLimit := uint64(imageBufferLimit())
-	maxInput := min(platformLimit, uint64(1<<30))
-	maxPixels := min(platformLimit, uint64(1<<28))
-	maxMemory := min(platformLimit, uint64(512<<20))
-	if budget := imageCompositeBudget(maxBytes); budget > 0 {
-		limit := min(platformLimit, uint64(budget))
-		maxInput = min(maxInput, limit)
-		maxPixels = min(maxPixels, limit)
-		maxMemory = min(maxMemory, limit)
+	limit := min(platformLimit, uint64(imageCompositeBudget(maxBytes)))
+	maxPixels := min(limit, max(uint64(maxBytes), uint64(64<<20)))
+	maxMemory := limit
+	if uint64(maxBytes) <= math.MaxUint64/2 {
+		maxMemory = min(limit, max(uint64(maxBytes)*2, uint64(64<<20)))
 	}
 	return jxlgo.Limits{
-		MaxInputBytes:  maxInput,
+		MaxInputBytes:  limit,
 		MaxPixels:      maxPixels,
 		MaxMemoryBytes: maxMemory,
 	}
@@ -159,7 +164,8 @@ func jxlEncodedDimensions(ctx context.Context, data []byte, maxBytes int64) (int
 	if err != nil {
 		return 0, 0, wrapJXLError(err)
 	}
-	if info.Width <= 0 || info.Height <= 0 || info.Width > jpegRecoveryPixelLimit/info.Height {
+	pixelLimit := imageRecoveryPixelLimit(maxBytes)
+	if info.Width <= 0 || info.Height <= 0 || int64(info.Width) > pixelLimit/int64(info.Height) {
 		return 0, 0, fmt.Errorf("JXL dimension recovery exceeds sample budget")
 	}
 	return info.Width, info.Height, ctx.Err()
@@ -955,7 +961,8 @@ func (i *Image) JXLFileContext(ctx context.Context) ([]byte, error) {
 		if i.Warning == nil {
 			return nil, fmt.Errorf("JXL dimensions differ from image dictionary")
 		}
-		if info.Width <= 0 || info.Height <= 0 || info.Width > jpegRecoveryPixelLimit/info.Height {
+		pixelLimit := imageRecoveryPixelLimit(maxBytes)
+		if info.Width <= 0 || info.Height <= 0 || int64(info.Width) > pixelLimit/int64(info.Height) {
 			return nil, fmt.Errorf("JXL dimension recovery exceeds sample budget")
 		}
 		i.Warning(Diagnostic{Message: fmt.Sprintf("JXL dimensions differ from image dictionary; using image data dimensions %dx%d", info.Width, info.Height)})
@@ -1181,7 +1188,8 @@ func (i *Image) jxlSamplesContext(ctx context.Context, data []byte, size image.P
 		if i.Warning == nil {
 			return nil, fmt.Errorf("JXL dimensions differ from image dictionary")
 		}
-		if width > jpegRecoveryPixelLimit/height {
+		pixelLimit := imageRecoveryPixelLimit(maxBytes)
+		if int64(width) > pixelLimit/int64(height) {
 			return nil, fmt.Errorf("JXL dimension recovery exceeds sample budget")
 		}
 		i.Warning(Diagnostic{Message: fmt.Sprintf("JXL dimensions differ from image dictionary; using image data dimensions %dx%d", width, height)})
