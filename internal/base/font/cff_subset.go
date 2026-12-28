@@ -164,7 +164,7 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, []uint64, int, error) {
 	}
 	newCharStrings := make([][]byte, numGlyphs)
 	for g := 0; g < numGlyphs; g++ {
-		if keep[g>>6]&(uint64(1)<<(uint(g)&63)) != 0 {
+		if keep[g>>6]&(uint64(1)<<(uint(g)&63)) != 0 && !isScrubbedCFFCharstring(prog.charStrings[g]) {
 			newCharStrings[g] = prog.charStrings[g]
 		} else {
 			newCharStrings[g] = cffEmptyCharString

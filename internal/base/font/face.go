@@ -288,8 +288,8 @@ func (f *Face) Advance(gid uint16) float64 {
 		}
 	}
 	if f.cff != nil {
-		if adv, ok := f.cff.advance(gid); ok {
-			return adv * f.fontMatrix[0] * 1000.0
+		if adv, scale, ok := f.cff.advance(gid, f.fontMatrix); ok {
+			return adv * scale * 1000.0
 		}
 	}
 	if f.type1 != nil {

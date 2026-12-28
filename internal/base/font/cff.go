@@ -123,6 +123,7 @@ type cffFontDictEntry struct {
 type cffProgram struct {
 	name          string
 	cid           bool
+	hasTopMatrix  bool
 	rosRegistry   string
 	rosOrdering   string
 	rosSupplement int
@@ -188,9 +189,18 @@ func parseBareCFFFace(data []byte) (*Face, error) {
 	if mat == ([6]float64{}) {
 		mat = [6]float64{0.001, 0, 0, 0.001, 0, 0}
 	}
+	upmMat := mat
+	if prog.cid && !prog.hasTopMatrix {
+		for _, entry := range prog.fontDicts {
+			if entry.hasMat {
+				upmMat = entry.matrix
+				break
+			}
+		}
+	}
 	upm := 1000.0
-	if mat[0] > 0 {
-		upm = math.Round(1.0 / mat[0])
+	if upmMat[0] > 0 {
+		upm = math.Round(1.0 / upmMat[0])
 		if upm <= 0 {
 			upm = 1000
 		}
@@ -275,6 +285,7 @@ func parseCFFTable(data []byte, subsetMode bool) (*cffParsedTable, error) {
 		for i := 0; i < 6; i++ {
 			prog.fontMatrix[i] = mat[i]
 		}
+		prog.hasTopMatrix = true
 	}
 	if bb := topDict[5]; len(bb) == 4 {
 		for i := 0; i < 4; i++ {
@@ -689,6 +700,25 @@ func subrBias(count int) int {
 	return 32768
 }
 
+// isScrubbedCFFCharstring 判断字形程序是否为原位抹除留下的全零或全0x01占位填充
+// 入参: code 原始字形程序
+// 返回: bool 是否为原位抹除占位填充
+func isScrubbedCFFCharstring(code []byte) bool {
+	if len(code) == 0 {
+		return false
+	}
+	fill := code[0]
+	if fill != 0x00 && fill != 0x01 {
+		return false
+	}
+	for _, b := range code[1:] {
+		if b != fill {
+			return false
+		}
+	}
+	return true
+}
+
 // privateForGID 返回指定字形所属私有字典与有效字体矩阵
 // 入参: gid 字形编号, baseMat 默认字体矩阵
 // 返回: cffPrivate 私有字典, [6]float64 有效矩阵
@@ -699,7 +729,11 @@ func (p *cffProgram) privateForGID(gid uint16, baseMat [6]float64) (cffPrivate, 
 			entry := p.fontDicts[fd]
 			mat := baseMat
 			if entry.hasMat {
-				mat = mulAffine(baseMat, entry.matrix)
+				if p.hasTopMatrix {
+					mat = mulAffine(baseMat, entry.matrix)
+				} else {
+					mat = entry.matrix
+				}
 			}
 			return entry.private, mat
 		}
@@ -707,25 +741,29 @@ func (p *cffProgram) privateForGID(gid uint16, baseMat [6]float64) (cffPrivate, 
 	return p.private, baseMat
 }
 
-// advance 通过执行Type2宽度前缀取得CFF字形水平宽度
-// 入参: gid 字形编号
-// 返回: float64 设计单位字宽, bool 是否有效
-func (p *cffProgram) advance(gid uint16) (float64, bool) {
+// advance 通过执行Type2宽度前缀取得CFF字形水平宽度及对应水平缩放系数
+// 入参: gid 字形编号, baseMat 默认字体矩阵
+// 返回: float64 设计单位字宽, float64 有效水平矩阵缩放系数, bool 是否有效
+func (p *cffProgram) advance(gid uint16, baseMat [6]float64) (float64, float64, bool) {
 	if int(gid) >= len(p.charStrings) {
-		return 0, false
+		return 0, 0, false
 	}
-	priv, _ := p.privateForGID(gid, p.fontMatrix)
+	priv, mat := p.privateForGID(gid, baseMat)
+	code := p.charStrings[gid]
+	if isScrubbedCFFCharstring(code) {
+		return priv.defaultWidth, mat[0], true
+	}
 	vm := type2VM{
 		prog:        p,
 		localSubrs:  priv.localSubrs,
 		globalSubrs: p.globalSubrs,
-		mat:         p.fontMatrix,
+		mat:         mat,
 		width:       priv.defaultWidth,
 		nominal:     priv.nominalWidth,
 		widthOnly:   true,
 	}
-	_, _ = vm.exec(p.charStrings[gid], 0)
-	return vm.width, true
+	_, _ = vm.exec(code, 0)
+	return vm.width, mat[0], true
 }
 
 // outline 执行Type2 Charstring生成归一化到1-EM空间的矢量轮廓
@@ -733,6 +771,10 @@ func (p *cffProgram) advance(gid uint16) (float64, bool) {
 // 返回: gfxgo.Path 轮廓路径, error 执行错误
 func (p *cffProgram) outline(gid uint16, baseMat [6]float64) (gfxgo.Path, error) {
 	if int(gid) >= len(p.charStrings) {
+		return gfxgo.Path{}, nil
+	}
+	code := p.charStrings[gid]
+	if isScrubbedCFFCharstring(code) {
 		return gfxgo.Path{}, nil
 	}
 	priv, mat := p.privateForGID(gid, baseMat)
@@ -744,7 +786,7 @@ func (p *cffProgram) outline(gid uint16, baseMat [6]float64) (gfxgo.Path, error)
 		width:       priv.defaultWidth,
 		nominal:     priv.nominalWidth,
 	}
-	if _, err := vm.exec(p.charStrings[gid], 0); err != nil {
+	if _, err := vm.exec(code, 0); err != nil {
 		return gfxgo.Path{}, err
 	}
 	if vm.open {
