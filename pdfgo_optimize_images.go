@@ -3331,13 +3331,6 @@ func (r *Reader) hasNonZeroSMaskInData(ctx context.Context, dict Dictionary) (bo
 	return mode != 0, ctx.Err()
 }
 
-// optimizeStreamWithOwnedSMask 优化带独享软遮罩的主图，全不透明直接剔除，半透明支持同比例同步降采样
-// 入参: ctx 取消Context, mainStream 主图像流, smaskStream 独享软遮罩流, options 压缩配置, size 主图显示像素需求, colorResources 可选默认颜色空间资源
-// 返回: *Stream 主图输出流, *Stream 软遮罩输出流，被剔除时为空, bool 是否已剔除软遮罩, error 取消或编码错误
-func (r *Reader) optimizeStreamWithOwnedSMask(ctx context.Context, mainStream, smaskStream *Stream, options CompressionOptions, size image.Point, colorResources Dictionary) (*Stream, *Stream, bool, error) {
-	return r.optimizeStreamWithOwnedSMaskWithJBIG2(ctx, mainStream, smaskStream, options, size, colorResources, r.Version >= "1.4")
-}
-
 // optimizeStreamWithOwnedSMaskWithJBIG2 按指定JBIG2版本开关优化带独享软遮罩的主图及遮罩流
 // 入参: ctx 取消Context, mainStream 主图像流, smaskStream 独享软遮罩流, options 压缩配置, size 主图显示像素需求, colorResources 可选默认颜色空间资源, allowJBIG2 是否允许输出JBIG2Decode
 // 返回: *Stream 主图输出流, *Stream 软遮罩输出流，被剔除时为空, bool 是否已剔除软遮罩, error 取消或编码错误

@@ -134,6 +134,9 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, []uint64, int, error) {
 	for len(queue) > 0 {
 		g := queue[0]
 		queue = queue[1:]
+		if isScrubbedCFFCharstring(prog.charStrings[g]) {
+			continue
+		}
 		var localSubrs [][]byte
 		var usedLocal []bool
 		if prog.cid {

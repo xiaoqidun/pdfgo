@@ -4745,16 +4745,6 @@ func (i *Image) decodeImageSize(ctx context.Context, target *ImageComponents, sa
 	return i.decodeImageOutput(ctx, target, sampled, size, nil)
 }
 
-// decodeImageForRender 面向8位页面光栅化路径解码图像，避免8位常规与色彩管理图像升格16位NRGBA64
-// 入参: ctx 取消Context, size 可选目标像素尺寸
-// 返回: image.Image 适配渲染的像素图像, error 解码错误
-func (i *Image) decodeImageForRender(ctx context.Context, size image.Point) (image.Image, error) {
-	if ctx == nil {
-		return nil, fmt.Errorf("invalid image context")
-	}
-	return i.decodeImageRows(ctx, nil, false, size, nil, nil, nil, false)
-}
-
 // decodeImageForRenderOwned 面向8位页面光栅化路径解码图像并移交可池化表面句柄，供整页渲染结束后统一归还
 // 入参: ctx 取消Context, size 可选目标像素尺寸
 // 返回: image.Image 适配渲染的像素图像, *gfxgo.Surface 关联池化表面句柄, bool 表面是否可直接作为渲染源, error 解码错误

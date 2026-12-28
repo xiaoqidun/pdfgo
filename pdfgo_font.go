@@ -2961,6 +2961,15 @@ func (f *Font) loadLazyUnicode(ctx context.Context, r *Reader) (UnicodeMap, stri
 		if reader == nil {
 			return nil, "", nil
 		}
+		if r == nil && reader.isShared() {
+			var opts ForkOptions
+			if f.hasWarning {
+				opts.Warning = func(Diagnostic) {}
+			}
+			tmp := reader.Fork(opts)
+			defer tmp.Close()
+			reader = tmp
+		}
 		uni, err := reader.readUnicodeCMapContext(ctx, f.toUnicodeObject, nil, nil, 0)
 		return uni, "", err
 	}
@@ -2979,6 +2988,15 @@ func (f *Font) loadLazyUnicode(ctx context.Context, r *Reader) (UnicodeMap, stri
 	if reader == nil {
 		f.runtime.unicodeLoaded.Store(true)
 		return nil, "", nil
+	}
+	if r == nil && reader.isShared() {
+		var opts ForkOptions
+		if f.hasWarning {
+			opts.Warning = func(Diagnostic) {}
+		}
+		tmp := reader.Fork(opts)
+		defer tmp.Close()
+		reader = tmp
 	}
 	uni, err := reader.readUnicodeCMapContext(ctx, f.toUnicodeObject, nil, nil, 0)
 	if err != nil {
@@ -3033,16 +3051,16 @@ func (f *Font) materializeUnicode(ctx context.Context, r *Reader) (*Font, error)
 }
 
 // effectiveUnicodeMap 返回当前字体可用的UnicodeMap（必要时惰性解析延迟ToUnicode）
-// 入参: ctx 取消上下文
+// 入参: ctx 取消上下文, r 可选阅读器
 // 返回: UnicodeMap 映射表, error 解析或取消错误
-func (f *Font) effectiveUnicodeMap(ctx context.Context) (UnicodeMap, error) {
+func (f *Font) effectiveUnicodeMap(ctx context.Context, r *Reader) (UnicodeMap, error) {
 	if f.Unicode != nil {
 		return f.Unicode, nil
 	}
 	if f.toUnicodeObject == nil {
 		return nil, nil
 	}
-	uni, _, err := f.loadLazyUnicode(ctx, f.reader)
+	uni, _, err := f.loadLazyUnicode(ctx, r)
 	return uni, err
 }
 
@@ -3153,20 +3171,20 @@ func (f *Font) DecodeContext(ctx context.Context, data []byte) ([]Glyph, error) 
 // 入参: ctx 取消Context, data 原始文字字节, dst 可选目标Glyph切片
 // 返回: []Glyph 追加后的字符信息切片, error 解码或取消错误
 func (f *Font) DecodeInto(ctx context.Context, data []byte, dst []Glyph) ([]Glyph, error) {
-	return f.decodeIntoInternal(ctx, data, dst, true)
+	return f.decodeIntoInternal(ctx, nil, data, dst, true)
 }
 
 // decodeIntoRender 面向渲染路径解码文字串，内嵌字体免解析ToUnicode与文本反查
-// 入参: ctx 取消Context, data 原始文字字节, dst 可选目标Glyph切片
+// 入参: ctx 取消Context, r 可选阅读器, data 原始文字字节, dst 可选目标Glyph切片
 // 返回: []Glyph 追加后的字符信息切片, error 解码或取消错误
-func (f *Font) decodeIntoRender(ctx context.Context, data []byte, dst []Glyph) ([]Glyph, error) {
-	return f.decodeIntoInternal(ctx, data, dst, false)
+func (f *Font) decodeIntoRender(ctx context.Context, r *Reader, data []byte, dst []Glyph) ([]Glyph, error) {
+	return f.decodeIntoInternal(ctx, r, data, dst, false)
 }
 
 // decodeIntoInternal 执行文字串解码并按needText控制是否解析和填充Unicode文本
-// 入参: ctx 取消Context, data 原始文字字节, dst 可选目标Glyph切片, needText 是否需要Unicode文本
+// 入参: ctx 取消Context, r 可选阅读器, data 原始文字字节, dst 可选目标Glyph切片, needText 是否需要Unicode文本
 // 返回: []Glyph 追加后的字符信息切片, error 解码或取消错误
-func (f *Font) decodeIntoInternal(ctx context.Context, data []byte, dst []Glyph, needText bool) ([]Glyph, error) {
+func (f *Font) decodeIntoInternal(ctx context.Context, r *Reader, data []byte, dst []Glyph, needText bool) ([]Glyph, error) {
 	if f == nil || ctx == nil {
 		return dst, fmt.Errorf("invalid font context")
 	}
@@ -3209,7 +3227,7 @@ func (f *Font) decodeIntoInternal(ctx context.Context, data []byte, dst []Glyph,
 	var ft *fontDecodeFastTable
 	if !skipText {
 		var err error
-		unicodeMap, err = f.effectiveUnicodeMap(ctx)
+		unicodeMap, err = f.effectiveUnicodeMap(ctx, r)
 		if err != nil {
 			return nil, err
 		}
@@ -3313,7 +3331,7 @@ func (f *Font) decodeIntoInternal(ctx context.Context, data []byte, dst []Glyph,
 		}
 		if !ok && skipText {
 			var err error
-			unicodeMap, err = f.effectiveUnicodeMap(ctx)
+			unicodeMap, err = f.effectiveUnicodeMap(ctx, r)
 			if err != nil {
 				return nil, err
 			}

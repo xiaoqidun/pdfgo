@@ -78,7 +78,7 @@ type DocumentOptions struct {
 	Encryption       *EncryptionOptions
 }
 
-// StreamDocument 提供支持逐页即时落盘、批量并发压缩与未知总页数平衡页面树的流式PDF 1.7文档构建器
+// StreamDocument 提供支持逐页即时落盘、批量并发压缩与未知总页数平衡页面树的流式PDF文档构建器，默认PDF 1.7（AES-256加密时输出PDF 2.0）
 type StreamDocument struct {
 	ctx      context.Context
 	doc      *Document
@@ -112,7 +112,7 @@ type DocumentFont struct {
 	pdfFont    *Font
 }
 
-// Document 管理从零构建的PDF文档页面、字体、图像资源并流式写出PDF 1.7
+// Document 管理从零构建的PDF文档页面、字体、图像资源并流式写出，默认PDF 1.7（AES-256加密时输出PDF 2.0）
 type Document struct {
 	ctx        context.Context
 	opts       DocumentOptions
@@ -215,7 +215,7 @@ func NewDocument(opts DocumentOptions) *Document {
 	}
 }
 
-// NewStreamDocument 创建逐页即时落盘的流式PDF 1.7文档构建器
+// NewStreamDocument 创建逐页即时落盘的流式PDF文档构建器，默认PDF 1.7（AES-256加密时输出PDF 2.0）
 // 入参: ctx 取消上下文, w 目标输出流, opts 构建选项
 // 返回: *StreamDocument 流式文档构建器, error 初始化错误
 func NewStreamDocument(ctx context.Context, w io.Writer, opts DocumentOptions) (*StreamDocument, error) {
@@ -786,7 +786,7 @@ func (d *Document) FindFont(query FontQuery) (*DocumentFont, error) {
 	return d.registerParsedFace(face)
 }
 
-// WriteTo 基于流式写出器将当前构建的PDF 1.7文档序列化写入目标输出流
+// WriteTo 基于流式写出器将当前构建的PDF文档序列化写入目标输出流，默认PDF 1.7（AES-256加密时输出PDF 2.0）
 // 入参: ctx 取消Context, w 输出流
 // 返回: int64 写入字节总数, error 写出或取消错误
 func (d *Document) WriteTo(ctx context.Context, w io.Writer) (int64, error) {
@@ -1507,6 +1507,9 @@ func (f *DocumentFont) Descent(size float64) float64 {
 // 入参: size 字号(pt), text UTF-8文本
 // 返回: float64 文本宽度
 func (f *DocumentFont) MeasureText(size float64, text string) float64 {
+	if f == nil || f.doc == nil {
+		return 0
+	}
 	w, err := f.MeasureTextContext(f.doc.effectiveContext(), size, text)
 	if err != nil {
 		return 0
@@ -1518,6 +1521,9 @@ func (f *DocumentFont) MeasureText(size float64, text string) float64 {
 // 入参: ctx 取消上下文, size 字号(pt), text UTF-8文本
 // 返回: float64 文本宽度, error 整形或取消错误
 func (f *DocumentFont) MeasureTextContext(ctx context.Context, size float64, text string) (float64, error) {
+	if f == nil || f.doc == nil {
+		return 0, nil
+	}
 	if size <= 0 || text == "" {
 		return 0, nil
 	}
@@ -2091,6 +2097,21 @@ func (p *PageBuilder) DrawTextContext(ctx context.Context, font *DocumentFont, s
 		}
 		if len(shaped) > 0 {
 			runes := []rune(text)
+			clusters := make([]int, 0, len(shaped))
+			for _, g := range shaped {
+				if g.Cluster >= 0 && g.Cluster < len(runes) {
+					clusters = append(clusters, g.Cluster)
+				}
+			}
+			sort.Ints(clusters)
+			unique := 0
+			for _, c := range clusters {
+				if unique == 0 || clusters[unique-1] != c {
+					clusters[unique] = c
+					unique++
+				}
+			}
+			clusters = clusters[:unique]
 			p.buf.WriteString("BT /")
 			p.buf.WriteString(string(font.resName))
 			p.buf.WriteByte(' ')
@@ -2100,10 +2121,8 @@ func (p *PageBuilder) DrawTextContext(ctx context.Context, font *DocumentFont, s
 				clusterText := ""
 				if g.Cluster >= 0 && g.Cluster < len(runes) && (i == 0 || shaped[i-1].Cluster != g.Cluster) {
 					end := len(runes)
-					for _, other := range shaped {
-						if other.Cluster > g.Cluster && other.Cluster < end {
-							end = other.Cluster
-						}
+					if idx := sort.SearchInts(clusters, g.Cluster+1); idx < len(clusters) {
+						end = clusters[idx]
 					}
 					clusterText = string(runes[g.Cluster:end])
 				}
@@ -2140,6 +2159,9 @@ func (p *PageBuilder) DrawTextContext(ctx context.Context, font *DocumentFont, s
 // 入参: font 文档字体句柄, size 字号(pt), text UTF-8文本
 // 返回: float64 文本宽度
 func (p *PageBuilder) MeasureText(font *DocumentFont, size float64, text string) float64 {
+	if font == nil {
+		return 0
+	}
 	return font.MeasureText(size, text)
 }
 

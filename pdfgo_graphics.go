@@ -3575,7 +3575,7 @@ func (p *pageInterpreter) showText(data []byte) error {
 	}
 	var glyphs []Glyph
 	if p.visitor.renderOnly {
-		glyphs, err = p.state.font.decodeIntoRender(p.ctx, data, p.glyphScratch[:0])
+		glyphs, err = p.state.font.decodeIntoRender(p.ctx, p.reader, data, p.glyphScratch[:0])
 	} else {
 		glyphs, err = p.state.font.DecodeInto(p.ctx, data, p.glyphScratch[:0])
 	}
@@ -3715,7 +3715,7 @@ func (p *pageInterpreter) showTextArray(items []tjItem, offset int64) error {
 		start := len(glyphs)
 		var err error
 		if p.visitor.renderOnly {
-			glyphs, err = p.state.font.decodeIntoRender(p.ctx, item.raw, glyphs)
+			glyphs, err = p.state.font.decodeIntoRender(p.ctx, p.reader, item.raw, glyphs)
 		} else {
 			glyphs, err = p.state.font.DecodeInto(p.ctx, item.raw, glyphs)
 		}

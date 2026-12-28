@@ -1005,13 +1005,6 @@ func imageRecoveryPixelLimit(maxBytes int64) int64 {
 	return min(platformLimit, limit)
 }
 
-// jpxReduction 查询码流在目标尺寸下可用的分辨率缩减级数
-// 入参: ctx 取消上下文, data 容器数据, stream 码流数据, size 像素需求
-// 返回: int 缩减级数, error 容器、码流或取消错误
-func jpxReduction(ctx context.Context, data, stream []byte, size image.Point) (int, error) {
-	return jpxReductionWithOptions(ctx, data, stream, size, nil)
-}
-
 // jpxReductionWithOptions 按显式解码限额查询码流在目标尺寸下可用的分辨率缩减级数
 // 入参: ctx 取消上下文, data 容器数据, stream 码流数据, size 像素需求, options 解码选项（可为nil）
 // 返回: int 缩减级数, error 容器、码流或取消错误

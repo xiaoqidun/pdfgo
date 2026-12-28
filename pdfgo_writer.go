@@ -118,7 +118,7 @@ type StreamBatchItem struct {
 	AllowCompress bool
 }
 
-// StreamWriter 提供支持平衡页面树、对象流分批压缩与预测器交叉引用流的PDF 1.7流式写出器
+// StreamWriter 提供支持平衡页面树、对象流分批压缩与预测器交叉引用流的PDF流式写出器，默认PDF 1.7（AES-256加密时输出PDF 2.0）
 type StreamWriter struct {
 	ctx            context.Context
 	out            *bufio.Writer
@@ -221,7 +221,7 @@ func hashStreamDictForDedup(h hash.Hash, dict Dictionary) {
 	_, _ = h.Write(end[:])
 }
 
-// NewStreamWriter 创建PDF 1.7流式写出器并预分配目录、平衡页面树及全部页面引用
+// NewStreamWriter 创建PDF流式写出器并预分配目录、平衡页面树及全部页面引用，默认PDF 1.7（AES-256加密时输出PDF 2.0）
 // 入参: ctx 取消Context, writer 目标输出流, opts 写出配置
 // 返回: *StreamWriter 流式写出器, error 参数、写入或取消错误
 func NewStreamWriter(ctx context.Context, writer io.Writer, opts StreamWriterOptions) (*StreamWriter, error) {
