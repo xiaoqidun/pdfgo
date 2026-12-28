@@ -786,7 +786,7 @@ func (r *jpegEntropy) symbol(h *jpegHuffman) (byte, error) {
 }
 
 // countFrequencies 无闭包遍历扫描系数并统计各霍夫曼表符号频数与附加位数
-// 入参: ctx 取消Context, data JPEG数据
+// 入参: ctx 取消上下文, data JPEG数据
 // 返回: [8][256]uint64 符号频数, uint64 附加位数总计, int 扫描尾偏移, error 扫描或取消错误
 func (s *jpegScan) countFrequencies(ctx context.Context, data []byte) ([8][256]uint64, uint64, int, error) {
 	var frequencies [8][256]uint64
@@ -895,7 +895,7 @@ func (s *jpegScan) countFrequencies(ctx context.Context, data []byte) ([8][256]u
 }
 
 // writeOptimized 无闭包按最优霍夫曼表重写扫描熵数据，超限时提前结束
-// 入参: ctx 取消Context, data JPEG数据, tables 优化码表, output 位写入器
+// 入参: ctx 取消上下文, data JPEG数据, tables 优化码表, output 位写入器
 // 返回: int 扫描尾偏移, error 扫描或取消错误
 func (s *jpegScan) writeOptimized(ctx context.Context, data []byte, tables *[8]jpegHuffman, output *jpegBitWriter) (int, error) {
 	r := jpegEntropy{data: data, pos: s.start}

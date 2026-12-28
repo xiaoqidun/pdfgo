@@ -821,8 +821,8 @@ func (r *Resolver) Resolve(q Query) *Face {
 	return face
 }
 
-// Fallback 返回当前可用来源中的通用兜底字体面（优先外部再系统）
-// 返回: *Face 兜底字体面，无可用字体时返回nil
+// Fallback 返回当前可用来源中的通用回退字体面（优先外部再系统）
+// 返回: *Face 回退字体面，无可用字体时返回nil
 func (r *Resolver) Fallback() *Face {
 	r.mu.RLock()
 	if r.fbChecked {

@@ -226,7 +226,7 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 // readContentPooled 按生效流字节上限借池读取页面内容流，单流页面零拷贝复用缓冲池，调用方用毕须归还
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: *streamBuffer 可归还池化缓冲（可能为nil）, []byte 只读页面内容字节, error 读取、超限、关闭或取消错误
 func (p *Page) readContentPooled(ctx context.Context) (*streamBuffer, []byte, error) {
 	if p == nil || p.reader == nil || ctx == nil {
@@ -288,7 +288,7 @@ func (p *Page) readContentPooled(ctx context.Context) (*streamBuffer, []byte, er
 }
 
 // readContentBytes 按生效流字节上限读取并拼接页面内容流，返回独立字节副本
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: []byte 页面内容字节, error 读取、超限、关闭或取消错误
 func (p *Page) readContentBytes(ctx context.Context) ([]byte, error) {
 	pooled, data, err := p.readContentPooled(ctx)

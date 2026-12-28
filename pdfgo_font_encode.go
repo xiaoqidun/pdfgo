@@ -382,7 +382,7 @@ func ignorableEncodingGlyphError(err error) bool {
 }
 
 // type1BuiltInEncoding 读取嵌入Type1字体明文段中的内建编码表
-// 入参: ctx 取消Context, program PFA或PFB字体数据
+// 入参: ctx 取消上下文, program PFA或PFB字体数据
 // 返回: map[uint32]string 字码与字形名称, error 错误或取消信息
 func type1BuiltInEncoding(ctx context.Context, program []byte) (map[uint32]string, error) {
 	if err := ctx.Err(); err != nil {
@@ -548,7 +548,7 @@ func type1EexecSpace(value byte) bool {
 }
 
 // glyphResourceCMap 生成仅包含所需CID的双字节横排编码，未列出的字符映射到缺省字形
-// 入参: ctx 取消Context, cids 有序CID, info 字符集标识
+// 入参: ctx 取消上下文, cids 有序CID, info 字符集标识
 // 返回: *Stream 编码流, error 取消错误
 func glyphResourceCMap(ctx context.Context, cids []uint16, info Dictionary) (*Stream, error) {
 	var content strings.Builder
@@ -1175,7 +1175,7 @@ func (f *Font) isUnassignedWinAnsiFallback(code string) bool {
 }
 
 // encodingGlyph 验证候选字符码对应单个已定义字形，不使用缺省字形代替原文
-// 入参: ctx 取消Context, code 字符码
+// 入参: ctx 取消上下文, code 字符码
 // 返回: Glyph 原字形, bool 是否可用于编码, error 解码错误
 func (f *Font) encodingGlyph(ctx context.Context, code string) (Glyph, bool, error) {
 	if f.cidMap == nil && (f.composite && len(code) != 2 || !f.composite && len(code) != 1) {

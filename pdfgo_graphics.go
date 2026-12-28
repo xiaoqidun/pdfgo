@@ -343,6 +343,7 @@ type Visitor struct {
 	renderOnly        bool
 	skipMarkedContent bool
 	skipMCIDProps     bool
+	pageResourcesUsed *bool
 }
 
 // graphicsPaintState 保存写时复制的填充与描边颜色空间及画刷状态
@@ -472,7 +473,7 @@ type softMaskCacheKey struct {
 	hasWarning       bool
 }
 
-// pageWalkState 维护单次遍历跨表单与Type3共享的展开计数、文本预算、颜色空间、软蒙版与可选内容求值缓存
+// pageWalkState 维护单次遍历跨表单与Type3共享的展开计数、文本预算、颜色空间、软遮罩与可选内容求值缓存
 type pageWalkState struct {
 	formExpansions   int
 	textBudget       textStringBudget
@@ -923,13 +924,22 @@ func graphicsOperandCount(operator string) int {
 	}
 }
 
-// formStateHash 计算表单继承图形状态的确定性64位指纹，含复杂画刷或遮罩时返回0禁用跨页表单缓存
+// formStateHash 计算表单继承图形状态的确定性64位指纹，含字体、自定义颜色空间、复杂画刷或遮罩时返回0禁用跨页表单缓存
 // 入参: s 图形状态, blending 混合颜色空间
 // 返回: uint64 状态指纹，0表示不可缓存
 func formStateHash(s *graphicsState, blending *ColorSpace) uint64 {
 	ps := s.readPaint()
 	ex := s.readExtra()
-	if ex.softMask != nil || ex.transfer != nil || ex.halftone != nil || len(ex.dash) != 0 {
+	if s.font != nil || ex.softMask != nil || ex.transfer != nil || ex.halftone != nil || len(ex.dash) != 0 {
+		return 0
+	}
+	if ps.fillICC != nil || ps.strokeICC != nil || ps.fillSeparation != nil || ps.strokeSeparation != nil || ps.fillDeviceN != nil || ps.strokeDeviceN != nil || ps.fillColor != nil || ps.strokeColor != nil || ps.fillPatternBase != nil || ps.strokePatternBase != nil {
+		return 0
+	}
+	if blending != nil && blending.profile != nil {
+		return 0
+	}
+	if ps.fill.Process != nil || ps.stroke.Process != nil || ps.fill.Colorant != nil || ps.stroke.Colorant != nil {
 		return 0
 	}
 	if ps.fill.Axial != nil || ps.fill.Radial != nil || ps.fill.Function != nil || ps.fill.Mesh != nil || ps.fill.Tiling != nil || ps.fill.Shading != nil {
@@ -938,50 +948,86 @@ func formStateHash(s *graphicsState, blending *ColorSpace) uint64 {
 	if ps.stroke.Axial != nil || ps.stroke.Radial != nil || ps.stroke.Function != nil || ps.stroke.Mesh != nil || ps.stroke.Tiling != nil || ps.stroke.Shading != nil {
 		return 0
 	}
+	if ex.colorConversion.BlackGeneration != nil || ex.colorConversion.UndercolorRemoval != nil {
+		return 0
+	}
 	var h uint64 = 14695981039346656037
 	mix := func(v uint64) {
 		h ^= v
 		h *= 1099511628211
 	}
+	mixName := func(n Name) {
+		mix(0x9e3779b97f4a7c15 ^ uint64(len(n)))
+		for i := 0; i < len(n); i++ {
+			mix(uint64(n[i]))
+		}
+	}
+	var flags uint64
+	if ps.fill.None {
+		flags |= 1 << 0
+	}
+	if ps.stroke.None {
+		flags |= 1 << 1
+	}
+	if ps.fill.HasCMYK {
+		flags |= 1 << 2
+	}
+	if ps.stroke.HasCMYK {
+		flags |= 1 << 3
+	}
+	if s.nonKnockout {
+		flags |= 1 << 4
+	}
+	if ex.alphaIsShape {
+		flags |= 1 << 5
+	}
+	if ex.fillOverprint {
+		flags |= 1 << 6
+	}
+	if ex.strokeOverprint {
+		flags |= 1 << 7
+	}
+	if blending != nil {
+		flags |= 1 << 8
+	}
+	mix(flags)
+	mixName(ps.fillSpace)
 	mix(math.Float64bits(ps.fill.RGB[0]))
 	mix(math.Float64bits(ps.fill.RGB[1]))
 	mix(math.Float64bits(ps.fill.RGB[2]))
 	mix(math.Float64bits(ps.fill.Alpha))
-	if ps.fill.None {
-		mix(1)
+	if ps.fill.HasCMYK {
+		mix(math.Float64bits(ps.fill.CMYK[0]))
+		mix(math.Float64bits(ps.fill.CMYK[1]))
+		mix(math.Float64bits(ps.fill.CMYK[2]))
+		mix(math.Float64bits(ps.fill.CMYK[3]))
 	}
+	mixName(ps.strokeSpace)
 	mix(math.Float64bits(ps.stroke.RGB[0]))
 	mix(math.Float64bits(ps.stroke.RGB[1]))
 	mix(math.Float64bits(ps.stroke.RGB[2]))
 	mix(math.Float64bits(ps.stroke.Alpha))
-	if ps.stroke.None {
-		mix(2)
+	if ps.stroke.HasCMYK {
+		mix(math.Float64bits(ps.stroke.CMYK[0]))
+		mix(math.Float64bits(ps.stroke.CMYK[1]))
+		mix(math.Float64bits(ps.stroke.CMYK[2]))
+		mix(math.Float64bits(ps.stroke.CMYK[3]))
 	}
 	mix(math.Float64bits(s.lineWidth))
-	mix(uint64(s.lineCap)<<8 | uint64(s.lineJoin))
+	mix(uint64(s.lineCap)<<16 | uint64(s.lineJoin)<<8 | uint64(s.mode))
+	mix(math.Float64bits(s.fontSize))
 	mix(math.Float64bits(ex.miterLimit))
-	if ex.alphaIsShape {
-		mix(3)
-	}
-	if ex.fillOverprint {
-		mix(4)
-	}
-	if ex.strokeOverprint {
-		mix(5)
-	}
-	for i := 0; i < len(ex.blendMode); i++ {
-		mix(uint64(ex.blendMode[i]))
-	}
-	for i := 0; i < len(ex.renderingIntent); i++ {
-		mix(uint64(ex.renderingIntent[i]))
-	}
+	mix(uint64(ex.overprintMode))
+	mix(math.Float64bits(ex.spacing))
+	mix(math.Float64bits(ex.wordSpacing))
+	mix(math.Float64bits(ex.hscale))
+	mix(math.Float64bits(ex.leading))
+	mix(math.Float64bits(ex.rise))
+	mixName(ex.blendMode)
+	mixName(ex.renderingIntent)
+	mixName(ex.blackPointCompensation)
 	if blending != nil {
-		for i := 0; i < len(blending.Model); i++ {
-			mix(uint64(blending.Model[i]))
-		}
-	}
-	if ex.colorConversion.BlackGeneration != nil || ex.colorConversion.UndercolorRemoval != nil {
-		return 0
+		mixName(blending.Model)
 	}
 	if h == 0 {
 		return 1
@@ -4011,6 +4057,13 @@ func (p *pageInterpreter) validateSinglePaint(paint *Paint, explicitProfile *icc
 	return nil
 }
 
+// markPageResourcesUsed 标记本次表单展开过程回退访问了页面资源作用域
+func (p *pageInterpreter) markPageResourcesUsed() {
+	if p.visitor.pageResourcesUsed != nil {
+		*p.visitor.pageResourcesUsed = true
+	}
+}
+
 // initFormDefaultColors 按表单自身或页面资源作用域初始化默认填充与描边颜色
 // 入参: stream 表单内容流
 // 返回: error 资源解析或默认颜色设置错误
@@ -4021,6 +4074,7 @@ func (p *pageInterpreter) initFormDefaultColors(stream *Stream) error {
 	}
 	if resources == nil {
 		p.resources = p.pageResources
+		p.markPageResourcesUsed()
 	} else if dict, ok := resources.(Dictionary); ok {
 		p.resources = dict
 	}
@@ -4142,6 +4196,7 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 			return err
 		}
 	}
+	usedPageRes := false
 	if target == nil || groupObject != nil {
 		resources, err := p.reader.Resolve(stream.Dictionary["Resources"])
 		if err != nil {
@@ -4149,10 +4204,15 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 		}
 		if resources == nil {
 			child.resources = p.pageResources
+			usedPageRes = true
+			p.markPageResourcesUsed()
 		} else if dict, ok := resources.(Dictionary); ok {
 			child.resources = dict
-		} else if err := p.operationWarning(Operation{Operator: "Do"}, "invalid form resources; enclosing resources retained"); err != nil {
-			return err
+		} else {
+			usedPageRes = true
+			if err := p.operationWarning(Operation{Operator: "Do"}, "invalid form resources; enclosing resources retained"); err != nil {
+				return err
+			}
 		}
 	}
 	groupReader := p.reader
@@ -4340,6 +4400,9 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 		if visitor.PostScript == nil {
 			visitor.PostScript = child.visitor.PostScript
 		}
+		if visitor.pageResourcesUsed == nil {
+			visitor.pageResourcesUsed = child.visitor.pageResourcesUsed
+		}
 		visitor.renderOnly = visitor.renderOnly || child.visitor.renderOnly
 		sub.visitor = visitor
 		return walk(sub)
@@ -4360,7 +4423,7 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 		if target == nil {
 			mark.Reference = formRef
 			mark.Stream = source
-			if source != nil && source.Dictionary["Resources"] != nil && !child.uncoloredPattern && !child.uncoloredType3 && child.maskGroup == nil {
+			if source != nil && !usedPageRes && source.Dictionary["Resources"] != nil && !child.uncoloredPattern && !child.uncoloredType3 && child.maskGroup == nil {
 				mark.inheritHash = formStateHash(&child.state, child.blendingSpace)
 			}
 		}
@@ -5419,7 +5482,7 @@ func (r *Reader) BindPage(page *Page) *Page {
 }
 
 // WalkPage 解释页面内容并按绘制顺序访问可准确表达的图元，注解由Page.Annotations读取
-// 入参: ctx 取消Context, page 页面, visitor 图元访问器
+// 入参: ctx 取消上下文, page 页面, visitor 图元访问器
 // 返回: error 错误信息
 func (r *Reader) WalkPage(ctx context.Context, page *Page, visitor Visitor) error {
 	if r == nil || ctx == nil {
@@ -5600,6 +5663,9 @@ func (r *Reader) WalkPage(ctx context.Context, page *Page, visitor Visitor) erro
 			if v.Warning == nil {
 				v.Warning = visitor.Warning
 			}
+			if v.pageResourcesUsed == nil {
+				v.pageResourcesUsed = visitor.pageResourcesUsed
+			}
 			v.renderOnly = v.renderOnly || visitor.renderOnly
 			child.visitor = v
 			return child.run(data)
@@ -5609,7 +5675,7 @@ func (r *Reader) WalkPage(ctx context.Context, page *Page, visitor Visitor) erro
 }
 
 // WalkType3Glyph 按文字位置解释Type3字形内容流并访问其中的图元
-// 入参: ctx 取消Context, mark 文字绘制信息, index 字形下标, visitor 图元访问器
+// 入参: ctx 取消上下文, mark 文字绘制信息, index 字形下标, visitor 图元访问器
 // 返回: error 解析或访问错误
 func (r *Reader) WalkType3Glyph(ctx context.Context, mark TextMark, index int, visitor Visitor) error {
 	if ctx == nil {
@@ -5693,6 +5759,9 @@ func (r *Reader) WalkType3Glyph(ctx context.Context, mark TextMark, index int, v
 	resources := font.type3Resources
 	if resources == nil {
 		resources = mark.Resources
+		if visitor.pageResourcesUsed != nil {
+			*visitor.pageResourcesUsed = true
+		}
 	}
 	interpreter := acquirePageInterpreter()
 	defer releasePageInterpreter(interpreter)
@@ -5809,7 +5878,7 @@ func (r *Reader) WalkType3Glyph(ctx context.Context, mark TextMark, index int, v
 }
 
 // readBlendMode 读取标准混合模式，数组按优先顺序选择支持的名称并周期性检查取消
-// 入参: ctx 取消Context, value 名称或名称数组
+// 入参: ctx 取消上下文, value 名称或名称数组
 // 返回: Name 标准模式, error 无效类型或取消错误
 func (r *Reader) readBlendMode(ctx context.Context, value Object) (Name, error) {
 	values, array := value.(Array)

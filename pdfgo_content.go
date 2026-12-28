@@ -1211,7 +1211,7 @@ func inlineCCITTLength(ctx context.Context, data []byte, dict Dictionary, params
 
 // inlineSampleLength 计算未压缩图像逐行字节对齐后的数据长度
 // 入参: dict 内联图像字典, resolve 颜色空间解析器, maxBytes 最大字节上限，非正数表示不限
-// 返回: int 字节数, error 无效尺寸、色空间、超限或整数溢出
+// 返回: int 字节数, error 无效尺寸、颜色空间、超限或整数溢出
 func inlineSampleLength(dict Dictionary, resolve func(Object) (Object, error), maxBytes int64) (int, error) {
 	w, wok := dict["Width"].(Integer)
 	h, hok := dict["Height"].(Integer)
@@ -1601,7 +1601,7 @@ func (p *objectParser) contentNumber(token string) string {
 }
 
 // contentArray 读取内容流数组，诊断并略过其中不能作为数组元素的操作符
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: Array 原有有效元素, error 嵌套、语法或取消错误
 func (p *objectParser) contentArray(ctx context.Context) (Array, error) {
 	if p.depth >= 256 {

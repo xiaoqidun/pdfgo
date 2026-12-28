@@ -40,7 +40,7 @@ const (
 	srgbBitBuckets = 13 * 128
 )
 
-// deviceGraySpace、deviceRGBSpace、deviceCMYKSpace为只读全局标准设备色空间单例
+// deviceGraySpace、deviceRGBSpace、deviceCMYKSpace为只读全局标准设备颜色空间单例
 var (
 	deviceGraySpace = &ColorSpace{Model: "DeviceGray"}
 	deviceRGBSpace  = &ColorSpace{Model: "DeviceRGB"}
@@ -1076,7 +1076,7 @@ func (s *calRGBSpace) precompute() {
 	}
 }
 
-// fastRGBLUT 懒构建CalRGB对应的3通道预乘矩阵列快速变换器以复用SIMD行内核与通道解耦快路
+// fastRGBLUT 懒构建CalRGB对应的3通道预乘矩阵列快速变换器以复用SIMD行内核与通道解耦快路径
 // 返回: *iccRGBFastLUT 快速变换器
 func (s *calRGBSpace) fastRGBLUT() *iccRGBFastLUT {
 	if f := s.fast.Load(); f != nil {
@@ -1763,7 +1763,7 @@ func (c *ColorConverter) ConvertSlice(dst, src []float64) error {
 	return nil
 }
 
-// ConvertRow 批量转换一行连续打包的8位无符号整数字节像素，优先走预编译查表快路
+// ConvertRow 批量转换一行连续打包的8位无符号整数字节像素，优先走预编译查表快路径
 // 入参: dst 目标像素行字节（长度为像素数*目标分量数）, src 源像素行字节（长度为像素数*源分量数）
 // 返回: error 长度不匹配或变换错误
 func (c *ColorConverter) ConvertRow(dst, src []byte) error {

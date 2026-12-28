@@ -75,7 +75,7 @@ type SoftMask struct {
 }
 
 // patternBaseColorArgs 按底层颜色空间直接从值类型操作数解释无色图案的颜色分量，由调用方提供栈缓冲避免逃逸
-// 入参: paint 当前画刷, space 底层色空间, args 颜色分量值类型操作数, intent 渲染意图, buf 调用方栈缓冲
+// 入参: paint 当前画刷, space 底层颜色空间, args 颜色分量值类型操作数, intent 渲染意图, buf 调用方栈缓冲
 // 返回: []float64 解析后的底层分量, error 分量或颜色转换错误
 func patternBaseColorArgs(paint *Paint, space *patternColorSpace, args []contentArg, intent Name, buf *[8]float64) ([]float64, error) {
 	var values []float64
@@ -551,6 +551,9 @@ func (m *SoftMask) Walk(ctx context.Context, visitor Visitor) error {
 	if visitor.Warning == nil {
 		visitor.Warning = p.visitor.Warning
 	}
+	if visitor.pageResourcesUsed == nil {
+		visitor.pageResourcesUsed = p.visitor.pageResourcesUsed
+	}
 	p.visitor = visitor
 	p.maskGroup = m.stream
 	if err := p.initFormDefaultColors(m.stream); err != nil {
@@ -650,6 +653,8 @@ func (p *pageInterpreter) readSoftMask(value Object) (*SoftMask, error) {
 			if !ok {
 				return nil, fmt.Errorf("invalid soft mask resources")
 			}
+		} else {
+			p.markPageResourcesUsed()
 		}
 		m.ColorSpace, err = p.reader.resourceBlendingSpaceContext(p.ctx, v, resources)
 		if err != nil {

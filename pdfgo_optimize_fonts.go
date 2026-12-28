@@ -283,7 +283,7 @@ func compactTrueType(ctx context.Context, data []byte, glyphs []uint16) ([]byte,
 
 // compactCFF 调用basefont.SubsetCFF对裸CFF或OpenType CFF字体执行字形与子程序子集化
 // 对于CID-keyed CFF自动经Charset将CID转换为CharStrings GID后裁剪，保持原GID不变
-// 入参: ctx 取消Context, data 源CFF或OTF字节, glyphs 已使用的CID或GID列表, isCID 是否按CID寻址
+// 入参: ctx 取消上下文, data 源CFF或OTF字节, glyphs 已使用的CID或GID列表, isCID 是否按CID寻址
 // 返回: []byte 更小的子集程序或原文, error 取消错误
 func compactCFF(ctx context.Context, data []byte, glyphs []uint16, isCID bool) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
@@ -717,7 +717,7 @@ func (r *Reader) fontDescriptorProgramRef(dict Dictionary, metadata map[Referenc
 }
 
 // type1CCodeToGID 解析Type1C字体字典的Encoding/Differences与内嵌CFF表建立单字节字符码到GID映射
-// 入参: ctx 取消Context, dict Type1字体字典, fontRef FontFile3流引用, metadata 对象属性, cached 原有缓存
+// 入参: ctx 取消上下文, dict Type1字体字典, fontRef FontFile3流引用, metadata 对象属性, cached 原有缓存
 // 返回: [256]uint16 字符码到GID映射, [256]bool 有效位图, bool 是否成功解析
 func (r *Reader) type1CCodeToGID(ctx context.Context, dict Dictionary, fontRef Reference, metadata map[Reference]Object, cached map[Reference]bool) ([256]uint16, [256]bool, bool) {
 	var codeGID [256]uint16

@@ -327,7 +327,7 @@ func buildSceneText(mark TextMark) *SceneText {
 }
 
 // ExtractPageScene 按精确绘制顺序提取单页只读图元树，保留完整裁剪链、变换矩阵、路径几何、字体排版信号、透明组与原生Image句柄
-// 入参: ctx 取消Context, page 目标页面, opts 提取配置选项
+// 入参: ctx 取消上下文, page 目标页面, opts 提取配置选项
 // 返回: *PageScene 页面只读图元树, error 参数、解释或取消错误
 func (r *Reader) ExtractPageScene(ctx context.Context, page *Page, opts PageSceneOptions) (*PageScene, error) {
 	if r == nil || page == nil {

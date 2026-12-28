@@ -563,7 +563,7 @@ func fontTable(data []byte, tag string) ([]byte, error) {
 }
 
 // fontTableContext 读取字体表目录并响应本次取消
-// 入参: ctx 取消Context, data 字体数据, tag 表标签
+// 入参: ctx 取消上下文, data 字体数据, tag 表标签
 // 返回: []byte 表数据或空值, error 解析或取消错误
 func fontTableContext(ctx context.Context, data []byte, tag string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
@@ -603,7 +603,7 @@ func fontTableContext(ctx context.Context, data []byte, tag string) ([]byte, err
 }
 
 // fontCmapContext 选择并校验TrueType字符表，检查目录及分组解析的取消
-// 入参: ctx 取消Context, data 字体数据, symbolic 是否为符号字体, warning 独立候选恢复诊断
+// 入参: ctx 取消上下文, data 字体数据, symbolic 是否为符号字体, warning 独立候选恢复诊断
 // 返回: []byte 已校验字符表, Name 映射编码, error 解析或取消错误
 func fontCmapContext(ctx context.Context, data []byte, symbolic bool, warning func(Diagnostic)) ([]byte, Name, error) {
 	if err := ctx.Err(); err != nil {
@@ -730,7 +730,7 @@ func fontCmapContext(ctx context.Context, data []byte, symbolic bool, warning fu
 }
 
 // fontCmapSubtableContext 校验独立子表声明的完整范围及内部映射，不修补原始字节
-// 入参: ctx 取消Context, cmap 字符表可用范围, offset 子表起点
+// 入参: ctx 取消上下文, cmap 字符表可用范围, offset 子表起点
 // 返回: []byte 已校验子表, error 解析或取消错误
 func fontCmapSubtableContext(ctx context.Context, cmap []byte, offset uint64) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
@@ -767,7 +767,7 @@ func fontCmapSubtableContext(ctx context.Context, cmap []byte, offset uint64) ([
 }
 
 // validateFontCmap 校验字符表范围、分段顺序及字形数组，不展开字符集合
-// 入参: ctx 取消Context, table 已截取的字符表
+// 入参: ctx 取消上下文, table 已截取的字符表
 // 返回: error 字符表或取消错误
 func validateFontCmap(ctx context.Context, table []byte) error {
 	if err := ctx.Err(); err != nil {
@@ -1353,7 +1353,7 @@ func isUpperHex(text string) bool {
 }
 
 // fontPostGlyphsContext 解析字形名称表，检查数组及名称展开的取消
-// 入参: ctx 取消Context, data SFNT字体数据
+// 入参: ctx 取消上下文, data SFNT字体数据
 // 返回: map[string]uint16 完整名称映射, error 解析或取消错误
 func fontPostGlyphsContext(ctx context.Context, data []byte) (map[string]uint16, error) {
 	table, err := fontTableContext(ctx, data, "post")
@@ -1515,7 +1515,7 @@ func recordReverseUnicode(dst map[uint16]rune, gid uint16, glyphCount uint32, r 
 }
 
 // populateReverseUnicodeFromCmap 解析单个已校验Unicode cmap子表并反向填充GID到Unicode码点映射
-// 入参: ctx 取消Context, table 已校验cmap子表, glyphCount 字体总字形数, dst 目标映射
+// 入参: ctx 取消上下文, table 已校验cmap子表, glyphCount 字体总字形数, dst 目标映射
 // 返回: error 取消错误
 func populateReverseUnicodeFromCmap(ctx context.Context, table []byte, glyphCount uint32, dst map[uint16]rune) error {
 	const maxEntries = 262144
@@ -1658,22 +1658,22 @@ func (r *Reader) ReadFont(object Object) (*Font, error) {
 	return r.ReadFontContext(context.Background(), object)
 }
 
-// ReadFontContext 读取字体及映射，解码和度量展开使用本次取消Context并跨Fork共享已解析字体
-// 入参: ctx 取消Context, object 字体字典或引用
+// ReadFontContext 读取字体及映射，解码和度量展开使用本次取消上下文并跨Fork共享已解析字体
+// 入参: ctx 取消上下文, object 字体字典或引用
 // 返回: *Font 完整字体资源, error 读取、超限或取消错误
 func (r *Reader) ReadFontContext(ctx context.Context, object Object) (*Font, error) {
 	return r.readFontContext(ctx, object, false)
 }
 
 // readFontForRender 面向纯图形渲染路径读取字体，内嵌字体延迟解析ToUnicode CMap
-// 入参: ctx 取消Context, object 字体字典或引用
+// 入参: ctx 取消上下文, object 字体字典或引用
 // 返回: *Font 字体资源, error 读取、超限或取消错误
 func (r *Reader) readFontForRender(ctx context.Context, object Object) (*Font, error) {
 	return r.readFontContext(ctx, object, true)
 }
 
 // readFontContext 读取字体及映射，按需控制内嵌字体是否延迟解析ToUnicode CMap
-// 入参: ctx 取消Context, object 字体字典或引用, lazyEmbeddedToUnicode 是否延迟解析内嵌字体ToUnicode
+// 入参: ctx 取消上下文, object 字体字典或引用, lazyEmbeddedToUnicode 是否延迟解析内嵌字体ToUnicode
 // 返回: *Font 字体资源, error 读取、超限或取消错误
 func (r *Reader) readFontContext(ctx context.Context, object Object, lazyEmbeddedToUnicode bool) (*Font, error) {
 	if r == nil || ctx == nil {
@@ -1874,7 +1874,7 @@ func (r *Reader) storeSharedFont(key fontCacheKey, entry cachedFont) {
 }
 
 // readFontUncached 解析字体字典、映射与内嵌字体程序，不读写缓存
-// 入参: ctx 取消Context, object 字体字典或引用, lazyEmbeddedToUnicode 是否延迟解析内嵌字体ToUnicode
+// 入参: ctx 取消上下文, object 字体字典或引用, lazyEmbeddedToUnicode 是否延迟解析内嵌字体ToUnicode
 // 返回: *Font 解析后的字体资源, error 读取、超限或取消错误
 func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbeddedToUnicode bool) (*Font, error) {
 	object, err := r.Resolve(object)
@@ -2864,7 +2864,7 @@ func (f *Font) getType3Cache() *type3CharProcCache {
 }
 
 // decodeType3CharProc 按字形名称并发安全缓存解压后的Type3 CharProc流及d0/d1分类标记
-// 入参: ctx 取消Context, r 阅读器, glyphName 字形名称, stream CharProc流对象
+// 入参: ctx 取消上下文, r 阅读器, glyphName 字形名称, stream CharProc流对象
 // 返回: []byte 解压后的只读内容流, uint8 d0/d1分类标记, error 解码错误
 func (f *Font) decodeType3CharProc(ctx context.Context, r *Reader, glyphName Name, stream *Stream) ([]byte, uint8, error) {
 	if f == nil || stream == nil {
@@ -2944,7 +2944,7 @@ func (f *Font) toUnicodePending() bool {
 }
 
 // loadLazyUnicode 线程安全地按需解析延迟挂起的ToUnicode CMap
-// 入参: ctx 取消Context, r 可选阅读器
+// 入参: ctx 取消上下文, r 可选阅读器
 // 返回: UnicodeMap 映射表, string 可选诊断警告, error 解析错误
 func (f *Font) loadLazyUnicode(ctx context.Context, r *Reader) (UnicodeMap, string, error) {
 	if f == nil || f.toUnicodeObject == nil {
@@ -3020,7 +3020,7 @@ func (f *Font) loadLazyUnicode(ctx context.Context, r *Reader) (UnicodeMap, stri
 }
 
 // materializeUnicodeWithWarning 按需加载延迟ToUnicode并返回不可变字体浅拷贝及诊断消息
-// 入参: ctx 取消Context, r 阅读器
+// 入参: ctx 取消上下文, r 阅读器
 // 返回: *Font 加载后的字体拷贝, string 诊断消息, error 解析错误
 func (f *Font) materializeUnicodeWithWarning(ctx context.Context, r *Reader) (*Font, string, error) {
 	uni, warnMsg, err := f.loadLazyUnicode(ctx, r)
@@ -3037,7 +3037,7 @@ func (f *Font) materializeUnicodeWithWarning(ctx context.Context, r *Reader) (*F
 }
 
 // materializeUnicode 按需加载延迟ToUnicode并在存在警告回调时发出诊断
-// 入参: ctx 取消Context, r 阅读器
+// 入参: ctx 取消上下文, r 阅读器
 // 返回: *Font 加载后的字体拷贝, error 解析错误
 func (f *Font) materializeUnicode(ctx context.Context, r *Reader) (*Font, error) {
 	cloned, warnMsg, err := f.materializeUnicodeWithWarning(ctx, r)
@@ -3161,28 +3161,28 @@ func (f *Font) lookupUnicodeFast(ft *fontDecodeFastTable, unicodeMap UnicodeMap,
 }
 
 // DecodeContext 解码文字串并检查取消，不返回不完整的字形列表
-// 入参: ctx 取消Context, data 原始文字字节
+// 入参: ctx 取消上下文, data 原始文字字节
 // 返回: []Glyph 字符信息, error 解码或取消错误
 func (f *Font) DecodeContext(ctx context.Context, data []byte) ([]Glyph, error) {
 	return f.DecodeInto(ctx, data, nil)
 }
 
 // DecodeInto 解码文字串并追加到目标Glyph切片，复用调用方缓冲并零分配查表
-// 入参: ctx 取消Context, data 原始文字字节, dst 可选目标Glyph切片
+// 入参: ctx 取消上下文, data 原始文字字节, dst 可选目标Glyph切片
 // 返回: []Glyph 追加后的字符信息切片, error 解码或取消错误
 func (f *Font) DecodeInto(ctx context.Context, data []byte, dst []Glyph) ([]Glyph, error) {
 	return f.decodeIntoInternal(ctx, nil, data, dst, true)
 }
 
 // decodeIntoRender 面向渲染路径解码文字串，内嵌字体免解析ToUnicode与文本反查
-// 入参: ctx 取消Context, r 可选阅读器, data 原始文字字节, dst 可选目标Glyph切片
+// 入参: ctx 取消上下文, r 可选阅读器, data 原始文字字节, dst 可选目标Glyph切片
 // 返回: []Glyph 追加后的字符信息切片, error 解码或取消错误
 func (f *Font) decodeIntoRender(ctx context.Context, r *Reader, data []byte, dst []Glyph) ([]Glyph, error) {
 	return f.decodeIntoInternal(ctx, r, data, dst, false)
 }
 
 // decodeIntoInternal 执行文字串解码并按needText控制是否解析和填充Unicode文本
-// 入参: ctx 取消Context, r 可选阅读器, data 原始文字字节, dst 可选目标Glyph切片, needText 是否需要Unicode文本
+// 入参: ctx 取消上下文, r 可选阅读器, data 原始文字字节, dst 可选目标Glyph切片, needText 是否需要Unicode文本
 // 返回: []Glyph 追加后的字符信息切片, error 解码或取消错误
 func (f *Font) decodeIntoInternal(ctx context.Context, r *Reader, data []byte, dst []Glyph, needText bool) ([]Glyph, error) {
 	if f == nil || ctx == nil {
@@ -3529,7 +3529,7 @@ func (f *Font) simpleGlyphName(code uint32, core *coreFontMetrics) string {
 }
 
 // resolvedSimpleGlyphContext 查找并校验简单TrueType字体的字形编号，越界编号归一为.notdef
-// 入参: ctx 取消Context, code 字符码, name 字形名称
+// 入参: ctx 取消上下文, code 字符码, name 字形名称
 // 返回: uint16 有效字形编号, error 映射、恢复校验或取消错误
 func (f *Font) resolvedSimpleGlyphContext(ctx context.Context, code uint32, name string) (uint16, error) {
 	id, err := f.simpleGlyphContext(ctx, code, name)
@@ -3591,7 +3591,7 @@ func (f *Font) hasCIDGlyph(cid uint32) bool {
 }
 
 // simpleGlyphContext 按字符表或字形名称选择字形，名称解析响应本次取消
-// 入参: ctx 取消Context, code 原始字符码, name 编码名称
+// 入参: ctx 取消上下文, code 原始字符码, name 编码名称
 // 返回: uint16 字形编号, error 映射或取消错误
 func (f *Font) simpleGlyphContext(ctx context.Context, code uint32, name string) (uint16, error) {
 	if err := ctx.Err(); err != nil {
@@ -3884,7 +3884,7 @@ func (s *readerSharedCache) evictOneSharedFontLocked(skip *sharedFontNode) (font
 }
 
 // lookupContext 查询字形名称，取消的解析不进入共用缓存
-// 入参: ctx 取消Context, name 字形名称
+// 入参: ctx 取消上下文, name 字形名称
 // 返回: uint16 字形编号, error 名称表或取消错误
 func (p *fontPostMapping) lookupContext(ctx context.Context, name string) (uint16, error) {
 	if err := ctx.Err(); err != nil {

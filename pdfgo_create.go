@@ -787,7 +787,7 @@ func (d *Document) FindFont(query FontQuery) (*DocumentFont, error) {
 }
 
 // WriteTo 基于流式写出器将当前构建的PDF文档序列化写入目标输出流，默认PDF 1.7（AES-256加密时输出PDF 2.0）
-// 入参: ctx 取消Context, w 输出流
+// 入参: ctx 取消上下文, w 输出流
 // 返回: int64 写入字节总数, error 写出或取消错误
 func (d *Document) WriteTo(ctx context.Context, w io.Writer) (int64, error) {
 	if w == nil {
@@ -904,7 +904,7 @@ func (d *Document) WriteTo(ctx context.Context, w io.Writer) (int64, error) {
 }
 
 // writeResources 写出文档累计的扩展图形状态、图像与已用子集化字体资源
-// 入参: ctx 取消Context, sw 流式写出器, usedFonts 已用字体名集合
+// 入参: ctx 取消上下文, sw 流式写出器, usedFonts 已用字体名集合
 // 返回: map[Name]Reference 扩展图形状态引用映射, map[Name]Reference 图像引用映射, map[Name]Reference 字体引用映射, error 写出错误
 func (d *Document) writeResources(ctx context.Context, sw *StreamWriter, usedFonts map[Name]bool) (map[Name]Reference, map[Name]Reference, map[Name]Reference, error) {
 	gsRefs := make(map[Name]Reference, len(d.extStates))

@@ -716,7 +716,7 @@ func encodeBestPNG16(ctx context.Context, img image.Image, best []byte) ([]byte,
 }
 
 // encodePhotoJPEGWithGray 复用已有全灰判定结果并通过gfxgo单遍直出最优霍夫曼表JPEG
-// 入参: ctx 取消Context, img 图像, quality 有损质量, maxBytes 编码缓冲上限, knownGray 已知是否全灰, grayKnown 是否已判定全灰
+// 入参: ctx 取消上下文, img 图像, quality 有损质量, maxBytes 编码缓冲上限, knownGray 已知是否全灰, grayKnown 是否已判定全灰
 // 返回: []byte JPEG编码，超限或超尺寸时为空, error 编码或取消错误
 func encodePhotoJPEGWithGray(ctx context.Context, img image.Image, quality, maxBytes int, knownGray, grayKnown bool) ([]byte, error) {
 	bounds := img.Bounds()
@@ -824,7 +824,7 @@ func photographicImage(ctx context.Context, img image.Image) (bool, error) {
 }
 
 // photographicImageInfo 保守识别连续色调图片并同步返回单次全灰判定结果，消除后续重复扫描
-// 入参: ctx 取消Context, img 图片
+// 入参: ctx 取消上下文, img 图片
 // 返回: bool 是否适合JPEG, bool 是否全灰, bool 全灰结果是否已确定, error 取消错误
 func photographicImageInfo(ctx context.Context, img image.Image) (bool, bool, bool, error) {
 	photo, _, allGray, grayKnown, err := photographicImageProbe(ctx, img)
@@ -833,7 +833,7 @@ func photographicImageInfo(ctx context.Context, img image.Image) (bool, bool, bo
 
 // lossyJPEGCandidateInfo 判断有损模式下不透明图像是否应生成JPEG候选并与PNG实际大小择小
 // 仅SourceJPEG为真时跳过强边缘阈值，非JPEG源保留强边缘保护避免锐利图表与文字产生振铃伪影
-// 入参: ctx 取消Context, img 源图像, sourceJPEG 源图是否来自JPEG
+// 入参: ctx 取消上下文, img 源图像, sourceJPEG 源图是否来自JPEG
 // 返回: bool 是否尝试JPEG候选, bool 是否全灰, bool 全灰是否已确定, error 取消错误
 func lossyJPEGCandidateInfo(ctx context.Context, img image.Image, sourceJPEG bool) (bool, bool, bool, error) {
 	if sourceJPEG {
@@ -851,7 +851,7 @@ func lossyJPEGCandidateInfo(ctx context.Context, img image.Image, sourceJPEG boo
 }
 
 // photographicImageProbe 抽样扫描不透明图像的色彩丰富度与边缘密度，同时输出全灰判定
-// 入参: ctx 取消Context, img 图片
+// 入参: ctx 取消上下文, img 图片
 // 返回: photo 是否经典连续色调照片, richColor 是否富色不透明图, allGray 是否全灰, grayKnown 全灰是否确定, err 取消错误
 func photographicImageProbe(ctx context.Context, img image.Image) (photo, richColor, allGray, grayKnown bool, err error) {
 	if _, ok := img.(interface{ Opaque() bool }); !ok {
@@ -1236,7 +1236,7 @@ func normalizePalettedPNG(src *image.Paletted) *image.Paletted {
 }
 
 // buildStandardPaletted 构造标准*image.Paletted以命中image/png零分配快路径，原始调色板满足条件时零像素拷贝复用
-// 入参: ctx 取消Context, src 源图像, palette 颜色表, indices 颜色到索引映射
+// 入参: ctx 取消上下文, src 源图像, palette 颜色表, indices 颜色到索引映射
 // 返回: *image.Paletted 标准索引图像, error 取消错误
 func buildStandardPaletted(ctx context.Context, src image.Image, palette color.Palette, indices map[color.NRGBA]uint8) (*image.Paletted, error) {
 	b := src.Bounds()
@@ -1394,7 +1394,7 @@ func buildStandardPaletted(ctx context.Context, src image.Image, palette color.P
 }
 
 // buildStandardGray8 构造标准*image.Gray以命中image/png零分配快路径，原始已是*image.Gray直接透传
-// 入参: ctx 取消Context, src 已确认全灰不透明图像
+// 入参: ctx 取消上下文, src 已确认全灰不透明图像
 // 返回: *image.Gray 标准8位灰度图像, error 取消错误
 func buildStandardGray8(ctx context.Context, src image.Image) (*image.Gray, error) {
 	if g, ok := src.(*image.Gray); ok {
@@ -1468,7 +1468,7 @@ func buildStandardGray8(ctx context.Context, src image.Image) (*image.Gray, erro
 }
 
 // ensureStandardColorImage 返回标准*image.NRGBA或*image.RGBA以启用零分配真彩PNG快路径
-// 入参: ctx 取消Context, src 源图像, opaque 是否全不透明
+// 入参: ctx 取消上下文, src 源图像, opaque 是否全不透明
 // 返回: image.Image 标准真彩图像, error 取消错误
 func ensureStandardColorImage(ctx context.Context, src image.Image, opaque bool) (image.Image, error) {
 	switch s := src.(type) {
@@ -1587,7 +1587,7 @@ func compactPNGPrecision(ctx context.Context, img image.Image) (image.Image, boo
 }
 
 // compactPNGImageRGB 在禁止降格灰度时使用gfxgo流式编码器强制输出真彩RGB或RGBA PNG
-// 入参: ctx 取消Context, img 标准真彩图像, best 已有候选, knownOpaque 是否已知全不透明
+// 入参: ctx 取消上下文, img 标准真彩图像, best 已有候选, knownOpaque 是否已知全不透明
 // 返回: []byte 更小的编码, error 编码或取消错误
 func compactPNGImageRGB(ctx context.Context, img image.Image, best []byte, knownOpaque bool) ([]byte, error) {
 	b := img.Bounds()
@@ -1654,7 +1654,7 @@ func compactPNGImageRGB(ctx context.Context, img image.Image, best []byte, known
 }
 
 // compactPNGImage 限制PNG候选体积，全面优先走gfxgo高速编码，极小调色板与16位图保留标准库紧凑位深编码
-// 入参: ctx 取消Context, img 标准图像, best 已有候选, buffers 池化编码缓冲, knownOpaque 是否已知全不透明
+// 入参: ctx 取消上下文, img 标准图像, best 已有候选, buffers 池化编码缓冲, knownOpaque 是否已知全不透明
 // 返回: []byte 更小的编码, error 编码或取消错误
 func compactPNGImage(ctx context.Context, img image.Image, best []byte, buffers *pngOptimizationBuffers, knownOpaque bool) ([]byte, error) {
 	var out bytes.Buffer
@@ -1703,7 +1703,7 @@ func compactPNGImage(ctx context.Context, img image.Image, best []byte, buffers 
 }
 
 // compactJPEGWithGray 复用全灰判定编码最优JPEG候选，仅采用更小结果
-// 入参: ctx 取消Context, img 图像, best 已有候选, quality 有损质量, knownGray 是否全灰, grayKnown 是否已判定
+// 入参: ctx 取消上下文, img 图像, best 已有候选, quality 有损质量, knownGray 是否全灰, grayKnown 是否已判定
 // 返回: []byte 更小的编码, error 编码或取消错误
 func compactJPEGWithGray(ctx context.Context, img image.Image, best []byte, quality int, knownGray, grayKnown bool) ([]byte, error) {
 	encoded, err := encodePhotoJPEGWithGray(ctx, img, quality, optimizationBufferLimit, knownGray, grayKnown)
@@ -1842,7 +1842,7 @@ func checkStreamTrailingSamples(ctx context.Context, reader io.Reader, warning f
 }
 
 // downsampleYCbCr 直接在YCbCr采样平面执行盒式区域平均，并在需要时转换为RGB
-// 入参: ctx 取消Context, src YCbCr图像, target 目标尺寸, convertRGB 是否执行YCbCr到RGB转换, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, src YCbCr图像, target 目标尺寸, convertRGB 是否执行YCbCr到RGB转换, maxBytes 流解压字节上限
 // 返回: *image.NRGBA 降采样后的三通道图像, error 内存、超限或取消错误
 func downsampleYCbCr(ctx context.Context, src *image.YCbCr, target image.Point, convertRGB bool, maxBytes int64) (*image.NRGBA, error) {
 	b := src.Bounds()
@@ -1946,14 +1946,14 @@ func downsampleYCbCr(ctx context.Context, src *image.YCbCr, target image.Point, 
 }
 
 // downsampleDecodedImage 对已解码图像按目标尺寸执行盒式区域平均降采样，保留原始通道布局
-// 入参: ctx 取消Context, src 源图像, target 目标尺寸, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, src 源图像, target 目标尺寸, maxBytes 流解压字节上限
 // 返回: image.Image 降采样后的图像, error 缓冲、超限或取消错误
 func downsampleDecodedImage(ctx context.Context, src image.Image, target image.Point, maxBytes int64) (image.Image, error) {
 	return downsampleDecodedImageMode(ctx, src, target, false, maxBytes)
 }
 
 // downsampleDecodedImageMode 按预乘模式对已解码图像执行盒式区域平均降采样，保留原始通道布局
-// 入参: ctx 取消Context, src 源图像, target 目标尺寸, premultiplied 内嵌透明样本是否已预乘, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, src 源图像, target 目标尺寸, premultiplied 内嵌透明样本是否已预乘, maxBytes 流解压字节上限
 // 返回: image.Image 降采样后的图像, error 缓冲、超限或取消错误
 func downsampleDecodedImageMode(ctx context.Context, src image.Image, target image.Point, premultiplied bool, maxBytes int64) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
@@ -2772,7 +2772,7 @@ func newJPXPlaneSampler(s *jpxSampleImage, chIndex int, b image.Rectangle) *jpxP
 }
 
 // downsampleJPXImage 对已解码的JPEG2000分量图像按平面批量行读取执行盒式降采样，保留原始颜色通道及预乘语义
-// 入参: ctx 取消Context, s JPEG2000样本图, target 目标尺寸, premultiplied 内嵌透明是否已预乘, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, s JPEG2000样本图, target 目标尺寸, premultiplied 内嵌透明是否已预乘, maxBytes 流解压字节上限
 // 返回: image.Image 降采样后的样本图, error 缓冲、超限或取消错误
 func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Point, premultiplied bool, maxBytes int64) (image.Image, error) {
 	if s.rows != nil {
@@ -3696,7 +3696,7 @@ func convertCMYKJPEGToRGBA(ctx context.Context, src *image.CMYK, profileData []b
 }
 
 // convertCMYKJPEGToRGBAXOR 按内嵌CMYK配置或内置印刷配置将四色JPEG像素经可选反相掩码转为不透明RGBA
-// 入参: ctx 取消Context, src 四色像素, profileData 可选内嵌ICC配置, srcXOR 源反相掩码
+// 入参: ctx 取消上下文, src 四色像素, profileData 可选内嵌ICC配置, srcXOR 源反相掩码
 // 返回: *image.RGBA 转换结果, bool 配置是否可用, error 取消错误
 func convertCMYKJPEGToRGBAXOR(ctx context.Context, src *image.CMYK, profileData []byte, srcXOR byte) (*image.RGBA, bool, error) {
 	var space *ColorSpace
@@ -4388,7 +4388,7 @@ func assembleLossyPNGChunks(ctx context.Context, data []byte, chunks []pngOptimi
 }
 
 // reusePNGImageData 逐块核对过滤后的扫描行，复用完全相同的已压缩图像流
-// 入参: ctx 取消Context, original 原始PNG块, candidate 已生成的PNG候选
+// 入参: ctx 取消上下文, original 原始PNG块, candidate 已生成的PNG候选
 // 返回: [][]byte 可复用的IDAT片段，不一致时为空, error 读取或取消错误
 func reusePNGImageData(ctx context.Context, original []pngOptimizationChunk, candidate []byte) ([][]byte, error) {
 	var chunks []pngOptimizationChunk
@@ -4496,7 +4496,7 @@ func writePNGChunk(w io.Writer, kind string, data ...[]byte) error {
 }
 
 // OptimizeJPEG 在不改变量化、尺寸与元数据下优化单扫描顺序霍夫曼JPEG熵编码（其余或无收益返回原数据），结果可能共享输入内存须只读，取消或损坏返回错误
-// 入参: ctx 取消Context, data JPEG原始数据
+// 入参: ctx 取消上下文, data JPEG原始数据
 // 返回: []byte 优化数据, error 编码错误
 func OptimizeJPEG(ctx context.Context, data []byte) ([]byte, error) {
 	return baseimage.OptimizeJPEG(ctx, data)
@@ -4652,7 +4652,7 @@ func (r *runLengthStreamReader) Read(p []byte) (int, error) {
 }
 
 // downsampleRawStreamContext 对常见单层通用流执行流式逐行盒式降采样，不分配全尺寸原始样本缓冲
-// 入参: ctx 取消Context, filters 生效过滤器, parameters 对应参数, target 目标尺寸, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, filters 生效过滤器, parameters 对应参数, target 目标尺寸, maxBytes 流解压字节上限
 // 返回: image.Image 降采样图像, bool 是否已由流式路径处理, error 解码、超限或取消错误
 func (i *Image) downsampleRawStreamContext(ctx context.Context, filters, parameters Array, target image.Point, maxBytes int64) (image.Image, bool, error) {
 	if target.X <= 0 || target.Y <= 0 {
@@ -4806,7 +4806,7 @@ func (i *Image) downsampleRawStreamContext(ctx context.Context, filters, paramet
 }
 
 // downsampleRawReaderContext 按目标网格逐行读取原始样本并做盒式区域平均
-// 入参: ctx 取消Context, reader 原始样本流, components 分量数, stride 源行字节数, target 目标尺寸, allowChecksum 是否延迟处理末行校验和错误, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, reader 原始样本流, components 分量数, stride 源行字节数, target 目标尺寸, allowChecksum 是否延迟处理末行校验和错误, maxBytes 流解压字节上限
 // 返回: image.Image 降采样样本图, error 末行校验和延迟错误, error 解码、内存、超限或取消错误
 func (i *Image) downsampleRawReaderContext(ctx context.Context, reader io.Reader, components, stride int, target image.Point, allowChecksum bool, maxBytes int64) (image.Image, error, error) {
 	srcW, srcH := i.Width, i.Height

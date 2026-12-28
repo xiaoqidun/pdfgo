@@ -325,7 +325,7 @@ func jpegEncodingImage(ctx context.Context, source image.Image) (image.Image, er
 }
 
 // convertCMYKRGBAFastRows 使用预计算4D CLUT批量行并发将CMYK像素转换为不透明RGBA图像，支持可选反相掩码与原点对齐
-// 入参: ctx 取消Context, src 四色像素图像, fastLUT 4通道快速查找表, srcXOR 源反相掩码, dstRect 目标图像矩形
+// 入参: ctx 取消上下文, src 四色像素图像, fastLUT 4通道快速查找表, srcXOR 源反相掩码, dstRect 目标图像矩形
 // 返回: *image.RGBA 转换结果, error 取消错误
 func convertCMYKRGBAFastRows(ctx context.Context, src *image.CMYK, fastLUT *iccLUTFast, srcXOR byte, dstRect image.Rectangle) (*image.RGBA, error) {
 	bounds := src.Bounds()
@@ -786,7 +786,7 @@ func jpegMetadataProfileContext(ctx context.Context, data []byte, stripColor boo
 }
 
 // jpegHeaderDimensionsContext 单遍仅扫描JPEG帧头获取宽高，不解码熵流与哈夫曼表
-// 入参: ctx 取消Context, data JPEG原始字节
+// 入参: ctx 取消上下文, data JPEG原始字节
 // 返回: int 宽度, int 高度, error 格式或取消错误
 func jpegHeaderDimensionsContext(ctx context.Context, data []byte) (int, int, error) {
 	if err := ctx.Err(); err != nil {
@@ -936,7 +936,7 @@ func jpegDimensionRecoveryAllowed(dictWidth, dictHeight, frameWidth, frameHeight
 }
 
 // jpxTargetSize 调色板图像保留完整分辨率，其余图像使用请求尺寸
-// 入参: ctx 取消Context, data 容器数据, size 像素需求
+// 入参: ctx 取消上下文, data 容器数据, size 像素需求
 // 返回: image.Point 解码目标尺寸, error 容器或取消错误
 func jpxTargetSize(ctx context.Context, data []byte, size image.Point) (image.Point, error) {
 	if size.X <= 0 || size.Y <= 0 {
@@ -1572,7 +1572,7 @@ func jpxChannelPrecisions(data []byte, compBits []int, colorCount int, explicitS
 
 // EncodePNG 按行无损编码图像，保留颜色精度及透明度，不展开整幅延迟图像
 // 图像解码由调用方完成，取消或写入失败时输出可能不完整
-// 入参: ctx 取消Context, writer 输出流, source 已解码图像
+// 入参: ctx 取消上下文, writer 输出流, source 已解码图像
 // 返回: error 图像参数、取消或写入错误
 func EncodePNG(ctx context.Context, writer io.Writer, source image.Image) error {
 	if ctx == nil || writer == nil {
@@ -1960,7 +1960,7 @@ func pngColorTypeFromKind(kind int) (gfxgo.PNGColorType, int, bool) {
 }
 
 // newGFXPNGStreamEncoder 校验PNG尺寸与行缓冲上限并创建gfxgo流式PNG编码器
-// 入参: ctx 取消Context, writer 输出流, bounds 图像边界, depth 位深, kind 颜色类型编号, palette 可选调色板, iccp 可选ICC配置, optimized 是否启用最高压缩级别
+// 入参: ctx 取消上下文, writer 输出流, bounds 图像边界, depth 位深, kind 颜色类型编号, palette 可选调色板, iccp 可选ICC配置, optimized 是否启用最高压缩级别
 // 返回: *gfxgo.PNGStreamEncoder 流式PNG编码器, error 参数或写入错误
 func newGFXPNGStreamEncoder(ctx context.Context, writer io.Writer, bounds image.Rectangle, depth, kind int, palette []color.NRGBA, iccp []byte, optimized bool) (*gfxgo.PNGStreamEncoder, error) {
 	level := 5
@@ -1973,7 +1973,7 @@ func newGFXPNGStreamEncoder(ctx context.Context, writer io.Writer, bounds image.
 }
 
 // newGFXPNGStreamEncoderLevel 按显式压缩级别创建gfxgo流式PNG编码器
-// 入参: ctx 取消Context, writer 输出流, bounds 图像边界, depth 位深, kind 颜色类型编号, palette 可选调色板, iccp 可选ICC配置, level zlib压缩级别
+// 入参: ctx 取消上下文, writer 输出流, bounds 图像边界, depth 位深, kind 颜色类型编号, palette 可选调色板, iccp 可选ICC配置, level zlib压缩级别
 // 返回: *gfxgo.PNGStreamEncoder 流式PNG编码器, error 参数或写入错误
 func newGFXPNGStreamEncoderLevel(ctx context.Context, writer io.Writer, bounds image.Rectangle, depth, kind int, palette []color.NRGBA, iccp []byte, level int) (*gfxgo.PNGStreamEncoder, error) {
 	if err := ctx.Err(); err != nil {
@@ -2006,7 +2006,7 @@ func newGFXPNGStreamEncoderLevel(ctx context.Context, writer io.Writer, bounds i
 }
 
 // pngJPXRow 使用j2kgo.ReadRowUint8/16批量读取分量行并按采样间隔展开，保留通道顺序、调色板及透明度精度
-// 入参: ctx 取消Context, row 输出行, source 图像, y 行坐标, depth 输出位深, channels 输出通道数, scratch 可选调用方局部行缓冲
+// 入参: ctx 取消上下文, row 输出行, source 图像, y 行坐标, depth 输出位深, channels 输出通道数, scratch 可选调用方局部行缓冲
 // 返回: bool 是否完成直接采样, error 读取或取消错误
 func pngJPXRow(ctx context.Context, row []byte, source image.Image, y, depth, channels int, scratch *jpxRowScratch) (bool, error) {
 	var samples *jpxSampleImage
@@ -2137,7 +2137,7 @@ func pngJPXRow(ctx context.Context, row []byte, source image.Image, y, depth, ch
 }
 
 // pngSampleFormat 按颜色模型选择无损位深，已知不透明时省略透明度通道
-// 入参: ctx 取消Context, source 图像
+// 入参: ctx 取消上下文, source 图像
 // 返回: int 位深, int 通道数, int PNG颜色类型, error 取消错误
 func pngSampleFormat(ctx context.Context, source image.Image) (int, int, int, error) {
 	depth := 16
@@ -2202,7 +2202,7 @@ func pngGrayByteMap(source *mappedGrayImage, depth int) (lookup [256]byte) {
 }
 
 // pngGrayRow 按输出位深直接映射样本行，不展开整幅灰度图像
-// 入参: ctx 取消Context, row 输出行, source 紧凑图像, y 源行坐标, depth 输出位深, lookup 字节映射表
+// 入参: ctx 取消上下文, row 输出行, source 紧凑图像, y 源行坐标, depth 输出位深, lookup 字节映射表
 // 返回: error 取消错误
 func pngGrayRow(ctx context.Context, row []byte, source *mappedGrayImage, y, depth int, lookup *[256]byte) error {
 	width := source.Bounds().Dx()
@@ -2323,7 +2323,7 @@ func pngInterpolate(a, b, c, d uint16, x, y float64) uint16 {
 }
 
 // readRGBA64SourceRow 批量将常见图像源单行提取为16位预乘color.RGBA64切片，消除逐像素虚调用
-// 入参: ctx 取消Context, dst 目标行切片, src 源图像, b 源边界, sy 源行绝对纵坐标
+// 入参: ctx 取消上下文, dst 目标行切片, src 源图像, b 源边界, sy 源行绝对纵坐标
 // 返回: error 取消错误
 func readRGBA64SourceRow(ctx context.Context, dst []color.RGBA64, src image.Image, b image.Rectangle, sy int) error {
 	w := len(dst)
@@ -2744,8 +2744,8 @@ func (f jpegFrame) sampleSize(maxBytes int64) error {
 	return nil
 }
 
-// encodedImageDimensions 在取消Context内只读取单层JPEG、JPEG2000、JBIG2或JXL图像头，不为无效字典推测尺寸
-// 入参: ctx 取消Context, stream 图像编码流
+// encodedImageDimensions 在取消上下文内只读取单层JPEG、JPEG2000、JBIG2或JXL图像头，不为无效字典推测尺寸
+// 入参: ctx 取消上下文, stream 图像编码流
 // 返回: int 编码宽度, int 编码高度, error 不可确定的尺寸、编码或取消错误
 func (r *Reader) encodedImageDimensions(ctx context.Context, stream *Stream) (int, int, error) {
 	if err := ctx.Err(); err != nil {
@@ -2845,8 +2845,8 @@ func (r *Reader) jpxSpaceComponents(space Object) (int, bool) {
 	return 0, false
 }
 
-// jpxDefaults 在取消Context内读取JPEG2000颜色通道真实位深及容器颜色声明，按PDF标准选择回退空间
-// 入参: ctx 取消Context, stream 图像流, explicitSpace 已解析的显式颜色空间
+// jpxDefaults 在取消上下文内读取JPEG2000颜色通道真实位深及容器颜色声明，按PDF标准选择回退空间
+// 入参: ctx 取消上下文, stream 图像流, explicitSpace 已解析的显式颜色空间
 // 返回: int 位深, Object 颜色空间, error 容器、颜色或取消错误
 func (r *Reader) jpxDefaults(ctx context.Context, stream *Stream, explicitSpace Object) (int, Object, error) {
 	if err := ctx.Err(); err != nil {
@@ -2908,7 +2908,7 @@ func (r *Reader) jpxDefaults(ctx context.Context, stream *Stream, explicitSpace 
 }
 
 // jpxColorSpace 按颜色声明优先级和近似程度选择空间，未支持时按通道数回退
-// 入参: ctx 取消Context, data 容器数据, dict 图像字典, count 码流通道数
+// 入参: ctx 取消上下文, data 容器数据, dict 图像字典, count 码流通道数
 // 返回: Object 颜色空间, bool 是否使用sYCC, error 容器或取消错误
 func (r *Reader) jpxColorSpace(ctx context.Context, data []byte, dict Dictionary, count int) (Object, bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -3056,7 +3056,7 @@ func (i *Image) JPEGFile() ([]byte, error) {
 
 // JPEGFileContext 返回可直接复用的JPEG，移除显示元数据期间检查取消
 // 支持灰度、RGB、exact-sRGB及符合Adobe反相约定的四通道CMYK图像直通，兼容显式默认Decode数组与级联流剥离
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: []byte 未重编码的JPEG或空值, error 参数、编码或取消错误
 func (i *Image) JPEGFileContext(ctx context.Context) ([]byte, error) {
 	return i.JPEGFileWithOptions(ctx, JPEGFileOptions{})
@@ -3064,7 +3064,7 @@ func (i *Image) JPEGFileContext(ctx context.Context) ([]byte, error) {
 
 // JPEGFileWithOptions 按指定直通选项返回可直接复用的原生JPEG码流，不重编码像素
 // 兼容显式默认Decode数组、exact-sRGB、正相CMYK直通及ICCBased配置APP2分片注入
-// 入参: ctx 取消Context, options 直通选项
+// 入参: ctx 取消上下文, options 直通选项
 // 返回: []byte 未重编码的JPEG或空值, error 参数、编码或取消错误
 func (i *Image) JPEGFileWithOptions(ctx context.Context, options JPEGFileOptions) ([]byte, error) {
 	if ctx == nil || i == nil || i.Stream == nil {
@@ -3245,7 +3245,7 @@ func (i *Image) JPEGFileWithOptions(ctx context.Context, options JPEGFileOptions
 }
 
 // JPXFileContext 剥离外层无损流直接提取原生JPEG2000码流，不执行像素解码
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: []byte 原生JPEG2000码流或空值, error 参数、流解码或取消错误
 func (i *Image) JPXFileContext(ctx context.Context) ([]byte, error) {
 	if ctx == nil || i == nil || i.Stream == nil {
@@ -3309,7 +3309,7 @@ func (i *Image) isInvertedCMYKDecode() bool {
 }
 
 // jpegTransformContext 解析DCT颜色规则并检查标记扫描取消
-// 入参: ctx 取消Context, data JPEG数据, params DCT参数
+// 入参: ctx 取消上下文, data JPEG数据, params DCT参数
 // 返回: jpegFrame 采样布局, bool 颜色变换, bool Adobe标记, error 参数或取消错误
 func (i *Image) jpegTransformContext(ctx context.Context, data []byte, params Dictionary) (jpegFrame, bool, bool, error) {
 	frame, adobe, tagged, err := jpegColorInfoContext(ctx, data)
@@ -3337,7 +3337,7 @@ func (i *Image) jpegTransformContext(ctx context.Context, data []byte, params Di
 }
 
 // jpegSamplesSizeOwnedContext 按PDF的DCT颜色规则解码，通过池化表面与池化CMYK图像消除整图分配并将句柄交由调用方管理
-// 入参: ctx 取消Context, data JPEG数据, params DCT解码参数, size 目标尺寸限制
+// 入参: ctx 取消上下文, data JPEG数据, params DCT解码参数, size 目标尺寸限制
 // 返回: image.Image 原始或降采样后的颜色样本, *gfxgo.Surface 可归还池化的表面句柄, *gfxgo.CMYKImage 可归还池化的CMYK句柄, error 参数、解码或取消错误
 func (i *Image) jpegSamplesSizeOwnedContext(ctx context.Context, data []byte, params Dictionary, size image.Point) (image.Image, *gfxgo.Surface, *gfxgo.CMYKImage, error) {
 	if err := ctx.Err(); err != nil {
@@ -3493,7 +3493,7 @@ func (i *Image) jpegSamplesSizeOwnedContext(ctx context.Context, data []byte, pa
 }
 
 // jpegReadTransformContext 仅在完整样本可严格解码时恢复结束标记及扫描外冗余数据
-// 入参: ctx 取消Context, data JPEG数据, params DCT参数
+// 入参: ctx 取消上下文, data JPEG数据, params DCT参数
 // 返回: []byte 有效编码, jpegFrame 采样布局, bool 颜色变换, bool Adobe标记, error 解码或取消错误
 func (i *Image) jpegReadTransformContext(ctx context.Context, data []byte, params Dictionary) ([]byte, jpegFrame, bool, bool, error) {
 	frame, transform, tagged, err := i.jpegTransformContext(ctx, data, params)
@@ -3570,7 +3570,7 @@ func (i *Image) jpegReadTransformContext(ctx context.Context, data []byte, param
 }
 
 // jpegDimensionFileContext 用完整扫描验证字典高度候选，禁止截去额外MCU行或按损坏高度分配巨幅图像
-// 入参: ctx 取消Context, data JPEG数据, frame 原编码布局, params DCT参数
+// 入参: ctx 取消上下文, data JPEG数据, frame 原编码布局, params DCT参数
 // 返回: []byte 已验证的编码副本或原编码, error 不完整扫描、预算或取消错误
 func (i *Image) jpegDimensionFileContext(ctx context.Context, data []byte, frame jpegFrame, params Dictionary) ([]byte, error) {
 	if !jpegDimensionRecoveryAllowed(i.Width, i.Height, frame.width, frame.height) {
@@ -3684,7 +3684,7 @@ func (i *Image) JPXLossless() (bool, int, error) {
 
 // JPXLosslessContext 查询JPEG2000图像流的无损编码标志及最大分量位深，仅解析头部不解码像素
 // 非JPXDecode图像返回false、0和nil错误
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: bool 是否无损编码, int 最大分量位深, error 容器、码流或取消错误
 func (i *Image) JPXLosslessContext(ctx context.Context) (bool, int, error) {
 	if ctx == nil {
@@ -3743,8 +3743,8 @@ func (i *Image) JPXLosslessContext(ctx context.Context) (bool, int, error) {
 	return lossless, maxBitDepth, nil
 }
 
-// jpxMaskMode 在取消Context内读取JPEG2000内嵌软遮罩模式
-// 入参: ctx 取消Context
+// jpxMaskMode 在取消上下文内读取JPEG2000内嵌软遮罩模式
+// 入参: ctx 取消上下文
 // 返回: int 遮罩模式, error 参数或取消错误
 func (i *Image) jpxMaskMode(ctx context.Context) (int, error) {
 	if err := ctx.Err(); err != nil {
@@ -3772,7 +3772,7 @@ func (i *Image) jpxMaskMode(ctx context.Context) (int, error) {
 }
 
 // jpxSamplesRowsContext 按PDF通道定义读取原始分量，行输出时保留区域解码器并执行流预算校验
-// 入参: ctx 取消Context, data 编码数据, cmyk 四色空间, size 像素需求, rows 可选行解码资源, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, data 编码数据, cmyk 四色空间, size 像素需求, rows 可选行解码资源, maxBytes 流解压字节上限
 // 返回: image.Image 分量图像, error 解码、超限或取消错误
 func (i *Image) jpxSamplesRowsContext(ctx context.Context, data []byte, cmyk bool, size image.Point, rows *imageRowContext, maxBytes int64) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
@@ -4166,7 +4166,7 @@ func (s *jpxSampleImage) mapPlaneX(pm *jpxPlaneMeta, x int) int {
 }
 
 // opaqueContext 按行批量扫描JPEG2000的Alpha平面判定是否完全不透明，分带懒加载时按条带准备行窗口，8位无调色板路径以64位字步进检查
-// 入参: ctx 可选取消Context
+// 入参: ctx 可选取消上下文
 // 返回: bool 是否完全不透明, error 取消或分带解码错误
 func (s *jpxSampleImage) opaqueContext(ctx context.Context) (bool, error) {
 	if s.alpha < 0 || s.bounds.Empty() {
@@ -4614,7 +4614,7 @@ func (s *jpxSampleImage) readYCCChromaRow16(slot, chIdx, y int, scratch *jpxRowS
 }
 
 // readRowPacked8 使用j2kgo.Component.ReadRowUint8整行批量提取8位及以下交错分量，支持sYCC、非零Min、4:2:0/4:2:2水平展开与调色板
-// 入参: ctx 取消Context, dst 目标交错字节切片, y 图像绝对行坐标, includeAlpha 是否附加Alpha通道, scratch 可选调用方局部行缓冲
+// 入参: ctx 取消上下文, dst 目标交错字节切片, y 图像绝对行坐标, includeAlpha 是否附加Alpha通道, scratch 可选调用方局部行缓冲
 // 返回: bool 是否完成批量提取, error 读取或取消错误
 func (s *jpxSampleImage) readRowPacked8(ctx context.Context, dst []byte, y int, includeAlpha bool, scratch *jpxRowScratch) (bool, error) {
 	if s == nil {
@@ -4884,7 +4884,7 @@ func (s *jpxSampleImage) readRowPacked8(ctx context.Context, dst []byte, y int, 
 }
 
 // readRowPacked16 使用j2kgo.Component.ReadRowUint8/ReadRowUint16整行批量提取16位交错分量，支持sYCC与非零Min且与sample逐bit一致
-// 入参: ctx 取消Context, dst 目标交错uint16切片, y 图像绝对行坐标, includeAlpha 是否附加Alpha通道, scratch 可选调用方局部行缓冲
+// 入参: ctx 取消上下文, dst 目标交错uint16切片, y 图像绝对行坐标, includeAlpha 是否附加Alpha通道, scratch 可选调用方局部行缓冲
 // 返回: bool 是否完成批量提取, error 读取或取消错误
 func (s *jpxSampleImage) readRowPacked16(ctx context.Context, dst []uint16, y int, includeAlpha bool, scratch *jpxRowScratch) (bool, error) {
 	if s == nil {

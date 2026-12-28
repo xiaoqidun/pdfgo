@@ -229,7 +229,7 @@ func appendRewriteObject(objects map[Reference]Object, number *int64, value Obje
 }
 
 // rewriteNameTree 按原始字节顺序构建名称树，每个节点最多保存64项
-// 入参: ctx 取消Context, keys 有序键, values 名称映射, objects 输出对象, number 最大对象编号
+// 入参: ctx 取消上下文, keys 有序键, values 名称映射, objects 输出对象, number 最大对象编号
 // 返回: Dictionary 名称树根节点, error 分配或取消错误
 func rewriteNameTree(ctx context.Context, keys []string, values map[string]Object, objects map[Reference]Object, number *int64) (Dictionary, error) {
 	if err := ctx.Err(); err != nil {
@@ -277,7 +277,7 @@ func rewriteNameTree(ctx context.Context, keys []string, values map[string]Objec
 }
 
 // rewriteNumberTree 按整数键升序构建数字树，每个节点最多保存64项
-// 入参: ctx 取消Context, keys 升序整数键, values 键值映射, objects 输出对象, number 最大对象编号
+// 入参: ctx 取消上下文, keys 升序整数键, values 键值映射, objects 输出对象, number 最大对象编号
 // 返回: Dictionary 数字树根节点, error 分配或取消错误
 func rewriteNumberTree(ctx context.Context, keys []int64, values map[int64]Object, objects map[Reference]Object, number *int64) (Dictionary, error) {
 	if err := ctx.Err(); err != nil {
@@ -325,7 +325,7 @@ func rewriteNumberTree(ctx context.Context, keys []int64, values map[int64]Objec
 }
 
 // rewriteFile 写出结构化文件说明及可选内嵌内容，不访问外部文件或添加时间信息
-// 入参: ctx 取消Context, r 当前阅读器, file 文件说明, result 输出对象, number 最大对象编号
+// 入参: ctx 取消上下文, r 当前阅读器, file 文件说明, result 输出对象, number 最大对象编号
 // 返回: Reference 文件说明引用, error 参数、资源复制或取消错误
 func rewriteFile(ctx context.Context, r *Reader, file FileSpecification, result map[Reference]Object, number *int64) (Reference, error) {
 	embedded := file.Embedded
@@ -358,7 +358,7 @@ func rewriteFile(ctx context.Context, r *Reader, file FileSpecification, result 
 }
 
 // CompactText 合并相邻且显式重设文字矩阵的文字对象，不跨越内容标记、裁剪模式及外部图形状态边界
-// 入参: ctx 取消Context, data 解码页面内容
+// 入参: ctx 取消上下文, data 解码页面内容
 // 返回: []byte 精简内容，未变化时为nil, error 解析或取消错误
 func CompactText(ctx context.Context, data []byte) ([]byte, error) {
 	type textCompactState struct {
@@ -1044,7 +1044,7 @@ func (r *Reader) attachmentReplacements(ctx context.Context, options RewriteOpti
 }
 
 // textReplacements 按页写入标准替换文本，复制内容流以隔离共享资源
-// 入参: ctx 取消Context, changes 页面替换区段, result 已有替换对象, deferCompress 是否延后至内容变换阶段压缩, compressLevel 流压缩级别
+// 入参: ctx 取消上下文, changes 页面替换区段, result 已有替换对象, deferCompress 是否延后至内容变换阶段压缩, compressLevel 流压缩级别
 // 返回: map[Reference][]byte 待变换的未压缩页面内容, bool 是否修改内容, error 参数、内容或取消错误
 func (r *Reader) textReplacements(ctx context.Context, changes map[Reference][]TextReplacement, result map[Reference]Object, deferCompress bool, compressLevel int) (map[Reference][]byte, bool, error) {
 	if len(changes) == 0 {
@@ -1116,7 +1116,7 @@ func (r *Reader) textReplacements(ctx context.Context, changes map[Reference][]T
 }
 
 // replaceContentText 在完整文字区段外写入ActualText，保留原始操作字节
-// 入参: ctx 取消Context, data 解码内容, resources 页面资源, changes 替换区段
+// 入参: ctx 取消上下文, data 解码内容, resources 页面资源, changes 替换区段
 // 返回: []byte 更新内容, error 范围、标记或取消错误
 func (r *Reader) replaceContentText(ctx context.Context, data []byte, resources Dictionary, changes []TextReplacement) ([]byte, error) {
 	spans := slices.Clone(changes)
@@ -1238,7 +1238,7 @@ func (r *Reader) replaceContentText(ctx context.Context, data []byte, resources 
 }
 
 // transformPageContent 逐页替换内容流，独立封装共享内容并保留已有页面修改
-// 入参: ctx 取消Context, transform 内容变换, pending 文字替换后的未压缩页面内容, result 本次替换对象, compressLevel 流压缩级别
+// 入参: ctx 取消上下文, transform 内容变换, pending 文字替换后的未压缩页面内容, result 本次替换对象, compressLevel 流压缩级别
 // 返回: error 读取、变换、写出或取消错误
 func (r *Reader) transformPageContent(ctx context.Context, transform func(context.Context, *Page, []byte) ([]byte, error), pending map[Reference][]byte, result map[Reference]Object, compressLevel int) error {
 	number, err := r.maxRewriteObjectID(ctx, result)
@@ -1294,7 +1294,7 @@ func (r *Reader) transformPageContent(ctx context.Context, transform func(contex
 }
 
 // applyPageSelection 按零基页序号选取、重排或重复页面并同步剪枝页面树、大纲、页内链接、命名目标与StructTreeRoot
-// 入参: ctx 取消Context, selected 目标零基页序号列表, result 替换对象表, lazyImages 延迟替换图像表
+// 入参: ctx 取消上下文, selected 目标零基页序号列表, result 替换对象表, lazyImages 延迟替换图像表
 // 返回: error 页号越界、解析或取消错误
 func (r *Reader) applyPageSelection(ctx context.Context, selected []int, result map[Reference]Object, lazyImages map[Reference]*lazyReplacementImage) error {
 	if err := ctx.Err(); err != nil {
@@ -1595,7 +1595,7 @@ func (r *Reader) destOrActionPointsToRemovedPage(obj Object, allOrigPages map[Re
 }
 
 // pruneNamedDestinations 扫描并剪枝Catalog.Dests与Catalog.Names.Dests中指向已删除页面的命名目标
-// 入参: ctx 取消Context, catalog 目录字典, allOrigPages 原页集合, keptPages 保留页映射, result 替换对象表, number 最大对象编号
+// 入参: ctx 取消上下文, catalog 目录字典, allOrigPages 原页集合, keptPages 保留页映射, result 替换对象表, number 最大对象编号
 // 返回: map[string]Reference 原文档所有命名目标到页面引用的映射, error 解析或取消错误
 func (r *Reader) pruneNamedDestinations(ctx context.Context, catalog Dictionary, allOrigPages map[Reference]bool, keptPages map[Reference]Reference, result map[Reference]Object, number *int64) (map[string]Reference, error) {
 	named := make(map[string]Reference)
@@ -1670,7 +1670,7 @@ func (r *Reader) pruneNamedDestinations(ctx context.Context, catalog Dictionary,
 }
 
 // collectKeptStructParentKeys 递归收集页面资源与外观流中所有可达Form/Image XObject的StructParents与StructParent键
-// 入参: ctx 取消Context, obj 起始字典或流对象, keptParentKeys 保留父树键集合, visited 已访问对象引用集合, depth 递归深度
+// 入参: ctx 取消上下文, obj 起始字典或流对象, keptParentKeys 保留父树键集合, visited 已访问对象引用集合, depth 递归深度
 // 返回: error 取消错误
 func (r *Reader) collectKeptStructParentKeys(ctx context.Context, obj Object, keptParentKeys map[int64]bool, visited map[Reference]bool, depth int) error {
 	if obj == nil || depth > 64 {
@@ -1912,7 +1912,7 @@ func (r *Reader) pruneTopActionForPages(actObj Object, allOrigPages map[Referenc
 }
 
 // prunePageLabelsForPages 按选页结果裁剪并重建Catalog.PageLabels数字树，保持各输出页原始标签语义
-// 入参: ctx 取消Context, catalog 目录字典, selected 选中的零基原页索引序列, result 替换对象表, number 最大对象编号
+// 入参: ctx 取消上下文, catalog 目录字典, selected 选中的零基原页索引序列, result 替换对象表, number 最大对象编号
 // 返回: error 解析、构建或取消错误
 func (r *Reader) prunePageLabelsForPages(ctx context.Context, catalog Dictionary, selected []int, result map[Reference]Object, number *int64) error {
 	if catalog["PageLabels"] == nil {
@@ -2048,7 +2048,7 @@ func (r *Reader) prunePageLabelsForPages(ctx context.Context, catalog Dictionary
 }
 
 // pruneAcroFormForPages 过滤Catalog.AcroForm.Fields与CO中归属被删页面的Widget控件，防止拉回已删页面树
-// 入参: ctx 取消Context, catalog 目录字典, allOrigPages 原页集合, keptPageSet 输出页集合, allOrigAnnots 原注解集合, keptAnnots 保留注解集合, result 替换对象表, number 最大对象编号
+// 入参: ctx 取消上下文, catalog 目录字典, allOrigPages 原页集合, keptPageSet 输出页集合, allOrigAnnots 原注解集合, keptAnnots 保留注解集合, result 替换对象表, number 最大对象编号
 // 返回: error 解析或取消错误
 func (r *Reader) pruneAcroFormForPages(ctx context.Context, catalog Dictionary, allOrigPages, keptPageSet, allOrigAnnots, keptAnnots map[Reference]bool, result map[Reference]Object, number *int64) error {
 	if catalog["AcroForm"] == nil {
@@ -2237,7 +2237,7 @@ func (r *Reader) pruneAcroFormForPages(ctx context.Context, catalog Dictionary, 
 }
 
 // adaptPageLinkAnnotations 适配保留页面内的链接注解，剪除指向被删页面的失效页内跳转并记录保留注解与父树键
-// 入参: ctx 取消Context, pageRef 页面引用, pageDict 页面字典, allOrigPages 原页集合, keptPages 保留页映射, namedDestPage 命名目标映射, keptAnnots 保留注解输出集, keptParentKeys 保留父树键输出集, visitedParentObjs 父树扫描已访问集合, result 替换对象表, number 最大对象编号
+// 入参: ctx 取消上下文, pageRef 页面引用, pageDict 页面字典, allOrigPages 原页集合, keptPages 保留页映射, namedDestPage 命名目标映射, keptAnnots 保留注解输出集, keptParentKeys 保留父树键输出集, visitedParentObjs 父树扫描已访问集合, result 替换对象表, number 最大对象编号
 // 返回: error 解析或取消错误
 func (r *Reader) adaptPageLinkAnnotations(ctx context.Context, pageRef Reference, pageDict Dictionary, allOrigPages map[Reference]bool, keptPages map[Reference]Reference, namedDestPage map[string]Reference, keptAnnots map[Reference]bool, keptParentKeys map[int64]bool, visitedParentObjs map[Reference]bool, result map[Reference]Object, number *int64) error {
 	val, err := r.Resolve(pageDict["Annots"])
@@ -2334,7 +2334,7 @@ func (r *Reader) adaptPageLinkAnnotations(ctx context.Context, pageRef Reference
 }
 
 // pruneOutlinesForPages 递归修剪文档大纲树中指向已删除页面的叶节点并重建双向链表与Count计数，优先保留失效GoTo后的合法Next动作链
-// 入参: ctx 取消Context, catalog 目录字典, allOrigPages 原页集合, keptPages 保留页映射, namedDestPage 命名目标映射, result 替换对象表, number 最大对象编号
+// 入参: ctx 取消上下文, catalog 目录字典, allOrigPages 原页集合, keptPages 保留页映射, namedDestPage 命名目标映射, result 替换对象表, number 最大对象编号
 // 返回: error 解析、结构或取消错误
 func (r *Reader) pruneOutlinesForPages(ctx context.Context, catalog Dictionary, allOrigPages map[Reference]bool, keptPages map[Reference]Reference, namedDestPage map[string]Reference, result map[Reference]Object, number *int64) error {
 	rootRef, isRef := catalog["Outlines"].(Reference)
@@ -2492,7 +2492,7 @@ func (r *Reader) pruneOutlinesForPages(ctx context.Context, catalog Dictionary, 
 }
 
 // pruneStructureForPages 同步修剪StructTreeRoot中引用已删除页面的结构元素、ParentTree与IDTree
-// 入参: ctx 取消Context, catalog 目录字典, allOrigPages 原页集合, keptPageSet 输出页集合, allOrigAnnots 原注解集合, keptAnnots 保留注解集合, keptParentKeys 保留父树键集合, result 替换对象表, number 最大对象编号
+// 入参: ctx 取消上下文, catalog 目录字典, allOrigPages 原页集合, keptPageSet 输出页集合, allOrigAnnots 原注解集合, keptAnnots 保留注解集合, keptParentKeys 保留父树键集合, result 替换对象表, number 最大对象编号
 // 返回: error 解析或取消错误
 func (r *Reader) pruneStructureForPages(ctx context.Context, catalog Dictionary, allOrigPages, keptPageSet, allOrigAnnots, keptAnnots map[Reference]bool, keptParentKeys map[int64]bool, result map[Reference]Object, number *int64) error {
 	rootRef, isRootRef := catalog["StructTreeRoot"].(Reference)
@@ -2788,7 +2788,7 @@ func (r *Reader) pruneStructureForPages(ctx context.Context, catalog Dictionary,
 }
 
 // pruneUnreachableReplacements 按选页后的新Trailer可达图清理已从输出中剔除的替换对象与延迟替换图像
-// 入参: ctx 取消Context, result 替换对象表, lazyImages 延迟替换图像表
+// 入参: ctx 取消上下文, result 替换对象表, lazyImages 延迟替换图像表
 // 返回: error 取消错误
 func (r *Reader) pruneUnreachableReplacements(ctx context.Context, result map[Reference]Object, lazyImages map[Reference]*lazyReplacementImage) error {
 	if len(result) == 0 && len(lazyImages) == 0 {
@@ -2912,7 +2912,7 @@ func (o RewriteOptions) actionSequences() iter.Seq[[]NavigationAction] {
 }
 
 // quadPoints 校验链接矩形与凸四边形，生成PDF1.6链接坐标数组
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: Array 顶点坐标, error 非有限值、越界或方向错误
 func (r LinkRegion) quadPoints(ctx context.Context) (Array, error) {
 	box := r.Rect

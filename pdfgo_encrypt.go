@@ -1680,6 +1680,10 @@ func (r *Reader) openSecurity(password []byte, utf8Password bool) error {
 				if !ok {
 					return fmt.Errorf("invalid crypt filter key length")
 				}
+				if cfLen >= 40 && cfLen <= 128 && cfLen%8 == 0 {
+					length = int64(cfLen)
+					break
+				}
 				if cfLen < 5 || cfLen > 16 {
 					return fmt.Errorf("invalid encryption key length")
 				}
@@ -2203,6 +2207,9 @@ func (s *standardSecurity) cryptMethod(name Name) (Name, error) {
 		return "", fmt.Errorf("crypt filter does not match encryption revision")
 	}
 	length, err := integerDefault(dict, "Length", int64(len(s.key)))
+	if err == nil && length == int64(len(s.key))*8 {
+		length = int64(len(s.key))
+	}
 	if err != nil || length != int64(len(s.key)) || method == "AESV2" && length != 16 || method == "AESV3" && length != 32 {
 		return "", fmt.Errorf("invalid crypt filter key length")
 	}

@@ -282,7 +282,7 @@ func optimizationFlateLevel(options CompressionOptions) int {
 }
 
 // recompressPDFBytesLevel 按指定zlib级别流式重压缩已有Flate编码并仅采用更小结果
-// 入参: ctx 取消Context, data 原始编码, level zlib压缩级别
+// 入参: ctx 取消上下文, data 原始编码, level zlib压缩级别
 // 返回: []byte 更小编码或原文, error 取消错误
 func recompressPDFBytesLevel(ctx context.Context, data []byte, level int) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
@@ -319,7 +319,7 @@ func validPDFName(name Name) bool {
 }
 
 // fatalFilespecResolveError 过滤文件说明探测中可容忍的安全与非致命解析错误，保留致命读取与取消错误
-// 入参: ctx 取消Context, err 非空解析错误
+// 入参: ctx 取消上下文, err 非空解析错误
 // 返回: error 应向上传播的致命读取或取消错误，可容忍时返回空值
 func fatalFilespecResolveError(ctx context.Context, err error) error {
 	if cErr := ctx.Err(); cErr != nil {
@@ -336,7 +336,7 @@ func fatalFilespecResolveError(ctx context.Context, err error) error {
 }
 
 // isFileSpecDictionary 判断宿主字典是否为合法文件说明字典，排除明确非Filespec类型及其他命名空间字典
-// 入参: ctx 取消Context, dict 候选字典, resolve 安全对象解析函数
+// 入参: ctx 取消上下文, dict 候选字典, resolve 安全对象解析函数
 // 返回: bool 是否为文件说明字典, error 致命读取或取消错误
 func isFileSpecDictionary(ctx context.Context, dict Dictionary, resolve func(Object) (Object, error)) (bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -376,7 +376,7 @@ func isFileSpecDictionary(ctx context.Context, dict Dictionary, resolve func(Obj
 }
 
 // isEmbeddedFileStream 判断候选流是否满足内嵌文件流特征，排除明确非附件的类型与子类型
-// 入参: ctx 取消Context, stream 候选流对象, resolve 安全对象解析函数
+// 入参: ctx 取消上下文, stream 候选流对象, resolve 安全对象解析函数
 // 返回: bool 是否可按内嵌文件流处理, error 致命读取或取消错误
 func isEmbeddedFileStream(ctx context.Context, stream *Stream, resolve func(Object) (Object, error)) (bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -436,7 +436,7 @@ func releaseOptimizationCompressorLevel(writer *gfxgo.ZlibWriter, level int) {
 }
 
 // buildBalancedPageTree 在页面树过宽过深时重建度为64的平衡Pages树并下推可继承属性，有外部引用或未知键时保守跳过
-// 入参: ctx 取消Context, trailer 尾字典, refs 当前可达对象, isStream 流对象标记, metadata 对象属性映射, aliases 对象别名映射, maxID 当前最大对象号指针
+// 入参: ctx 取消上下文, trailer 尾字典, refs 当前可达对象, isStream 流对象标记, metadata 对象属性映射, aliases 对象别名映射, maxID 当前最大对象号指针
 // 返回: *balancedPageTree 重建结果，无需或不宜重建时为nil, error 取消错误
 func buildBalancedPageTree(ctx context.Context, trailer Dictionary, refs []Reference, isStream map[Reference]bool, metadata map[Reference]Object, aliases map[Reference]Reference, maxID *int64) (*balancedPageTree, error) {
 	if err := ctx.Err(); err != nil {
@@ -693,7 +693,7 @@ func buildBalancedPageTree(ctx context.Context, trailer Dictionary, refs []Refer
 }
 
 // compactGrayPixels 将八位灰度精确打包为一、二或四位样本，不改变归一化值
-// 入参: ctx 取消Context, pixels 已校验的灰度样本, width 宽度, height 高度
+// 入参: ctx 取消上下文, pixels 已校验的灰度样本, width 宽度, height 高度
 // 返回: []byte 打包结果，不能降位深时为空, int 位深, error 取消错误
 func compactGrayPixels(ctx context.Context, pixels []byte, width, height int) ([]byte, int, error) {
 	step := byte(255)
@@ -745,7 +745,7 @@ func hasDictIdentityKeys(dict Dictionary) bool {
 }
 
 // hashLazyReplacementImage 流式计算延迟替换图像的字典、配置及像素内容摘要，不分配整图编码缓冲
-// 入参: ctx 取消Context, item 延迟替换图像, aliases 已有合并引用
+// 入参: ctx 取消上下文, item 延迟替换图像, aliases 已有合并引用
 // 返回: [32]byte 内容摘要, error 哈希或取消错误
 func hashLazyReplacementImage(ctx context.Context, item *lazyReplacementImage, aliases map[Reference]Reference) ([32]byte, error) {
 	hash := sha256.New()
@@ -917,7 +917,7 @@ func hashLazyReplacementImage(ctx context.Context, item *lazyReplacementImage, a
 }
 
 // pdfPredictorFilterRow 为PDF FlateDecode PNG预测器逐行选择最小绝对残差和的滤波类型
-// 入参: ctx 取消Context, row 当前行, previous 上一行, pixelBytes 单像素字节数, filters 复用滤波缓冲
+// 入参: ctx 取消上下文, row 当前行, previous 上一行, pixelBytes 单像素字节数, filters 复用滤波缓冲
 // 返回: []byte 带滤波前缀的行切片, error 取消错误
 func pdfPredictorFilterRow(ctx context.Context, row, previous []byte, pixelBytes int, filters *[2][]byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
@@ -991,14 +991,14 @@ func pdfPredictorFilterRow(ctx context.Context, row, previous []byte, pixelBytes
 
 // OptimizeTo 重写PDF对象及资源并保留未知字典、表单、附件、导航与加密配置，无损仅改表示压缩、有损可重编可识别RGB/灰度图
 // 签名文件原样交付，出错须丢弃输出，调用期间Reader须保持源数据可读
-// 入参: ctx 取消Context, writer 输出流, options 优化配置
+// 入参: ctx 取消上下文, writer 输出流, options 优化配置
 // 返回: OptimizeReport 优化结果, error 读写错误
 func (r *Reader) OptimizeTo(ctx context.Context, writer io.Writer, options OptimizeOptions) (report OptimizeReport, err error) {
 	return r.rewriteTo(ctx, writer, options, nil, nil, nil, nil)
 }
 
 // rewriteTo 写出资源替换、可选优化与可选重新加密，未指定Encryption时保留原阅读器的安全配置
-// 入参: ctx 取消Context, writer 输出流, options 优化配置, replacements 替换对象, lazyImages 延迟编码替换图像, information 信息字典修改, encryption 可选新加密配置
+// 入参: ctx 取消上下文, writer 输出流, options 优化配置, replacements 替换对象, lazyImages 延迟编码替换图像, information 信息字典修改, encryption 可选新加密配置
 // 返回: OptimizeReport 写出结果, error 读写错误
 func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options OptimizeOptions, replacements map[Reference]Object, lazyImages map[Reference]*lazyReplacementImage, information Dictionary, encryption *EncryptionOptions) (report OptimizeReport, err error) {
 	if r == nil || ctx == nil {
@@ -2596,7 +2596,7 @@ func (r *Reader) workerReader(warning func(Diagnostic)) *Reader {
 }
 
 // executeStreamJob 在独占阅读器实例中执行单个流或延迟图像的编码与压缩优化
-// 入参: ctx 取消Context, job 待执行任务
+// 入参: ctx 取消上下文, job 待执行任务
 func (r *Reader) executeStreamJob(ctx context.Context, job *streamOptJob) {
 	if err := ctx.Err(); err != nil {
 		job.err = err
@@ -2761,7 +2761,7 @@ func (r *Reader) executeStreamJob(ctx context.Context, job *streamOptJob) {
 }
 
 // optimizeStreamSizeWithJBIG2 结合版本约束、压缩等级与像素策略优化单个流，对1-bit图支持JBIG2/CCITT G4/Predictor择小
-// 入参: ctx 取消Context, s 原始流, options 压缩配置, size 像素上限, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩, allowJBIG2 是否允许输出JBIG2Decode
+// 入参: ctx 取消上下文, s 原始流, options 压缩配置, size 像素上限, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩, allowJBIG2 是否允许输出JBIG2Decode
 // 返回: *Stream 输出流, error 优化错误
 func (r *Reader) optimizeStreamSizeWithJBIG2(ctx context.Context, s *Stream, options CompressionOptions, size image.Point, colorResources Dictionary, ignoreSMask, allowJBIG2 bool) (*Stream, error) {
 	encoded, err := r.optimizeStreamEncoding(ctx, s, options, size, colorResources, ignoreSMask, allowJBIG2)
@@ -2795,7 +2795,7 @@ func (r *Reader) optimizeStreamSizeWithJBIG2(ctx context.Context, s *Stream, opt
 }
 
 // optimizeStreamEncoding 优化通用流和有损图片编码，未变小时返回原始流以保留间接引用
-// 入参: ctx 取消Context, s 原始流, options 压缩配置, size 像素需求, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩, allowJBIG2 是否允许输出JBIG2Decode
+// 入参: ctx 取消上下文, s 原始流, options 压缩配置, size 像素需求, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩, allowJBIG2 是否允许输出JBIG2Decode
 // 返回: *Stream 输出流, error 编码错误
 func (r *Reader) optimizeStreamEncoding(ctx context.Context, s *Stream, options CompressionOptions, size image.Point, colorResources Dictionary, ignoreSMask, allowJBIG2 bool) (*Stream, error) {
 	if len(s.Data) > optimizationBufferLimit {
@@ -2853,7 +2853,7 @@ func (r *Reader) optimizeStreamEncoding(ctx context.Context, s *Stream, options 
 }
 
 // optimizeDataStreamLevel 按指定Flate级别优化通用流编码，支持剥离ASCII包装的Flate流并保留原始未优化流
-// 入参: ctx 取消Context, s 原始流, level zlib压缩级别
+// 入参: ctx 取消上下文, s 原始流, level zlib压缩级别
 // 返回: *Stream 输出流, error 取消或编码错误
 func (r *Reader) optimizeDataStreamLevel(ctx context.Context, s *Stream, level int) (*Stream, error) {
 	if err := ctx.Err(); err != nil {
@@ -3139,7 +3139,7 @@ func (r *Reader) optimizeImagePixels(ctx context.Context, stream *Stream) (*Stre
 }
 
 // optimizeImagePixelsWithOptions 对1-bit及多比特无损图像尝试PNG Predictor+Flate及JBIG2/CCITT G4择小
-// 入参: ctx 取消Context, stream 原始图片流, level Flate压缩级别, allowJBIG2 是否允许JBIG2Decode输出
+// 入参: ctx 取消上下文, stream 原始图片流, level Flate压缩级别, allowJBIG2 是否允许JBIG2Decode输出
 // 返回: *Stream 更小的流, error 取消或编码错误
 func (r *Reader) optimizeImagePixelsWithOptions(ctx context.Context, stream *Stream, level int, allowJBIG2 bool) (*Stream, error) {
 	if err := ctx.Err(); err != nil {
@@ -3363,7 +3363,7 @@ func (r *Reader) optimizeImagePixelsWithOptions(ctx context.Context, stream *Str
 }
 
 // optimizeBilevelImage 对1-bit二值图像流在PNG Predictor+Flate、CCITT Group 4与JBIG2之间无损择小
-// 入参: ctx 取消Context, stream 原始图像流, d 解析后的图像字典, level Flate压缩级别, allowJBIG2 是否允许JBIG2输出, limit 解码上限
+// 入参: ctx 取消上下文, stream 原始图像流, d 解析后的图像字典, level Flate压缩级别, allowJBIG2 是否允许JBIG2输出, limit 解码上限
 // 返回: *Stream 更小的无损流或原始流, error 取消或编码错误
 func (r *Reader) optimizeBilevelImage(ctx context.Context, stream *Stream, d Dictionary, level int, allowJBIG2 bool, limit int) (*Stream, error) {
 	isMask := d["ImageMask"] == Boolean(true)

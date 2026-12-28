@@ -25,6 +25,7 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"strconv"
 	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
@@ -54,7 +55,7 @@ var errSharedImageFlightPanicked = errors.New("shared image flight panicked")
 // PageBox 定义渲染采用的PDF页面裁切边界框类型
 type PageBox uint8
 
-// RenderOptions 配置PDF页面光栅化渲染参数
+// RenderOptions 配置PDF页面光栅化渲染参数，Limits零值字段表示不限制，如需限制可显式配置或传入gfxgo.DefaultLimits()
 type RenderOptions struct {
 	DPI             float64
 	Scale           float64
@@ -69,7 +70,7 @@ type RenderOptions struct {
 	Warning         func(Diagnostic)
 }
 
-// SVGOptions 配置PDF页面矢量SVG导出参数
+// SVGOptions 配置PDF页面矢量SVG导出参数，Limits零值字段表示不限制，如需限制可显式配置或传入gfxgo.DefaultLimits()
 type SVGOptions struct {
 	Box             PageBox
 	Background      *color.RGBA
@@ -167,13 +168,13 @@ type imageSurfaceKey struct {
 	ucrFunc        *ColorFunction
 }
 
-// cachedImageSurface 缓存已解码的普通图像与模板掩码表面
+// cachedImageSurface 缓存已解码的普通图像与模板遮罩表面
 type cachedImageSurface struct {
 	surf *gfxgo.Surface
 	mask *gfxgo.Surface
 }
 
-// softMaskSceneKey 按软蒙版内容流、变换矩阵、边界、背景色与渲染上下文标识可复用的gfxgo.SoftMask
+// softMaskSceneKey 按软遮罩内容流、变换矩阵、边界、背景色与渲染上下文标识可复用的gfxgo.SoftMask
 type softMaskSceneKey struct {
 	stream        *Stream
 	subtype       Name
@@ -223,7 +224,7 @@ type type3SceneKey struct {
 	scaleBucket int
 }
 
-// sceneCache 懒初始化并跨父子sceneBuilder共享单页内的图像、软蒙版、图案与Type3字形缓存
+// sceneCache 懒初始化并跨父子sceneBuilder共享单页内的图像、软遮罩、图案与Type3字形缓存
 type sceneCache struct {
 	images          map[imageSurfaceKey]*cachedImageSurface
 	ownedSurfs      []*gfxgo.Surface
@@ -236,27 +237,28 @@ type sceneCache struct {
 
 // sceneBuilder 将PDFGo Visitor图元流增量录制为gfxgo.Scene
 type sceneBuilder struct {
-	ctx             context.Context
-	reader          *Reader
-	fonts           *fontRegistry
-	rec             *gfxgo.Recorder
-	pb              gfxgo.PathBuilder
-	pageBox         Rectangle
-	renderScale     float64
-	limits          gfxgo.Limits
-	recordTags      bool
-	oc              func(Object) (bool, error)
-	warn            func(Diagnostic)
-	sharedCache     *rendererSharedCache
-	cache           *sceneCache
-	rootCache       sceneCache
-	activeClipNode  *ClipNode
-	activeClips     []Path
-	knockoutObj     *TextObject
-	knockoutOpen    bool
-	patternDepth    int
-	softMaskDepth   int
-	type3CacheAbort bool
+	ctx               context.Context
+	reader            *Reader
+	fonts             *fontRegistry
+	rec               *gfxgo.Recorder
+	pb                gfxgo.PathBuilder
+	pageBox           Rectangle
+	renderScale       float64
+	limits            gfxgo.Limits
+	recordTags        bool
+	oc                func(Object) (bool, error)
+	warn              func(Diagnostic)
+	sharedCache       *rendererSharedCache
+	cache             *sceneCache
+	rootCache         sceneCache
+	activeClipNode    *ClipNode
+	activeClips       []Path
+	knockoutObj       *TextObject
+	knockoutOpen      bool
+	patternDepth      int
+	softMaskDepth     int
+	type3CacheAbort   bool
+	usedPageResources *bool
 }
 
 // pdfTransferFilter 将PDF图形状态TransferFunction通过共享256项查找表适配为gfxgo.Filter
@@ -306,7 +308,7 @@ func wrapWarningWithMutex(mu *sync.Mutex, fn func(Diagnostic)) func(Diagnostic) 
 }
 
 // imageColorSpaceHash 计算图像有效色彩空间对象的稳定64位哈希，用于隔离页级DefaultGray/RGB/CMYK重映射缓存
-// 入参: space 有效色彩空间对象, effective 是否已按页级资源重映射, imageMask 是否为模板掩码
+// 入参: space 有效色彩空间对象, effective 是否已按页级资源重映射, imageMask 是否为模板遮罩
 // 返回: uint64 稳定结构哈希
 func imageColorSpaceHash(space Object, effective, imageMask bool) uint64 {
 	const (
@@ -323,7 +325,7 @@ func imageColorSpaceHash(space Object, effective, imageMask bool) uint64 {
 	return hashPDFColorSpaceObject(h, space, 0)
 }
 
-// hashPDFColorSpaceObject 递归计算色彩空间PDF对象的FNV-1a哈希，流对象按指针标识避免整流扫描
+// hashPDFColorSpaceObject 递归计算色彩空间PDF对象的FNV-1a哈希，流对象按指针标识避免完整流扫描
 // 入参: h 当前哈希值, obj PDF对象, depth 嵌套深度
 // 返回: uint64 更新后的哈希值
 func hashPDFColorSpaceObject(h uint64, obj Object, depth int) uint64 {
@@ -629,7 +631,7 @@ func paintBoundsClip(p Paint) (gfxgo.Rect, gfxgo.Matrix, bool) {
 }
 
 // imageMaskInfo 解析图像SMask或显式Mask对象的流指针及声明宽高，支持间接尺寸与轻量头探测，绝不触发像素解码
-// 入参: ctx 取消Context, r PDF阅读器, obj 遮罩对象
+// 入参: ctx 取消上下文, r PDF阅读器, obj 遮罩对象
 // 返回: *Stream 遮罩流, int 宽度, int 高度
 func imageMaskInfo(ctx context.Context, r *Reader, obj Object) (*Stream, int, int) {
 	if obj == nil {
@@ -663,7 +665,7 @@ func imageMaskInfo(ctx context.Context, r *Reader, obj Object) (*Stream, int, in
 }
 
 // imageToAlphaMaskContext 对1位打包图像直接展开为Alpha8掩码，其余委托gfxgo处理
-// 入参: ctx 取消Context, src 源图像
+// 入参: ctx 取消上下文, src 源图像
 // 返回: *gfxgo.Surface Alpha8掩码表面, error 转换或取消错误
 func imageToAlphaMaskContext(ctx context.Context, src image.Image) (*gfxgo.Surface, error) {
 	if ds, ok := src.(*deviceSampleImage); ok && ds.mask == nil && ds.palette == nil && !ds.embedded {
@@ -683,7 +685,7 @@ func imageToAlphaMaskContext(ctx context.Context, src image.Image) (*gfxgo.Surfa
 }
 
 // packed1ToAlphaMask 将1位打包灰度图直接按位展开为gfxgo Alpha8掩码
-// 入参: ctx 取消Context, s 1位打包图像, a0 位0对应Alpha, a1 位1对应Alpha
+// 入参: ctx 取消上下文, s 1位打包图像, a0 位0对应Alpha, a1 位1对应Alpha
 // 返回: *gfxgo.Surface Alpha8表面, error 错误信息
 func packed1ToAlphaMask(ctx context.Context, s *packedGrayImage, a0, a1 uint8) (*gfxgo.Surface, error) {
 	w, h := s.rect.Dx(), s.rect.Dy()
@@ -731,7 +733,7 @@ func packed1ToAlphaMask(ctx context.Context, s *packedGrayImage, a0, a1 uint8) (
 }
 
 // imageToSurfaceContext 解包deviceSampleImage并针对8位SMask、1位打包图像与标准图像高速转换为Surface同时响应取消
-// 入参: ctx 取消Context, src 源图像
+// 入参: ctx 取消上下文, src 源图像
 // 返回: *gfxgo.Surface 像素表面, bool 是否为池化表面, error 转换或取消错误
 func imageToSurfaceContext(ctx context.Context, src image.Image) (*gfxgo.Surface, bool, error) {
 	if ds, ok := src.(*deviceSampleImage); ok {
@@ -806,9 +808,9 @@ func resolveDecodedImageSurface(ctx context.Context, decoded image.Image, leased
 	return surf, ownedSurf, nil
 }
 
-// deviceSampleToSurface 使用writeRowRGBA8零虚调用行快路直接将8位合成图像与SMask写入池化gfxgo.Surface
-// 入参: ctx 取消Context, ds 8位设备样本图像
-// 返回: *gfxgo.Surface 池化预乘表面, bool 是否命中行快路, error 转换或取消错误
+// deviceSampleToSurface 使用writeRowRGBA8零虚调用行快路径直接将8位合成图像与SMask写入池化gfxgo.Surface
+// 入参: ctx 取消上下文, ds 8位设备样本图像
+// 返回: *gfxgo.Surface 池化预乘表面, bool 是否命中行快路径, error 转换或取消错误
 func deviceSampleToSurface(ctx context.Context, ds *deviceSampleImage) (*gfxgo.Surface, bool, error) {
 	if !ds.canWriteRowRGBA8() {
 		return nil, false, nil
@@ -844,7 +846,7 @@ func deviceSampleToSurface(ctx context.Context, ds *deviceSampleImage) (*gfxgo.S
 }
 
 // packed1ToSurface 将1位打包灰度图转为gfxgo表面，纯黑白直接零拷贝封装为PixelGray1，其余灰度对展开为PixelRGBA8Premul
-// 入参: ctx 取消Context, s 1位打包图像, g0 位0灰度值, g1 位1灰度值
+// 入参: ctx 取消上下文, s 1位打包图像, g0 位0灰度值, g1 位1灰度值
 // 返回: *gfxgo.Surface 像素表面, error 错误信息
 func packed1ToSurface(ctx context.Context, s *packedGrayImage, g0, g1 uint8) (*gfxgo.Surface, error) {
 	if err := ctx.Err(); err != nil {
@@ -1109,7 +1111,7 @@ func (c *sceneCache) release() {
 }
 
 // getOrLoadImage 从跨页共享LRU获取图像表面，未命中时singleflight解码并按容量上限缓存
-// 入参: ctx 取消Context, key 图像缓存键, load 解码函数，返回(表面, 是否允许跨页共享缓存, 错误)
+// 入参: ctx 取消上下文, key 图像缓存键, load 解码函数，返回(表面, 是否允许跨页共享缓存, 错误)
 // 返回: *cachedImageSurface 图像表面, bool 是否处于跨页缓存或并发共享状态（为真时调用方不得释放底层Surface）, error 解码错误
 func (c *rendererSharedCache) getOrLoadImage(ctx context.Context, key imageSurfaceKey, load func() (*cachedImageSurface, bool, error)) (*cachedImageSurface, bool, error) {
 	if ctx == nil {
@@ -1374,7 +1376,7 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 }
 
 // PageCount 返回文档总页数
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: int 页数, error 错误信息
 func (r *Renderer) PageCount(ctx context.Context) (int, error) {
 	if ctx == nil {
@@ -1387,7 +1389,7 @@ func (r *Renderer) PageCount(ctx context.Context) (int, error) {
 }
 
 // Page 按零起始索引获取页面对象，主渲染器返回绑定外部原始Reader的页面，Fork视图按页按需轻量绑定
-// 入参: ctx 取消Context, index 零起始页码
+// 入参: ctx 取消上下文, index 零起始页码
 // 返回: *Page 页面对象, error 越界或读取错误
 func (r *Renderer) Page(ctx context.Context, index int) (*Page, error) {
 	page, err := r.renderPageObj(ctx, index)
@@ -1438,7 +1440,7 @@ func (r *Renderer) renderPageObj(ctx context.Context, index int) (*Page, error) 
 }
 
 // PageSize 返回指定页应用边界框、页面旋转及UserUnit后的逻辑宽高（单位pt）
-// 入参: ctx 取消Context, index 零起始页码
+// 入参: ctx 取消上下文, index 零起始页码
 // 返回: float64 宽度, float64 高度, error 越界或读取错误
 func (r *Renderer) PageSize(ctx context.Context, index int) (float64, float64, error) {
 	page, err := r.renderPageObj(ctx, index)
@@ -1455,7 +1457,7 @@ func (r *Renderer) PageSize(ctx context.Context, index int) (float64, float64, e
 }
 
 // RenderPage 使用默认选项渲染指定零起始页码为*image.RGBA图像
-// 入参: ctx 取消Context, index 零起始页码
+// 入参: ctx 取消上下文, index 零起始页码
 // 返回: *image.RGBA 渲染图像, error 渲染错误
 func (r *Renderer) RenderPage(ctx context.Context, index int) (*image.RGBA, error) {
 	page, err := r.renderPageObj(ctx, index)
@@ -1466,7 +1468,7 @@ func (r *Renderer) RenderPage(ctx context.Context, index int) (*image.RGBA, erro
 }
 
 // RenderPageWithOptions 使用覆盖选项渲染指定零起始页码，同时复用页面索引与默认字体缓存
-// 入参: ctx 取消Context, index 零起始页码, opts 本次渲染选项
+// 入参: ctx 取消上下文, index 零起始页码, opts 本次渲染选项
 // 返回: *image.RGBA 渲染图像, error 渲染错误
 func (r *Renderer) RenderPageWithOptions(ctx context.Context, index int, opts RenderOptions) (*image.RGBA, error) {
 	page, err := r.renderPageObj(ctx, index)
@@ -1477,7 +1479,7 @@ func (r *Renderer) RenderPageWithOptions(ctx context.Context, index int, opts Re
 }
 
 // RenderPagePNG 将指定页码分带流式渲染并直连无损PNG编码器写入输出流
-// 入参: ctx 取消Context, index 零起始页码, w 目标输出流
+// 入参: ctx 取消上下文, index 零起始页码, w 目标输出流
 // 返回: error 渲染或编码错误
 func (r *Renderer) RenderPagePNG(ctx context.Context, index int, w io.Writer) error {
 	if w == nil {
@@ -1491,7 +1493,7 @@ func (r *Renderer) RenderPagePNG(ctx context.Context, index int, w io.Writer) er
 }
 
 // RenderPageJPEG 将指定页码分带流式渲染并直连白底JPEG编码器写入输出流
-// 入参: ctx 取消Context, index 零起始页码, w 目标输出流, quality JPEG压缩质量(1-100, <=0默认90)
+// 入参: ctx 取消上下文, index 零起始页码, w 目标输出流, quality JPEG压缩质量(1-100, <=0默认90)
 // 返回: error 渲染或编码错误
 func (r *Renderer) RenderPageJPEG(ctx context.Context, index int, w io.Writer, quality int) error {
 	if w == nil {
@@ -1504,7 +1506,7 @@ func (r *Renderer) RenderPageJPEG(ctx context.Context, index int, w io.Writer, q
 	return r.reader.renderPageJPEGWithFonts(ctx, page, w, quality, r.opts, r.fonts, r.sharedCache)
 }
 
-// RenderPageSVG 将指定页码导出为矢量SVG写入输出流
+// RenderPageSVG 将指定页码导出为矢量SVG写入输出流，未显式设置的Background、Annotations、OptionalContent、Warning、Limits与Fonts选项默认继承渲染器配置
 // 入参: ctx 取消上下文, index 零起始页码, w 目标输出流, opts SVG导出选项
 // 返回: error 导出或写入错误
 func (r *Renderer) RenderPageSVG(ctx context.Context, index int, w io.Writer, opts SVGOptions) error {
@@ -1514,6 +1516,18 @@ func (r *Renderer) RenderPageSVG(ctx context.Context, index int, w io.Writer, op
 	page, err := r.renderPageObj(ctx, index)
 	if err != nil {
 		return err
+	}
+	if opts.Background == nil {
+		opts.Background = r.opts.Background
+	}
+	if opts.Annotations == nil {
+		opts.Annotations = r.opts.Annotations
+	}
+	if opts.OptionalContent == nil {
+		opts.OptionalContent = r.opts.OptionalContent
+	}
+	if opts.Warning == nil {
+		opts.Warning = r.opts.Warning
 	}
 	if opts.Limits == (gfxgo.Limits{}) {
 		opts.Limits = r.opts.Limits
@@ -1586,14 +1600,14 @@ func (r *Renderer) loadPages(ctx context.Context) error {
 }
 
 // RenderPageImage 将单页渲染为*image.RGBA像素图像
-// 入参: ctx 取消Context, page 目标页面, opts 渲染选项
+// 入参: ctx 取消上下文, page 目标页面, opts 渲染选项
 // 返回: *image.RGBA 渲染图像, error 渲染错误
 func (r *Reader) RenderPageImage(ctx context.Context, page *Page, opts RenderOptions) (*image.RGBA, error) {
 	return r.renderPageImageWithFonts(ctx, page, opts, newFontRegistry(opts.Fonts), nil)
 }
 
 // RenderPagePNG 将单页分带流式渲染并编码为无损PNG写入输出流
-// 入参: ctx 取消Context, page 目标页面, w 输出流, opts 渲染选项
+// 入参: ctx 取消上下文, page 目标页面, w 输出流, opts 渲染选项
 // 返回: error 渲染或写入错误
 func (r *Reader) RenderPagePNG(ctx context.Context, page *Page, w io.Writer, opts RenderOptions) error {
 	if w == nil {
@@ -1603,7 +1617,7 @@ func (r *Reader) RenderPagePNG(ctx context.Context, page *Page, w io.Writer, opt
 }
 
 // RenderPageJPEG 将单页分带流式渲染并编码为白底JPEG写入输出流
-// 入参: ctx 取消Context, page 目标页面, w 输出流, quality 压缩质量(1-100, <=0默认90), opts 渲染选项
+// 入参: ctx 取消上下文, page 目标页面, w 输出流, quality 压缩质量(1-100, <=0默认90), opts 渲染选项
 // 返回: error 渲染或写入错误
 func (r *Reader) RenderPageJPEG(ctx context.Context, page *Page, w io.Writer, quality int, opts RenderOptions) error {
 	if w == nil {
@@ -1613,15 +1627,15 @@ func (r *Reader) RenderPageJPEG(ctx context.Context, page *Page, w io.Writer, qu
 }
 
 // RenderPageSVG 将单页渲染为矢量SVG写入输出流
-// 入参: ctx 取消Context, page 目标页面, w 输出流, opts SVG选项
+// 入参: ctx 取消上下文, page 目标页面, w 输出流, opts SVG选项
 // 返回: error 渲染或写入错误
 func (r *Reader) RenderPageSVG(ctx context.Context, page *Page, w io.Writer, opts SVGOptions) error {
 	return r.renderPageSVGWithFonts(ctx, page, w, opts, newFontRegistry(opts.Fonts), nil)
 }
 
 // preparePageRender 校验页面并构造矢量场景、目标像素尺寸与gfxgo渲染选项
-// 入参: ctx 取消Context, page 页面, opts 渲染选项, fonts 字体注册表, sharedCache 可选跨页资源缓存
-// 返回: context.Context 归一化Context, *gfxgo.Scene 场景, func() 场景资源释放回调, int 像素宽度, int 像素高度, gfxgo.RenderOptions 渲染选项, gfxgo.Color 背景色, error 构建错误
+// 入参: ctx 取消上下文, page 页面, opts 渲染选项, fonts 字体注册表, sharedCache 可选跨页资源缓存
+// 返回: context.Context 归一化上下文, *gfxgo.Scene 场景, func() 场景资源释放回调, int 像素宽度, int 像素高度, gfxgo.RenderOptions 渲染选项, gfxgo.Color 背景色, error 构建错误
 func (r *Reader) preparePageRender(ctx context.Context, page *Page, opts RenderOptions, fonts *fontRegistry, sharedCache *rendererSharedCache) (context.Context, *gfxgo.Scene, func(), int, int, gfxgo.RenderOptions, gfxgo.Color, error) {
 	if page == nil {
 		return nil, nil, nil, 0, 0, gfxgo.RenderOptions{}, gfxgo.Color{}, fmt.Errorf("nil page")
@@ -1634,23 +1648,25 @@ func (r *Reader) preparePageRender(ctx context.Context, page *Page, opts RenderO
 	}
 	box := r.resolvePageBox(page, opts.Box)
 	scale := opts.Scale
-	if scale <= 0 {
+	if !(scale > 0) || math.IsInf(scale, 0) {
 		dpi := opts.DPI
-		if dpi <= 0 {
+		if !(dpi > 0) || math.IsInf(dpi, 0) {
 			dpi = 72
 		}
 		userUnit := page.UserUnit
-		if userUnit <= 0 {
+		if !(userUnit > 0) || math.IsInf(userUnit, 0) {
 			userUnit = 1
 		}
 		scale = (dpi / 72.0) * userUnit
 	}
 	xf, widthF, heightF := pageViewportTransform(box, page.Rotation, scale)
-	pxW := int(math.Ceil(widthF))
-	pxH := int(math.Ceil(heightF))
-	if pxW <= 0 || pxH <= 0 {
+	cw, ch := math.Ceil(widthF), math.Ceil(heightF)
+	maxIntF := math.Ldexp(1, strconv.IntSize-1)
+	if !(widthF > 0) || !(heightF > 0) || math.IsInf(widthF, 0) || math.IsInf(heightF, 0) || !(cw > 0) || !(ch > 0) || math.IsInf(cw, 0) || math.IsInf(ch, 0) || cw >= maxIntF || ch >= maxIntF {
 		return nil, nil, nil, 0, 0, gfxgo.RenderOptions{}, gfxgo.Color{}, fmt.Errorf("empty page dimensions")
 	}
+	pxW := int(cw)
+	pxH := int(ch)
 	renderAnnots := true
 	if opts.Annotations != nil {
 		renderAnnots = *opts.Annotations
@@ -1659,11 +1675,7 @@ func (r *Reader) preparePageRender(ctx context.Context, page *Page, opts RenderO
 	if warn == nil {
 		warn = r.warning
 	}
-	limits := opts.Limits
-	if limits == (gfxgo.Limits{}) {
-		limits = gfxgo.DefaultLimits()
-	}
-	scene, releaseScene, err := r.buildPageScene(ctx, page, box, scale, limits, renderAnnots, false, fonts, sharedCache, opts.OptionalContent, warn)
+	scene, releaseScene, err := r.buildPageScene(ctx, page, box, scale, opts.Limits, renderAnnots, false, fonts, sharedCache, opts.OptionalContent, warn)
 	if err != nil {
 		return nil, nil, nil, 0, 0, gfxgo.RenderOptions{}, gfxgo.Color{}, err
 	}
@@ -1676,13 +1688,13 @@ func (r *Reader) preparePageRender(ctx context.Context, page *Page, opts RenderO
 		Region:     opts.Region,
 		Background: &bg,
 		Workers:    opts.Workers,
-		Limits:     limits,
+		Limits:     opts.Limits,
 	}
 	return ctx, scene, releaseScene, pxW, pxH, renderOpts, bg, nil
 }
 
 // renderPageImageWithFonts 复用字体注册表与跨页资源缓存将页面光栅化为独立RGBA图像
-// 入参: ctx 取消Context, page 页面, opts 渲染选项, fonts 字体注册表, sharedCache 可选跨页资源缓存
+// 入参: ctx 取消上下文, page 页面, opts 渲染选项, fonts 字体注册表, sharedCache 可选跨页资源缓存
 // 返回: *image.RGBA 像素图像, error 渲染错误
 func (r *Reader) renderPageImageWithFonts(ctx context.Context, page *Page, opts RenderOptions, fonts *fontRegistry, sharedCache *rendererSharedCache) (*image.RGBA, error) {
 	ctx, scene, releaseScene, pxW, pxH, renderOpts, _, err := r.preparePageRender(ctx, page, opts, fonts, sharedCache)
@@ -1694,7 +1706,7 @@ func (r *Reader) renderPageImageWithFonts(ctx context.Context, page *Page, opts 
 }
 
 // renderPagePNGWithFonts 复用字体注册表、跨页资源缓存与可选PNG编码器分带流式渲染并直出无损PNG
-// 入参: ctx 取消Context, page 页面, w 输出流, opts 渲染选项, fonts 字体注册表, sharedCache 可选跨页资源缓存, enc 可复用PNG编码器
+// 入参: ctx 取消上下文, page 页面, w 输出流, opts 渲染选项, fonts 字体注册表, sharedCache 可选跨页资源缓存, enc 可复用PNG编码器
 // 返回: error 渲染或编码错误
 func (r *Reader) renderPagePNGWithFonts(ctx context.Context, page *Page, w io.Writer, opts RenderOptions, fonts *fontRegistry, sharedCache *rendererSharedCache, enc *gfxgo.PNGEncoder) error {
 	ctx, scene, releaseScene, pxW, pxH, renderOpts, bg, err := r.preparePageRender(ctx, page, opts, fonts, sharedCache)
@@ -1711,7 +1723,7 @@ func (r *Reader) renderPagePNGWithFonts(ctx context.Context, page *Page, w io.Wr
 }
 
 // renderPageJPEGWithFonts 复用字体注册表与跨页资源缓存分带流式渲染并直出白底基线JPEG
-// 入参: ctx 取消Context, page 页面, w 输出流, quality JPEG压缩质量, opts 渲染选项, fonts 字体注册表, sharedCache 可选跨页资源缓存
+// 入参: ctx 取消上下文, page 页面, w 输出流, quality JPEG压缩质量, opts 渲染选项, fonts 字体注册表, sharedCache 可选跨页资源缓存
 // 返回: error 渲染或编码错误
 func (r *Reader) renderPageJPEGWithFonts(ctx context.Context, page *Page, w io.Writer, quality int, opts RenderOptions, fonts *fontRegistry, sharedCache *rendererSharedCache) error {
 	ctx, scene, releaseScene, pxW, pxH, renderOpts, _, err := r.preparePageRender(ctx, page, opts, fonts, sharedCache)
@@ -1733,7 +1745,7 @@ func (r *Reader) renderPageJPEGWithFonts(ctx context.Context, page *Page, w io.W
 }
 
 // renderPageSVGWithFonts 复用字体注册表与跨页资源缓存将页面导出为矢量SVG
-// 入参: ctx 取消Context, page 页面, w 输出流, opts SVG选项, fonts 字体注册表, sharedCache 可选跨页资源缓存
+// 入参: ctx 取消上下文, page 页面, w 输出流, opts SVG选项, fonts 字体注册表, sharedCache 可选跨页资源缓存
 // 返回: error 导出错误
 func (r *Reader) renderPageSVGWithFonts(ctx context.Context, page *Page, w io.Writer, opts SVGOptions, fonts *fontRegistry, sharedCache *rendererSharedCache) error {
 	if page == nil || w == nil {
@@ -1747,11 +1759,11 @@ func (r *Reader) renderPageSVGWithFonts(ctx context.Context, page *Page, w io.Wr
 	}
 	box := r.resolvePageBox(page, opts.Box)
 	userUnit := page.UserUnit
-	if userUnit <= 0 {
+	if !(userUnit > 0) || math.IsInf(userUnit, 0) {
 		userUnit = 1
 	}
 	xf, widthF, heightF := pageViewportTransform(box, page.Rotation, userUnit)
-	if widthF <= 0 || heightF <= 0 {
+	if !(widthF > 0) || !(heightF > 0) || math.IsInf(widthF, 0) || math.IsInf(heightF, 0) {
 		return fmt.Errorf("empty page dimensions")
 	}
 	renderAnnots := true
@@ -1763,14 +1775,10 @@ func (r *Reader) renderPageSVGWithFonts(ctx context.Context, page *Page, w io.Wr
 		warn = r.warning
 	}
 	fallbackDPI := opts.FallbackDPI
-	if fallbackDPI <= 0 {
+	if !(fallbackDPI > 0) || math.IsInf(fallbackDPI, 0) {
 		fallbackDPI = 150
 	}
-	limits := opts.Limits
-	if limits == (gfxgo.Limits{}) {
-		limits = gfxgo.DefaultLimits()
-	}
-	scene, releaseScene, err := r.buildPageScene(ctx, page, box, 0, limits, renderAnnots, true, fonts, sharedCache, opts.OptionalContent, warn)
+	scene, releaseScene, err := r.buildPageScene(ctx, page, box, 0, opts.Limits, renderAnnots, true, fonts, sharedCache, opts.OptionalContent, warn)
 	if err != nil {
 		return err
 	}
@@ -1898,6 +1906,7 @@ func (b *sceneBuilder) visitor() Visitor {
 		renderOnly:        true,
 		skipMarkedContent: !b.recordTags,
 		skipMCIDProps:     true,
+		pageResourcesUsed: b.usedPageResources,
 	}
 }
 
@@ -2070,9 +2079,9 @@ func (b *sceneBuilder) transferFilter(tf *TransferFunction) *pdfTransferFilter {
 	return f
 }
 
-// pushStyleEffects 若当前样式包含混合模式、软蒙版或传递函数则开启合成图层
+// pushStyleEffects 若当前样式包含混合模式、软遮罩或传递函数则开启合成图层
 // 入参: st 绘制样式, bounds 图元包围盒
-// 返回: bool 是否开启了特效图层, error 软蒙版构建错误
+// 返回: bool 是否开启了特效图层, error 软遮罩构建错误
 func (b *sceneBuilder) pushStyleEffects(st Style, bounds gfxgo.Rect) (bool, error) {
 	blend := mapBlendMode(st.BlendMode)
 	var mask *gfxgo.SoftMask
@@ -2480,20 +2489,22 @@ func (b *sceneBuilder) visitForm(mark FormMark, walk func(Visitor) error) error 
 			return err
 		}
 		subRec := gfxgo.NewRecorder()
+		var usedPageRes bool
 		sub := &sceneBuilder{
-			ctx:           b.ctx,
-			reader:        b.reader,
-			fonts:         b.fonts,
-			rec:           subRec,
-			pageBox:       b.pageBox,
-			renderScale:   b.renderScale,
-			limits:        b.limits,
-			recordTags:    b.recordTags,
-			oc:            b.oc,
-			warn:          b.warn,
-			sharedCache:   b.sharedCache,
-			patternDepth:  b.patternDepth,
-			softMaskDepth: b.softMaskDepth,
+			ctx:               b.ctx,
+			reader:            b.reader,
+			fonts:             b.fonts,
+			rec:               subRec,
+			pageBox:           b.pageBox,
+			renderScale:       b.renderScale,
+			limits:            b.limits,
+			recordTags:        b.recordTags,
+			oc:                b.oc,
+			warn:              b.warn,
+			sharedCache:       b.sharedCache,
+			patternDepth:      b.patternDepth,
+			softMaskDepth:     b.softMaskDepth,
+			usedPageResources: &usedPageRes,
 		}
 		sub.cache = &sub.rootCache
 		if err := walk(sub.visitor()); err != nil {
@@ -2502,7 +2513,10 @@ func (b *sceneBuilder) visitForm(mark FormMark, walk func(Visitor) error) error 
 		}
 		sub.resetTransientLayers()
 		built := subRec.Finish()
-		if len(sub.rootCache.ownedSurfs) == 0 {
+		if usedPageRes && b.usedPageResources != nil {
+			*b.usedPageResources = true
+		}
+		if len(sub.rootCache.ownedSurfs) == 0 && !usedPageRes {
 			b.sharedCache.putForm(key, built)
 		} else {
 			b.cache.ownedSurfs = append(b.cache.ownedSurfs, sub.rootCache.ownedSurfs...)
@@ -2703,20 +2717,21 @@ func (b *sceneBuilder) renderType3Glyph(mark TextMark, index int) error {
 // 返回: *sceneBuilder 子构建器
 func (b *sceneBuilder) forkSubBuilder(rec *gfxgo.Recorder) *sceneBuilder {
 	return &sceneBuilder{
-		ctx:           b.ctx,
-		reader:        b.reader,
-		fonts:         b.fonts,
-		rec:           rec,
-		pageBox:       b.pageBox,
-		renderScale:   b.renderScale,
-		limits:        b.limits,
-		recordTags:    b.recordTags,
-		oc:            b.oc,
-		warn:          b.warn,
-		sharedCache:   b.sharedCache,
-		cache:         b.cache,
-		patternDepth:  b.patternDepth,
-		softMaskDepth: b.softMaskDepth,
+		ctx:               b.ctx,
+		reader:            b.reader,
+		fonts:             b.fonts,
+		rec:               rec,
+		pageBox:           b.pageBox,
+		renderScale:       b.renderScale,
+		limits:            b.limits,
+		recordTags:        b.recordTags,
+		oc:                b.oc,
+		warn:              b.warn,
+		sharedCache:       b.sharedCache,
+		cache:             b.cache,
+		patternDepth:      b.patternDepth,
+		softMaskDepth:     b.softMaskDepth,
+		usedPageResources: b.usedPageResources,
 	}
 }
 
@@ -3147,8 +3162,8 @@ func (b *sceneBuilder) buildTilingPaint(p Paint, alpha float64) (gfxgo.Paint, bo
 }
 
 // buildSoftMask 将PDF SoftMask内容流录制并通过指针与规范键双级缓存为不可变gfxgo.SoftMask
-// 入参: sm PDF软蒙版
-// 返回: *gfxgo.SoftMask GFXGo软蒙版, error 录制错误
+// 入参: sm PDF软遮罩
+// 返回: *gfxgo.SoftMask GFXGo软遮罩, error 录制错误
 func (b *sceneBuilder) buildSoftMask(sm *SoftMask) (*gfxgo.SoftMask, error) {
 	if cached, ok := b.cache.softMasks[sm]; ok {
 		return cached, nil
@@ -3289,7 +3304,7 @@ func (b *sceneBuilder) imageRequestSize(img *Image, mat Matrix, maskW, maskH int
 	return image.Pt(reqW, reqH)
 }
 
-// decodeImageSurface 按目标尺寸分级解码并跨页复用PDF图像或模板掩码为gfxgo.Surface
+// decodeImageSurface 按目标尺寸分级解码并跨页复用PDF图像或模板遮罩为gfxgo.Surface
 // 入参: img PDF图像对象, maskStream 关联遮罩流, reqSize 目标解码尺寸（零值表示原尺寸）, conv 色彩转换黑版与底色去除函数
 // 返回: *cachedImageSurface 像素表面缓存, error 解码错误
 func (b *sceneBuilder) decodeImageSurface(img *Image, maskStream *Stream, reqSize image.Point, conv ColorConversion) (*cachedImageSurface, error) {

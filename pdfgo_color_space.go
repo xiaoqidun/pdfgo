@@ -582,7 +582,7 @@ func (s *ColorSpace) SRGB(values []float64, intent Name) ([3]float64, error) {
 	return s.srgb(values, intent)
 }
 
-// SRGBRow8 批量将一行紧凑8位源像素转换为8位3通道sRGB字节，常见设备色与ICC空间直走无装箱查找表快路
+// SRGBRow8 批量将一行紧凑8位源像素转换为8位3通道sRGB字节，常见设备色与ICC空间直走无装箱查找表快路径
 // 入参: dst 目标3字节交错RGB行, src 源分量行, intent 渲染意图
 // 返回: error 空间或切片长度错误
 func (s *ColorSpace) SRGBRow8(dst, src []byte, intent Name) error {
@@ -1079,14 +1079,14 @@ func (r *Reader) readColorantDefinition(ctx context.Context, object Object, effe
 }
 
 // Resolve 按设备能力选择原生色料或备用画刷，NChannel逐分量处理而DeviceN整体回退
-// 入参: tints 源浓度, device 输出设备，nil使用设备RGB, intent 渲染意图, softMask 是否用于软蒙版组
+// 入参: tints 源浓度, device 输出设备，nil使用设备RGB, intent 渲染意图, softMask 是否用于软遮罩组
 // 返回: ColorantResult 独立过程色、专色和备用色, error 浓度或颜色变换错误
 func (s *ColorantSpace) Resolve(tints []float64, device *ColorantDevice, intent Name, softMask bool) (ColorantResult, error) {
 	return s.ResolveInGroup(tints, device, nil, intent, softMask)
 }
 
-// ResolveInGroup 在指定组空间求值过程色，设备专色独立保留，软蒙版只使用备用色
-// 入参: tints 源浓度, device 输出设备，nil使用设备RGB, group 组混合空间，nil继承设备, intent 渲染意图, softMask 是否用于软蒙版组
+// ResolveInGroup 在指定组空间求值过程色，设备专色独立保留，软遮罩只使用备用色
+// 入参: tints 源浓度, device 输出设备，nil使用设备RGB, group 组混合空间，nil继承设备, intent 渲染意图, softMask 是否用于软遮罩组
 // 返回: ColorantResult 组过程色、设备专色与备用色, error 浓度或颜色变换错误
 func (s *ColorantSpace) ResolveInGroup(tints []float64, device *ColorantDevice, group *ColorSpace, intent Name, softMask bool) (ColorantResult, error) {
 	var result ColorantResult

@@ -222,7 +222,7 @@ func hashStreamDictForDedup(h hash.Hash, dict Dictionary) {
 }
 
 // NewStreamWriter 创建PDF流式写出器并预分配目录、平衡页面树及全部页面引用，默认PDF 1.7（AES-256加密时输出PDF 2.0）
-// 入参: ctx 取消Context, writer 目标输出流, opts 写出配置
+// 入参: ctx 取消上下文, writer 目标输出流, opts 写出配置
 // 返回: *StreamWriter 流式写出器, error 参数、写入或取消错误
 func NewStreamWriter(ctx context.Context, writer io.Writer, opts StreamWriterOptions) (*StreamWriter, error) {
 	if ctx == nil {
@@ -505,7 +505,7 @@ func AppendString(dst []byte, data []byte) []byte {
 	return append(dst, ')')
 }
 
-// AppendNumber 将有限浮点数以精简PDF实数格式零分配追加到目标字节切片，常规范围走FMA精确整数直写快路，省略尾随零与前导零
+// AppendNumber 将有限浮点数以精简PDF实数格式零分配追加到目标字节切片，常规范围走FMA精确整数直写快路径，省略尾随零与前导零
 // 入参: dst 目标切片, value 浮点值, prec 最大小数位数
 // 返回: []byte 追加后的切片
 func AppendNumber(dst []byte, value float64, prec int) []byte {
@@ -926,7 +926,7 @@ func (w *StreamWriter) WritePreencodedStream(ref Reference, dict Dictionary, dat
 }
 
 // WriteDeduplicatedStream 按规范化字典属性与内容SHA-256去重写出PDF流对象，重复时直接复用已有对象引用
-// 入参: ctx 取消Context, dict 流字典, data 原始流字节
+// 入参: ctx 取消上下文, dict 流字典, data 原始流字节
 // 返回: Reference 复用的或新分配的流对象引用, error 压缩、写入或取消错误
 func (w *StreamWriter) WriteDeduplicatedStream(ctx context.Context, dict Dictionary, data []byte) (Reference, error) {
 	if err := w.checkReady(); err != nil {
@@ -954,7 +954,7 @@ func (w *StreamWriter) WriteDeduplicatedStream(ctx context.Context, dict Diction
 }
 
 // WriteDeduplicatedPreencodedStream 按规范化字典属性与已编码载荷SHA-256去重写出预编码PDF流对象，重复时复用已有引用
-// 入参: ctx 取消Context, dict 流字典, data 已编码流字节
+// 入参: ctx 取消上下文, dict 流字典, data 已编码流字节
 // 返回: Reference 复用的或新分配的流对象引用, error 写入或取消错误
 func (w *StreamWriter) WriteDeduplicatedPreencodedStream(ctx context.Context, dict Dictionary, data []byte) (Reference, error) {
 	if err := w.checkReady(); err != nil {
@@ -1017,7 +1017,7 @@ func (w *StreamWriter) WriteStreamBatch(items []StreamBatchItem, workers int) er
 		go func() {
 			defer wg.Done()
 			var zw *gfxgo.ZlibWriter
-			var buf bytes.Buffer
+			var buf sliceWriter
 			lvl := gfxFlateLevel(normalizeFlateLevel(w.compressLevel))
 			defer func() {
 				if zw != nil {
@@ -1037,9 +1037,9 @@ func (w *StreamWriter) WriteStreamBatch(items []StreamBatchItem, workers int) er
 				payload := it.Data
 				useFlate := false
 				if w.compress && it.AllowCompress && len(it.Data) > 0 && it.Dict["Filter"] == nil {
-					buf.Reset()
-					if est := estimateCompressedCapacity(len(it.Data)); buf.Cap() < est {
-						buf.Grow(est)
+					buf.buf = buf.buf[:0]
+					if est := estimateCompressedCapacity(len(it.Data)); cap(buf.buf) < est {
+						buf.buf = make([]byte, 0, est)
 					}
 					if zw == nil {
 						zw = gfxgo.AcquireZlibWriter(&buf, lvl)
@@ -1056,8 +1056,8 @@ func (w *StreamWriter) WriteStreamBatch(items []StreamBatchItem, workers int) er
 						results[idx] = batchResult{err: closeErr}
 						continue
 					}
-					out := make([]byte, buf.Len())
-					copy(out, buf.Bytes())
+					out := make([]byte, len(buf.buf))
+					copy(out, buf.buf)
 					payload = out
 					useFlate = true
 				}

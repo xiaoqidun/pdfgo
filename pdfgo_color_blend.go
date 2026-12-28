@@ -744,8 +744,8 @@ func (g *ColorantGroup) Components() int {
 	return g.Space.Components() + len(g.spots())
 }
 
-// Resolve 在组空间求值源画刷，软蒙版不保留原生专色
-// 入参: source 只读源色料及浓度, intent 渲染意图, softMask 是否用于软蒙版组
+// Resolve 在组空间求值源画刷，软遮罩不保留原生专色
+// 入参: source 只读源色料及浓度, intent 渲染意图, softMask 是否用于软遮罩组
 // 返回: ColorantResult 组过程色、原生专色及备用色, error 定义或变换错误
 func (g *ColorantGroup) Resolve(source *ColorantPaint, intent Name, softMask bool) (ColorantResult, error) {
 	if g == nil || g.Space == nil || source == nil {
@@ -1259,7 +1259,7 @@ func (s *iccCurveSegment) evaluate(x float64) float64 {
 }
 
 // PrepareProcess 编译无需备用变换的过程通道，不能等价映射时返回nil
-// 入参: device 输出设备, group 组混合空间，nil继承设备, softMask 是否用于软蒙版
+// 入参: device 输出设备, group 组混合空间，nil继承设备, softMask 是否用于软遮罩
 // 返回: *ColorantProcess 原生映射，需备用色或独立专色时为nil
 func (s *ColorantSpace) PrepareProcess(device *ColorantDevice, group *ColorSpace, softMask bool) *ColorantProcess {
 	if s == nil || device == nil || device.space == nil || !device.space.Device() || softMask || len(s.Names) == 0 {

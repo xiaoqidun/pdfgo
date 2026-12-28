@@ -659,8 +659,8 @@ func (p *objectParser) object() (Object, error) {
 	return p.objectContext(nil)
 }
 
-// objectContext 在可选取消Context内读取单个PDF对象并在复合对象长循环中响应取消，标量热路径零Defer开销
-// 入参: ctx 可选取消Context，nil表示不检查取消
+// objectContext 在可选取消上下文内读取单个PDF对象并在复合对象长循环中响应取消，标量热路径零Defer开销
+// 入参: ctx 可选取消上下文，nil表示不检查取消
 // 返回: Object 对象，null对应nil, error 语法或取消错误
 func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 	if ctx != nil {
@@ -787,7 +787,7 @@ func (p *objectParser) integerOrReference(value int64) Object {
 }
 
 // name 读取名称并解除十六进制转义
-// 入参: ctx 可选取消Context
+// 入参: ctx 可选取消上下文
 // 返回: Object 名称对象, error 语法或取消错误
 func (p *objectParser) name(ctx context.Context) (Object, error) {
 	p.pos++
@@ -831,8 +831,8 @@ func (p *objectParser) name(ctx context.Context) (Object, error) {
 	return Name(value), nil
 }
 
-// literalString 读取括号字符串并处理嵌套与转义，普通无转义串走单次切片复制快路
-// 入参: ctx 可选取消Context
+// literalString 读取括号字符串并处理嵌套与转义，普通无转义串走单次切片复制快路径
+// 入参: ctx 可选取消上下文
 // 返回: Object 字符串对象, error 语法或取消错误
 func (p *objectParser) literalString(ctx context.Context) (Object, error) {
 	p.pos++
@@ -933,7 +933,7 @@ func (p *objectParser) literalString(ctx context.Context) (Object, error) {
 }
 
 // hexString 单遍解码十六进制字符串，短串复用栈缓冲避免中间切片分配
-// 入参: ctx 可选取消Context
+// 入参: ctx 可选取消上下文
 // 返回: Object 字符串对象, error 语法或取消错误
 func (p *objectParser) hexString(ctx context.Context) (Object, error) {
 	p.pos++
@@ -1013,7 +1013,7 @@ func (p *objectParser) hexString(ctx context.Context) (Object, error) {
 }
 
 // dictionary 读取字典并拒绝有歧义的重复键
-// 入参: ctx 可选取消Context
+// 入参: ctx 可选取消上下文
 // 返回: Object 字典对象, error 语法或取消错误
 func (p *objectParser) dictionary(ctx context.Context) (Object, error) {
 	p.pos += 2

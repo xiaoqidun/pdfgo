@@ -1145,7 +1145,7 @@ func backgroundPaintBytes(bg *Paint, seen *shadingByteTracker) int64 {
 	return size
 }
 
-// shadingStyleBytes 估算着色图案状态持有的网屏、传递函数、软蒙版及颜色转换内存
+// shadingStyleBytes 估算着色图案状态持有的网屏、传递函数、软遮罩及颜色转换内存
 // 入参: style 图案图形状态, seen 节点去重表
 // 返回: int64 估算字节数
 func shadingStyleBytes(style Style, seen *shadingByteTracker) int64 {

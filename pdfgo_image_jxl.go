@@ -154,7 +154,7 @@ func jxlIsHDRTransfer(ce jxlgo.ColorEncoding) bool {
 }
 
 // jxlEncodedDimensions 仅读取单层JXL图像头返回显示宽高，不解码像素
-// 入参: ctx 取消Context, data JXL编码字节, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, data JXL编码字节, maxBytes 流解压字节上限
 // 返回: int 显示宽度, int 显示高度, error 解析、预算或取消错误
 func jxlEncodedDimensions(ctx context.Context, data []byte, maxBytes int64) (int, int, error) {
 	if err := ctx.Err(); err != nil {
@@ -172,7 +172,7 @@ func jxlEncodedDimensions(ctx context.Context, data []byte, maxBytes int64) (int
 }
 
 // jxlReduction 计算满足期望像素尺寸的JXL最大降采样倍率，仅解析头部不解码像素
-// 入参: ctx 取消Context, data JXL编码数据, size 目标像素尺寸, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, data JXL编码数据, size 目标像素尺寸, maxBytes 流解压字节上限
 // 返回: int 推荐降采样倍率（1表示原尺寸）, error 解析或取消错误
 func jxlReduction(ctx context.Context, data []byte, size image.Point, maxBytes int64) (int, error) {
 	if err := ctx.Err(); err != nil {
@@ -236,7 +236,7 @@ func jxlIntToUint8(v, maxVal int32) uint8 {
 }
 
 // jxlRasterIntFast 对无损整型JXL光栅直出标准8位Gray/NRGBA图像，避免构建float32平面
-// 入参: ctx 取消Context, r JXL光栅, count PDF期望颜色通道数, useAlpha 是否保留内嵌Alpha通道, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, r JXL光栅, count PDF期望颜色通道数, useAlpha 是否保留内嵌Alpha通道, maxBytes 流解压字节上限
 // 返回: image.Image 紧凑8位图像（不适用返回nil）, error 预算或取消错误
 func jxlRasterIntFast(ctx context.Context, r *jxlgo.Raster, count int, useAlpha bool, maxBytes int64) (image.Image, error) {
 	if r == nil || r.ColorChannels <= 0 || r.Width <= 0 || r.Height <= 0 || len(r.Planes) > 0 || len(r.IntPlanes) < r.ColorChannels || r.BitDepth.FloatSample || r.BitDepth.BitsPerSample == 0 || r.BitDepth.BitsPerSample > 8 {
@@ -348,7 +348,7 @@ func jxlRasterIntFast(ctx context.Context, r *jxlgo.Raster, count int, useAlpha 
 }
 
 // jxlRasterToImage 将JXL高精度光栅转换为PDF标准紧凑样本图像，支持8/16位、灰度、RGB、CMYK、DeviceN及内嵌Alpha
-// 入参: ctx 取消Context, r JXL光栅, count PDF期望颜色通道数, useAlpha 是否保留内嵌Alpha通道, wantCMYK 是否目标为CMYK空间, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, r JXL光栅, count PDF期望颜色通道数, useAlpha 是否保留内嵌Alpha通道, wantCMYK 是否目标为CMYK空间, maxBytes 流解压字节上限
 // 返回: image.Image 紧凑样本图像, error 通道、预算或取消错误
 func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha, wantCMYK bool, maxBytes int64) (image.Image, error) {
 	if r == nil || r.Width <= 0 || r.Height <= 0 || (r.ColorChannels != 1 && r.ColorChannels != 3) {
@@ -717,8 +717,8 @@ func jxlColorPlanes(r *jxlgo.Raster, planes [][]float32, nPix, alphaIdx int) [][
 	return out
 }
 
-// jxlDefaults 在取消Context内读取JXL图像默认位深、色彩空间及初始化解码器缓存槽
-// 入参: ctx 取消Context, stream 图像流, explicitSpace 已解析的显式颜色空间
+// jxlDefaults 在取消上下文内读取JXL图像默认位深、色彩空间及初始化解码器缓存槽
+// 入参: ctx 取消上下文, stream 图像流, explicitSpace 已解析的显式颜色空间
 // 返回: int 默认位深, Object 推导颜色空间, *jxlDecoderSlot 缓存槽, error 解析或取消错误
 func (r *Reader) jxlDefaults(ctx context.Context, stream *Stream, explicitSpace Object) (int, Object, *jxlDecoderSlot, error) {
 	if err := ctx.Err(); err != nil {
@@ -766,7 +766,7 @@ func (r *Reader) jxlDefaults(ctx context.Context, stream *Stream, explicitSpace 
 }
 
 // jxlColorSpace 从JXL元信息推导等效PDF颜色空间，优先保留有效内嵌ICC或枚举色域ICC
-// 入参: ctx 取消Context, info JXL元信息
+// 入参: ctx 取消上下文, info JXL元信息
 // 返回: Object PDF颜色空间对象, error 致命读取或取消错误
 func (r *Reader) jxlColorSpace(ctx context.Context, info jxlgo.Info) (Object, error) {
 	if err := ctx.Err(); err != nil {
@@ -832,7 +832,7 @@ func (r *Reader) jxlColorSpace(ctx context.Context, info jxlgo.Info) (Object, er
 }
 
 // jxlStreamHasAlpha 仅解析JXL流头判断是否携带Alpha扩展通道
-// 入参: ctx 取消Context, stream 图像流
+// 入参: ctx 取消上下文, stream 图像流
 // 返回: bool 是否含Alpha通道, error 致命读取或取消错误
 func (r *Reader) jxlStreamHasAlpha(ctx context.Context, stream *Stream) (bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -866,7 +866,7 @@ func (i *Image) JXLLossless() (bool, int, error) {
 
 // JXLLosslessContext 查询JXL图像流的无损编码标志及最大分量位深，仅解析头部与帧头不解码像素
 // 非JXLDecode图像返回false、0和nil错误
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: bool 是否无损编码, int 最大分量位深, error 容器、码流或取消错误
 func (i *Image) JXLLosslessContext(ctx context.Context) (bool, int, error) {
 	if ctx == nil {
@@ -929,7 +929,7 @@ func (i *Image) JXLFile() ([]byte, error) {
 }
 
 // JXLFileContext 返回可直接复用的静态JXL数据，解码前置过滤器期间检查取消
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: []byte 未重编码的JXL数据或空值, error 参数、编码或取消错误
 func (i *Image) JXLFileContext(ctx context.Context) ([]byte, error) {
 	if ctx == nil || i == nil || i.Stream == nil {
@@ -1026,7 +1026,7 @@ func (i *Image) jxlDecodeOptions(withWarning bool, maxBytes int64) *jxlgo.Decode
 }
 
 // jxlInfoContext 读取并缓存JXL图像流元信息，不解码像素
-// 入参: ctx 取消Context, data JXL编码字节, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, data JXL编码字节, maxBytes 流解压字节上限
 // 返回: jxlgo.Info 元信息, error 解析或取消错误
 func (i *Image) jxlInfoContext(ctx context.Context, data []byte, maxBytes int64) (jxlgo.Info, error) {
 	if info, ok := i.jxlSlot.cachedInfo(data); ok {
@@ -1044,8 +1044,8 @@ func (i *Image) jxlInfoContext(ctx context.Context, data []byte, maxBytes int64)
 	return info, ctx.Err()
 }
 
-// embeddedMaskMode 在取消Context内读取JPXDecode或JXLDecode图像的内嵌软遮罩模式
-// 入参: ctx 取消Context
+// embeddedMaskMode 在取消上下文内读取JPXDecode或JXLDecode图像的内嵌软遮罩模式
+// 入参: ctx 取消上下文
 // 返回: int 遮罩模式（0无内嵌遮罩、1非预乘软遮罩、2预乘软遮罩）, error 参数或取消错误
 func (i *Image) embeddedMaskMode(ctx context.Context) (int, error) {
 	if err := ctx.Err(); err != nil {
@@ -1065,7 +1065,7 @@ func (i *Image) embeddedMaskMode(ctx context.Context) (int, error) {
 }
 
 // jxlMaskMode 按PDF字典与JXL码流Alpha通道确定生效的内嵌软遮罩模式
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: int 遮罩模式（0忽略或使用外置遮罩、1应用内嵌Alpha、2按Matte预乘应用内嵌Alpha）, error 参数或取消错误
 func (i *Image) jxlMaskMode(ctx context.Context) (int, error) {
 	if err := ctx.Err(); err != nil {
@@ -1109,7 +1109,7 @@ func (i *Image) jxlMaskMode(ctx context.Context) (int, error) {
 }
 
 // jxlSameICCProfile 判断PDF显式ICCBased空间字节是否与JXL内嵌ICC配置一致
-// 入参: ctx 取消Context, icc JXL内嵌ICC配置字节
+// 入参: ctx 取消上下文, icc JXL内嵌ICC配置字节
 // 返回: bool 是否为同一ICC配置
 func (i *Image) jxlSameICCProfile(ctx context.Context, icc []byte) bool {
 	if len(icc) == 0 || i.reader == nil {
@@ -1131,7 +1131,7 @@ func (i *Image) jxlSameICCProfile(ctx context.Context, icc []byte) bool {
 }
 
 // jxlSamplesContext 解码JXL原始分量并按PDF颜色通道与透明度语义生成标准紧凑样本图像
-// 入参: ctx 取消Context, data JXL编码数据, size 可选目标像素尺寸, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, data JXL编码数据, size 可选目标像素尺寸, maxBytes 流解压字节上限
 // 返回: image.Image 原始样本图像, error 解码、超限或取消错误
 func (i *Image) jxlSamplesContext(ctx context.Context, data []byte, size image.Point, maxBytes int64) (image.Image, error) {
 	if err := ctx.Err(); err != nil {

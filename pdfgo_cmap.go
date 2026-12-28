@@ -355,7 +355,7 @@ func parseUnicodeMapContext(ctx context.Context, data []byte, active map[Name]bo
 }
 
 // appendCMapString 直接从CMap解析器解码<hex>或(...)字符串并追加至dst，常规<hex>使用hexNibbleTable零分配零装箱
-// 入参: ctx 取消Context, p 对象解析器, dst 目标字节切片
+// 入参: ctx 取消上下文, p 对象解析器, dst 目标字节切片
 // 返回: []byte 追加解码结果后的切片, error 语法、类型不匹配或取消错误
 func appendCMapString(ctx context.Context, p *objectParser, dst []byte) ([]byte, error) {
 	if ctx != nil {
@@ -417,7 +417,7 @@ func appendCMapString(ctx context.Context, p *objectParser, dst []byte) ([]byte,
 }
 
 // parseUnicodeMapIntoContext 读取映射并增量写入目标表，跳过已由流字典UseCMap加载的同名父流继承
-// 入参: ctx 取消Context, target 目标映射, data 映射数据, active 当前命名继承链, baseStreamName 已由流字典UseCMap加载的父流CMapName
+// 入参: ctx 取消上下文, target 目标映射, data 映射数据, active 当前命名继承链, baseStreamName 已由流字典UseCMap加载的父流CMapName
 // 返回: error 解析、超限或取消错误
 func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []byte, active map[Name]bool, baseStreamName Name) error {
 	p := objectParser{data: data}
@@ -1589,7 +1589,7 @@ func compactFromUnicodeMap(mapping UnicodeMap) *compactUnicodeMap {
 
 // readCompactHex 在不分配堆内存的前提下从当前解析位置读取简短十六进制PDF字符串
 // 入参: p 对象解析器, dst 栈缓冲切片
-// 返回: []byte 解码字节切片, bool 是否命中十六进制串快路（未命中时解析器位置不变）
+// 返回: []byte 解码字节切片, bool 是否命中十六进制串快路径（未命中时解析器位置不变）
 func readCompactHex(p *objectParser, dst []byte) ([]byte, bool) {
 	p.skipSpace()
 	if p.pos >= len(p.data) || p.data[p.pos] != '<' || (p.pos+1 < len(p.data) && p.data[p.pos+1] == '<') {
@@ -1664,7 +1664,7 @@ func decodeCompactSingleRune(raw []byte) (rune, bool) {
 
 // parseCompactUnicodeCMapFast 直接按区间解析纯2字节预定义Unicode CMap，避免展开为大map
 // 入参: ctx 取消上下文, data 原始CMap字节
-// 返回: *compactUnicodeMap 紧凑映射表, bool 是否命中快路, error 取消或格式错误
+// 返回: *compactUnicodeMap 紧凑映射表, bool 是否命中快路径, error 取消或格式错误
 func parseCompactUnicodeCMapFast(ctx context.Context, data []byte) (*compactUnicodeMap, bool, error) {
 	p := objectParser{data: data}
 	b := compactUnicodeBuilder{ordered: true}

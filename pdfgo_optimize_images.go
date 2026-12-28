@@ -333,9 +333,9 @@ func pdfObjectsEqual(a, b Object, depth int) bool {
 	}
 }
 
-// defaultColorConflict 检查裸设备色输出是否会被当前资源字典中的Default色空间覆盖
+// defaultColorConflict 检查裸设备色输出是否会被当前资源字典中的Default颜色空间覆盖
 // 入参: space 待输出的设备颜色空间, colorResources 可选默认颜色空间资源
-// 返回: bool 是否存在Default色空间冲突
+// 返回: bool 是否存在Default颜色空间冲突
 func defaultColorConflict(space Name, colorResources Dictionary) bool {
 	if len(colorResources) == 0 {
 		return false
@@ -343,9 +343,9 @@ func defaultColorConflict(space Name, colorResources Dictionary) bool {
 	return space == Name("DeviceRGB") && colorResources["DefaultRGB"] != nil || space == Name("DeviceGray") && colorResources["DefaultGray"] != nil
 }
 
-// lossyColorConflict 判断有损重编的目标设备色空间是否会与当前Default色空间冲突
-// 入参: space 源颜色空间, targetSpace 目标设备色空间, colorResources 可选默认颜色空间资源
-// 返回: bool 是否存在Default色空间冲突
+// lossyColorConflict 判断有损重编的目标设备颜色空间是否会与当前Default颜色空间冲突
+// 入参: space 源颜色空间, targetSpace 目标设备颜色空间, colorResources 可选默认颜色空间资源
+// 返回: bool 是否存在Default颜色空间冲突
 func lossyColorConflict(space Object, targetSpace Name, colorResources Dictionary) bool {
 	if targetSpace == Name("DeviceRGB") {
 		return defaultColorConflict("DeviceRGB", colorResources)
@@ -541,7 +541,7 @@ func (r *Reader) readOptimizationImage(stream *Stream, colorResources Dictionary
 
 // lossyConvertibleColorSpace 判断PDF颜色空间在有损模式下能否安全转为sRGB或DeviceGray
 // 入参: space 颜色空间对象
-// 返回: Name 目标设备色空间, bool 是否允许有损转换
+// 返回: Name 目标设备颜色空间, bool 是否允许有损转换
 func (r *Reader) lossyConvertibleColorSpace(space Object) (Name, bool) {
 	resolved, err := r.resolveColorSpace(space)
 	if err != nil || resolved == nil {
@@ -552,7 +552,7 @@ func (r *Reader) lossyConvertibleColorSpace(space Object) (Name, bool) {
 
 // lossyResolvedColorSpace 判断已解析的颜色空间对象在有损模式下能否安全转为sRGB或DeviceGray
 // 入参: resolved 已解析的颜色空间对象
-// 返回: Name 目标设备色空间, bool 是否允许有损转换
+// 返回: Name 目标设备颜色空间, bool 是否允许有损转换
 func (r *Reader) lossyResolvedColorSpace(resolved Object) (Name, bool) {
 	if arr, ok := resolved.(Array); ok && len(arr) == 1 {
 		resolved = arr[0]
@@ -644,7 +644,7 @@ func (r *Reader) isInvertedCMYKDecodeValue(value Object) bool {
 	return values[0] == 1 && values[1] == 0 && values[2] == 1 && values[3] == 0 && values[4] == 1 && values[5] == 0 && values[6] == 1 && values[7] == 0
 }
 
-// encodePDFImageLossy 结合默认颜色空间资源编码8位目标图像，目标裸设备色与Default色空间冲突时返回空值
+// encodePDFImageLossy 结合默认颜色空间资源编码8位目标图像，目标裸设备色与Default颜色空间冲突时返回空值
 // 入参: ctx 取消上下文, orig 原始流, img 已缩放图像, wantGray 是否目标灰度, options 压缩配置, sourceJPEG 原流是否为JPEG编码, colorResources 可选默认颜色空间资源
 // 返回: *Stream 编码后的图像流或空值, error 取消或编码错误
 func (r *Reader) encodePDFImageLossy(ctx context.Context, orig *Stream, img image.Image, wantGray bool, options CompressionOptions, sourceJPEG bool, colorResources Dictionary) (*Stream, error) {
@@ -2504,9 +2504,9 @@ func (r *Reader) resolveAnnotationPageResources(ctx context.Context, anObj Objec
 	return nil, ctx.Err()
 }
 
-// imageDefaultColorResources 在文档存在Default设备色资源时映射各图像引用的默认色空间，多页冲突时拒绝转换
+// imageDefaultColorResources 在文档存在Default设备色资源时映射各图像引用的默认颜色空间，多页冲突时拒绝转换
 // 入参: ctx 取消上下文, refs 可达对象, metadata 对象元数据快照, aliases 对象别名映射
-// 返回: map[Reference]Dictionary 图像到默认色空间资源的映射, map[Reference]bool 存在默认色空间冲突的图像集合, error 取消或致命读取错误
+// 返回: map[Reference]Dictionary 图像到默认颜色空间资源的映射, map[Reference]bool 存在默认颜色空间冲突的图像集合, error 取消或致命读取错误
 func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Reference, metadata map[Reference]Object, aliases map[Reference]Reference) (map[Reference]Dictionary, map[Reference]bool, error) {
 	hasDefault := false
 	var scanDict func(Object, int)
@@ -3027,7 +3027,7 @@ func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Referenc
 }
 
 // optimizePDFDecodedImage 解码通用色彩空间图片并执行缩放与有损重编，更小时返回候选流
-// 入参: ctx 取消上下文, orig 原始流, baseline 体积比较基准流, w 宽度, h 高度, space 源颜色空间, targetSpace 目标设备色空间, options 压缩配置, size 像素需求, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩, sourceJPEG 原流是否为JPEG编码
+// 入参: ctx 取消上下文, orig 原始流, baseline 体积比较基准流, w 宽度, h 高度, space 源颜色空间, targetSpace 目标设备颜色空间, options 压缩配置, size 像素需求, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩, sourceJPEG 原流是否为JPEG编码
 // 返回: *Stream 更小的候选流或空值, error 取消或编码错误
 func (r *Reader) optimizePDFDecodedImage(ctx context.Context, orig, baseline *Stream, w, h Integer, space Object, targetSpace Name, options CompressionOptions, size image.Point, colorResources Dictionary, ignoreSMask, sourceJPEG bool) (*Stream, error) {
 	if !pixelsWithinBudget(int64(w), int64(h), optimizationBufferLimit/8) {
@@ -3332,7 +3332,7 @@ func (r *Reader) hasNonZeroSMaskInData(ctx context.Context, dict Dictionary) (bo
 }
 
 // optimizeStreamWithOwnedSMaskWithJBIG2 按指定JBIG2版本开关优化带独享软遮罩的主图及遮罩流
-// 入参: ctx 取消Context, mainStream 主图像流, smaskStream 独享软遮罩流, options 压缩配置, size 主图显示像素需求, colorResources 可选默认颜色空间资源, allowJBIG2 是否允许输出JBIG2Decode
+// 入参: ctx 取消上下文, mainStream 主图像流, smaskStream 独享软遮罩流, options 压缩配置, size 主图显示像素需求, colorResources 可选默认颜色空间资源, allowJBIG2 是否允许输出JBIG2Decode
 // 返回: *Stream 主图输出流, *Stream 软遮罩输出流，被剔除时为空, bool 是否已剔除软遮罩, error 取消或编码错误
 func (r *Reader) optimizeStreamWithOwnedSMaskWithJBIG2(ctx context.Context, mainStream, smaskStream *Stream, options CompressionOptions, size image.Point, colorResources Dictionary, allowJBIG2 bool) (*Stream, *Stream, bool, error) {
 	finish := func(mainOut, smaskOut *Stream, dropped bool) (*Stream, *Stream, bool, error) {

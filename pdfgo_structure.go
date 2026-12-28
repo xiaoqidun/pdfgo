@@ -1020,7 +1020,7 @@ func (r *Reader) optionalContentVisibleContext(ctx context.Context, object Objec
 
 // ReadSemanticTree 解析文档Tagged PDF逻辑结构树并展开RoleMap、PDF 2.0命名空间、标准属性及页/MCID映射
 // 文档未声明StructTreeRoot时返回nil, nil
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: *SemanticTree 语义化结构树, error 解析、结构或取消错误
 func (r *Reader) ReadSemanticTree(ctx context.Context) (*SemanticTree, error) {
 	if r == nil {
@@ -1157,7 +1157,7 @@ func (r *Reader) structureNamespace(nsObj Object) (Reference, uintptr, string, D
 }
 
 // resolveSemanticRole 沿PDF 2.0跨命名空间RoleMapNS与根RoleMap展开结构角色直至标准角色或链尾，防跨命名空间循环死锁
-// 入参: ctx 取消Context, tag 原始角色, nsRef 命名空间间接引用, nsPtr 内联命名空间指针, nsURI 命名空间URI, nsRoles 局部角色映射, rootRoles 根角色映射
+// 入参: ctx 取消上下文, tag 原始角色, nsRef 命名空间间接引用, nsPtr 内联命名空间指针, nsURI 命名空间URI, nsRoles 局部角色映射, rootRoles 根角色映射
 // 返回: Name 规范化角色名, error 解析或取消错误
 func (r *Reader) resolveSemanticRole(ctx context.Context, tag Name, nsRef Reference, nsPtr uintptr, nsURI string, nsRoles, rootRoles Dictionary) (Name, error) {
 	current := tag

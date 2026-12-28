@@ -151,7 +151,7 @@ type packedCMYKImage struct {
 	inverted      bool
 }
 
-// packedRGB8Image 零拷贝保留逐行紧凑8位3通道RGB样本，供色彩转换行快路直接消费而免除3到4字节预展开
+// packedRGB8Image 零拷贝保留逐行紧凑8位3通道RGB样本，供色彩转换行快路径直接消费而免除3到4字节预展开
 type packedRGB8Image struct {
 	data   []byte
 	rect   image.Rectangle
@@ -305,7 +305,7 @@ func jbig2SinglePageContext(ctx context.Context, data []byte) error {
 	return ctx.Err()
 }
 
-// imageMaskOpaque 判断图像遮罩是否全部不透明，使用字节块与位块快路避免逐像素虚调用
+// imageMaskOpaque 判断图像遮罩是否全部不透明，使用字节块与位块快路径避免逐像素虚调用
 // 入参: ctx 取消上下文, source 遮罩图像, inverted 是否反相遮罩
 // 返回: bool 是否全不透明, error 取消错误
 func imageMaskOpaque(ctx context.Context, source image.Image, inverted bool) (bool, error) {
@@ -595,7 +595,7 @@ func ccittImageReader(source io.Reader, width, height int, params Dictionary) (i
 }
 
 // ccittImageReaderWithData 按内存切片或流建立CCITT解码器，内存切片路径启用uint64零拷贝位流缓冲
-// 入参: ctx 取消Context, source 编码数据流, data 可选编码字节切片, width 图像宽度, height 图像高度, params 解码参数
+// 入参: ctx 取消上下文, source 编码数据流, data 可选编码字节切片, width 图像宽度, height 图像高度, params 解码参数
 // 返回: io.Reader 样本读取器, bool 是否需要块结束标记, error 参数错误
 func ccittImageReaderWithData(ctx context.Context, source io.Reader, data []byte, width, height int, params Dictionary) (io.Reader, bool, error) {
 	k, err := integerDefault(params, "K", 0)
@@ -893,7 +893,7 @@ func accumulateScaledRow8(out8 *image.NRGBA, rowBuf []byte, xStarts []int, scale
 }
 
 // emitStreamRow8 将单行4字节NRGBA缓冲按目标透明布局写入流式PNG编码器
-// 入参: ctx 取消Context, streamEnc 流式PNG编码器, streamOpaque 是否3通道不透明, rowBuf 4字节NRGBA行, rgbBuf 可选3字节RGB复用行, w 像素宽度
+// 入参: ctx 取消上下文, streamEnc 流式PNG编码器, streamOpaque 是否3通道不透明, rowBuf 4字节NRGBA行, rgbBuf 可选3字节RGB复用行, w 像素宽度
 // 返回: error 编码或写入错误
 func emitStreamRow8(ctx context.Context, streamEnc *gfxgo.PNGStreamEncoder, streamOpaque bool, rowBuf, rgbBuf []byte, w int) error {
 	if !streamOpaque {
@@ -907,8 +907,8 @@ func emitStreamRow8(ctx context.Context, streamEnc *gfxgo.PNGStreamEncoder, stre
 }
 
 // decodeImageRowsFastLUT1D8 为1通道8位及以下Indexed、CalGray、ICCBased灰度与Separation图像构建256项查表并按行直出NRGBA或流式PNG
-// 入参: ctx 取消Context, out8 目标8位非预乘图像, streamEnc 可选流式PNG编码器, streamOpaque 流式输出是否不透明RGB, samples 源样本, mask 可选遮罩, bounds 图像边界, inverted 遮罩反相, embedded 是否内嵌Alpha, bits 位深, maximum 最大离散值, ranges/limits Decode与钳位范围, keys 色键范围, palette/calibrated/profile/separation 色彩定义, intent 渲染意图, scaleTarget/xStarts/scaleAcc 可选缩放状态
-// 返回: bool 是否命中快路, error 解码或取消错误
+// 入参: ctx 取消上下文, out8 目标8位非预乘图像, streamEnc 可选流式PNG编码器, streamOpaque 流式输出是否不透明RGB, samples 源样本, mask 可选遮罩, bounds 图像边界, inverted 遮罩反相, embedded 是否内嵌Alpha, bits 位深, maximum 最大离散值, ranges/limits Decode与钳位范围, keys 色键范围, palette/calibrated/profile/separation 色彩定义, intent 渲染意图, scaleTarget/xStarts/scaleAcc 可选缩放状态
+// 返回: bool 是否命中快路径, error 解码或取消错误
 func decodeImageRowsFastLUT1D8(ctx context.Context, out8 *image.NRGBA, streamEnc *gfxgo.PNGStreamEncoder, streamOpaque bool, samples image.Image, mask *imageResample, bounds image.Rectangle, inverted, embedded bool, bits int, maximum float64, ranges, limits, keys []float64, palette *imagePalette, calibrated *calRGBSpace, profile *iccColorSpace, separation *separationSpace, intent Name, scaleTarget image.Point, xStarts []int, scaleAcc [][4]uint64) (bool, error) {
 	if embedded || bits <= 0 || bits > 8 {
 		return false, nil
@@ -1157,10 +1157,10 @@ func decodeImageRowsFastLUT1D8(ctx context.Context, out8 *image.NRGBA, streamEnc
 	return true, nil
 }
 
-// decodeImageRowsFastColor8 为8位ICC矩阵、3D/4D CLUT、DeviceCMYK与CalRGB图像提供直出NRGBA或流式PNG无升格行快路
+// decodeImageRowsFastColor8 为8位ICC矩阵、3D/4D CLUT、DeviceCMYK与CalRGB图像提供直出NRGBA或流式PNG无升格行快路径
 // 支持packedRGB8Image零拷贝3字节输入、不透明RGBA零拷贝直通AVX2、*jpxSampleImage批量行提取、反相与线性Decode、异尺寸遮罩行重采样与缩放累加
-// 入参: ctx 取消Context, out8 目标8位非预乘图像, streamEnc 可选流式PNG编码器, streamOpaque 流式输出是否不透明RGB, samples 源样本图像, mask 可选遮罩重采样器, bounds 图像边界, inverted 遮罩反相, embedded 是否含内嵌透明通道, invertSrc 源分量是否整体[1,0]反相, rgbaOpaque 源RGBA是否已知全不透明, components 分量数, fastICC RGB/CalRGB矩阵查找表, fastLUT8 3D/4D层级线性查找表, scaleTarget/xStarts/scaleAcc 可选缩放状态
-// 返回: bool 是否命中快路, error 解码或取消错误
+// 入参: ctx 取消上下文, out8 目标8位非预乘图像, streamEnc 可选流式PNG编码器, streamOpaque 流式输出是否不透明RGB, samples 源样本图像, mask 可选遮罩重采样器, bounds 图像边界, inverted 遮罩反相, embedded 是否含内嵌透明通道, invertSrc 源分量是否整体[1,0]反相, rgbaOpaque 源RGBA是否已知全不透明, components 分量数, fastICC RGB/CalRGB矩阵查找表, fastLUT8 3D/4D层级线性查找表, scaleTarget/xStarts/scaleAcc 可选缩放状态
+// 返回: bool 是否命中快路径, error 解码或取消错误
 func decodeImageRowsFastColor8(ctx context.Context, out8 *image.NRGBA, streamEnc *gfxgo.PNGStreamEncoder, streamOpaque bool, samples image.Image, mask *imageResample, bounds image.Rectangle, inverted, embedded, invertSrc, rgbaOpaque bool, components int, fastICC *iccRGBFastLUT, fastLUT8 *iccLUTFast, scaleTarget image.Point, xStarts []int, scaleAcc [][4]uint64) (bool, error) {
 	w, h := bounds.Dx(), bounds.Dy()
 	srcXOR := byte(0)
@@ -1667,8 +1667,8 @@ func applyMatteUnpremulRow8(src, alpha []byte, components int, matte, limits []f
 }
 
 // decodeImageRowsSRGBRow8 通过ColorSpace.SRGBRow8行级CLUT、线性Decode查找表、ColorKey遮罩与8位行级Matte反预乘批量转换任意8位源图像
-// 入参: ctx 取消Context, out8 目标8位非预乘图像, streamEnc 可选流式PNG编码器, streamOpaque 流式输出是否不透明RGB, samples 源样本, mask 可选遮罩, bounds 图像边界, inverted 遮罩反相, embedded 是否含内嵌Alpha, simpleDecode 是否默认或全反相Decode, invertSrc 是否全反相Decode, rgbaOpaque 源RGBA是否全不透明, components 分量数, ranges Decode区间, limits 分量钳位边界, matte 可选Matte数组, keys 可选ColorKey区间, maximum 默认样本最大值, channelMaxima 各通道样本最大值, displaySpace 目标显示色彩空间, intent 渲染意图, scaleTarget/xStarts/scaleAcc 可选缩放状态
-// 返回: bool 是否命中快路, error 解码或取消错误
+// 入参: ctx 取消上下文, out8 目标8位非预乘图像, streamEnc 可选流式PNG编码器, streamOpaque 流式输出是否不透明RGB, samples 源样本, mask 可选遮罩, bounds 图像边界, inverted 遮罩反相, embedded 是否含内嵌Alpha, simpleDecode 是否默认或全反相Decode, invertSrc 是否全反相Decode, rgbaOpaque 源RGBA是否全不透明, components 分量数, ranges Decode区间, limits 分量钳位边界, matte 可选Matte数组, keys 可选ColorKey区间, maximum 默认样本最大值, channelMaxima 各通道样本最大值, displaySpace 目标显示色彩空间, intent 渲染意图, scaleTarget/xStarts/scaleAcc 可选缩放状态
+// 返回: bool 是否命中快路径, error 解码或取消错误
 func decodeImageRowsSRGBRow8(ctx context.Context, out8 *image.NRGBA, streamEnc *gfxgo.PNGStreamEncoder, streamOpaque bool, samples image.Image, mask *imageResample, bounds image.Rectangle, inverted, embedded, simpleDecode, invertSrc, rgbaOpaque bool, components int, ranges, limits, matte, keys []float64, maximum float64, channelMaxima []float64, displaySpace *ColorSpace, intent Name, scaleTarget image.Point, xStarts []int, scaleAcc [][4]uint64) (bool, error) {
 	if components != 1 && components != 3 && components != 4 {
 		return false, nil
@@ -2205,7 +2205,7 @@ func premulNRGBAInPlace(pix []byte, stride, w, h int) {
 }
 
 // downsamplePremultipliedToSurface 按预乘透明度面积加权将8位设备样本图像直接写入池化gfxgo.Surface，跳过中间图像拷贝
-// 入参: ctx 取消Context, src 设备样本源图像, target 目标尺寸, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, src 设备样本源图像, target 目标尺寸, maxBytes 流解压字节上限
 // 返回: *gfxgo.Surface 池化预乘表面, error 缓冲、超限或取消错误
 func downsamplePremultipliedToSurface(ctx context.Context, src *deviceSampleImage, target image.Point, maxBytes int64) (*gfxgo.Surface, error) {
 	if err := ctx.Err(); err != nil {
@@ -2296,7 +2296,7 @@ func downsamplePremultipliedToSurface(ctx context.Context, src *deviceSampleImag
 }
 
 // downsamplePremultipliedImage 按预乘透明度面积加权将设备样本图像缩放到目标尺寸
-// 入参: ctx 取消Context, src 设备样本源图像, target 目标尺寸, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, src 设备样本源图像, target 目标尺寸, maxBytes 流解压字节上限
 // 返回: image.Image 缩放后的非预乘图像, error 缓冲、超限或取消错误
 func downsamplePremultipliedImage(ctx context.Context, src *deviceSampleImage, target image.Point, maxBytes int64) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
@@ -2379,7 +2379,7 @@ func downsamplePremultipliedImage(ctx context.Context, src *deviceSampleImage, t
 }
 
 // downsamplePremultipliedMask8 为8位精确且含同尺寸灰度或1位紧凑遮罩的图像提供零装箱预乘降采样快路径
-// 入参: ctx 取消Context, src 设备样本源图像, out 目标8位输出图像, xStarts 列区间起止表, b 源边界, srcH 源高, dstW 目标宽, dstH 目标高, premulOut 是否直接写出预乘像素
+// 入参: ctx 取消上下文, src 设备样本源图像, out 目标8位输出图像, xStarts 列区间起止表, b 源边界, srcH 源高, dstW 目标宽, dstH 目标高, premulOut 是否直接写出预乘像素
 // 返回: image.Image 输出图像, bool 是否命中快路径, error 取消错误
 func downsamplePremultipliedMask8(ctx context.Context, src *deviceSampleImage, out *image.NRGBA, xStarts []int, b image.Rectangle, srcH, dstW, dstH int, premulOut bool) (image.Image, bool, error) {
 	maskGray, isGrayMask := src.mask.source.(*image.Gray)
@@ -3539,7 +3539,7 @@ func (c *jbig2GlobalsCache) setParsed(ref Reference, parsed *jbig2.Globals, rawL
 }
 
 // RawEncodingInfo 汇总图像流的滤镜链、编码参数、色彩空间及原始流大小，不解码像素；色彩空间为ICCBased时会解码ICC配置流
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: ImageRawEncodingInfo 原始编码信息, error 参数、解析或取消错误
 func (i *Image) RawEncodingInfo(ctx context.Context) (ImageRawEncodingInfo, error) {
 	if ctx == nil || i == nil || i.Stream == nil {
@@ -3708,7 +3708,7 @@ func (i *Image) isDefaultImageDecode(components int) bool {
 
 // SoftMaskImageContext 分离提取显式软遮罩图像及可选Matte预混合分量，不解码主图像素
 // 无显式软遮罩或为None时返回nil, nil, nil
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: *Image 独立软遮罩图像, []float64 可选Matte数组, error 参数、遮罩字典或取消错误
 func (i *Image) SoftMaskImageContext(ctx context.Context) (*Image, []float64, error) {
 	if ctx == nil || i == nil || i.Stream == nil {
@@ -3858,8 +3858,8 @@ func (i *Image) HasSoftMask() (bool, error) {
 	return i.HasSoftMaskContext(context.Background())
 }
 
-// HasSoftMaskContext 在取消Context内判断显式及JPEG2000/JXL内嵌软遮罩，不将硬遮罩当作软遮罩
-// 入参: ctx 取消Context
+// HasSoftMaskContext 在取消上下文内判断显式及JPEG2000/JXL内嵌软遮罩，不将硬遮罩当作软遮罩
+// 入参: ctx 取消上下文
 // 返回: bool 是否具有软遮罩, error 引用、遮罩参数或取消错误
 func (i *Image) HasSoftMaskContext(ctx context.Context) (bool, error) {
 	if ctx == nil {
@@ -3952,7 +3952,7 @@ func (i *Image) optionalNumberArray(object Object, count int) ([]float64, bool, 
 }
 
 // JBIG2FileContext 无损封装单页JBIG2，前置过滤器与全局段解码期间检查取消
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: []byte 完整JBIG2文件或空值, error 参数、编码或取消错误
 func (i *Image) JBIG2FileContext(ctx context.Context) ([]byte, error) {
 	if ctx == nil || i == nil || i.Stream == nil {
@@ -4024,7 +4024,7 @@ func (i *Image) JBIG2FileContext(ctx context.Context) ([]byte, error) {
 }
 
 // encodedFileContext 解析图像过滤器链，仅解码末级图像编码之前的通用过滤器
-// 入参: ctx 取消Context, terminal 末级图像过滤器
+// 入参: ctx 取消上下文, terminal 末级图像过滤器
 // 返回: []byte 图像编码或空值, Dictionary 末级参数, error 编码或取消错误
 func (i *Image) encodedFileContext(ctx context.Context, terminal Name) ([]byte, Dictionary, error) {
 	if err := ctx.Err(); err != nil {
@@ -4088,8 +4088,8 @@ func (i *Image) DecodeImage() (image.Image, error) {
 }
 
 // DecodeImageContext 解码图像及遮罩，在读取和逐行映射之间检查取消
-// 返回图像的后续延迟采样由调用方管理，不持有取消Context
-// 入参: ctx 取消Context
+// 返回图像的后续延迟采样由调用方管理，不持有取消上下文
+// 入参: ctx 取消上下文
 // 返回: image.Image 解码图像, error 解码或取消错误
 func (i *Image) DecodeImageContext(ctx context.Context) (image.Image, error) {
 	if ctx == nil {
@@ -4103,7 +4103,7 @@ func (i *Image) DecodeImageContext(ctx context.Context) (image.Image, error) {
 }
 
 // DecodeImage16Context 解码图像及遮罩并保留色彩管理与混合后的16位精度
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: image.Image 解码图像, error 解码或取消错误
 func (i *Image) DecodeImage16Context(ctx context.Context) (image.Image, error) {
 	if ctx == nil {
@@ -4139,7 +4139,7 @@ func (i *Image) effectiveBitsPerComponent(flexibleDepth bool) (int, error) {
 }
 
 // jpxChannelDepths 从JPEG2000容器与码流头推导各颜色通道真实位深，供索引与色键范围计算
-// 入参: ctx 取消Context, components 期望颜色通道数, indexed 是否索引色图像
+// 入参: ctx 取消上下文, components 期望颜色通道数, indexed 是否索引色图像
 // 返回: []int 各颜色通道真实位深, error 编码、精度或取消错误
 func (i *Image) jpxChannelDepths(ctx context.Context, components int, indexed bool) ([]int, error) {
 	data, _, err := i.encodedFileContext(ctx, "JPXDecode")
@@ -4175,14 +4175,14 @@ func (i *Image) DecodeSamples() (image.Image, error) {
 
 // DecodeSamplesContext 解码原始样本，在流读取及样本处理之间检查取消
 // JPEG2000解码过程中可取消，JBIG2内部运算完成后检查取消
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: image.Image 独立原始样本, error 解码或取消错误
 func (i *Image) DecodeSamplesContext(ctx context.Context) (image.Image, error) {
 	return i.decodeSamplesRowsContext(ctx, image.Point{}, nil, 0)
 }
 
 // decodeSamplesRowsContext 解码原始样本，行输出时为JPEG2000保留有界解码窗口并执行流预算校验
-// 入参: ctx 取消Context, size 像素需求, rows 可选行解码资源, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, size 像素需求, rows 可选行解码资源, maxBytes 流解压字节上限
 // 返回: image.Image 原始样本, error 解码、超限或取消错误
 func (i *Image) decodeSamplesRowsContext(ctx context.Context, size image.Point, rows *imageRowContext, maxBytes int64) (image.Image, error) {
 	samples, lease, err := i.decodeSamplesRowsOwnedContext(ctx, size, rows, maxBytes, false)
@@ -4195,7 +4195,7 @@ func (i *Image) decodeSamplesRowsContext(ctx context.Context, size image.Point, 
 }
 
 // decodeSamplesRowsOwnedContext 解码原始样本并将可复用池缓冲与表面句柄所有权交由调用方管理，避免色彩转换中间样本产生垃圾堆分配
-// 入参: ctx 取消Context, size 像素需求, rows 可选行解码资源, maxBytes 流解压字节上限, allowRGBPacked 是否允许8位3通道以紧凑packedRGB8Image返回
+// 入参: ctx 取消上下文, size 像素需求, rows 可选行解码资源, maxBytes 流解压字节上限, allowRGBPacked 是否允许8位3通道以紧凑packedRGB8Image返回
 // 返回: image.Image 原始样本, sampleLease 关联池化资源句柄, error 解码、超限或取消错误
 func (i *Image) decodeSamplesRowsOwnedContext(ctx context.Context, size image.Point, rows *imageRowContext, maxBytes int64, allowRGBPacked bool) (image.Image, sampleLease, error) {
 	if ctx == nil || i == nil || i.Stream == nil {
@@ -4490,7 +4490,7 @@ func (i *Image) decodeSamplesRowsOwnedContext(ctx context.Context, size image.Po
 }
 
 // recoverArrayPredictorSamplesContext 仅在无效参数数组的PNG预测失败且原始样本完整时恢复单层Flate图像
-// 入参: ctx 取消Context, filters 生效过滤器, parameters 已解析参数, originalErr 原解码错误
+// 入参: ctx 取消上下文, filters 生效过滤器, parameters 已解析参数, originalErr 原解码错误
 // 返回: image.Image 精确尺寸的原始样本, error 原错误、校验或取消错误
 func (i *Image) recoverArrayPredictorSamplesContext(ctx context.Context, filters, parameters Array, originalErr error) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
@@ -4600,7 +4600,7 @@ func (i *Image) recoverArrayPredictorSamplesContext(ctx context.Context, filters
 }
 
 // jbig2GlobalsRaw 读取并按对象引用缓存JBIG2全局字典流字节
-// 入参: ctx 取消Context, obj JBIG2Globals对象
+// 入参: ctx 取消上下文, obj JBIG2Globals对象
 // 返回: []byte 全局字典字节, error 解析或解码错误
 func (i *Image) jbig2GlobalsRaw(ctx context.Context, obj Object) ([]byte, error) {
 	ref, isRef := obj.(Reference)
@@ -4643,7 +4643,7 @@ func (i *Image) jbig2GlobalsRaw(ctx context.Context, obj Object) ([]byte, error)
 }
 
 // jbig2GlobalsParsed 解析并按对象引用缓存可复用的JBIG2全局符号字典
-// 入参: ctx 取消Context, obj JBIG2Globals对象, opts 解码选项
+// 入参: ctx 取消上下文, obj JBIG2Globals对象, opts 解码选项
 // 返回: *jbig2.Globals 已解析全局字典, error 解析错误
 func (i *Image) jbig2GlobalsParsed(ctx context.Context, obj Object, opts *jbig2.DecodeOptions) (*jbig2.Globals, error) {
 	ref, isRef := obj.(Reference)
@@ -4732,21 +4732,21 @@ func (i *Image) jbig2DecodeOptions(ctx context.Context, maxBytes int64) *jbig2.D
 }
 
 // decodeImage 共用解码、遮罩和预混合恢复流程，按需保留颜色分量
-// 入参: ctx 取消Context, target 可选分量输出, sampled 是否按需访问设备色分量
+// 入参: ctx 取消上下文, target 可选分量输出, sampled 是否按需访问设备色分量
 // 返回: image.Image 显示图像，分量模式下为空, error 解码错误
 func (i *Image) decodeImage(ctx context.Context, target *ImageComponents, sampled bool) (image.Image, error) {
 	return i.decodeImageSize(ctx, target, sampled, image.Point{})
 }
 
 // decodeImageSize 共用颜色和遮罩解释，按显式像素需求对主图、遮罩及索引色分级降采样
-// 入参: ctx 取消Context, target 可选分量输出, sampled 延迟分量采样, size 显式像素需求
+// 入参: ctx 取消上下文, target 可选分量输出, sampled 延迟分量采样, size 显式像素需求
 // 返回: image.Image 显示图像，分量模式下为空, error 解码错误
 func (i *Image) decodeImageSize(ctx context.Context, target *ImageComponents, sampled bool, size image.Point) (image.Image, error) {
 	return i.decodeImageOutput(ctx, target, sampled, size, nil)
 }
 
 // decodeImageForRenderOwned 面向8位页面光栅化路径解码图像并移交可池化表面句柄，供整页渲染结束后统一归还
-// 入参: ctx 取消Context, size 可选目标像素尺寸
+// 入参: ctx 取消上下文, size 可选目标像素尺寸
 // 返回: image.Image 适配渲染的像素图像, *gfxgo.Surface 关联池化表面句柄, bool 表面是否可直接作为渲染源, error 解码错误
 func (i *Image) decodeImageForRenderOwned(ctx context.Context, size image.Point) (image.Image, *gfxgo.Surface, bool, error) {
 	if ctx == nil {
@@ -4765,7 +4765,7 @@ func (i *Image) decodeImageForRenderOwned(ctx context.Context, size image.Point)
 }
 
 // decodeImageOutput 共用颜色、遮罩及分量解释，可按行写出校准色图像
-// 入参: ctx 取消Context, target 可选分量输出, sampled 延迟分量采样, size 显式像素需求, writer 可选PNG输出流
+// 入参: ctx 取消上下文, target 可选分量输出, sampled 延迟分量采样, size 显式像素需求, writer 可选PNG输出流
 // 返回: image.Image 显示图像，分量或行输出模式下为空, error 解码或写入错误
 func (i *Image) decodeImageOutput(ctx context.Context, target *ImageComponents, sampled bool, size image.Point, writer io.Writer) (image.Image, error) {
 	var rows *imageRowContext
@@ -4781,14 +4781,14 @@ func (i *Image) decodeImageOutput(ctx context.Context, target *ImageComponents, 
 }
 
 // decodeImageRows 共用颜色和遮罩处理，行输出及其遮罩共享解码资源
-// 入参: ctx 取消Context, target 可选分量输出, sampled 延迟分量采样, size 像素需求, writer 可选PNG输出流, rows 可选行解码资源, probe 可选遮罩不透明单遍探测, force16 是否强制保留16位输出精度
+// 入参: ctx 取消上下文, target 可选分量输出, sampled 延迟分量采样, size 像素需求, writer 可选PNG输出流, rows 可选行解码资源, probe 可选遮罩不透明单遍探测, force16 是否强制保留16位输出精度
 // 返回: image.Image 显示图像，直接输出时为空, error 解码或写入错误
 func (i *Image) decodeImageRows(ctx context.Context, target *ImageComponents, sampled bool, size image.Point, writer io.Writer, rows *imageRowContext, probe *maskOpaqueProbe, force16 bool) (image.Image, error) {
 	return i.decodeImageRowsOwned(ctx, target, sampled, size, writer, rows, probe, force16, nil, nil)
 }
 
 // decodeImageRowsOwned 共用颜色和遮罩处理并在调用方接管时零拷贝移交底层池化gfxgo.Surface所有权
-// 入参: ctx 取消Context, target 可选分量输出, sampled 延迟分量采样, size 像素需求, writer 可选PNG输出流, rows 可选行解码资源, probe 可选遮罩不透明单遍探测, force16 是否强制保留16位输出精度, outSurf 可选接收池化表面指针, outSurfDirect 可选直通渲染表面标记
+// 入参: ctx 取消上下文, target 可选分量输出, sampled 延迟分量采样, size 像素需求, writer 可选PNG输出流, rows 可选行解码资源, probe 可选遮罩不透明单遍探测, force16 是否强制保留16位输出精度, outSurf 可选接收池化表面指针, outSurfDirect 可选直通渲染表面标记
 // 返回: image.Image 显示图像，直接输出时为空, error 解码或写入错误
 func (i *Image) decodeImageRowsOwned(ctx context.Context, target *ImageComponents, sampled bool, size image.Point, writer io.Writer, rows *imageRowContext, probe *maskOpaqueProbe, force16 bool, outSurf **gfxgo.Surface, outSurfDirect *bool) (image.Image, error) {
 	if i == nil || i.Stream == nil {
@@ -5396,7 +5396,7 @@ func (i *Image) decodeImageRowsOwned(ctx context.Context, target *ImageComponent
 			} else if rgba, ok := samples.(*image.RGBA); ok && rgba.Rect == bounds && rgbaOpaque && len(matte) == 0 {
 				out8 = &image.NRGBA{Pix: rgba.Pix, Stride: rgba.Stride, Rect: rgba.Rect}
 				out8FromSurf = lease.surf != nil
-				out8Opaque = baseOpaque
+				out8Opaque = directOpaque
 			} else if outSurf != nil && bounds.Min == (image.Point{}) {
 				dsurf, derr := gfxgo.AcquireSurface(bounds.Dx(), bounds.Dy(), gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
 				if derr != nil {
@@ -5553,9 +5553,8 @@ func (i *Image) decodeImageRowsOwned(ctx context.Context, target *ImageComponent
 	}
 	finalizeOut8 := func() (image.Image, error) {
 		if ownedDirectSurf != nil && outSurf != nil {
-			if out8Opaque {
-				ownedDirectSurf.Opaque = true
-			} else {
+			ownedDirectSurf.Opaque = out8Opaque
+			if !out8Opaque {
 				premulNRGBAInPlace(ownedDirectSurf.Data, ownedDirectSurf.Stride, ownedDirectSurf.Width, ownedDirectSurf.Height)
 			}
 			surf := ownedDirectSurf
@@ -5568,15 +5567,17 @@ func (i *Image) decodeImageRowsOwned(ctx context.Context, target *ImageComponent
 		}
 		if out8FromSurf && lease.surf != nil {
 			if outSurf != nil {
-				if out8Opaque {
-					lease.surf.Opaque = true
-				} else {
+				lease.surf.Opaque = out8Opaque
+				if !out8Opaque {
 					premulNRGBAInPlace(lease.surf.Data, lease.surf.Stride, lease.surf.Width, lease.surf.Height)
 				}
-				*outSurf = lease.surf
+				surf := lease.surf
+				lease.surf = nil
+				*outSurf = surf
 				if outSurfDirect != nil {
 					*outSurfDirect = true
 				}
+				return surf.AsRGBA(), nil
 			}
 			lease.surf = nil
 		}
@@ -6192,8 +6193,8 @@ func (i *Image) decodeImageRowsOwned(ctx context.Context, target *ImageComponent
 	return out, nil
 }
 
-// paletteContext 在取消Context内解析索引色查找表，保留原始索引样本供Decode和色键遮罩使用
-// 入参: ctx 取消Context
+// paletteContext 在取消上下文内解析索引色查找表，保留原始索引样本供Decode和色键遮罩使用
+// 入参: ctx 取消上下文
 // 返回: *imagePalette 调色板，非索引色时为空, error 解析或取消错误
 func (i *Image) paletteContext(ctx context.Context) (*imagePalette, error) {
 	if err := ctx.Err(); err != nil {
@@ -6436,7 +6437,7 @@ func (i *Image) paletteContext(ctx context.Context) (*imagePalette, error) {
 }
 
 // prepareMask 解析有效外部遮罩描述、色键和预混合底色，不提前解码遮罩像素
-// 入参: ctx 取消Context, components 原始图像分量数, channelDepths 可选各通道位深, indexed 是否索引色图像
+// 入参: ctx 取消上下文, components 原始图像分量数, channelDepths 可选各通道位深, indexed 是否索引色图像
 // 返回: *Image 遮罩图像描述, []float64 色键范围, bool 是否软遮罩, []float64 预混合底色, error 错误信息
 func (i *Image) prepareMask(ctx context.Context, components int, channelDepths []int, indexed bool) (*Image, []float64, bool, []float64, error) {
 	if err := ctx.Err(); err != nil {
@@ -6572,7 +6573,7 @@ func (i *Image) maskObject() (Object, bool, error) {
 }
 
 // ccittSamplesContext 按行边界读取CCITT样本并检查取消
-// 入参: ctx 取消Context, data 编码数据, params 解码参数
+// 入参: ctx 取消上下文, data 编码数据, params 解码参数
 // 返回: image.Image 样本图像, error 解码或取消错误
 func (i *Image) ccittSamplesContext(ctx context.Context, data []byte, params Dictionary) (image.Image, error) {
 	if i.BitsPerComponent != 1 {
@@ -6676,14 +6677,14 @@ func (i *Image) rawSampleComponents() (int, error) {
 }
 
 // rawSamples 接管独立解压缓冲，将设备色彩样本或颜色索引解释为图像
-// 入参: ctx 取消Context, data 独立原始样本字节
+// 入参: ctx 取消上下文, data 独立原始样本字节
 // 返回: image.Image 样本图像, error 错误信息
 func (i *Image) rawSamples(ctx context.Context, data []byte) (image.Image, error) {
 	return i.rawSamplesSize(ctx, data, image.Point{}, 0)
 }
 
 // rawSamplesSize 将独立原始样本解释为图像，有目标尺寸时直接按行盒式降采样并校核流预算
-// 入参: ctx 取消Context, data 独立原始样本字节, target 目标尺寸限制, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, data 独立原始样本字节, target 目标尺寸限制, maxBytes 流解压字节上限
 // 返回: image.Image 样本图像, error 错误信息
 func (i *Image) rawSamplesSize(ctx context.Context, data []byte, target image.Point, maxBytes int64) (image.Image, error) {
 	img, _, err := i.rawSamplesSizeBorrowed(ctx, data, target, maxBytes, nil, false, false)
@@ -6691,7 +6692,7 @@ func (i *Image) rawSamplesSize(ctx context.Context, data []byte, target image.Po
 }
 
 // rawSamplesSizeBorrowed 将借用或独立原始样本解释为图像，支持3字节紧凑RGB零拷贝及池缓冲借用避免临时堆分配
-// 入参: ctx 取消Context, data 原始样本字节, target 目标尺寸限制, maxBytes 流解压字节上限, pooled 调用方池化缓冲（可为nil）, sharedSrc 是否别名源流只读数据, allowRGBPacked 是否允许8位3通道以packedRGB8Image返回
+// 入参: ctx 取消上下文, data 原始样本字节, target 目标尺寸限制, maxBytes 流解压字节上限, pooled 调用方池化缓冲（可为nil）, sharedSrc 是否别名源流只读数据, allowRGBPacked 是否允许8位3通道以packedRGB8Image返回
 // 返回: image.Image 样本图像, bool 结果是否直接借用了pooled缓冲, error 错误信息
 func (i *Image) rawSamplesSizeBorrowed(ctx context.Context, data []byte, target image.Point, maxBytes int64, pooled *streamBuffer, sharedSrc, allowRGBPacked bool) (image.Image, bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -6856,8 +6857,8 @@ func (r *Reader) ReadImageWithResources(object Object, resources Dictionary) (*I
 	return r.ReadImageWithResourcesContext(context.Background(), object, resources)
 }
 
-// ReadImageWithResourcesContext 在取消Context内读取图像并按当前资源解析颜色空间及默认设备色
-// 入参: ctx 取消Context, object 图像对象或引用, resources 当前资源字典
+// ReadImageWithResourcesContext 在取消上下文内读取图像并按当前资源解析颜色空间及默认设备色
+// 入参: ctx 取消上下文, object 图像对象或引用, resources 当前资源字典
 // 返回: *Image 图像描述, error 图像、颜色空间或取消错误
 func (r *Reader) ReadImageWithResourcesContext(ctx context.Context, object Object, resources Dictionary) (*Image, error) {
 	if ctx == nil {
@@ -6872,8 +6873,8 @@ func (r *Reader) ReadImageWithResourcesContext(ctx context.Context, object Objec
 	return r.readImage(ctx, object, resources)
 }
 
-// readImage 在取消Context内读取图像XObject描述，并在给定资源时先解析颜色空间再推导JPX默认位深
-// 入参: ctx 取消Context, object 图像对象或引用, resources 可选当前资源字典
+// readImage 在取消上下文内读取图像XObject描述，并在给定资源时先解析颜色空间再推导JPX默认位深
+// 入参: ctx 取消上下文, object 图像对象或引用, resources 可选当前资源字典
 // 返回: *Image 图像描述, error 图像、颜色空间或取消错误
 func (r *Reader) readImage(ctx context.Context, object Object, resources Dictionary) (*Image, error) {
 	if err := ctx.Err(); err != nil {
@@ -7132,8 +7133,8 @@ func (s *deviceSampleImage) RGBA64At(x, y int) color.RGBA64 {
 	}
 }
 
-// canWriteRowRGBA8 零分配预检当前deviceSampleImage是否支持writeRowRGBA8逐行合成快路
-// 返回: bool 是否支持逐行合成快路
+// canWriteRowRGBA8 零分配预检当前deviceSampleImage是否支持writeRowRGBA8逐行合成快路径
+// 返回: bool 是否支持逐行合成快路径
 func (s *deviceSampleImage) canWriteRowRGBA8() bool {
 	if s == nil || !s.byteExact || s.embedded || s.source == nil {
 		return false
@@ -7170,9 +7171,9 @@ func (s *deviceSampleImage) canWriteRowRGBA8() bool {
 	}
 }
 
-// writeRowRGBA8 为8位精确常见RGB/Gray/YCbCr/Indexed/JPX图像及同尺寸SMask/1位遮罩提供零虚调用行级合成快路
+// writeRowRGBA8 为8位精确常见RGB/Gray/YCbCr/Indexed/JPX图像及同尺寸SMask/1位遮罩提供零虚调用行级合成快路径
 // 入参: ctx 取消上下文, dst 目标4字节RGBA行缓冲, y 源行纵坐标, premul 是否输出预乘RGBA
-// 返回: bool 是否命中快路, error 解码或取消错误
+// 返回: bool 是否命中快路径, error 解码或取消错误
 func (s *deviceSampleImage) writeRowRGBA8(ctx context.Context, dst []byte, y int, premul bool) (bool, error) {
 	if !s.byteExact || s.embedded {
 		return false, nil

@@ -382,7 +382,7 @@ func (g *MeshGradient) colorValues(input []float64) ([4]float64, error) {
 	return shadingColorValues(g.Space, g.tint, g.lab, input)
 }
 
-// read 读取指定位数的无符号整数，对8/16/24/32位字节对齐提供直读快路
+// read 读取指定位数的无符号整数，对8/16/24/32位字节对齐提供直读快路径
 // 入参: count 位数
 // 返回: uint32 数值, error 截断错误
 func (b *meshBits) read(count int) (uint32, error) {

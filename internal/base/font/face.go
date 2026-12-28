@@ -344,14 +344,3 @@ func (f *Face) Outline(gid uint16) (gfxgo.Path, bool, error) {
 	}
 	return path, ok, nil
 }
-
-// OutlineByName 按字形名称返回1-EM空间矢量轮廓路径
-// 入参: name 字形名称
-// 返回: gfxgo.Path 轮廓路径, bool 是否存在可见轮廓, error 解析错误
-func (f *Face) OutlineByName(name string) (gfxgo.Path, bool, error) {
-	gid, ok := f.GlyphByName(name)
-	if !ok {
-		return gfxgo.Path{}, false, nil
-	}
-	return f.Outline(gid)
-}

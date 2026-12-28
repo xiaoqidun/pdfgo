@@ -3176,7 +3176,7 @@ func (s *objectStream) lookupIndex(id int64) (int64, bool) {
 }
 
 // do 合并相同键的并发加载，隔离调用方Context取消错误
-// 入参: ctx 可选取消Context, key 去重键, fn 实际加载函数
+// 入参: ctx 可选取消上下文, key 去重键, fn 实际加载函数
 // 返回: V 加载结果, error 加载或取消错误
 func (g *singleFlight[K, V]) do(ctx context.Context, key K, fn func() (V, error)) (V, error) {
 	for {

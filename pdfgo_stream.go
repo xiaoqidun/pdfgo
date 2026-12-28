@@ -1964,7 +1964,7 @@ func readAllEstimatedPooled(input io.Reader, hint int) (*streamBuffer, []byte, e
 }
 
 // readZlibStreamPooled 零逃逸流式消费gfxgo高速zlib解码器并实时校验取消与字节上限
-// 入参: ctx 取消Context, zr gfxgo流式zlib解码器, maxBytes 解压字节上限（非正数不限）, hint 预估字节容量
+// 入参: ctx 取消上下文, zr gfxgo流式zlib解码器, maxBytes 解压字节上限（非正数不限）, hint 预估字节容量
 // 返回: *streamBuffer 池化缓冲, []byte 已解压数据切片, error 读取、校验或取消错误
 func readZlibStreamPooled(ctx context.Context, zr *gfxgo.ZlibReader, maxBytes int64, hint int) (*streamBuffer, []byte, error) {
 	sb := acquireStreamBuffer(hint + 1024)
@@ -2213,7 +2213,7 @@ func (r *Reader) decodeStreamPooled(ctx context.Context, stream *Stream) (*strea
 }
 
 // decodeStreamPooledWithHint 按预期字节数借池解码流，调用方消费完毕后须调用releaseStreamBuffer
-// 入参: ctx 取消Context, stream 数据流, expectedHint 末级预期解压字节数
+// 入参: ctx 取消上下文, stream 数据流, expectedHint 末级预期解压字节数
 // 返回: *streamBuffer 可归还池化缓冲（可能为nil）, []byte 只读解码数据, error 解码、关闭或取消错误
 func (r *Reader) decodeStreamPooledWithHint(ctx context.Context, stream *Stream, expectedHint int64) (*streamBuffer, []byte, error) {
 	if ctx == nil {
@@ -2309,9 +2309,9 @@ func (s *Stream) decodeWith(ctx context.Context, reader *Reader, warning func(Di
 	return s.decodeWithLimit(ctx, reader, warning, limit, 0)
 }
 
-// fastSingleFilter 检查常见单标准过滤器且无间接引用参数的零分配快路
+// fastSingleFilter 检查常见单标准过滤器且无间接引用参数的零分配快路径
 // 入参: reader 关联阅读器
-// 返回: Name 过滤器名, Dictionary 解码参数, bool 是否命中零分配快路
+// 返回: Name 过滤器名, Dictionary 解码参数, bool 是否命中零分配快路径
 func (s *Stream) fastSingleFilter(reader *Reader) (Name, Dictionary, bool) {
 	if s.Dictionary == nil {
 		return "", nil, true
@@ -2342,14 +2342,14 @@ func (s *Stream) fastSingleFilter(reader *Reader) (Name, Dictionary, bool) {
 }
 
 // decodeWithLimit 按调用方阅读器、诊断策略及可选上限覆盖解码通用流，不修改阅读器状态
-// 入参: ctx 取消Context, reader 解析间接过滤器用的阅读器, warning 恢复诊断, limit 恢复数据上限，零值沿用通用解码, maxBytesLimit 当前流解压字节上限覆盖
+// 入参: ctx 取消上下文, reader 解析间接过滤器用的阅读器, warning 恢复诊断, limit 恢复数据上限，零值沿用通用解码, maxBytesLimit 当前流解压字节上限覆盖
 // 返回: []byte 独立解码数据, error 解码、超限或取消错误
 func (s *Stream) decodeWithLimit(ctx context.Context, reader *Reader, warning func(Diagnostic), limit, maxBytesLimit int64) ([]byte, error) {
 	return s.decodeWithHint(ctx, reader, warning, limit, maxBytesLimit, 0)
 }
 
 // decodeWithHint 按调用方阅读器、诊断策略、上限覆盖与末级预期字节数解码通用流并返回独立切片，先借池解压再精确一次分配拷贝消除倍增垃圾
-// 入参: ctx 取消Context, reader 解析间接过滤器用的阅读器, warning 恢复诊断, limit 恢复数据上限, maxBytesLimit 解压上限覆盖, expectedHint 末级解码预期字节数
+// 入参: ctx 取消上下文, reader 解析间接过滤器用的阅读器, warning 恢复诊断, limit 恢复数据上限, maxBytesLimit 解压上限覆盖, expectedHint 末级解码预期字节数
 // 返回: []byte 独立解码数据, error 解码、超限或取消错误
 func (s *Stream) decodeWithHint(ctx context.Context, reader *Reader, warning func(Diagnostic), limit, maxBytesLimit, expectedHint int64) ([]byte, error) {
 	pooled, data, err := s.decodePooledWithHint(ctx, reader, warning, limit, maxBytesLimit, expectedHint)
@@ -2373,7 +2373,7 @@ func (s *Stream) decodeWithHint(ctx context.Context, reader *Reader, warning fun
 }
 
 // decodePooledWithHint 按预期字节数借池解码通用流并返回只读视图与待归还缓冲句柄，无过滤器时零拷贝直返原始切片
-// 入参: ctx 取消Context, reader 解析间接过滤器用的阅读器, warning 恢复诊断, limit 恢复数据上限, maxBytesLimit 解压上限覆盖, expectedHint 末级解码预期字节数
+// 入参: ctx 取消上下文, reader 解析间接过滤器用的阅读器, warning 恢复诊断, limit 恢复数据上限, maxBytesLimit 解压上限覆盖, expectedHint 末级解码预期字节数
 // 返回: *streamBuffer 待归还池化缓冲（可能为nil）, []byte 只读解码数据, error 解码、超限或取消错误
 func (s *Stream) decodePooledWithHint(ctx context.Context, reader *Reader, warning func(Diagnostic), limit, maxBytesLimit, expectedHint int64) (*streamBuffer, []byte, error) {
 	if ctx == nil {
@@ -2406,7 +2406,7 @@ func (s *Stream) decodePooledWithHint(ctx context.Context, reader *Reader, warni
 }
 
 // decodePooledChain 按已解析过滤器链借池解码流，避免图像等已解链路径重复构造字典与解析过滤器链
-// 入参: ctx 取消Context, filters 已解析过滤器数组, params 已解析参数数组, reader 解析间接过滤器用的阅读器, warning 恢复诊断, limit 恢复数据上限, maxBytesLimit 解压上限覆盖, expectedHint 末级解码预期字节数
+// 入参: ctx 取消上下文, filters 已解析过滤器数组, params 已解析参数数组, reader 解析间接过滤器用的阅读器, warning 恢复诊断, limit 恢复数据上限, maxBytesLimit 解压上限覆盖, expectedHint 末级解码预期字节数
 // 返回: *streamBuffer 待归还池化缓冲（可能为nil）, []byte 只读解码数据, error 解码、超限或取消错误
 func (s *Stream) decodePooledChain(ctx context.Context, filters, params Array, reader *Reader, warning func(Diagnostic), limit, maxBytesLimit, expectedHint int64) (*streamBuffer, []byte, error) {
 	if ctx == nil {

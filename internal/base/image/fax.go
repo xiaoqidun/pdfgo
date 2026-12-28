@@ -289,7 +289,7 @@ func faxRowChanges(row []byte, width int, dst []int) []int {
 
 // EncodeFaxGroup4 将逐行MSB对齐的1-bit二值图像（bit 1为白、bit 0为黑）无损编码为ITU-T T.6 (CCITT Group 4)流
 // 输出含标准EOFB结束标记，适配PDF CCITTFaxDecode默认BlackIs1=false与K=-1参数
-// 入参: ctx 取消Context, data 原始逐行对齐1-bit字节, width 图像宽度, height 图像高度
+// 入参: ctx 取消上下文, data 原始逐行对齐1-bit字节, width 图像宽度, height 图像高度
 // 返回: []byte CCITT Group 4编码流, error 参数或取消错误
 func EncodeFaxGroup4(ctx context.Context, data []byte, width, height int) ([]byte, error) {
 	if ctx != nil {
