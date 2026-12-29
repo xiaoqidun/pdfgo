@@ -203,7 +203,9 @@ type fontRuntimeCache struct {
 	programHash     [32]byte
 	unicodeMu       sync.Mutex
 	unicodeLoaded   atomic.Bool
-	unicodeMap      UnicodeMap
+	unicodeMap      atomic.Pointer[UnicodeMap]
+	compactU1       *compactUnicodeMap
+	compactU2       *compactUnicodeMap
 	unicodeErr      error
 	unicodeWarn     string
 }
@@ -214,12 +216,32 @@ type fontReverseUnicodeTable struct {
 	gidToText map[uint16]string
 }
 
-// fontDecodeFastTable 缓存字体的无分配字符码到Unicode查找表，消除逐字符string堆分配
+// fontDecodeFastTable 以零指针compactUnicodeMap缓存1至2字节字符码查找表，消除第二份含指针大map与逐字符string堆分配
 type fontDecodeFastTable struct {
-	u1     [256]string
-	u1Mask [4]uint64
-	u2     map[uint32]string
+	c1     *compactUnicodeMap
+	c2     *compactUnicodeMap
 	uOther bool
+}
+
+// sfntTableEntry 保存单次扫描SFNT目录提取的单张表切片及越界或重复状态
+type sfntTableEntry struct {
+	data      []byte
+	present   bool
+	invalid   bool
+	duplicate bool
+}
+
+// sfntDirectory 保存单次遍历SFNT字体表目录提取的核心表索引，消除多遍重复扫描
+type sfntDirectory struct {
+	ready bool
+	err   error
+	cmap  sfntTableEntry
+	maxp  sfntTableEntry
+	post  sfntTableEntry
+	cff   sfntTableEntry
+	head  sfntTableEntry
+	hhea  sfntTableEntry
+	hmtx  sfntTableEntry
 }
 
 // type3CharProcEntry 保存已解压的只读Type3字形CharProc流数据与d0/d1分类标记
@@ -515,7 +537,7 @@ func fontMemoryBytes(f *Font) int64 {
 		cost += 64 + int64(len(k)) + int64(len(v))
 	}
 	if f.cidUnicodeName == "" && f.cidUnicodeCompact != nil {
-		cost += int64(len(f.cidUnicodeCompact.ranges))*8 + int64(len(f.cidUnicodeCompact.special))*32
+		cost += int64(len(f.cidUnicodeCompact.ranges))*8 + int64(len(f.cidUnicodeCompact.special))*12 + int64(len(f.cidUnicodeCompact.specialText))
 	}
 	for _, name := range f.cffNames {
 		cost += 48 + int64(len(name))
@@ -553,6 +575,73 @@ func fontMemoryBytes(f *Font) int64 {
 		cost += 128
 	}
 	return cost
+}
+
+// scanSFNTDirectoryContext 单次扫描SFNT字体表目录并提取核心表索引，消除多表重复遍历
+// 入参: ctx 取消上下文, data 字体数据
+// 返回: sfntDirectory 表目录索引
+func scanSFNTDirectoryContext(ctx context.Context, data []byte) sfntDirectory {
+	var dir sfntDirectory
+	dir.ready = true
+	if err := ctx.Err(); err != nil {
+		dir.err = err
+		return dir
+	}
+	if len(data) < 12 {
+		dir.err = fmt.Errorf("truncated SFNT font")
+		return dir
+	}
+	count := int(binary.BigEndian.Uint16(data[4:6]))
+	if count > (len(data)-12)/16 {
+		dir.err = fmt.Errorf("invalid SFNT directory")
+		return dir
+	}
+	dataLen := uint64(len(data))
+	recordTable := func(dst *sfntTableEntry, rec []byte) {
+		if dst.invalid {
+			return
+		}
+		offset, length := uint64(binary.BigEndian.Uint32(rec[8:])), uint64(binary.BigEndian.Uint32(rec[12:]))
+		if offset+length > dataLen {
+			dst.invalid = true
+			return
+		}
+		if dst.present {
+			dst.duplicate = true
+			return
+		}
+		dst.data = data[offset : offset+length]
+		dst.present = true
+	}
+	for n := 0; n < count; n++ {
+		if n&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				dir.err = err
+				return dir
+			}
+		}
+		rec := data[12+n*16:]
+		switch binary.BigEndian.Uint32(rec[:4]) {
+		case 0x636d6170:
+			recordTable(&dir.cmap, rec)
+		case 0x6d617870:
+			recordTable(&dir.maxp, rec)
+		case 0x706f7374:
+			recordTable(&dir.post, rec)
+		case 0x43464620:
+			recordTable(&dir.cff, rec)
+		case 0x68656164:
+			recordTable(&dir.head, rec)
+		case 0x68686561:
+			recordTable(&dir.hhea, rec)
+		case 0x686d7478:
+			recordTable(&dir.hmtx, rec)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		dir.err = err
+	}
+	return dir
 }
 
 // fontTable 读取SFNT字体的指定表并校验目录与数据范围
@@ -602,15 +691,11 @@ func fontTableContext(ctx context.Context, data []byte, tag string) ([]byte, err
 	return table, nil
 }
 
-// fontCmapContext 选择并校验TrueType字符表，检查目录及分组解析的取消
-// 入参: ctx 取消上下文, data 字体数据, symbolic 是否为符号字体, warning 独立候选恢复诊断
+// fontCmapFromTableContext 从已提取的cmap表切片选择并校验TrueType字符表
+// 入参: ctx 取消上下文, cmap 原始cmap表数据, symbolic 是否为符号字体, warning 独立候选恢复诊断
 // 返回: []byte 已校验字符表, Name 映射编码, error 解析或取消错误
-func fontCmapContext(ctx context.Context, data []byte, symbolic bool, warning func(Diagnostic)) ([]byte, Name, error) {
+func fontCmapFromTableContext(ctx context.Context, cmap []byte, symbolic bool, warning func(Diagnostic)) ([]byte, Name, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, "", err
-	}
-	cmap, err := fontTableContext(ctx, data, "cmap")
-	if err != nil {
 		return nil, "", err
 	}
 	if len(cmap) == 0 {
@@ -1356,7 +1441,15 @@ func isUpperHex(text string) bool {
 // 入参: ctx 取消上下文, data SFNT字体数据
 // 返回: map[string]uint16 完整名称映射, error 解析或取消错误
 func fontPostGlyphsContext(ctx context.Context, data []byte) (map[string]uint16, error) {
-	table, err := fontTableContext(ctx, data, "post")
+	dir := scanSFNTDirectoryContext(ctx, data)
+	return fontPostGlyphsFromTablesContext(ctx, &dir)
+}
+
+// fontPostGlyphsFromTablesContext 使用已扫描SFNT表目录解析字形名称表，避免重复扫描目录
+// 入参: ctx 取消上下文, dir 已扫描的SFNT表目录
+// 返回: map[string]uint16 完整名称映射, error 解析或取消错误
+func fontPostGlyphsFromTablesContext(ctx context.Context, dir *sfntDirectory) (map[string]uint16, error) {
+	table, err := dir.table("post")
 	if err != nil || len(table) == 0 {
 		return nil, err
 	}
@@ -1367,7 +1460,7 @@ func fontPostGlyphsContext(ctx context.Context, data []byte) (map[string]uint16,
 	if format == 0x30000 {
 		return nil, nil
 	}
-	maxp, err := fontTableContext(ctx, data, "maxp")
+	maxp, err := dir.table("maxp")
 	if err != nil {
 		return nil, err
 	}
@@ -1630,6 +1723,44 @@ func populateReverseUnicodeFromCmap(ctx context.Context, table []byte, glyphCoun
 		}
 	}
 	return ctx.Err()
+}
+
+// table 从单次扫描的SFNT表目录按标签O(1)返回表数据或标准格式错误
+// 入参: tag 四字节表标签
+// 返回: []byte 表数据或nil, error 目录、越界或重复表错误
+func (d *sfntDirectory) table(tag string) ([]byte, error) {
+	if d.err != nil {
+		return nil, d.err
+	}
+	var entry sfntTableEntry
+	switch tag {
+	case "cmap":
+		entry = d.cmap
+	case "maxp":
+		entry = d.maxp
+	case "post":
+		entry = d.post
+	case "CFF ":
+		entry = d.cff
+	case "head":
+		entry = d.head
+	case "hhea":
+		entry = d.hhea
+	case "hmtx":
+		entry = d.hmtx
+	default:
+		return nil, nil
+	}
+	if entry.invalid {
+		return nil, fmt.Errorf("invalid SFNT %s table", tag)
+	}
+	if entry.duplicate {
+		return nil, fmt.Errorf("duplicate SFNT %s table", tag)
+	}
+	if !entry.present {
+		return nil, nil
+	}
+	return entry.data, nil
 }
 
 // lookup 在有序字形表中二分查找字形名称对应的Unicode文本
@@ -2378,6 +2509,13 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbedd
 			font.ProgramType = "CIDFontType0C"
 		}
 	}
+	var sfnt sfntDirectory
+	ensureSFNT := func() *sfntDirectory {
+		if !sfnt.ready {
+			sfnt = scanSFNTDirectoryContext(ctx, font.Program)
+		}
+		return &sfnt
+	}
 	if len(font.Program) >= 12 && (string(font.Program[:4]) == "OTTO" || string(font.Program[:4]) == "\x00\x01\x00\x00" || string(font.Program[:4]) == "true") {
 		actual := Name("FontFile2")
 		if string(font.Program[:4]) == "OTTO" {
@@ -2388,7 +2526,7 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbedd
 			if r.warning == nil {
 				return nil, fmt.Errorf("font program container differs from declared subtype")
 			}
-			if _, err := fontTableContext(ctx, font.Program, "maxp"); err != nil {
+			if _, err := ensureSFNT().table("maxp"); err != nil {
 				return nil, err
 			}
 			font.ProgramType, font.Recovered = actual, true
@@ -2422,7 +2560,7 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbedd
 	if font.ProgramType == "Type1C" || font.ProgramType == "CIDFontType0C" {
 		cffProgram = font.Program
 	} else if font.ProgramType == "OpenType" && len(font.Program) >= 4 && string(font.Program[:4]) == "OTTO" {
-		cffProgram, err = fontTableContext(ctx, font.Program, "CFF ")
+		cffProgram, err = ensureSFNT().table("CFF ")
 		if err != nil {
 			return nil, err
 		}
@@ -2443,9 +2581,15 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbedd
 				r.warning(d)
 			}
 		}
-		font.simpleCmap, font.cmapEncoding, err = fontCmapContext(ctx, font.Program, font.symbolic, cmapWarning)
+		dir := ensureSFNT()
+		cmapTable, cmapErr := dir.table("cmap")
+		if cmapErr != nil {
+			err = cmapErr
+		} else {
+			font.simpleCmap, font.cmapEncoding, err = fontCmapFromTableContext(ctx, cmapTable, font.symbolic, cmapWarning)
+		}
 		if errors.Is(err, errFontCmapUnavailable) && !font.symbolic {
-			glyphs, readErr := fontPostGlyphsContext(ctx, font.Program)
+			glyphs, readErr := fontPostGlyphsFromTablesContext(ctx, dir)
 			if readErr != nil {
 				return nil, readErr
 			}
@@ -2453,7 +2597,7 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbedd
 				font.post = &fontPostMapping{program: font.Program, glyphs: glyphs, ready: true}
 				err = nil
 			} else if noEncoding {
-				symCmap, symEnc, symErr := fontCmapContext(ctx, font.Program, true, cmapWarning)
+				symCmap, symEnc, symErr := fontCmapFromTableContext(ctx, cmapTable, true, cmapWarning)
 				if symErr == nil {
 					font.symbolic = true
 					font.simpleCmap, font.cmapEncoding, err = symCmap, symEnc, nil
@@ -2482,7 +2626,7 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbedd
 		}
 	}
 	if (font.composite && cidSubtype == "CIDFontType2" || font.simpleCmap != nil || font.post != nil) && len(font.Program) != 0 && cffProgram == nil {
-		maxp, err := fontTableContext(ctx, font.Program, "maxp")
+		maxp, err := ensureSFNT().table("maxp")
 		if err != nil {
 			return nil, err
 		}
@@ -2497,7 +2641,7 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbedd
 		}
 	}
 	if !font.composite && len(font.Program) != 0 && cffProgram == nil && font.ProgramType != "FontFile" && (font.simpleCmap != nil || font.post != nil) && font.widthCount == 0 && !font.defaultWidthDeclared && r.warning != nil {
-		metrics, err := readTTFFontMetrics(ctx, font.Program)
+		metrics, err := readTTFFontMetricsFromTables(ctx, ensureSFNT())
 		if cause := ctx.Err(); cause != nil {
 			return nil, cause
 		}
@@ -2943,7 +3087,144 @@ func (f *Font) toUnicodePending() bool {
 	return f != nil && f.toUnicodeObject != nil && f.Unicode == nil
 }
 
-// loadLazyUnicode 线程安全地按需解析延迟挂起的ToUnicode CMap
+// loadLazyUnicodeFast 线程安全地按需将内嵌1至2字节ToUnicode CMap直接编译入零指针compactUnicodeMap，复杂CMap自动回退UnicodeMap
+// 入参: ctx 取消上下文, r 可选阅读器
+// 返回: *fontDecodeFastTable 零指针快速查找表, UnicodeMap 仅在非1至2字节或需要完整映射时非空, string 可选诊断警告, error 解析错误
+func (f *Font) loadLazyUnicodeFast(ctx context.Context, r *Reader) (*fontDecodeFastTable, UnicodeMap, string, error) {
+	if f == nil {
+		return nil, nil, "", nil
+	}
+	if f.Unicode != nil {
+		return f.decodeFastTable(f.Unicode), f.Unicode, "", nil
+	}
+	if f.toUnicodeObject == nil {
+		return nil, nil, "", nil
+	}
+	if f.runtime == nil {
+		uni, warn, err := f.loadLazyUnicode(ctx, r)
+		if err != nil {
+			return nil, nil, warn, err
+		}
+		return f.buildDecodeFastTable(uni), uni, warn, nil
+	}
+	if f.runtime.unicodeLoaded.Load() {
+		ft := f.runtime.decode.Load()
+		if ft != nil && !ft.uOther {
+			return ft, nil, f.runtime.unicodeWarn, f.runtime.unicodeErr
+		}
+		var uni UnicodeMap
+		if p := f.runtime.unicodeMap.Load(); p != nil {
+			uni = *p
+		}
+		if ft == nil && uni != nil {
+			ft = f.decodeFastTable(uni)
+		}
+		return ft, uni, f.runtime.unicodeWarn, f.runtime.unicodeErr
+	}
+	f.runtime.unicodeMu.Lock()
+	defer f.runtime.unicodeMu.Unlock()
+	if f.runtime.unicodeLoaded.Load() {
+		ft := f.runtime.decode.Load()
+		if ft != nil && !ft.uOther {
+			return ft, nil, f.runtime.unicodeWarn, f.runtime.unicodeErr
+		}
+		var uni UnicodeMap
+		if p := f.runtime.unicodeMap.Load(); p != nil {
+			uni = *p
+		}
+		if ft == nil && uni != nil {
+			ft = f.decodeFastTable(uni)
+		}
+		return ft, uni, f.runtime.unicodeWarn, f.runtime.unicodeErr
+	}
+	reader := r
+	if reader == nil {
+		reader = f.reader
+	}
+	if reader == nil {
+		f.runtime.unicodeLoaded.Store(true)
+		return nil, nil, "", nil
+	}
+	if r == nil && reader.isShared() {
+		var opts ForkOptions
+		if f.hasWarning {
+			opts.Warning = func(Diagnostic) {}
+		}
+		tmp := reader.Fork(opts)
+		defer tmp.Close()
+		reader = tmp
+	}
+	var c1, c2 *compactUnicodeMap
+	var uni UnicodeMap
+	var err error
+	fastOK := false
+	resolved, resErr := reader.Resolve(f.toUnicodeObject)
+	if resErr != nil {
+		err = resErr
+	} else if stream, isStream := resolved.(*Stream); isStream && stream != nil {
+		useRaw := stream.Dictionary["UseCMap"]
+		var base Object
+		if useRaw != nil {
+			base, err = reader.Resolve(useRaw)
+		}
+		if err == nil && base == nil {
+			pooled, data, derr := reader.decodeStreamPooled(ctx, stream)
+			if derr != nil {
+				err = derr
+			} else {
+				c1, c2, fastOK, err = parseCompactToUnicodeFast(ctx, data)
+				releaseStreamBuffer(pooled)
+			}
+		}
+	}
+	if err == nil && !fastOK {
+		uni, err = reader.readUnicodeCMapContext(ctx, f.toUnicodeObject, nil, nil, 0)
+	}
+	if err != nil {
+		if cause := ctx.Err(); cause != nil {
+			return nil, nil, "", cause
+		}
+		if (reader.warning == nil && !f.hasWarning) || isFatalReaderError(err) {
+			return nil, nil, "", err
+		}
+		f.runtime.unicodeMap.Store(nil)
+		f.runtime.compactU1 = nil
+		f.runtime.compactU2 = nil
+		f.runtime.unicodeWarn = fmt.Sprintf("PDF font %q ToUnicode unavailable: %v; glyph mapping retained", f.Name, err)
+		f.runtime.unicodeErr = nil
+		f.runtime.unicodeLoaded.Store(true)
+		return nil, nil, f.runtime.unicodeWarn, nil
+	}
+	var ft *fontDecodeFastTable
+	if fastOK {
+		f.runtime.compactU1 = c1
+		f.runtime.compactU2 = c2
+		if c1 != nil || c2 != nil {
+			ft = &fontDecodeFastTable{c1: c1, c2: c2}
+			f.runtime.decode.Store(ft)
+		}
+	} else {
+		if uni != nil {
+			m := uni
+			f.runtime.unicodeMap.Store(&m)
+		} else {
+			f.runtime.unicodeMap.Store(nil)
+		}
+		if len(uni) > 0 {
+			ft = f.buildDecodeFastTable(uni)
+			f.runtime.decode.Store(ft)
+		}
+	}
+	f.runtime.unicodeErr = nil
+	f.runtime.unicodeWarn = ""
+	f.runtime.unicodeLoaded.Store(true)
+	if ft != nil && !ft.uOther {
+		return ft, nil, "", nil
+	}
+	return ft, uni, "", nil
+}
+
+// loadLazyUnicode 线程安全地按需解析延迟挂起的ToUnicode CMap，必要时从零指针紧凑表展开为UnicodeMap
 // 入参: ctx 取消上下文, r 可选阅读器
 // 返回: UnicodeMap 映射表, string 可选诊断警告, error 解析错误
 func (f *Font) loadLazyUnicode(ctx context.Context, r *Reader) (UnicodeMap, string, error) {
@@ -2973,50 +3254,24 @@ func (f *Font) loadLazyUnicode(ctx context.Context, r *Reader) (UnicodeMap, stri
 		uni, err := reader.readUnicodeCMapContext(ctx, f.toUnicodeObject, nil, nil, 0)
 		return uni, "", err
 	}
-	if f.runtime.unicodeLoaded.Load() {
-		return f.runtime.unicodeMap, f.runtime.unicodeWarn, f.runtime.unicodeErr
+	_, uni, warn, err := f.loadLazyUnicodeFast(ctx, r)
+	if err != nil || warn != "" || uni != nil {
+		return uni, warn, err
+	}
+	if p := f.runtime.unicodeMap.Load(); p != nil {
+		return *p, f.runtime.unicodeWarn, f.runtime.unicodeErr
 	}
 	f.runtime.unicodeMu.Lock()
 	defer f.runtime.unicodeMu.Unlock()
-	if f.runtime.unicodeLoaded.Load() {
-		return f.runtime.unicodeMap, f.runtime.unicodeWarn, f.runtime.unicodeErr
+	if p := f.runtime.unicodeMap.Load(); p != nil {
+		return *p, f.runtime.unicodeWarn, f.runtime.unicodeErr
 	}
-	reader := r
-	if reader == nil {
-		reader = f.reader
+	if f.runtime.compactU1 != nil || f.runtime.compactU2 != nil {
+		expanded := expandCompactToUnicodeMap(f.runtime.compactU1, f.runtime.compactU2)
+		f.runtime.unicodeMap.Store(&expanded)
+		return expanded, f.runtime.unicodeWarn, f.runtime.unicodeErr
 	}
-	if reader == nil {
-		f.runtime.unicodeLoaded.Store(true)
-		return nil, "", nil
-	}
-	if r == nil && reader.isShared() {
-		var opts ForkOptions
-		if f.hasWarning {
-			opts.Warning = func(Diagnostic) {}
-		}
-		tmp := reader.Fork(opts)
-		defer tmp.Close()
-		reader = tmp
-	}
-	uni, err := reader.readUnicodeCMapContext(ctx, f.toUnicodeObject, nil, nil, 0)
-	if err != nil {
-		if cause := ctx.Err(); cause != nil {
-			return nil, "", cause
-		}
-		if (reader.warning == nil && !f.hasWarning) || isFatalReaderError(err) {
-			return nil, "", err
-		}
-		f.runtime.unicodeMap = nil
-		f.runtime.unicodeWarn = fmt.Sprintf("PDF font %q ToUnicode unavailable: %v; glyph mapping retained", f.Name, err)
-		f.runtime.unicodeErr = nil
-		f.runtime.unicodeLoaded.Store(true)
-		return nil, f.runtime.unicodeWarn, nil
-	}
-	f.runtime.unicodeMap = uni
-	f.runtime.unicodeErr = nil
-	f.runtime.unicodeWarn = ""
-	f.runtime.unicodeLoaded.Store(true)
-	return uni, "", nil
+	return nil, f.runtime.unicodeWarn, f.runtime.unicodeErr
 }
 
 // materializeUnicodeWithWarning 按需加载延迟ToUnicode并返回不可变字体浅拷贝及诊断消息
@@ -3071,37 +3326,15 @@ func (f *Font) Decode(data []byte) ([]Glyph, error) {
 	return f.DecodeContext(context.Background(), data)
 }
 
-// buildDecodeFastTable 为字体的Unicode与CID映射构建无分配快速查找表
+// buildDecodeFastTable 将UnicodeMap中的1至2字节条目编译入零指针compactUnicodeMap，彻底消除第二份含指针大map
 // 入参: unicodeMap 源Unicode映射表
-// 返回: *fontDecodeFastTable 快速查找表
+// 返回: *fontDecodeFastTable 零指针快速查找表
 func (f *Font) buildDecodeFastTable(unicodeMap UnicodeMap) *fontDecodeFastTable {
-	t := &fontDecodeFastTable{}
-	for k, v := range unicodeMap {
-		switch len(k) {
-		case 1:
-			b := k[0]
-			t.u1[b] = v
-			t.u1Mask[b>>6] |= 1 << (b & 63)
-		case 2:
-			if t.u2 == nil {
-				t.u2 = make(map[uint32]string, len(unicodeMap))
-			}
-			key := uint32(k[0])<<8 | uint32(k[1]) | (2 << 24)
-			t.u2[key] = v
-		case 3:
-			if t.u2 == nil {
-				t.u2 = make(map[uint32]string, len(unicodeMap))
-			}
-			key := uint32(k[0])<<16 | uint32(k[1])<<8 | uint32(k[2]) | (3 << 24)
-			t.u2[key] = v
-		default:
-			t.uOther = true
-		}
-	}
-	return t
+	c1, c2, uOther := compactPairFromUnicodeMap(unicodeMap)
+	return &fontDecodeFastTable{c1: c1, c2: c2, uOther: uOther}
 }
 
-// decodeFastTable 获取或惰性构建字体的无分配Unicode查找表
+// decodeFastTable 获取或惰性构建字体的零指针Unicode查找表
 // 入参: unicodeMap 源Unicode映射表
 // 返回: *fontDecodeFastTable 快速查找表
 func (f *Font) decodeFastTable(unicodeMap UnicodeMap) *fontDecodeFastTable {
@@ -3118,31 +3351,26 @@ func (f *Font) decodeFastTable(unicodeMap UnicodeMap) *fontDecodeFastTable {
 	return f.runtime.decode.Load()
 }
 
-// lookupUnicodeFast 无分配查找原始字符码与CID对应的Unicode字符串
-// 入参: ft 快速查找表, unicodeMap 源Unicode映射表, raw 原始字符码字节, cid 映射后的CID
+// lookupUnicodeFast 无分配查找原始字符码与CID对应的Unicode字符串，优先查询零指针compactUnicodeMap
+// 入参: ft 快速查找表, unicodeMap 源Unicode映射表（可为nil）, raw 原始字符码字节, cid 映射后的CID
 // 返回: string Unicode文本, bool 是否命中
 func (f *Font) lookupUnicodeFast(ft *fontDecodeFastTable, unicodeMap UnicodeMap, raw []byte, cid uint32) (string, bool) {
 	if ft != nil {
 		switch len(raw) {
 		case 1:
-			b := raw[0]
-			if ft.u1Mask[b>>6]&(1<<(b&63)) != 0 {
-				return ft.u1[b], true
-			}
-		case 2:
-			if ft.u2 != nil {
-				if text, ok := ft.u2[uint32(raw[0])<<8|uint32(raw[1])|(2<<24)]; ok {
+			if ft.c1 != nil {
+				if text, ok := ft.c1.lookup(uint16(raw[0])); ok {
 					return text, true
 				}
 			}
-		case 3:
-			if ft.u2 != nil {
-				if text, ok := ft.u2[uint32(raw[0])<<16|uint32(raw[1])<<8|uint32(raw[2])|(3<<24)]; ok {
+		case 2:
+			if ft.c2 != nil {
+				if text, ok := ft.c2.lookup(uint16(raw[0])<<8 | uint16(raw[1])); ok {
 					return text, true
 				}
 			}
 		default:
-			if ft.uOther {
+			if ft.uOther && unicodeMap != nil {
 				if text, ok := unicodeMap[string(raw)]; ok {
 					return text, true
 				}
@@ -3153,7 +3381,11 @@ func (f *Font) lookupUnicodeFast(ft *fontDecodeFastTable, unicodeMap UnicodeMap,
 		}
 		return "", false
 	}
-	text, ok := unicodeMap[string(raw)]
+	var text string
+	var ok bool
+	if unicodeMap != nil {
+		text, ok = unicodeMap[string(raw)]
+	}
 	if !ok && f.cidUnicodeCompact != nil {
 		text, ok = f.cidUnicodeCompact.lookup(uint16(cid))
 	}
@@ -3227,12 +3459,9 @@ func (f *Font) decodeIntoInternal(ctx context.Context, r *Reader, data []byte, d
 	var ft *fontDecodeFastTable
 	if !skipText {
 		var err error
-		unicodeMap, err = f.effectiveUnicodeMap(ctx, r)
+		ft, unicodeMap, _, err = f.loadLazyUnicodeFast(ctx, r)
 		if err != nil {
 			return nil, err
-		}
-		if len(unicodeMap) > 0 {
-			ft = f.decodeFastTable(unicodeMap)
 		}
 	}
 	need := len(dst) + len(data)/step
@@ -3331,12 +3560,9 @@ func (f *Font) decodeIntoInternal(ctx context.Context, r *Reader, data []byte, d
 		}
 		if !ok && skipText {
 			var err error
-			unicodeMap, err = f.effectiveUnicodeMap(ctx, r)
+			ft, unicodeMap, _, err = f.loadLazyUnicodeFast(ctx, r)
 			if err != nil {
 				return nil, err
-			}
-			if len(unicodeMap) > 0 {
-				ft = f.decodeFastTable(unicodeMap)
 			}
 			text, ok = f.lookupUnicodeFast(ft, unicodeMap, raw, cid)
 			explicitUnicode = ok
@@ -3698,11 +3924,12 @@ func (f *Font) buildReverseUnicodeTableContext(ctx context.Context) (*fontRevers
 		return res, nil
 	}
 	gidToRune := map[uint16]rune{}
-	cmap, err := fontTableContext(ctx, f.Program, "cmap")
+	dir := scanSFNTDirectoryContext(ctx, f.Program)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	cmap, err := dir.table("cmap")
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 		cmap = nil
 	}
 	if len(cmap) >= 4 {
@@ -3768,7 +3995,7 @@ func (f *Font) buildReverseUnicodeTableContext(ctx context.Context) (*fontRevers
 		f.post.mu.RUnlock()
 	}
 	if postGlyphs == nil {
-		parsed, perr := fontPostGlyphsContext(ctx, f.Program)
+		parsed, perr := fontPostGlyphsFromTablesContext(ctx, &dir)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}

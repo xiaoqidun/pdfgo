@@ -417,8 +417,8 @@ func NewRenderer(reader *Reader, opts RenderOptions) (*Renderer, error) {
 		return nil, os.ErrClosed
 	}
 	var warnMu *sync.Mutex
-	if reader.shared != nil {
-		warnMu = &reader.shared.warnMu
+	if shared := reader.ensureShared(); shared != nil {
+		warnMu = &shared.warnMu
 	} else {
 		warnMu = &sync.Mutex{}
 	}

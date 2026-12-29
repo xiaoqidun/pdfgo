@@ -21,9 +21,9 @@ import (
 	"io"
 	"math"
 	"os"
-	"reflect"
 	"slices"
 	"sync"
+	"unsafe"
 )
 
 // maxClipPaths 限制单个图形状态允许累计的最大裁剪路径数量
@@ -486,6 +486,7 @@ type pageWalkState struct {
 	defaultDevSpaces map[devSpaceScopeKey]Object
 	softMasks        map[softMaskCacheKey]*SoftMask
 	pinnedDicts      []Dictionary
+	pinnedPtrs       []uintptr
 }
 
 // extStateSnapshot 保存单资源作用域内可安全重放的外部图形状态快照
@@ -544,6 +545,8 @@ type pageInterpreter struct {
 	glyphScratch           []Glyph
 	posScratch             []Point
 	tjScratch              []tjItem
+	tjStrScratch           []byte
+	argArena               *contentArgArena
 	freePaint              []*graphicsPaintState
 	freeExtra              []*graphicsExtraState
 	freeStyle              []*Style
@@ -597,14 +600,13 @@ type cachedContentOp struct {
 	offset   int64
 }
 
-// formContent 保存表单内容及二次命中后构建的扁平重放Arena
+// formContent 保存表单内容及二次命中后构建的32B扁平重放Arena
 type formContent struct {
 	data       []byte
 	hits       int
 	operations []cachedContentOp
 	argArena   []contentArg
-	tjArena    []tjItem
-	strArena   []byte
+	arena      contentArgArena
 	parsed     bool
 }
 
@@ -617,13 +619,6 @@ type PostScriptMark struct {
 	Matrix    Matrix
 	Style     Style
 	Resources Dictionary
-}
-
-// formArenaRef 记录录制阶段指向strArena或tjArena的索引范围，供结束后重绑
-type formArenaRef struct {
-	idx   int
-	start int
-	n     int
 }
 
 // newDefaultGraphicsState 创建指定变换矩阵的默认图形状态，共享只读冷态与样式快照原型
@@ -700,10 +695,13 @@ func releasePageInterpreter(p *pageInterpreter) {
 	if cap(posScratch)*16 > 64<<10 {
 		posScratch = nil
 	}
-	clear(p.tjScratch)
 	tjScratch := p.tjScratch[:0]
-	if cap(tjScratch)*32 > 64<<10 {
+	if cap(tjScratch)*16 > 64<<10 {
 		tjScratch = nil
+	}
+	tjStrScratch := p.tjStrScratch[:0]
+	if cap(tjStrScratch) > 64<<10 {
+		tjStrScratch = nil
 	}
 	clear(p.freePaint)
 	clear(p.freeExtra)
@@ -717,27 +715,51 @@ func releasePageInterpreter(p *pageInterpreter) {
 		glyphScratch: glyphScratch,
 		posScratch:   posScratch,
 		tjScratch:    tjScratch,
+		tjStrScratch: tjStrScratch,
 	}
 	pageInterpreterPool.Put(p)
 }
 
-// pinWalkDict 返回资源字典底层指针并在当前遍历期间保活以防GC复用地址
+// dictPointer 无反射提取PDF字典底层映射句柄地址，消除热路径reflect.ValueOf开销
+// 入参: dict PDF字典
+// 返回: uintptr 底层映射地址，nil字典返回0
+func dictPointer(dict Dictionary) uintptr {
+	if dict == nil {
+		return 0
+	}
+	return *(*uintptr)(unsafe.Pointer(&dict))
+}
+
+// bytesPointer 无反射提取字节切片底层首元素指针，空切片返回0
+// 入参: data 字节切片
+// 返回: uintptr 首元素地址
+func bytesPointer(data []byte) uintptr {
+	if len(data) == 0 {
+		return 0
+	}
+	return uintptr(unsafe.Pointer(unsafe.SliceData(data)))
+}
+
+// pinWalkDict 返回资源字典底层指针并在当前遍历期间保活以防GC复用地址，使用pinnedPtrs消除反射
 // 入参: walk 当前遍历状态, dict 资源字典
 // 返回: uintptr 字典指针，空字典返回0
 func pinWalkDict(walk *pageWalkState, dict Dictionary) uintptr {
 	if len(dict) == 0 {
 		return 0
 	}
-	ptr := reflect.ValueOf(dict).Pointer()
-	if n := len(walk.pinnedDicts); n != 0 && reflect.ValueOf(walk.pinnedDicts[n-1]).Pointer() == ptr {
-		return ptr
-	}
-	for _, existing := range walk.pinnedDicts {
-		if reflect.ValueOf(existing).Pointer() == ptr {
+	ptr := dictPointer(dict)
+	if n := len(walk.pinnedPtrs); n != 0 {
+		if walk.pinnedPtrs[n-1] == ptr {
 			return ptr
+		}
+		for i := n - 2; i >= 0; i-- {
+			if walk.pinnedPtrs[i] == ptr {
+				return ptr
+			}
 		}
 	}
 	walk.pinnedDicts = append(walk.pinnedDicts, dict)
+	walk.pinnedPtrs = append(walk.pinnedPtrs, ptr)
 	return ptr
 }
 
@@ -1036,32 +1058,34 @@ func formStateHash(s *graphicsState, blending *ColorSpace) uint64 {
 }
 
 // formArgOpSize 估算值类型操作及操作数占用，可变语义对象不参与重放
-// 入参: opName 操作符名称, args 值类型操作数切片
+// 入参: opName 操作符名称, args 值类型操作数切片, arena 当前操作数Arena
 // 返回: int 估算字节数, bool 是否可复用
-func formArgOpSize(opName string, args []contentArg) (int, bool) {
+func formArgOpSize(opName string, args []contentArg, arena *contentArgArena) (int, bool) {
 	size := 64 + len(opName)
 	for _, arg := range args {
 		var cost int
 		var ok bool
 		switch arg.kind {
 		case contentArgInt, contentArgReal, contentArgBool, contentArgNull, contentArgMCID:
-			cost, ok = 48, true
+			cost, ok = 32, true
 		case contentArgName:
-			cost, ok = 48+len(arg.name), true
+			cost, ok = 32+len(arg.name), true
 		case contentArgBytes:
-			cost, ok = 48+len(arg.raw), true
+			cost, ok = 32+int(uint32(arg.val)), true
 		case contentArgTJ:
-			cost, ok = 48+len(arg.items)*32, true
-			for _, item := range arg.items {
-				if !item.isNum {
-					if len(item.raw) > formCacheLimit-cost {
+			items := arg.asTJ(arena)
+			cost, ok = 32+len(items)*16, true
+			for _, item := range items {
+				if !item.isNum() {
+					n := item.byteLen()
+					if n > formCacheLimit-cost {
 						return 0, false
 					}
-					cost += len(item.raw)
+					cost += n
 				}
 			}
 		default:
-			cost, ok = formOperandSize(arg.obj)
+			cost, ok = formOperandSize(arg.asObject(arena))
 		}
 		if !ok || cost > formCacheLimit-size {
 			return 0, false
@@ -1652,8 +1676,7 @@ func (p *pageInterpreter) run(data []byte) error {
 		if recorded.operations != nil && size <= formCacheLimit-p.forms.bytes {
 			p.content.operations = recorded.operations
 			p.content.argArena = recorded.argArena
-			p.content.tjArena = recorded.tjArena
-			p.content.strArena = recorded.strArena
+			p.content.arena = recorded.arena
 			p.forms.bytes += size
 		}
 	}
@@ -1671,10 +1694,15 @@ func (p *pageInterpreter) markedContent(op Operation) error {
 	} else {
 		args = make([]contentArg, len(op.Operands))
 	}
+	var localArena contentArgArena
 	for i, obj := range op.Operands {
-		args[i] = contentArgFromObject(obj)
+		args[i] = contentArgFromObject(obj, &localArena)
 	}
-	return p.markedContentArgs(op.Operator, args, op.Offset)
+	prev := p.argArena
+	p.argArena = &localArena
+	err := p.markedContentArgs(op.Operator, args, op.Offset)
+	p.argArena = prev
+	return err
 }
 
 // markedContentArgs 使用值类型操作数更新可选区段可见性并交付内容标记，MCID渲染快路径零堆分配
@@ -1722,7 +1750,7 @@ func (p *pageInterpreter) markedContentArgs(op string, operands []contentArg, of
 	if len(operands) != count {
 		return fmt.Errorf("invalid marked content operands")
 	}
-	tag, ok := operands[0].asName()
+	tag, ok := operands[0].asName(p.argArena)
 	if !ok {
 		if err := p.operationWarningOp(offset, "invalid marked content tag; enclosed drawing retained"); err != nil {
 			return err
@@ -1770,7 +1798,7 @@ func (p *pageInterpreter) markedContentArgs(op string, operands []contentArg, of
 	optional := false
 	if count == 2 {
 		var object Object
-		if name, isName := operands[1].asName(); isName {
+		if name, isName := operands[1].asName(p.argArena); isName {
 			value, err := p.reader.Resolve(p.resources["Properties"])
 			if err != nil {
 				return err
@@ -1785,7 +1813,7 @@ func (p *pageInterpreter) markedContentArgs(op string, operands []contentArg, of
 				object = properties[name]
 			}
 		} else {
-			object = operands[1].toObject()
+			object = operands[1].toObject(p.argArena)
 		}
 		value, err := p.reader.Resolve(object)
 		if err != nil {
@@ -1971,10 +1999,15 @@ func (p *pageInterpreter) operation(op Operation) error {
 	} else {
 		args = make([]contentArg, len(op.Operands))
 	}
+	var localArena contentArgArena
 	for i, operand := range op.Operands {
-		args[i] = contentArgFromObject(operand)
+		args[i] = contentArgFromObject(operand, &localArena)
 	}
-	return p.operationArgs(op.Operator, args, op.Offset)
+	prev := p.argArena
+	p.argArena = &localArena
+	err := p.operationArgs(op.Operator, args, op.Offset)
+	p.argArena = prev
+	return err
 }
 
 // applyCachedColorSpace 将页面作用域缓存的颜色空间快照写入当前图形状态，按需同步初始画刷
@@ -2090,10 +2123,10 @@ func (p *pageInterpreter) applyNamedColorSpaceWithInit(name Name, fill, initDefa
 		var initArgs [4]contentArg
 		count := deviceColorSpace(model).Components()
 		for i := range count {
-			initArgs[i] = contentArg{kind: contentArgInt, iv: 0}
+			initArgs[i] = makeIntArg(0)
 		}
 		if model == "DeviceCMYK" {
-			initArgs[3] = contentArg{kind: contentArgInt, iv: 1}
+			initArgs[3] = makeIntArg(1)
 		}
 		operator := "scn"
 		if !fill {
@@ -2203,7 +2236,7 @@ func (p *pageInterpreter) numArg1(opName string, a []contentArg, offset int64) (
 			return 0, false, p.operationWarningOp(offset, fmt.Sprintf("invalid operands for %s: expected 1 operands, got %d", opName, len(a)))
 		}
 	}
-	v0, err := a[0].number()
+	v0, err := a[0].number(p.argArena)
 	if err != nil {
 		return 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
 	}
@@ -2224,11 +2257,11 @@ func (p *pageInterpreter) numArg2(opName string, a []contentArg, offset int64) (
 			return 0, 0, false, p.operationWarningOp(offset, fmt.Sprintf("invalid operands for %s: expected 2 operands, got %d", opName, len(a)))
 		}
 	}
-	v0, err := a[0].number()
+	v0, err := a[0].number(p.argArena)
 	if err != nil {
 		return 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
 	}
-	v1, err := a[1].number()
+	v1, err := a[1].number(p.argArena)
 	if err != nil {
 		return 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
 	}
@@ -2249,15 +2282,15 @@ func (p *pageInterpreter) numArg3(opName string, a []contentArg, offset int64) (
 			return 0, 0, 0, false, p.operationWarningOp(offset, fmt.Sprintf("invalid operands for %s: expected 3 operands, got %d", opName, len(a)))
 		}
 	}
-	v0, err := a[0].number()
+	v0, err := a[0].number(p.argArena)
 	if err != nil {
 		return 0, 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
 	}
-	v1, err := a[1].number()
+	v1, err := a[1].number(p.argArena)
 	if err != nil {
 		return 0, 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
 	}
-	v2, err := a[2].number()
+	v2, err := a[2].number(p.argArena)
 	if err != nil {
 		return 0, 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
 	}
@@ -2278,19 +2311,19 @@ func (p *pageInterpreter) numArg4(opName string, a []contentArg, offset int64) (
 			return 0, 0, 0, 0, false, p.operationWarningOp(offset, fmt.Sprintf("invalid operands for %s: expected 4 operands, got %d", opName, len(a)))
 		}
 	}
-	v0, err := a[0].number()
+	v0, err := a[0].number(p.argArena)
 	if err != nil {
 		return 0, 0, 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
 	}
-	v1, err := a[1].number()
+	v1, err := a[1].number(p.argArena)
 	if err != nil {
 		return 0, 0, 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
 	}
-	v2, err := a[2].number()
+	v2, err := a[2].number(p.argArena)
 	if err != nil {
 		return 0, 0, 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
 	}
-	v3, err := a[3].number()
+	v3, err := a[3].number(p.argArena)
 	if err != nil {
 		return 0, 0, 0, 0, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
 	}
@@ -2313,7 +2346,7 @@ func (p *pageInterpreter) numArg6(opName string, a []contentArg, offset int64) (
 	}
 	var out Matrix
 	for i := range 6 {
-		v, err := a[i].number()
+		v, err := a[i].number(p.argArena)
 		if err != nil {
 			return Matrix{}, false, p.operationWarningOp(offset, "invalid operands for "+opName+": "+err.Error())
 		}
@@ -2548,7 +2581,7 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		if len(a) != 1 {
 			return fmt.Errorf("invalid color space")
 		}
-		name, ok := a[0].asName()
+		name, ok := a[0].asName(p.argArena)
 		if !ok {
 			return fmt.Errorf("invalid color space name")
 		}
@@ -2597,11 +2630,11 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		if len(a) != 2 {
 			return fmt.Errorf("invalid font operands")
 		}
-		name, ok := a[0].asName()
+		name, ok := a[0].asName(p.argArena)
 		if !ok {
 			return fmt.Errorf("invalid font name")
 		}
-		size, err := a[1].number()
+		size, err := a[1].number(p.argArena)
 		if err != nil {
 			return err
 		}
@@ -2699,7 +2732,7 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		if len(a) != 1 {
 			return fmt.Errorf("invalid text operands")
 		}
-		text, ok := a[0].asBytes()
+		text, ok := a[0].asBytes(p.argArena)
 		if !ok {
 			return fmt.Errorf("text operand is not a string")
 		}
@@ -2713,7 +2746,7 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		if len(a) != 1 {
 			return fmt.Errorf("invalid shading operands")
 		}
-		name, ok := a[0].asName()
+		name, ok := a[0].asName(p.argArena)
 		if !ok {
 			return fmt.Errorf("invalid shading name")
 		}
@@ -2722,7 +2755,7 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		if len(a) != 1 {
 			return fmt.Errorf("invalid XObject operands")
 		}
-		name, ok := a[0].asName()
+		name, ok := a[0].asName(p.argArena)
 		if !ok {
 			return fmt.Errorf("invalid XObject name")
 		}
@@ -2731,11 +2764,7 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		if len(a) != 1 {
 			return fmt.Errorf("invalid inline image operands")
 		}
-		var stream *Stream
-		var ok bool
-		if a[0].kind == contentArgObj {
-			stream, ok = a[0].obj.(*Stream)
-		}
+		stream, ok := a[0].asObject(p.argArena).(*Stream)
 		if !ok {
 			return fmt.Errorf("invalid inline image stream")
 		}
@@ -2744,7 +2773,7 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		if len(a) != 1 {
 			return fmt.Errorf("invalid graphics state operands")
 		}
-		name, ok := a[0].asName()
+		name, ok := a[0].asName(p.argArena)
 		if !ok {
 			return fmt.Errorf("invalid graphics state name")
 		}
@@ -2854,7 +2883,7 @@ func (p *pageInterpreter) opDash(a []contentArg, offset int64) error {
 	var dash []float64
 	switch a[0].kind {
 	case contentArgTJ:
-		items := a[0].items
+		items := a[0].asTJ(p.argArena)
 		if len(items) > maxDashElements {
 			return fmt.Errorf("%w: dash array length limit exceeded", ErrStreamLimitExceeded)
 		}
@@ -2866,17 +2895,24 @@ func (p *pageInterpreter) opDash(a []contentArg, offset int64) error {
 						return err
 					}
 				}
-				if !item.isNum || math.IsNaN(item.num) || math.IsInf(item.num, 0) {
+				if !item.isNum() {
 					if p.visitor.Warning == nil {
 						return fmt.Errorf("nonnumeric operand")
 					}
 					return resetSolid("invalid dash pattern; solid line default used")
 				}
-				dash[i] = item.num
+				num := item.number()
+				if math.IsNaN(num) || math.IsInf(num, 0) {
+					if p.visitor.Warning == nil {
+						return fmt.Errorf("nonnumeric operand")
+					}
+					return resetSolid("invalid dash pattern; solid line default used")
+				}
+				dash[i] = num
 			}
 		}
 	case contentArgObj:
-		values, ok := a[0].obj.(Array)
+		values, ok := a[0].asObject(p.argArena).(Array)
 		if !ok {
 			if p.visitor.Warning == nil {
 				return fmt.Errorf("invalid dash pattern")
@@ -2927,7 +2963,7 @@ func (p *pageInterpreter) opDash(a []contentArg, offset int64) error {
 		}
 		return resetSolid("nonfinite dash cycle; solid line default used")
 	}
-	phase, err := a[1].number()
+	phase, err := a[1].number(p.argArena)
 	if err != nil {
 		if p.visitor.Warning == nil {
 			return err
@@ -3100,7 +3136,7 @@ func (p *pageInterpreter) opDeviceColor(raw [4]float64, count int, name Name, fi
 	}
 	var valArgs [4]contentArg
 	for i := range count {
-		valArgs[i] = contentArg{kind: contentArgReal, num: raw[i]}
+		valArgs[i] = makeRealArg(raw[i])
 	}
 	operator := "scn"
 	if !fill {
@@ -3137,7 +3173,7 @@ func (p *pageInterpreter) opColorValue(opName string, a []contentArg, offset int
 		}
 		var valBuf [4]float64
 		values := valBuf[:count]
-		if err := contentArgsNumbersInto(a, values); err != nil {
+		if err := contentArgsNumbersInto(a, p.argArena, values); err != nil {
 			return err
 		}
 		paint, err := calibrated.paint(values)
@@ -3166,7 +3202,7 @@ func (p *pageInterpreter) opColorValue(opName string, a []contentArg, offset int
 		} else {
 			values = make([]float64, deviceN.components)
 		}
-		if err := contentArgsNumbersInto(a, values); err != nil {
+		if err := contentArgsNumbersInto(a, p.argArena, values); err != nil {
 			return err
 		}
 		paint, err := deviceN.paint(values, intent)
@@ -3191,7 +3227,7 @@ func (p *pageInterpreter) opColorValue(opName string, a []contentArg, offset int
 		if len(a) != 1 {
 			return fmt.Errorf("expected 1 operands, got %d", len(a))
 		}
-		tint, err := a[0].number()
+		tint, err := a[0].number(p.argArena)
 		if err != nil {
 			return err
 		}
@@ -3222,7 +3258,7 @@ func (p *pageInterpreter) opColorValue(opName string, a []contentArg, offset int
 		} else {
 			values = make([]float64, count)
 		}
-		if err := contentArgsNumbersInto(a, values); err != nil {
+		if err := contentArgsNumbersInto(a, p.argArena, values); err != nil {
 			return err
 		}
 		paint, err := profile.paint(values, intent)
@@ -3256,7 +3292,7 @@ func (p *pageInterpreter) opColorValue(opName string, a []contentArg, offset int
 	}
 	var valBuf [4]float64
 	values := valBuf[:count]
-	if err := contentArgsNumbersInto(a, values); err != nil {
+	if err := contentArgsNumbersInto(a, p.argArena, values); err != nil {
 		return p.operationWarningOp(offset, "invalid color operands: "+err.Error())
 	}
 	return p.setDeviceColor(values, space, isFill)
@@ -3269,7 +3305,7 @@ func (p *pageInterpreter) opPatternColor(a []contentArg, isFill bool, patternBas
 	if len(a) == 0 {
 		return fmt.Errorf("missing pattern name")
 	}
-	name, ok := a[len(a)-1].asName()
+	name, ok := a[len(a)-1].asName(p.argArena)
 	if !ok {
 		return fmt.Errorf("invalid pattern name")
 	}
@@ -3293,7 +3329,7 @@ func (p *pageInterpreter) opPatternColor(a []contentArg, isFill bool, patternBas
 	var patternICCValues [4]float64
 	if patternBase != nil {
 		var patternValBuf [8]float64
-		values, err := patternBaseColorArgs(&paint, patternBase, a[:len(a)-1], intent, &patternValBuf)
+		values, err := patternBaseColorArgs(&paint, patternBase, a[:len(a)-1], p.argArena, intent, &patternValBuf)
 		if err != nil {
 			return err
 		}
@@ -3359,11 +3395,11 @@ func (p *pageInterpreter) opQuotedText(opName string, a []contentArg, offset int
 		if len(a) != 3 {
 			return fmt.Errorf("invalid quoted text")
 		}
-		ws, err := a[0].number()
+		ws, err := a[0].number(p.argArena)
 		if err != nil {
 			return err
 		}
-		cs, err := a[1].number()
+		cs, err := a[1].number(p.argArena)
 		if err != nil {
 			return err
 		}
@@ -3386,34 +3422,34 @@ func (p *pageInterpreter) opTJ(a []contentArg, offset int64) error {
 		return fmt.Errorf("invalid text array")
 	}
 	if a[0].kind == contentArgTJ {
-		return p.showTextArray(a[0].items, offset)
+		return p.showTextArray(a[0].asTJ(p.argArena), p.argArena, offset)
 	}
-	var array Array
-	var ok bool
-	if a[0].kind == contentArgObj {
-		array, ok = a[0].obj.(Array)
-	}
+	array, ok := a[0].asObject(p.argArena).(Array)
 	if !ok {
 		return fmt.Errorf("text operand is not an array")
 	}
 	p.tjScratch = p.tjScratch[:0]
+	p.tjStrScratch = p.tjStrScratch[:0]
 	for _, item := range array {
 		switch v := item.(type) {
 		case String:
-			p.tjScratch = append(p.tjScratch, tjItem{raw: v})
+			start := len(p.tjStrScratch)
+			p.tjStrScratch = append(p.tjStrScratch, v...)
+			p.tjScratch = append(p.tjScratch, makeTJBytes(start, len(v), false))
 		case Integer:
-			p.tjScratch = append(p.tjScratch, tjItem{num: float64(v), isNum: true})
+			p.tjScratch = append(p.tjScratch, makeTJNum(float64(v)))
 		case Real:
 			adj := float64(v)
 			if math.IsNaN(adj) || math.IsInf(adj, 0) {
 				return fmt.Errorf("nonfinite operand")
 			}
-			p.tjScratch = append(p.tjScratch, tjItem{num: adj, isNum: true})
+			p.tjScratch = append(p.tjScratch, makeTJNum(adj))
 		default:
 			return fmt.Errorf("nonnumeric operand")
 		}
 	}
-	return p.showTextArray(p.tjScratch, offset)
+	fallbackArena := contentArgArena{str: p.tjStrScratch}
+	return p.showTextArray(p.tjScratch, &fallbackArena, offset)
 }
 
 // opRenderingIntent 处理ri渲染意图操作符
@@ -3423,7 +3459,7 @@ func (p *pageInterpreter) opRenderingIntent(a []contentArg) error {
 	if len(a) != 1 {
 		return fmt.Errorf("invalid rendering intent operands")
 	}
-	intent, ok := a[0].asName()
+	intent, ok := a[0].asName(p.argArena)
 	if !ok {
 		return fmt.Errorf("invalid rendering intent")
 	}
@@ -3442,7 +3478,7 @@ func (p *pageInterpreter) opRenderingIntent(a []contentArg) error {
 // 返回: error 错误信息
 func (p *pageInterpreter) opFlatness(a []contentArg, offset int64) error {
 	var n [1]float64
-	if err := contentArgsNumbersInto(a, n[:]); err != nil {
+	if err := contentArgsNumbersInto(a, p.argArena, n[:]); err != nil {
 		if p.visitor.Warning == nil {
 			return err
 		}
@@ -3691,9 +3727,9 @@ func (p *pageInterpreter) showText(data []byte) error {
 }
 
 // showTextArray 单次合并解释整条TJ数组，提取循环不变量并用2次乘加替代逐段kerning完整矩阵乘
-// 入参: items 扁平TJ元素列表, offset 流偏移
+// 入参: items 扁平零指针TJ元素列表, arena 所属操作数Arena, offset 流偏移
 // 返回: error 错误信息
-func (p *pageInterpreter) showTextArray(items []tjItem, offset int64) error {
+func (p *pageInterpreter) showTextArray(items []tjItem, arena *contentArgArena, offset int64) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -3717,8 +3753,9 @@ func (p *pageInterpreter) showTextArray(items []tjItem, offset int64) error {
 				return err
 			}
 		}
-		if item.isNum {
-			if math.IsNaN(item.num) || math.IsInf(item.num, 0) {
+		if item.isNum() {
+			num := item.number()
+			if math.IsNaN(num) || math.IsInf(num, 0) {
 				return fmt.Errorf("nonfinite operand")
 			}
 			if !stateChecked {
@@ -3730,11 +3767,11 @@ func (p *pageInterpreter) showTextArray(items []tjItem, offset int64) error {
 			}
 			var tx, ty float64
 			if vertical {
-				advance.Y += -item.num * sizeDiv1000
+				advance.Y += -num * sizeDiv1000
 				tx = b2*advance.Y + b4
 				ty = b3*advance.Y + b5
 			} else {
-				advance.X += -item.num * scaleX
+				advance.X += -num * scaleX
 				tx = b0*advance.X + b4
 				ty = b1*advance.X + b5
 			}
@@ -3759,11 +3796,12 @@ func (p *pageInterpreter) showTextArray(items []tjItem, offset int64) error {
 			modeReady = true
 		}
 		start := len(glyphs)
+		raw := item.bytes(arena)
 		var err error
 		if p.visitor.renderOnly {
-			glyphs, err = p.state.font.decodeIntoRender(p.ctx, p.reader, item.raw, glyphs)
+			glyphs, err = p.state.font.decodeIntoRender(p.ctx, p.reader, raw, glyphs)
 		} else {
-			glyphs, err = p.state.font.DecodeInto(p.ctx, item.raw, glyphs)
+			glyphs, err = p.state.font.DecodeInto(p.ctx, raw, glyphs)
 		}
 		p.glyphScratch = glyphs
 		if err != nil {
@@ -4080,7 +4118,7 @@ func (p *pageInterpreter) initFormDefaultColors(stream *Stream) error {
 	}
 	p.extStates = nil
 	var zeroArg [1]contentArg
-	zeroArg[0] = contentArg{kind: contentArgInt, iv: 0}
+	zeroArg[0] = makeIntArg(0)
 	if err := p.operationArgs("g", zeroArg[:], 0); err != nil {
 		return err
 	}
@@ -5077,12 +5115,15 @@ func (p *pageInterpreter) formData(stream *Stream) ([]byte, *formContent, error)
 	return data, content, nil
 }
 
-// walkContent 顺序访问内容，二次命中表单时录制到扁平连续Arena，其余路径零录制分配
+// walkContent 顺序访问内容，二次命中表单时录制到32B零指针扁平Arena，其余路径零录制分配
 // 入参: data 解码内容
 // 返回: *formContent 本次录制产物, int 估算字节数, error 解析、访问或取消错误
 func (p *pageInterpreter) walkContent(data []byte) (*formContent, int, error) {
 	if p.content != nil && p.content.parsed && p.content.operations != nil {
 		argArena := p.content.argArena
+		prevArena := p.argArena
+		p.argArena = &p.content.arena
+		defer func() { p.argArena = prevArena }()
 		for _, item := range p.content.operations {
 			if err := p.ctx.Err(); err != nil {
 				return nil, 0, err
@@ -5099,47 +5140,47 @@ func (p *pageInterpreter) walkContent(data []byte) (*formContent, int, error) {
 	}
 	record := p.content != nil && !p.content.parsed && p.content.hits >= 2
 	var recorded *formContent
-	var rawRefs, tjRefs, tjRawRefs []formArenaRef
 	if record {
 		recorded = &formContent{operations: []cachedContentOp{}}
 	}
 	size := 0
-	err := walkContentArgsReader(p.ctx, data, func(opName string, args []contentArg, offset int64) error {
+	err := walkContentArgsArenaReader(p.ctx, data, func(opName string, args []contentArg, arena *contentArgArena, offset int64) error {
 		if recorded != nil && recorded.operations != nil {
-			cost, ok := formArgOpSize(opName, args)
+			cost, ok := formArgOpSize(opName, args, arena)
 			if !ok || cost > formCacheLimit-p.forms.bytes-size {
 				recorded.operations = nil
 				recorded.argArena = nil
-				recorded.tjArena = nil
-				recorded.strArena = nil
-				rawRefs, tjRefs, tjRawRefs = nil, nil, nil
+				recorded.arena = contentArgArena{}
 				size = 0
 			} else {
 				argStart := len(recorded.argArena)
 				for _, arg := range args {
-					argIdx := len(recorded.argArena)
 					copied := arg
 					switch arg.kind {
 					case contentArgBytes:
-						s := len(recorded.strArena)
-						recorded.strArena = append(recorded.strArena, arg.raw...)
-						copied.raw = nil
-						rawRefs = append(rawRefs, formArenaRef{idx: argIdx, start: s, n: len(arg.raw)})
+						raw, _ := arg.asBytes(arena)
+						s := len(recorded.arena.str)
+						recorded.arena.str = append(recorded.arena.str, raw...)
+						copied.val = uint64(uint32(s))<<32 | uint64(uint32(len(raw)))
+						copied.flags = 0
 					case contentArgTJ:
-						ts := len(recorded.tjArena)
-						for _, ti := range arg.items {
-							tIdx := len(recorded.tjArena)
-							if ti.isNum {
-								recorded.tjArena = append(recorded.tjArena, ti)
+						items := arg.asTJ(arena)
+						ts := len(recorded.arena.tj)
+						for _, ti := range items {
+							if ti.isNum() {
+								recorded.arena.tj = append(recorded.arena.tj, ti)
 							} else {
-								s := len(recorded.strArena)
-								recorded.strArena = append(recorded.strArena, ti.raw...)
-								recorded.tjArena = append(recorded.tjArena, tjItem{})
-								tjRawRefs = append(tjRawRefs, formArenaRef{idx: tIdx, start: s, n: len(ti.raw)})
+								raw := ti.bytes(arena)
+								s := len(recorded.arena.str)
+								recorded.arena.str = append(recorded.arena.str, raw...)
+								recorded.arena.tj = append(recorded.arena.tj, makeTJBytes(s, len(raw), false))
 							}
 						}
-						copied.items = nil
-						tjRefs = append(tjRefs, formArenaRef{idx: argIdx, start: ts, n: len(arg.items)})
+						copied.val = uint64(uint32(ts))<<32 | uint64(uint32(len(items)))
+					case contentArgObj:
+						idx := len(recorded.arena.objs)
+						recorded.arena.objs = append(recorded.arena.objs, arg.asObject(arena))
+						copied.val = uint64(idx)
 					}
 					recorded.argArena = append(recorded.argArena, copied)
 				}
@@ -5147,21 +5188,14 @@ func (p *pageInterpreter) walkContent(data []byte) (*formContent, int, error) {
 				size += cost
 			}
 		}
-		return p.operationArgs(opName, args, offset)
+		prevArena := p.argArena
+		p.argArena = arena
+		opErr := p.operationArgs(opName, args, offset)
+		p.argArena = prevArena
+		return opErr
 	}, p.contentColorSpace, p.visitor.Warning, p.reader)
 	if err != nil {
 		return nil, 0, err
-	}
-	if recorded != nil && recorded.operations != nil {
-		for _, ref := range tjRawRefs {
-			recorded.tjArena[ref.idx].raw = recorded.strArena[ref.start : ref.start+ref.n : ref.start+ref.n]
-		}
-		for _, ref := range rawRefs {
-			recorded.argArena[ref.idx].raw = recorded.strArena[ref.start : ref.start+ref.n : ref.start+ref.n]
-		}
-		for _, ref := range tjRefs {
-			recorded.argArena[ref.idx].items = recorded.tjArena[ref.start : ref.start+ref.n : ref.start+ref.n]
-		}
 	}
 	return recorded, size, nil
 }
@@ -5304,7 +5338,7 @@ func (p *pageInterpreter) replacementText(properties Dictionary) (*ReplacementTe
 		}
 	} else {
 		hit := false
-		key := actualTextPointerKey{ptr: reflect.ValueOf(value).Pointer(), length: len(value)}
+		key := actualTextPointerKey{ptr: bytesPointer(value), length: len(value)}
 		if key.ptr != 0 {
 			if cached, ok := walk.textPtrCache[key]; ok {
 				if err := walk.textBudget.consume(int64(len(cached.decoded)), "ActualText"); err != nil {
@@ -5436,7 +5470,9 @@ func (r *Reader) Fork(options ForkOptions) *Reader {
 	if owner == nil {
 		owner = r
 	}
+	shared := r.ensureSharedLocked()
 	if cache != nil {
+		cache.unshared.Store(false)
 		cache.shared.Store(true)
 	}
 	return &Reader{
@@ -5448,7 +5484,7 @@ func (r *Reader) Fork(options ForkOptions) *Reader {
 		originalSize:    r.originalSize,
 		xref:            r.xrefTableView(),
 		xrefData:        r.xrefData,
-		shared:          r.shared,
+		shared:          shared,
 		cache:           cache,
 		loading:         make(map[Reference]bool),
 		deviceProfile:   r.deviceProfile,
@@ -5616,7 +5652,7 @@ func (r *Reader) WalkPage(ctx context.Context, page *Page, visitor Visitor) erro
 	interpreter.patternMatrix = Identity()
 	interpreter.state = newDefaultGraphicsState(Identity())
 	var zeroArg [1]contentArg
-	zeroArg[0] = contentArg{kind: contentArgInt, iv: 0}
+	zeroArg[0] = makeIntArg(0)
 	if err := interpreter.operationArgs("g", zeroArg[:], 0); err != nil {
 		return err
 	}

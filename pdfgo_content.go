@@ -41,17 +41,31 @@ const (
 	contentArgMCID
 )
 
+// 内容流值类型操作数与TJ元素的内部来源与类型标记位
+const (
+	argFlagSrc uint8 = 1 << iota
+	tjFlagNum  uint8 = 1 << 0
+	tjFlagSrc  uint8 = 1 << 1
+)
+
 // inlineImageKeys 保存内联图像字典缩写键到标准PDF键名的映射
 var inlineImageKeys = map[Name]Name{"BPC": "BitsPerComponent", "CS": "ColorSpace", "D": "Decode", "DP": "DecodeParms", "F": "Filter", "H": "Height", "IM": "ImageMask", "I": "Interpolate", "W": "Width"}
 
 // inlineImageColorSpaceAliases 保存内联图像颜色空间缩写到标准名称的映射
 var inlineImageColorSpaceAliases = map[Name]Name{"G": "DeviceGray", "RGB": "DeviceRGB", "CMYK": "DeviceCMYK", "I": "Indexed"}
 
-// tjItem 表示TJ数组或数值数组中的扁平零装箱元素
+// tjItem 表示TJ数组或数值数组中的16B零指针扁平元素，数值以bit模式存放、字节串以Arena偏移与长度索引
 type tjItem struct {
-	isNum bool
-	num   float64
-	raw   []byte
+	val   uint64
+	flags uint8
+}
+
+// contentArgArena 集中存放单次内容流扫描或表单重放期间的字符串、TJ项与复杂对象切片
+type contentArgArena struct {
+	src  []byte
+	str  []byte
+	tj   []tjItem
+	objs []Object
 }
 
 // Operation 保存内容流操作符及其操作数，不解释或执行操作
@@ -80,15 +94,12 @@ type inlineByteReader struct {
 	pos  int
 }
 
-// contentArg 保存内容流操作数的值类型表示，数值、名称、字符串与TJ数组直接存值避免堆分配
+// contentArg 保存内容流操作数的32B值类型表示，数值、名称、字节串与TJ数组通过Arena索引避免堆分配与指针扫描
 type contentArg struct {
-	kind  uint8
-	num   float64
-	iv    int64
 	name  Name
-	raw   []byte
-	items []tjItem
-	obj   Object
+	val   uint64
+	kind  uint8
+	flags uint8
 }
 
 // WalkOperations 顺序解析内容操作，未知操作符交由调用方处理
@@ -98,24 +109,66 @@ func WalkOperations(ctx context.Context, data []byte, visit func(Operation) erro
 	return walkOperations(ctx, data, visit, nil, nil, false)
 }
 
+// makeIntArg 构造整数型contentArg
+// 入参: iv 整数值
+// 返回: contentArg 值类型操作数
+func makeIntArg(iv int64) contentArg {
+	return contentArg{kind: contentArgInt, val: uint64(iv)}
+}
+
+// makeRealArg 构造浮点型contentArg
+// 入参: rv 浮点值
+// 返回: contentArg 值类型操作数
+func makeRealArg(rv float64) contentArg {
+	return contentArg{kind: contentArgReal, val: math.Float64bits(rv)}
+}
+
+// makeObjArg 将复杂PDF对象写入Arena并返回索引型contentArg
+// 入参: arena 当前操作数Arena, obj PDF对象
+// 返回: contentArg 值类型操作数
+func makeObjArg(arena *contentArgArena, obj Object) contentArg {
+	idx := len(arena.objs)
+	arena.objs = append(arena.objs, obj)
+	return contentArg{kind: contentArgObj, val: uint64(idx)}
+}
+
+// makeTJNum 构造数值型零指针tjItem
+// 入参: v 浮点数值
+// 返回: tjItem 零指针元素
+func makeTJNum(v float64) tjItem {
+	return tjItem{val: math.Float64bits(v), flags: tjFlagNum}
+}
+
+// makeTJBytes 构造指向src或str Arena的字节串型零指针tjItem
+// 入参: start 起始字节偏移, length 字节长度, fromSrc 是否直接引用原内容流切片
+// 返回: tjItem 零指针元素
+func makeTJBytes(start, length int, fromSrc bool) tjItem {
+	flags := uint8(0)
+	if fromSrc {
+		flags = tjFlagSrc
+	}
+	return tjItem{val: uint64(uint32(start))<<32 | uint64(uint32(length)), flags: flags}
+}
+
 // contentArgsNumbersInto 将值类型操作数切片批量提取至目标float64切片，零堆分配与接口拆箱
-// 入参: args 值类型操作数切片, dst 目标数值切片
+// 入参: args 值类型操作数切片, arena 当前操作数Arena, dst 目标数值切片
 // 返回: error 数量不匹配或非数字错误
-func contentArgsNumbersInto(args []contentArg, dst []float64) error {
+func contentArgsNumbersInto(args []contentArg, arena *contentArgArena, dst []float64) error {
 	if len(args) != len(dst) {
 		return fmt.Errorf("expected %d operands, got %d", len(dst), len(args))
 	}
 	for i, arg := range args {
 		switch arg.kind {
 		case contentArgInt:
-			dst[i] = float64(arg.iv)
+			dst[i] = float64(int64(arg.val))
 		case contentArgReal:
-			if math.IsNaN(arg.num) || math.IsInf(arg.num, 0) {
+			fv := math.Float64frombits(arg.val)
+			if math.IsNaN(fv) || math.IsInf(fv, 0) {
 				return fmt.Errorf("nonfinite operand")
 			}
-			dst[i] = arg.num
+			dst[i] = fv
 		case contentArgObj:
-			v, err := numberOperand(arg.obj)
+			v, err := numberOperand(arg.asObject(arena))
 			if err != nil {
 				return err
 			}
@@ -127,26 +180,26 @@ func contentArgsNumbersInto(args []contentArg, dst []float64) error {
 	return nil
 }
 
-// contentArgFromObject 将Object接口转换为值类型操作数
-// 入参: obj PDF对象
+// contentArgFromObject 将Object接口转换为32B值类型操作数
+// 入参: obj PDF对象, arena 复杂对象存储Arena
 // 返回: contentArg 值类型操作数
-func contentArgFromObject(obj Object) contentArg {
+func contentArgFromObject(obj Object, arena *contentArgArena) contentArg {
 	switch v := obj.(type) {
 	case nil:
 		return contentArg{kind: contentArgNull}
 	case Integer:
-		return contentArg{kind: contentArgInt, iv: int64(v)}
+		return contentArg{kind: contentArgInt, val: uint64(v)}
 	case Real:
-		return contentArg{kind: contentArgReal, num: float64(v)}
+		return contentArg{kind: contentArgReal, val: math.Float64bits(float64(v))}
 	case Name:
 		return contentArg{kind: contentArgName, name: v}
 	case Boolean:
 		if v {
-			return contentArg{kind: contentArgBool, iv: 1}
+			return contentArg{kind: contentArgBool, val: 1}
 		}
 		return contentArg{kind: contentArgBool}
 	default:
-		return contentArg{kind: contentArgObj, obj: obj}
+		return makeObjArg(arena, obj)
 	}
 }
 
@@ -486,7 +539,7 @@ func walkOperationsReader(ctx context.Context, data []byte, visit func(Operation
 		return fmt.Errorf("missing operation visitor")
 	}
 	var objBuf []Object
-	return walkContentArgsReader(ctx, data, func(op string, args []contentArg, offset int64) error {
+	return walkContentArgsArenaReader(ctx, data, func(op string, args []contentArg, arena *contentArgArena, offset int64) error {
 		var values []Object
 		if len(args) != 0 {
 			if borrowed {
@@ -496,13 +549,13 @@ func walkOperationsReader(ctx context.Context, data []byte, visit func(Operation
 					objBuf = objBuf[:len(args)]
 				}
 				for i, arg := range args {
-					objBuf[i] = arg.toObject()
+					objBuf[i] = arg.toObject(arena)
 				}
 				values = objBuf[:len(args):len(args)]
 			} else {
 				values = make([]Object, len(args))
 				for i, arg := range args {
-					values[i] = arg.toObject()
+					values[i] = arg.toObject(arena)
 				}
 			}
 		}
@@ -515,10 +568,10 @@ func walkOperationsReader(ctx context.Context, data []byte, visit func(Operation
 	}, resolve, warning, reader)
 }
 
-// walkContentArgsReader 使用栈上值类型操作数切片单遍扫描内容流，数值与无转义名称零递归零装箱
-// 入参: ctx 取消上下文, data 内容流, visit 操作回调（args切片仅在单次回调内有效）, resolve 内联图像颜色空间解析器, warning 可恢复诊断, reader 关联阅读器
+// walkContentArgsArenaReader 使用栈上32B值类型操作数切片与集中Arena单遍扫描内容流，数值、名称、字节串与TJ数组零装箱
+// 入参: ctx 取消上下文, data 内容流, visit 操作回调（args与arena仅在单次回调内有效）, resolve 内联图像颜色空间解析器, warning 可恢复诊断, reader 关联阅读器
 // 返回: error 解析或访问错误
-func walkContentArgsReader(ctx context.Context, data []byte, visit func(op string, args []contentArg, offset int64) error, resolve func(Object) (Object, error), warning func(Diagnostic), reader *Reader) error {
+func walkContentArgsArenaReader(ctx context.Context, data []byte, visit func(op string, args []contentArg, arena *contentArgArena, offset int64) error, resolve func(Object) (Object, error), warning func(Diagnostic), reader *Reader) error {
 	if ctx == nil {
 		return fmt.Errorf("invalid content context")
 	}
@@ -533,9 +586,14 @@ func walkContentArgsReader(ctx context.Context, data []byte, visit func(op strin
 	var argStack [16]contentArg
 	args := argStack[:0]
 	var tjStack [32]tjItem
-	tjBuf := tjStack[:0]
 	var strStack [256]byte
-	strBuf := strStack[:0]
+	var objStack [4]Object
+	arena := contentArgArena{
+		src:  data,
+		str:  strStack[:0],
+		tj:   tjStack[:0],
+		objs: objStack[:0],
+	}
 	compatibility := 0
 	dataLen := len(data)
 	for steps := 0; ; steps++ {
@@ -574,11 +632,11 @@ func walkContentArgsReader(ctx context.Context, data []byte, visit func(op strin
 			}
 			raw := data[start:p.pos]
 			if iv, ok := parseFastInt(raw); ok {
-				args = append(args, contentArg{kind: contentArgInt, iv: iv})
+				args = append(args, contentArg{kind: contentArgInt, val: uint64(iv)})
 				continue
 			}
 			if rv, ok := parseFastReal(raw); ok {
-				args = append(args, contentArg{kind: contentArgReal, num: rv})
+				args = append(args, contentArg{kind: contentArgReal, val: math.Float64bits(rv)})
 				continue
 			}
 			p.pos = start
@@ -586,7 +644,7 @@ func walkContentArgsReader(ctx context.Context, data []byte, visit func(op strin
 			if err != nil {
 				return err
 			}
-			args = append(args, contentArgFromObject(obj))
+			args = append(args, contentArgFromObject(obj, &arena))
 			continue
 		}
 		if b == '/' {
@@ -608,9 +666,19 @@ func walkContentArgsReader(ctx context.Context, data []byte, visit func(op strin
 			continue
 		}
 		if b == '(' || (b == '<' && (start+1 >= dataLen || data[start+1] != '<')) {
-			if raw, nextPos, ok := scanContentString(ctx, data, start, &strBuf); ok {
+			if sStart, sLen, fromSrc, nextPos, ok := scanContentString(ctx, data, start, &arena.str); ok {
 				p.pos = nextPos
-				args = append(args, contentArg{kind: contentArgBytes, raw: raw})
+				if uint64(sStart) <= math.MaxUint32 && uint64(sLen) <= math.MaxUint32 {
+					flags := uint8(0)
+					if fromSrc {
+						flags = argFlagSrc
+					}
+					args = append(args, contentArg{kind: contentArgBytes, val: uint64(uint32(sStart))<<32 | uint64(uint32(sLen)), flags: flags})
+				} else if fromSrc {
+					args = append(args, makeObjArg(&arena, String(bytes.Clone(data[sStart:sStart+sLen]))))
+				} else {
+					args = append(args, makeObjArg(&arena, String(bytes.Clone(arena.str[sStart:sStart+sLen]))))
+				}
 				continue
 			}
 			if err := ctx.Err(); err != nil {
@@ -618,9 +686,9 @@ func walkContentArgsReader(ctx context.Context, data []byte, visit func(op strin
 			}
 		}
 		if b == '[' {
-			if sIdx, eIdx, nextPos, ok := scanContentTJArray(ctx, data, start, &tjBuf, &strBuf); ok {
+			if sIdx, eIdx, nextPos, ok := scanContentTJArray(ctx, data, start, &arena.tj, &arena.str); ok {
 				p.pos = nextPos
-				args = append(args, contentArg{kind: contentArgTJ, items: tjBuf[sIdx:eIdx]})
+				args = append(args, contentArg{kind: contentArgTJ, val: uint64(uint32(sIdx))<<32 | uint64(uint32(eIdx-sIdx))})
 				continue
 			}
 			if err := ctx.Err(); err != nil {
@@ -630,7 +698,7 @@ func walkContentArgsReader(ctx context.Context, data []byte, visit func(op strin
 		if b == '<' && start+1 < dataLen && data[start+1] == '<' {
 			if mcid, nextPos, ok := scanContentMCIDDict(data, start); ok {
 				p.pos = nextPos
-				args = append(args, contentArg{kind: contentArgMCID, iv: mcid})
+				args = append(args, contentArg{kind: contentArgMCID, val: uint64(mcid)})
 				continue
 			}
 		}
@@ -645,7 +713,7 @@ func walkContentArgsReader(ctx context.Context, data []byte, visit func(op strin
 			if err != nil {
 				return err
 			}
-			args = append(args, contentArg{kind: contentArgObj, obj: obj})
+			args = append(args, makeObjArg(&arena, obj))
 			continue
 		}
 		for p.pos < dataLen && !isDelimiter(data[p.pos]) {
@@ -654,7 +722,7 @@ func walkContentArgsReader(ctx context.Context, data []byte, visit func(op strin
 		raw := data[start:p.pos]
 		if len(raw) == 4 {
 			if raw[0] == 't' && raw[1] == 'r' && raw[2] == 'u' && raw[3] == 'e' {
-				args = append(args, contentArg{kind: contentArgBool, iv: 1})
+				args = append(args, contentArg{kind: contentArgBool, val: 1})
 				continue
 			}
 			if raw[0] == 'n' && raw[1] == 'u' && raw[2] == 'l' && raw[3] == 'l' {
@@ -671,7 +739,7 @@ func walkContentArgsReader(ctx context.Context, data []byte, visit func(op strin
 		op := internContentOperator(raw)
 		if compatibility == 0 && op == "R" && len(args) >= 2 {
 			a1, a2 := args[len(args)-2], args[len(args)-1]
-			if a1.kind == contentArgInt && a1.iv >= 0 && a2.kind == contentArgInt && a2.iv >= 0 && a2.iv <= 65535 {
+			if a1.kind == contentArgInt && int64(a1.val) >= 0 && a2.kind == contentArgInt && int64(a2.val) >= 0 && int64(a2.val) <= 65535 {
 				return p.fail("indirect reference in content stream")
 			}
 		}
@@ -701,42 +769,49 @@ func walkContentArgsReader(ctx context.Context, data []byte, visit func(op strin
 			if err != nil {
 				return err
 			}
-			args = append(args, contentArg{kind: contentArgObj, obj: stream})
+			args = append(args, makeObjArg(&arena, stream))
 		}
-		if err := visit(op, args, int64(start)); err != nil {
+		if err := visit(op, args, &arena, int64(start)); err != nil {
 			return fmt.Errorf("content offset %d: %w", start, err)
 		}
 		clear(args)
 		args = args[:0]
-		if len(tjBuf) != 0 {
-			if cap(tjBuf) > 4096 {
-				tjBuf = tjStack[:0]
+		if len(arena.tj) != 0 {
+			if cap(arena.tj) > 4096 {
+				arena.tj = tjStack[:0]
 			} else {
-				clear(tjBuf)
-				tjBuf = tjBuf[:0]
+				arena.tj = arena.tj[:0]
 			}
 		}
-		if len(strBuf) != 0 {
-			if cap(strBuf) > 65536 {
-				strBuf = strStack[:0]
+		if len(arena.str) != 0 {
+			if cap(arena.str) > 65536 {
+				arena.str = strStack[:0]
 			} else {
-				strBuf = strBuf[:0]
+				arena.str = arena.str[:0]
+			}
+		}
+		if len(arena.objs) != 0 {
+			clear(arena.objs)
+			if cap(arena.objs) > 256 {
+				arena.objs = objStack[:0]
+			} else {
+				arena.objs = arena.objs[:0]
 			}
 		}
 	}
 }
 
-// scanContentString 零装箱解析内容流字面串或十六进制串，无转义普通串直接零拷贝引用原流切片
+// scanContentString 零装箱解析内容流字面串或十六进制串，返回Arena或源流中的偏移范围
 // 入参: ctx 取消上下文, data 内容流字节, pos 起始偏移, scratch 可复用转义解码缓冲
-// 返回: []byte 字符串原始字节, int 结束偏移, bool 是否成功
-func scanContentString(ctx context.Context, data []byte, pos int, scratch *[]byte) ([]byte, int, bool) {
+// 返回: int 起始字节偏移, int 字节长度, bool 是否直接引用源流data, int 结束偏移, bool 是否成功
+func scanContentString(ctx context.Context, data []byte, pos int, scratch *[]byte) (int, int, bool, int, bool) {
 	n := len(data)
 	if pos >= n {
-		return nil, pos, false
+		return 0, 0, false, pos, false
 	}
 	if data[pos] == '<' {
 		if pos+1 < n && data[pos+1] == '<' {
-			return nil, pos, false
+			return 0, 0, false, pos, false
 		}
 		i := pos + 1
 		base := len(*scratch)
@@ -745,7 +820,7 @@ func scanContentString(ctx context.Context, data []byte, pos int, scratch *[]byt
 		for i < n {
 			if (i-pos)&255 == 255 && ctx != nil && ctx.Err() != nil {
 				*scratch = buf[:base]
-				return nil, pos, false
+				return 0, 0, false, pos, false
 			}
 			c := data[i]
 			i++
@@ -754,7 +829,7 @@ func scanContentString(ctx context.Context, data []byte, pos int, scratch *[]byt
 					buf = append(buf, byte(high<<4))
 				}
 				*scratch = buf
-				return buf[base:len(buf)], i, true
+				return base, len(buf) - base, false, i, true
 			}
 			if isSpace(c) {
 				continue
@@ -769,7 +844,7 @@ func scanContentString(ctx context.Context, data []byte, pos int, scratch *[]byt
 				nib = int(c-'A') + 10
 			default:
 				*scratch = buf[:base]
-				return nil, pos, false
+				return 0, 0, false, pos, false
 			}
 			if high < 0 {
 				high = nib
@@ -779,19 +854,19 @@ func scanContentString(ctx context.Context, data []byte, pos int, scratch *[]byt
 			}
 		}
 		*scratch = buf[:base]
-		return nil, pos, false
+		return 0, 0, false, pos, false
 	}
 	if data[pos] != '(' {
-		return nil, pos, false
+		return 0, 0, false, pos, false
 	}
 	i := pos + 1
 	for i < n {
 		if (i-pos)&255 == 255 && ctx != nil && ctx.Err() != nil {
-			return nil, pos, false
+			return 0, 0, false, pos, false
 		}
 		c := data[i]
 		if c == ')' {
-			return data[pos+1 : i], i + 1, true
+			return pos + 1, i - (pos + 1), true, i + 1, true
 		}
 		if c == '\\' || c == '(' || c == '\r' {
 			break
@@ -799,7 +874,7 @@ func scanContentString(ctx context.Context, data []byte, pos int, scratch *[]byt
 		i++
 	}
 	if i >= n {
-		return nil, pos, false
+		return 0, 0, false, pos, false
 	}
 	base := len(*scratch)
 	buf := append(*scratch, data[pos+1:i]...)
@@ -807,7 +882,7 @@ func scanContentString(ctx context.Context, data []byte, pos int, scratch *[]byt
 	for i < n {
 		if (i-pos)&255 == 255 && ctx != nil && ctx.Err() != nil {
 			*scratch = buf[:base]
-			return nil, pos, false
+			return 0, 0, false, pos, false
 		}
 		c := data[i]
 		i++
@@ -819,7 +894,7 @@ func scanContentString(ctx context.Context, data []byte, pos int, scratch *[]byt
 			depth--
 			if depth == 0 {
 				*scratch = buf
-				return buf[base:len(buf)], i, true
+				return base, len(buf) - base, false, i, true
 			}
 			buf = append(buf, ')')
 		case '\r':
@@ -830,7 +905,7 @@ func scanContentString(ctx context.Context, data []byte, pos int, scratch *[]byt
 		case '\\':
 			if i >= n {
 				*scratch = buf[:base]
-				return nil, pos, false
+				return 0, 0, false, pos, false
 			}
 			esc := data[i]
 			i++
@@ -869,11 +944,11 @@ func scanContentString(ctx context.Context, data []byte, pos int, scratch *[]byt
 		}
 	}
 	*scratch = buf[:base]
-	return nil, pos, false
+	return 0, 0, false, pos, false
 }
 
-// scanContentTJArray 零装箱解析仅含字符串与有限数字的PDF内容流数组，遇复杂元素回退通用解析
-// 入参: ctx 取消上下文, data 内容流字节, pos 起始偏移, items 复用元素切片, strBuf 复用字符串解码缓冲
+// scanContentTJArray 零装箱解析仅含字符串与有限数字的PDF内容流数组，遇复杂元素或超大偏移回退通用解析
+// 入参: ctx 取消上下文, data 内容流字节, pos 起始偏移, items 复用零指针元素切片, strBuf 复用字符串解码缓冲
 // 返回: int 起始下标, int 结束下标, int 结束偏移, bool 是否成功
 func scanContentTJArray(ctx context.Context, data []byte, pos int, items *[]tjItem, strBuf *[]byte) (int, int, int, bool) {
 	n := len(data)
@@ -909,17 +984,22 @@ func scanContentTJArray(ctx context.Context, data []byte, pos int, items *[]tjIt
 		}
 		b := data[i]
 		if b == ']' {
-			*items = out
-			return baseItems, len(out), i + 1, true
-		}
-		if b == '(' || (b == '<' && (i+1 >= n || data[i+1] != '<')) {
-			raw, nextPos, ok := scanContentString(ctx, data, i, strBuf)
-			if !ok {
+			if uint64(baseItems) > math.MaxUint32 || uint64(len(out)-baseItems) > math.MaxUint32 {
 				*items = out[:baseItems]
 				*strBuf = (*strBuf)[:baseStr]
 				return 0, 0, pos, false
 			}
-			out = append(out, tjItem{raw: raw})
+			*items = out
+			return baseItems, len(out), i + 1, true
+		}
+		if b == '(' || (b == '<' && (i+1 >= n || data[i+1] != '<')) {
+			sStart, sLen, fromSrc, nextPos, ok := scanContentString(ctx, data, i, strBuf)
+			if !ok || uint64(sStart) > math.MaxUint32 || uint64(sLen) > math.MaxUint32 {
+				*items = out[:baseItems]
+				*strBuf = (*strBuf)[:baseStr]
+				return 0, 0, pos, false
+			}
+			out = append(out, makeTJBytes(sStart, sLen, fromSrc))
 			i = nextPos
 			continue
 		}
@@ -931,11 +1011,11 @@ func scanContentTJArray(ctx context.Context, data []byte, pos int, items *[]tjIt
 			}
 			tok := data[numStart:i]
 			if iv, ok := parseFastInt(tok); ok {
-				out = append(out, tjItem{isNum: true, num: float64(iv)})
+				out = append(out, makeTJNum(float64(iv)))
 				continue
 			}
 			if rv, ok := parseFastReal(tok); ok {
-				out = append(out, tjItem{isNum: true, num: rv})
+				out = append(out, makeTJNum(rv))
 				continue
 			}
 			*items = out[:baseItems]
@@ -1479,82 +1559,164 @@ func inlineJPEGLength(ctx context.Context, data []byte) (int, error) {
 	return 0, io.ErrUnexpectedEOF
 }
 
-// toObject 将值类型操作数按需转换为Object接口，仅在公开API或复杂操作符路径使用
+// isNum 判断tjItem是否为数字调整项
+// 返回: bool 是否为数字
+func (t tjItem) isNum() bool {
+	return t.flags&tjFlagNum != 0
+}
+
+// number 返回数值型tjItem的浮点数
+// 返回: float64 浮点值
+func (t tjItem) number() float64 {
+	return math.Float64frombits(t.val)
+}
+
+// bytes 从Arena取出字节串型tjItem的只读字节切片
+// 入参: arena 所属操作数Arena
+// 返回: []byte 原始字节切片
+func (t tjItem) bytes(arena *contentArgArena) []byte {
+	start := uint32(t.val >> 32)
+	length := uint32(t.val)
+	if length == 0 {
+		return nil
+	}
+	if t.flags&tjFlagSrc != 0 {
+		return arena.src[start : start+length]
+	}
+	return arena.str[start : start+length]
+}
+
+// byteLen 返回字节串型tjItem的字节长度
+// 返回: int 字节数
+func (t tjItem) byteLen() int {
+	return int(uint32(t.val))
+}
+
+// asObject 从Arena取出复杂对象操作数的原始Object值
+// 入参: arena 所属操作数Arena
 // 返回: Object PDF对象
-func (a contentArg) toObject() Object {
+func (a contentArg) asObject(arena *contentArgArena) Object {
+	if a.kind != contentArgObj || arena == nil || int(a.val) >= len(arena.objs) {
+		return nil
+	}
+	return arena.objs[a.val]
+}
+
+// asTJ 从Arena取出TJ数组操作数对应的零指针元素切片
+// 入参: arena 所属操作数Arena
+// 返回: []tjItem 元素切片
+func (a contentArg) asTJ(arena *contentArgArena) []tjItem {
+	if a.kind != contentArgTJ || arena == nil {
+		return nil
+	}
+	start := uint32(a.val >> 32)
+	length := uint32(a.val)
+	if length == 0 {
+		return nil
+	}
+	return arena.tj[start : start+length]
+}
+
+// toObject 将值类型操作数按需转换为Object接口，仅在公开API或复杂操作符路径使用
+// 入参: arena 所属操作数Arena
+// 返回: Object PDF对象
+func (a contentArg) toObject(arena *contentArgArena) Object {
 	switch a.kind {
 	case contentArgInt:
-		return Integer(a.iv)
+		return Integer(int64(a.val))
 	case contentArgReal:
-		return Real(a.num)
+		return Real(math.Float64frombits(a.val))
 	case contentArgName:
 		return a.name
 	case contentArgBool:
-		return Boolean(a.iv != 0)
+		return Boolean(a.val != 0)
 	case contentArgNull:
 		return nil
 	case contentArgBytes:
-		return String(bytes.Clone(a.raw))
+		raw, _ := a.asBytes(arena)
+		if len(raw) == 0 {
+			return String{}
+		}
+		return String(bytes.Clone(raw))
 	case contentArgTJ:
-		arr := make(Array, len(a.items))
-		for i, item := range a.items {
-			if item.isNum {
-				if iv := int64(item.num); float64(iv) == item.num {
+		items := a.asTJ(arena)
+		arr := make(Array, len(items))
+		for i, item := range items {
+			if item.isNum() {
+				num := item.number()
+				if iv := int64(num); float64(iv) == num {
 					arr[i] = Integer(iv)
 				} else {
-					arr[i] = Real(item.num)
+					arr[i] = Real(num)
 				}
 			} else {
-				arr[i] = String(bytes.Clone(item.raw))
+				raw := item.bytes(arena)
+				if len(raw) == 0 {
+					arr[i] = String{}
+				} else {
+					arr[i] = String(bytes.Clone(raw))
+				}
 			}
 		}
 		return arr
 	case contentArgMCID:
-		return Dictionary{"MCID": Integer(a.iv)}
+		return Dictionary{"MCID": Integer(int64(a.val))}
 	default:
-		return a.obj
+		return a.asObject(arena)
 	}
 }
 
 // asBytes 从值类型操作数提取原始字符串字节切片，零接口拆箱
+// 入参: arena 所属操作数Arena
 // 返回: []byte 字节切片, bool 是否为字符串类型
-func (a contentArg) asBytes() ([]byte, bool) {
+func (a contentArg) asBytes(arena *contentArgArena) ([]byte, bool) {
 	if a.kind == contentArgBytes {
-		return a.raw, true
+		start := uint32(a.val >> 32)
+		length := uint32(a.val)
+		if length == 0 {
+			return nil, true
+		}
+		if a.flags&argFlagSrc != 0 {
+			return arena.src[start : start+length], true
+		}
+		return arena.str[start : start+length], true
 	}
 	if a.kind == contentArgObj {
-		s, ok := a.obj.(String)
+		s, ok := a.asObject(arena).(String)
 		return []byte(s), ok
 	}
 	return nil, false
 }
 
 // number 从值类型操作数读取有限浮点数，零接口拆箱
+// 入参: arena 所属操作数Arena
 // 返回: float64 有限数值, error 非数字或非有限错误
-func (a contentArg) number() (float64, error) {
+func (a contentArg) number(arena *contentArgArena) (float64, error) {
 	switch a.kind {
 	case contentArgInt:
-		return float64(a.iv), nil
+		return float64(int64(a.val)), nil
 	case contentArgReal:
-		if math.IsNaN(a.num) || math.IsInf(a.num, 0) {
+		fv := math.Float64frombits(a.val)
+		if math.IsNaN(fv) || math.IsInf(fv, 0) {
 			return 0, fmt.Errorf("nonfinite operand")
 		}
-		return a.num, nil
+		return fv, nil
 	case contentArgObj:
-		return numberOperand(a.obj)
+		return numberOperand(a.asObject(arena))
 	default:
 		return 0, fmt.Errorf("nonnumeric operand")
 	}
 }
 
 // asName 从值类型操作数提取Name对象，零接口拆箱
+// 入参: arena 所属操作数Arena
 // 返回: Name 名称, bool 是否为名称类型
-func (a contentArg) asName() (Name, bool) {
+func (a contentArg) asName(arena *contentArgArena) (Name, bool) {
 	if a.kind == contentArgName {
 		return a.name, true
 	}
 	if a.kind == contentArgObj {
-		n, ok := a.obj.(Name)
+		n, ok := a.asObject(arena).(Name)
 		return n, ok
 	}
 	return "", false

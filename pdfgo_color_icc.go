@@ -1217,27 +1217,40 @@ func (r *Reader) iccProfileStream(object Array) (*Stream, Integer, error) {
 	return stream, count, nil
 }
 
-// lookupICCRef 从文档级共享缓存按间接引用查询已验证ICC配置或v5标记，消除重复Flate解压与SHA-256
+// lookupICCRef 从文档级缓存按间接引用查询已验证ICC配置或v5标记，消除重复Flate解压与SHA-256
 // 入参: stream ICC流对象, count 声明通道数
 // 返回: iccRefCacheEntry 缓存项, bool 是否命中
 func (r *Reader) lookupICCRef(stream *Stream, count int) (iccRefCacheEntry, bool) {
-	if r == nil || r.shared == nil || stream == nil || stream.Reference.Number <= 0 || !r.ownsObject(stream.reader, stream.cache) {
+	if r == nil || stream == nil || stream.Reference.Number <= 0 || !r.ownsObject(stream.reader, stream.cache) {
 		return iccRefCacheEntry{}, false
 	}
 	key := iccRefCacheKey{ref: stream.Reference, count: count}
+	if r.shared == nil {
+		entry, ok := r.iccByRef[key]
+		return entry, ok
+	}
 	r.shared.iccMu.RLock()
 	entry, ok := r.shared.iccByRef[key]
 	r.shared.iccMu.RUnlock()
 	return entry, ok
 }
 
-// storeICCRef 将已成功验证的间接引用ICC配置写入文档级共享缓存
+// storeICCRef 将已成功验证的间接引用ICC配置写入文档级缓存
 // 入参: stream ICC流对象, count 声明通道数, space 已解析配置（v5为空）, isV5 是否为v5配置文件
 func (r *Reader) storeICCRef(stream *Stream, count int, space *iccColorSpace, isV5 bool) {
-	if r == nil || r.shared == nil || stream == nil || stream.Reference.Number <= 0 || !r.ownsObject(stream.reader, stream.cache) {
+	if r == nil || stream == nil || stream.Reference.Number <= 0 || !r.ownsObject(stream.reader, stream.cache) {
 		return
 	}
 	key := iccRefCacheKey{ref: stream.Reference, count: count}
+	if r.shared == nil {
+		if r.iccByRef == nil {
+			r.iccByRef = make(map[iccRefCacheKey]iccRefCacheEntry, 8)
+		} else if len(r.iccByRef) >= maxColorProfileCacheEntries {
+			clear(r.iccByRef)
+		}
+		r.iccByRef[key] = iccRefCacheEntry{space: space, isV5: isV5}
+		return
+	}
 	r.shared.iccMu.Lock()
 	if !r.isClosed() {
 		if r.shared.iccByRef == nil {
@@ -1323,10 +1336,11 @@ func (r *Reader) readICCSourceSpaceContext(ctx context.Context, object Array, ef
 		}
 	}
 	var space *iccColorSpace
-	data, err := r.DecodeStreamContext(ctx, stream)
+	pooled, data, err := r.decodeStreamPooled(ctx, stream)
 	if err == nil {
 		space, err = r.readICCProfileData(ctx, data, int(count))
 	}
+	releaseStreamBuffer(pooled)
 	if err != nil {
 		if ctx.Err() != nil || isFatalReaderError(err) {
 			return nil, err

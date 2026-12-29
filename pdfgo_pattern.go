@@ -75,16 +75,16 @@ type SoftMask struct {
 }
 
 // patternBaseColorArgs 按底层颜色空间直接从值类型操作数解释无色图案的颜色分量，由调用方提供栈缓冲避免逃逸
-// 入参: paint 当前画刷, space 底层颜色空间, args 颜色分量值类型操作数, intent 渲染意图, buf 调用方栈缓冲
+// 入参: paint 当前画刷, space 底层颜色空间, args 颜色分量值类型操作数, arena 当前操作数Arena, intent 渲染意图, buf 调用方栈缓冲
 // 返回: []float64 解析后的底层分量, error 分量或颜色转换错误
-func patternBaseColorArgs(paint *Paint, space *patternColorSpace, args []contentArg, intent Name, buf *[8]float64) ([]float64, error) {
+func patternBaseColorArgs(paint *Paint, space *patternColorSpace, args []contentArg, arena *contentArgArena, intent Name, buf *[8]float64) ([]float64, error) {
 	var values []float64
 	if buf != nil && space.components <= len(buf) {
 		values = buf[:space.components]
 	} else {
 		values = make([]float64, space.components)
 	}
-	if err := contentArgsNumbersInto(args, values); err != nil {
+	if err := contentArgsNumbersInto(args, arena, values); err != nil {
 		return nil, err
 	}
 	base, err := space.convert(values, intent)

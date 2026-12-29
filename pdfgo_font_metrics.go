@@ -542,11 +542,11 @@ func readCFFFontMetrics(ctx context.Context, data []byte) (*cffFontMetrics, erro
 	return metrics, ctx.Err()
 }
 
-// readTTFFontMetrics 读取TrueType的head、hhea与hmtx表用于缺失Widths时的字宽回退
-// 入参: ctx 取消上下文, data 内嵌TrueType程序
+// readTTFFontMetricsFromTables 使用单次扫描的SFNT表目录读取head、hhea与hmtx表
+// 入参: ctx 取消上下文, dir 已扫描SFNT表目录
 // 返回: *ttfFontMetrics 水平度量表, error 表缺失、截断或取消错误
-func readTTFFontMetrics(ctx context.Context, data []byte) (*ttfFontMetrics, error) {
-	head, err := fontTableContext(ctx, data, "head")
+func readTTFFontMetricsFromTables(ctx context.Context, dir *sfntDirectory) (*ttfFontMetrics, error) {
+	head, err := dir.table("head")
 	if err != nil {
 		return nil, err
 	}
@@ -557,7 +557,7 @@ func readTTFFontMetrics(ctx context.Context, data []byte) (*ttfFontMetrics, erro
 	if unitsPerEm == 0 {
 		return nil, fmt.Errorf("invalid TrueType unitsPerEm")
 	}
-	hhea, err := fontTableContext(ctx, data, "hhea")
+	hhea, err := dir.table("hhea")
 	if err != nil {
 		return nil, err
 	}
@@ -568,7 +568,7 @@ func readTTFFontMetrics(ctx context.Context, data []byte) (*ttfFontMetrics, erro
 	if numHMetrics == 0 {
 		return nil, fmt.Errorf("invalid TrueType numberOfHMetrics")
 	}
-	hmtx, err := fontTableContext(ctx, data, "hmtx")
+	hmtx, err := dir.table("hmtx")
 	if err != nil {
 		return nil, err
 	}

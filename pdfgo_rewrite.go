@@ -716,7 +716,6 @@ func (r *Reader) rewriteReader(replacements map[Reference]Object) *Reader {
 		originalSize:    r.originalSize,
 		xref:            clonedXref,
 		xrefData:        newXrefStore(clonedXref),
-		shared:          newReaderSharedCache(),
 		cache:           r.cache.cloneWithPinned(replacements),
 		loading:         make(map[Reference]bool),
 		deviceProfile:   r.deviceProfile,

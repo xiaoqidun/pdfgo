@@ -270,7 +270,15 @@ type pngDirectSpec struct {
 	trns       []byte
 }
 
-// imageResampleRowReader 为8位1/3/4通道重采样源提供2行滚动缓存与预计算水平映射的零虚调用整行读取器
+// resampleTap 保存单像素双线性重采样的左右源字节偏移与互补定点数权重，16字节对齐并合并切片分配
+type resampleTap struct {
+	left  int32
+	right int32
+	wx0   uint32
+	wx    uint32
+}
+
+// imageResampleRowReader 为8位1/3/4通道重采样源提供零拷贝直读或2行滚动缓存与预计算水平映射的零虚调用整行读取器
 type imageResampleRowReader struct {
 	resample   *imageResample
 	rawSource  image.Image
@@ -278,10 +286,11 @@ type imageResampleRowReader struct {
 	channels   int
 	srcW, srcH int
 	dstW, dstH int
+	directPix  []byte
+	directStep int
+	directBase int
 	xNear      []int32
-	xLeft      []int32
-	xRight     []int32
-	xWeight    []uint16
+	xTaps      []resampleTap
 	rows       [2][]byte
 	rowY       [2]int
 	valid      [2]bool
@@ -2686,9 +2695,37 @@ func newImageResampleRowReader(r *imageResample, channels int, allowNRGBA bool) 
 	if sb == r.bounds {
 		return rr
 	}
+	switch s := raw.(type) {
+	case *image.Gray:
+		if channels == 1 {
+			rr.directPix = s.Pix
+			rr.directStep = s.Stride
+			rr.directBase = s.PixOffset(sb.Min.X, sb.Min.Y)
+		}
+	case *packedRGB8Image:
+		if channels == 3 {
+			rr.directPix = s.data
+			rr.directStep = s.stride
+			rr.directBase = 0
+		}
+	case *image.CMYK:
+		if channels == 4 {
+			rr.directPix = s.Pix
+			rr.directStep = s.Stride
+			rr.directBase = s.PixOffset(sb.Min.X, sb.Min.Y)
+		}
+	case *packedCMYKImage:
+		if channels == 4 && !s.inverted {
+			rr.directPix = s.data
+			rr.directStep = s.stride
+			rr.directBase = 0
+		}
+	}
 	scaleX := float64(srcW) / float64(dstW)
 	if !r.interpolate {
-		rr.rows[0] = make([]byte, srcW*channels)
+		if rr.directPix == nil {
+			rr.rows[0] = make([]byte, srcW*channels)
+		}
 		rr.xNear = make([]int32, dstW)
 		for x := range dstW {
 			sxF := (float64(x)+.5)*scaleX - .5
@@ -2697,18 +2734,23 @@ func newImageResampleRowReader(r *imageResample, channels int, allowNRGBA bool) 
 		}
 		return rr
 	}
-	rr.rows[0] = make([]byte, srcW*channels)
-	rr.rows[1] = make([]byte, srcW*channels)
-	rr.xLeft = make([]int32, dstW)
-	rr.xRight = make([]int32, dstW)
-	rr.xWeight = make([]uint16, dstW)
+	if rr.directPix == nil {
+		buf := make([]byte, srcW*channels*2)
+		rr.rows[0] = buf[:srcW*channels]
+		rr.rows[1] = buf[srcW*channels:]
+	}
+	rr.xTaps = make([]resampleTap, dstW)
 	for x := range dstW {
 		sxF := (float64(x)+.5)*scaleX - .5
 		x0 := int(math.Floor(sxF))
 		fx := sxF - float64(x0)
-		rr.xLeft[x] = int32(min(srcW-1, max(0, x0)) * channels)
-		rr.xRight[x] = int32(min(srcW-1, max(0, x0+1)) * channels)
-		rr.xWeight[x] = uint16(math.Round(fx * 32768))
+		wx := uint32(math.Round(fx * 32768))
+		rr.xTaps[x] = resampleTap{
+			left:  int32(min(srcW-1, max(0, x0)) * channels),
+			right: int32(min(srcW-1, max(0, x0+1)) * channels),
+			wx0:   32768 - wx,
+			wx:    wx,
+		}
 	}
 	return rr
 }
@@ -5290,7 +5332,7 @@ func (rr *imageResampleRowReader) readSourceRow(ctx context.Context, dst []byte,
 	return nil
 }
 
-// readRow 输出重采样后的第y行8位紧凑像素，垂直滑动复用源行缓冲消除重复解码
+// readRow 输出重采样后的第y行8位紧凑像素，原生连续源零拷贝直读行切片，其余源滚动缓存消除重复解码
 // 入参: ctx 取消上下文, dst 目标输出行切片, y 输出行绝对纵坐标
 // 返回: error 读取或取消错误
 func (rr *imageResampleRowReader) readRow(ctx context.Context, dst []byte, y int) error {
@@ -5301,14 +5343,20 @@ func (rr *imageResampleRowReader) readRow(ctx context.Context, dst []byte, y int
 	syF := (float64(y-rr.resample.bounds.Min.Y)+.5)*float64(rr.srcH)/float64(rr.dstH) - .5
 	if !rr.resample.interpolate {
 		sy := b.Min.Y + min(rr.srcH-1, max(0, int(math.Floor(syF+.5))))
-		if !rr.valid[0] || rr.rowY[0] != sy {
-			if err := rr.readSourceRow(ctx, rr.rows[0], sy); err != nil {
-				return err
+		var r0 []byte
+		if rr.directPix != nil {
+			off := rr.directBase + (sy-b.Min.Y)*rr.directStep
+			r0 = rr.directPix[off : off+rr.srcW*rr.channels]
+		} else {
+			if !rr.valid[0] || rr.rowY[0] != sy {
+				if err := rr.readSourceRow(ctx, rr.rows[0], sy); err != nil {
+					return err
+				}
+				rr.rowY[0] = sy
+				rr.valid[0] = true
 			}
-			rr.rowY[0] = sy
-			rr.valid[0] = true
+			r0 = rr.rows[0]
 		}
-		r0 := rr.rows[0]
 		xNear := rr.xNear
 		switch rr.channels {
 		case 1:
@@ -5326,7 +5374,7 @@ func (rr *imageResampleRowReader) readRow(ctx context.Context, dst []byte, y int
 			out := dst[:rr.dstW*4]
 			for x, off := range xNear {
 				di := x * 4
-				out[di], out[di+1], out[di+2], out[di+3] = r0[off], r0[off+1], r0[off+2], r0[off+3]
+				binary.LittleEndian.PutUint32(out[di:], binary.LittleEndian.Uint32(r0[off:]))
 			}
 		}
 		return nil
@@ -5336,77 +5384,115 @@ func (rr *imageResampleRowReader) readRow(ctx context.Context, dst []byte, y int
 	wy0 := 32768 - wy
 	sy0 := b.Min.Y + min(rr.srcH-1, max(0, y0))
 	sy1 := b.Min.Y + min(rr.srcH-1, max(0, y0+1))
-	if rr.valid[1] && rr.rowY[1] == sy0 {
-		rr.rows[0], rr.rows[1] = rr.rows[1], rr.rows[0]
-		rr.rowY[0], rr.rowY[1] = rr.rowY[1], rr.rowY[0]
-		rr.valid[0], rr.valid[1] = rr.valid[1], rr.valid[0]
-	}
-	if !rr.valid[0] || rr.rowY[0] != sy0 {
-		if err := rr.readSourceRow(ctx, rr.rows[0], sy0); err != nil {
-			return err
+	var r0, r1 []byte
+	if rr.directPix != nil {
+		rowBytes := rr.srcW * rr.channels
+		off0 := rr.directBase + (sy0-b.Min.Y)*rr.directStep
+		r0 = rr.directPix[off0 : off0+rowBytes]
+		if sy1 == sy0 || wy == 0 {
+			r1 = r0
+		} else {
+			off1 := rr.directBase + (sy1-b.Min.Y)*rr.directStep
+			r1 = rr.directPix[off1 : off1+rowBytes]
 		}
-		rr.rowY[0] = sy0
-		rr.valid[0] = true
-	}
-	var r1 []byte
-	if sy1 == sy0 {
-		r1 = rr.rows[0]
 	} else {
-		if !rr.valid[1] || rr.rowY[1] != sy1 {
-			if err := rr.readSourceRow(ctx, rr.rows[1], sy1); err != nil {
+		if rr.valid[1] && rr.rowY[1] == sy0 {
+			rr.rows[0], rr.rows[1] = rr.rows[1], rr.rows[0]
+			rr.rowY[0], rr.rowY[1] = rr.rowY[1], rr.rowY[0]
+			rr.valid[0], rr.valid[1] = rr.valid[1], rr.valid[0]
+		}
+		if !rr.valid[0] || rr.rowY[0] != sy0 {
+			if err := rr.readSourceRow(ctx, rr.rows[0], sy0); err != nil {
 				return err
 			}
-			rr.rowY[1] = sy1
-			rr.valid[1] = true
+			rr.rowY[0] = sy0
+			rr.valid[0] = true
 		}
-		r1 = rr.rows[1]
+		r0 = rr.rows[0]
+		if sy1 == sy0 || wy == 0 {
+			r1 = r0
+		} else {
+			if !rr.valid[1] || rr.rowY[1] != sy1 {
+				if err := rr.readSourceRow(ctx, rr.rows[1], sy1); err != nil {
+					return err
+				}
+				rr.rowY[1] = sy1
+				rr.valid[1] = true
+			}
+			r1 = rr.rows[1]
+		}
 	}
-	r0 := rr.rows[0]
-	xLeft, xRight, xWeight := rr.xLeft, rr.xRight, rr.xWeight
+	taps := rr.xTaps
+	sameRow := sy1 == sy0 || wy == 0
+	wy0u := uint64(wy0)
+	wyu := uint64(wy)
 	switch rr.channels {
 	case 1:
 		out := dst[:rr.dstW]
-		for x := range rr.dstW {
-			l, r, wx := xLeft[x], xRight[x], uint32(xWeight[x])
-			wx0 := 32768 - wx
-			top := uint32(r0[l])*wx0 + uint32(r0[r])*wx
-			bot := uint32(r1[l])*wx0 + uint32(r1[r])*wx
-			out[x] = byte((uint64(top)*uint64(wy0) + uint64(bot)*uint64(wy) + (1 << 29)) >> 30)
+		if sameRow {
+			for x, tap := range taps {
+				out[x] = byte((uint32(r0[tap.left])*tap.wx0 + uint32(r0[tap.right])*tap.wx + (1 << 14)) >> 15)
+			}
+			return nil
+		}
+		for x, tap := range taps {
+			top := uint32(r0[tap.left])*tap.wx0 + uint32(r0[tap.right])*tap.wx
+			bot := uint32(r1[tap.left])*tap.wx0 + uint32(r1[tap.right])*tap.wx
+			out[x] = byte((uint64(top)*wy0u + uint64(bot)*wyu + (1 << 29)) >> 30)
 		}
 	case 3:
 		out := dst[:rr.dstW*3]
-		for x := range rr.dstW {
-			l, r, wx := xLeft[x], xRight[x], uint32(xWeight[x])
-			wx0 := 32768 - wx
+		if sameRow {
+			for x, tap := range taps {
+				l, r, wx0, wx := tap.left, tap.right, tap.wx0, tap.wx
+				di := x * 3
+				out[di] = byte((uint32(r0[l])*wx0 + uint32(r0[r])*wx + (1 << 14)) >> 15)
+				out[di+1] = byte((uint32(r0[l+1])*wx0 + uint32(r0[r+1])*wx + (1 << 14)) >> 15)
+				out[di+2] = byte((uint32(r0[l+2])*wx0 + uint32(r0[r+2])*wx + (1 << 14)) >> 15)
+			}
+			return nil
+		}
+		for x, tap := range taps {
+			l, r, wx0, wx := tap.left, tap.right, tap.wx0, tap.wx
 			di := x * 3
 			t0 := uint32(r0[l])*wx0 + uint32(r0[r])*wx
 			b0 := uint32(r1[l])*wx0 + uint32(r1[r])*wx
-			out[di] = byte((uint64(t0)*uint64(wy0) + uint64(b0)*uint64(wy) + (1 << 29)) >> 30)
+			out[di] = byte((uint64(t0)*wy0u + uint64(b0)*wyu + (1 << 29)) >> 30)
 			t1 := uint32(r0[l+1])*wx0 + uint32(r0[r+1])*wx
 			b1 := uint32(r1[l+1])*wx0 + uint32(r1[r+1])*wx
-			out[di+1] = byte((uint64(t1)*uint64(wy0) + uint64(b1)*uint64(wy) + (1 << 29)) >> 30)
+			out[di+1] = byte((uint64(t1)*wy0u + uint64(b1)*wyu + (1 << 29)) >> 30)
 			t2 := uint32(r0[l+2])*wx0 + uint32(r0[r+2])*wx
 			b2 := uint32(r1[l+2])*wx0 + uint32(r1[r+2])*wx
-			out[di+2] = byte((uint64(t2)*uint64(wy0) + uint64(b2)*uint64(wy) + (1 << 29)) >> 30)
+			out[di+2] = byte((uint64(t2)*wy0u + uint64(b2)*wyu + (1 << 29)) >> 30)
 		}
 	case 4:
 		out := dst[:rr.dstW*4]
-		for x := range rr.dstW {
-			l, r, wx := xLeft[x], xRight[x], uint32(xWeight[x])
-			wx0 := 32768 - wx
+		if sameRow {
+			for x, tap := range taps {
+				l, r, wx0, wx := tap.left, tap.right, tap.wx0, tap.wx
+				di := x * 4
+				out[di] = byte((uint32(r0[l])*wx0 + uint32(r0[r])*wx + (1 << 14)) >> 15)
+				out[di+1] = byte((uint32(r0[l+1])*wx0 + uint32(r0[r+1])*wx + (1 << 14)) >> 15)
+				out[di+2] = byte((uint32(r0[l+2])*wx0 + uint32(r0[r+2])*wx + (1 << 14)) >> 15)
+				out[di+3] = byte((uint32(r0[l+3])*wx0 + uint32(r0[r+3])*wx + (1 << 14)) >> 15)
+			}
+			return nil
+		}
+		for x, tap := range taps {
+			l, r, wx0, wx := tap.left, tap.right, tap.wx0, tap.wx
 			di := x * 4
 			t0 := uint32(r0[l])*wx0 + uint32(r0[r])*wx
 			b0 := uint32(r1[l])*wx0 + uint32(r1[r])*wx
-			out[di] = byte((uint64(t0)*uint64(wy0) + uint64(b0)*uint64(wy) + (1 << 29)) >> 30)
+			out[di] = byte((uint64(t0)*wy0u + uint64(b0)*wyu + (1 << 29)) >> 30)
 			t1 := uint32(r0[l+1])*wx0 + uint32(r0[r+1])*wx
 			b1 := uint32(r1[l+1])*wx0 + uint32(r1[r+1])*wx
-			out[di+1] = byte((uint64(t1)*uint64(wy0) + uint64(b1)*uint64(wy) + (1 << 29)) >> 30)
+			out[di+1] = byte((uint64(t1)*wy0u + uint64(b1)*wyu + (1 << 29)) >> 30)
 			t2 := uint32(r0[l+2])*wx0 + uint32(r0[r+2])*wx
 			b2 := uint32(r1[l+2])*wx0 + uint32(r1[r+2])*wx
-			out[di+2] = byte((uint64(t2)*uint64(wy0) + uint64(b2)*uint64(wy) + (1 << 29)) >> 30)
+			out[di+2] = byte((uint64(t2)*wy0u + uint64(b2)*wyu + (1 << 29)) >> 30)
 			t3 := uint32(r0[l+3])*wx0 + uint32(r0[r+3])*wx
 			b3 := uint32(r1[l+3])*wx0 + uint32(r1[r+3])*wx
-			out[di+3] = byte((uint64(t3)*uint64(wy0) + uint64(b3)*uint64(wy) + (1 << 29)) >> 30)
+			out[di+3] = byte((uint64(t3)*wy0u + uint64(b3)*wyu + (1 << 29)) >> 30)
 		}
 	}
 	return nil

@@ -2123,7 +2123,13 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		origWarning := r.warning
 		sharedWarning := syncWarning(origWarning)
 		r.warning = sharedWarning
-		wasShared := r.cache != nil && r.cache.shared.Swap(true)
+		wasShared := false
+		wasUnshared := false
+		if r.cache != nil {
+			wasUnshared = r.cache.unshared.Swap(false)
+			wasShared = r.cache.shared.Swap(true)
+		}
+		r.ensureShared()
 		workCtx, workCancel = context.WithCancel(withInnerWorkers(ctx, 1))
 		taskCh = make(chan *streamOptJob, windowLimit)
 		pendingJobs = make(map[int]*streamOptJob, windowLimit)
@@ -2152,6 +2158,9 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 			wg.Wait()
 			if r.cache != nil && !wasShared {
 				r.cache.shared.Store(false)
+				if wasUnshared {
+					r.cache.unshared.Store(true)
+				}
 			}
 			r.warning = origWarning
 			r.cache.pruneObjectsIfOver(originalCache, 0)
