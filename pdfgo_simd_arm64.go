@@ -75,32 +75,38 @@ func iccLUT3DRow(dst, src *byte, n int, p *iccLUTAsmParams, srcXOR uint64, srcBy
 	iccLUT3DRowNEON(dst, src, n, p, srcXOR, srcBytes, dstBytes, isXYZ)
 }
 
-// iccMatrixRowNRGBA8NEON 使用ARM64 NEON 4像素全算术多项式内核转换NRGBA8行至不透明sRGB NRGBA8行
+// iccMatrixRowNRGBA8NEON 使用ARM64 NEON按4像素全算术多项式内核转换NRGBA8行至不透明sRGB NRGBA8行
+// 入参: dst 目标4字节行首指针, src 源4字节行首指针, n 像素数, rCol 红通道单精度列, gCol 绿通道单精度列, bCol 蓝通道单精度列, srcXOR 源反相掩码
 //
 //go:noescape
 func iccMatrixRowNRGBA8NEON(dst, src *byte, n int, rCol, gCol, bCol *[256][4]float32, srcXOR uint64)
 
-// iccMatrixRowRGB8NEON 使用ARM64 NEON 4像素全算术多项式内核转换RGB8行至sRGB RGB8行
+// iccMatrixRowRGB8NEON 使用ARM64 NEON按4像素全算术多项式内核转换RGB8行至sRGB RGB8行
+// 入参: dst 目标3字节行首指针, src 源3字节行首指针, n 像素数, rCol 红通道单精度列, gCol 绿通道单精度列, bCol 蓝通道单精度列, srcXOR 源反相掩码
 //
 //go:noescape
 func iccMatrixRowRGB8NEON(dst, src *byte, n int, rCol, gCol, bCol *[256][4]float32, srcXOR uint64)
 
-// iccMatrixRowRGBToNRGBA8NEON 使用ARM64 NEON 4像素全算术多项式内核转换RGB8行至不透明sRGB NRGBA8行
+// iccMatrixRowRGBToNRGBA8NEON 使用ARM64 NEON按4像素全算术多项式内核转换RGB8行至不透明sRGB NRGBA8行
+// 入参: dst 目标4字节行首指针, src 源3字节行首指针, n 像素数, rCol 红通道单精度列, gCol 绿通道单精度列, bCol 蓝通道单精度列, srcXOR 源反相掩码
 //
 //go:noescape
 func iccMatrixRowRGBToNRGBA8NEON(dst, src *byte, n int, rCol, gCol, bCol *[256][4]float32, srcXOR uint64)
 
-// iccMatrixRowNRGBAToRGB8NEON 使用ARM64 NEON 4像素全算术多项式内核转换NRGBA8行至sRGB RGB8行
+// iccMatrixRowNRGBAToRGB8NEON 使用ARM64 NEON按4像素全算术多项式内核转换NRGBA8行至sRGB RGB8行
+// 入参: dst 目标3字节行首指针, src 源4字节行首指针, n 像素数, rCol 红通道单精度列, gCol 绿通道单精度列, bCol 蓝通道单精度列, srcXOR 源反相掩码
 //
 //go:noescape
 func iccMatrixRowNRGBAToRGB8NEON(dst, src *byte, n int, rCol, gCol, bCol *[256][4]float32, srcXOR uint64)
 
 // iccLUT4DRowCMYKNEON 使用ARM64 NEON执行双像素并行4D四线性插值与无分支Lab/XYZ到8位sRGB行转换
+// 入参: dst 目标行首指针, src 源4字节CMYK行首指针, n 像素数, p 参数结构体指针, srcXOR 源反相掩码, dstBytes 每输出像素字节数(3或4), isXYZ PCS是否为XYZ(0=Lab,1=XYZ)
 //
 //go:noescape
 func iccLUT4DRowCMYKNEON(dst, src *byte, n int, p *iccLUTAsmParams, srcXOR uint64, dstBytes, isXYZ int)
 
 // iccLUT3DRowNEON 使用ARM64 NEON执行双像素并行3D三线性插值与无分支Lab/XYZ到8位sRGB行转换
+// 入参: dst 目标行首指针, src 源行首指针, n 像素数, p 参数结构体指针, srcXOR 源反相掩码, srcBytes 源每像素字节数(3或4), dstBytes 输出每像素字节数(3或4), isXYZ PCS是否为XYZ(0=Lab,1=XYZ)
 //
 //go:noescape
 func iccLUT3DRowNEON(dst, src *byte, n int, p *iccLUTAsmParams, srcXOR uint64, srcBytes, dstBytes, isXYZ int)
@@ -136,11 +142,13 @@ func ycbcr42xRowToNRGBA8SIMD(dst, yRow, cbRow, crRow []byte, pairs int) int {
 }
 
 // ycbcr444RowToNRGBA8NEON 使用ARM64 NEON批量将4:4:4/4:4:0 YCbCr行转为与color.YCbCrToRGB逐bit一致的NRGBA8行
+// 入参: dst 目标NRGBA8行首指针, yRow 亮度行首指针, cbRow 蓝差行首指针, crRow 红差行首指针, count 像素数
 //
 //go:noescape
 func ycbcr444RowToNRGBA8NEON(dst, yRow, cbRow, crRow *byte, count int)
 
 // ycbcr42xRowToNRGBA8NEON 使用ARM64 NEON批量将4:2:0/4:2:2 YCbCr行转为与color.YCbCrToRGB逐bit一致的NRGBA8行
+// 入参: dst 目标NRGBA8行首指针, yRow 亮度行首指针, cbRow 蓝差行首指针, crRow 红差行首指针, pairs 色度对数
 //
 //go:noescape
 func ycbcr42xRowToNRGBA8NEON(dst, yRow, cbRow, crRow *byte, pairs int)

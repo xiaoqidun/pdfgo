@@ -110,19 +110,25 @@ func iccMatrixRowNRGBAToRGB8(dst, src *byte, n int, f *iccRGBFastLUT, srcXOR uin
 }
 
 // iccLUT4DRowCMYK 非amd64/arm64或purego构建占位实现，不会在cpuHasICCSIMD为false时被调用
+// 入参: dst 目标行首指针, src 源4字节CMYK行首指针, n 像素数, p 参数结构体指针, srcXOR 源反相掩码, dstBytes 每输出像素字节数(3或4), isXYZ PCS是否为XYZ(0=Lab,1=XYZ)
 func iccLUT4DRowCMYK(dst, src *byte, n int, p *iccLUTAsmParams, srcXOR uint64, dstBytes, isXYZ int) {
 }
 
 // iccLUT3DRow 非amd64/arm64或purego构建占位实现，不会在cpuHasICCSIMD为false时被调用
+// 入参: dst 目标行首指针, src 源行首指针, n 像素数, p 参数结构体指针, srcXOR 源反相掩码, srcBytes 源每像素字节数(3或4), dstBytes 输出每像素字节数(3或4), isXYZ PCS是否为XYZ(0=Lab,1=XYZ)
 func iccLUT3DRow(dst, src *byte, n int, p *iccLUTAsmParams, srcXOR uint64, srcBytes, dstBytes, isXYZ int) {
 }
 
 // ycbcr444RowToNRGBA8SIMD 非amd64/arm64或purego构建下返回0以走纯Go查表路径
+// 入参: dst 目标NRGBA8行, yRow 亮度行, cbRow 蓝差行, crRow 红差行, count 像素数
+// 返回: int 已转换像素数，恒为0
 func ycbcr444RowToNRGBA8SIMD(dst, yRow, cbRow, crRow []byte, count int) int {
 	return 0
 }
 
 // ycbcr42xRowToNRGBA8SIMD 非amd64/arm64或purego构建下返回0以走纯Go查表路径
+// 入参: dst 目标NRGBA8行, yRow 亮度行, cbRow 蓝差行, crRow 红差行, pairs 色度对数
+// 返回: int 已转换色度对数，恒为0
 func ycbcr42xRowToNRGBA8SIMD(dst, yRow, cbRow, crRow []byte, pairs int) int {
 	return 0
 }
