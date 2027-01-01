@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -138,6 +138,14 @@ type jpxPlaneSampler struct {
 	row16   []uint16
 	xMap    []int
 	lastPY  int
+}
+
+// pngPaletteTable 使用栈上固定开放定址表零分配追踪最多256种不重复NRGBA颜色
+type pngPaletteTable struct {
+	keys   [512]uint32
+	vals   [512]uint16
+	colors [256]color.NRGBA
+	count  int
 }
 
 // OptimizeImageResource 优化资源图片，有损模式允许无元数据不透明照片改用JPEG（调用方须更新格式声明，固定格式请用OptimizeImage），不修改输入且返回值只读
@@ -280,6 +288,42 @@ func encodeImage(ctx context.Context, source image.Image, options CompressionOpt
 	return data, ctx.Err()
 }
 
+// packNRGBA 将8位非预乘颜色打包为小端32位键
+// 入参: c 8位非预乘颜色
+// 返回: uint32 打包颜色键
+func packNRGBA(c color.NRGBA) uint32 {
+	return uint32(c.R) | uint32(c.G)<<8 | uint32(c.B)<<16 | uint32(c.A)<<24
+}
+
+// rgbaRowAllOpaque 使用4路SWAR按位与批量检查4字节RGBA/NRGBA行切片是否全不透明
+// 入参: row 4字节对齐像素行切片
+// 返回: bool 是否全不透明
+func rgbaRowAllOpaque(row []byte) bool {
+	const alphaMask = 0xFF000000FF000000
+	n := len(row)
+	i := 0
+	for ; i+32 <= n; i += 32 {
+		v := binary.LittleEndian.Uint64(row[i:]) &
+			binary.LittleEndian.Uint64(row[i+8:]) &
+			binary.LittleEndian.Uint64(row[i+16:]) &
+			binary.LittleEndian.Uint64(row[i+24:])
+		if v&alphaMask != alphaMask {
+			return false
+		}
+	}
+	for ; i+8 <= n; i += 8 {
+		if binary.LittleEndian.Uint64(row[i:])&alphaMask != alphaMask {
+			return false
+		}
+	}
+	for ; i+4 <= n; i += 4 {
+		if row[i+3] != 255 {
+			return false
+		}
+	}
+	return true
+}
+
 // encodeOptimalPNGFromPixels 单遍分析内存像素特征并直通最优PNG编码，跳过中间PNG往返
 // 入参: ctx 取消上下文, source 源像素图像, best 可选已有更优候选, options 压缩配置
 // 返回: []byte 最优图像编码, error 编码或取消错误
@@ -382,8 +426,7 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 		writable = image.NewNRGBA(bounds)
 		pixels = writable
 	}
-	palette := make(color.Palette, 0, 16)
-	indices := make(map[color.NRGBA]uint8, 16)
+	var palTab pngPaletteTable
 	gray, opaque := true, true
 	levels := (1 << uint(4+options.ImageQuality()*4/100)) - 1
 	quant := func(v uint8) uint8 { return uint8(((int(v)*levels + 127) / 255) * 255 / levels) }
@@ -397,6 +440,9 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 	var lastColor color.NRGBA
 	hasLast := false
 	var palUsed [256]bool
+	fastAlphaScan := false
+	alphaStartY := bounds.Min.Y
+scanLoop:
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -434,11 +480,19 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 				if gray && (c.R != c.G || c.G != c.B) {
 					gray = false
 				}
-				if len(palette) <= 256 {
-					if _, ok := indices[c]; !ok {
-						indices[c] = uint8(len(palette))
-						palette = append(palette, c)
+				if palTab.count <= 256 {
+					palTab.add(c)
+				}
+				if !gray && palTab.count > 256 {
+					if opaque {
+						if x+1 < w && !rgbaRowAllOpaque(row[(x+1)*4:w*4]) {
+							opaque = false
+						} else {
+							fastAlphaScan = true
+							alphaStartY = y + 1
+						}
 					}
+					break scanLoop
 				}
 			}
 		case isNRGBA && !quantize:
@@ -461,11 +515,19 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 				if gray && (c.R != c.G || c.G != c.B) {
 					gray = false
 				}
-				if len(palette) <= 256 {
-					if _, ok := indices[c]; !ok {
-						indices[c] = uint8(len(palette))
-						palette = append(palette, c)
+				if palTab.count <= 256 {
+					palTab.add(c)
+				}
+				if !gray && palTab.count > 256 {
+					if opaque {
+						if x+1 < w && !rgbaRowAllOpaque(row[(x+1)*4:w*4]) {
+							opaque = false
+						} else {
+							fastAlphaScan = true
+							alphaStartY = y + 1
+						}
 					}
+					break scanLoop
 				}
 			}
 		case isPal && !quantize:
@@ -490,11 +552,8 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 				if gray && (c.R != c.G || c.G != c.B) {
 					gray = false
 				}
-				if len(palette) <= 256 {
-					if _, ok := indices[c]; !ok {
-						indices[c] = uint8(len(palette))
-						palette = append(palette, c)
-					}
+				if palTab.count <= 256 {
+					palTab.add(c)
 				}
 			}
 		default:
@@ -526,26 +585,43 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 				if opaque && c.A != 255 {
 					opaque = false
 				}
-				if len(palette) <= 256 {
-					if _, ok := indices[c]; !ok {
-						indices[c] = uint8(len(palette))
-						palette = append(palette, c)
-					}
+				if palTab.count <= 256 {
+					palTab.add(c)
 				}
 			}
 		}
-		if reused && !gray && !opaque && len(palette) > 256 {
+		if reused && !gray && !opaque && palTab.count > 256 {
 			break
+		}
+	}
+	if fastAlphaScan && opaque {
+		var pix []byte
+		var stride, baseOff int
+		if isNRGBA {
+			pix, stride, baseOff = nrgbaSrc.Pix, nrgbaSrc.Stride, nrgbaSrc.PixOffset(bounds.Min.X, alphaStartY)
+		} else {
+			pix, stride, baseOff = rgbaSrc.Pix, rgbaSrc.Stride, rgbaSrc.PixOffset(bounds.Min.X, alphaStartY)
+		}
+		rowBytes := w * 4
+		for y := alphaStartY; y < bounds.Max.Y; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if !rgbaRowAllOpaque(pix[baseOff : baseOff+rowBytes]) {
+				opaque = false
+				break
+			}
+			baseOff += stride
 		}
 	}
 	var err error
 	if gray && opaque {
 		depth := 1
-		if len(palette) > 16 {
+		if palTab.count > 16 {
 			depth = 8
 		} else {
-			for _, entry := range palette {
-				value := entry.(color.NRGBA).R
+			for i := range palTab.count {
+				value := palTab.colors[i].R
 				if value%17 != 0 {
 					depth = 8
 					break
@@ -571,8 +647,8 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 		if err != nil {
 			return nil, err
 		}
-		if len(palette) <= 256 {
-			p, err := buildStandardPaletted(ctx, pixels, palette, indices)
+		if palTab.count <= 256 {
+			p, err := buildStandardPaletted(ctx, pixels, palTab.buildPalette(), &palTab)
 			if err != nil {
 				return nil, err
 			}
@@ -583,8 +659,8 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 		}
 		return best, ctx.Err()
 	}
-	if len(palette) <= 256 {
-		p, err := buildStandardPaletted(ctx, pixels, palette, indices)
+	if palTab.count <= 256 {
+		p, err := buildStandardPaletted(ctx, pixels, palTab.buildPalette(), &palTab)
 		if err != nil {
 			return nil, err
 		}
@@ -592,7 +668,7 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 		if err != nil {
 			return nil, err
 		}
-		if len(palette) <= 64 {
+		if palTab.count <= 64 {
 			return best, ctx.Err()
 		}
 	}
@@ -795,21 +871,91 @@ func imageToGray8(ctx context.Context, src image.Image) (*image.Gray, error) {
 		return gray, ctx.Err()
 	}
 	b := src.Bounds()
-	if _, _, err := imageBufferSize(b.Dx(), b.Dy(), 1); err != nil {
+	w, h := b.Dx(), b.Dy()
+	if _, _, err := imageBufferSize(w, h, 1); err != nil {
 		return nil, err
 	}
-	dst := image.NewGray(image.Rect(0, 0, b.Dx(), b.Dy()))
-	for y := 0; y < b.Dy(); y++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	dst := image.NewGray(image.Rect(0, 0, w, h))
+	switch s := src.(type) {
+	case *image.NRGBA:
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			srcRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+			for x := 0; x < w; x++ {
+				dstRow[x] = srcRow[x*4]
+			}
 		}
-		for x := 0; x < b.Dx(); x++ {
-			if x&4095 == 4095 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
+	case *image.RGBA:
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			srcRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+			for x := 0; x < w; x++ {
+				off := x * 4
+				a := srcRow[off+3]
+				if a == 255 {
+					dstRow[x] = srcRow[off]
+				} else if a == 0 {
+					dstRow[x] = 0
+				} else {
+					dstRow[x] = uint8(min(uint32(srcRow[off])*65535/uint32(a), 65535) >> 8)
 				}
 			}
-			dst.Pix[y*dst.Stride+x] = imageNRGBAAt(src, b.Min.X+x, b.Min.Y+y).R
+		}
+	case *image.YCbCr:
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			py := b.Min.Y + y
+			yRow := s.Y[s.YOffset(b.Min.X, py):]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+			switch s.SubsampleRatio {
+			case image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio440:
+				cOff := s.COffset(b.Min.X, py)
+				cbRow := s.Cb[cOff:]
+				crRow := s.Cr[cOff:]
+				for x := 0; x < w; x++ {
+					r, _, _ := ycbcrToRGB8(yRow[x], cbRow[x], crRow[x])
+					dstRow[x] = r
+				}
+			case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+				cBase := s.COffset(b.Min.X, py)
+				minX2 := b.Min.X >> 1
+				cb := s.Cb
+				cr := s.Cr
+				for x := 0; x < w; x++ {
+					ci := cBase + ((b.Min.X + x) >> 1) - minX2
+					r, _, _ := ycbcrToRGB8(yRow[x], cb[ci], cr[ci])
+					dstRow[x] = r
+				}
+			default:
+				for x := 0; x < w; x++ {
+					ci := s.COffset(b.Min.X+x, py)
+					r, _, _ := ycbcrToRGB8(yRow[x], s.Cb[ci], s.Cr[ci])
+					dstRow[x] = r
+				}
+			}
+		}
+	default:
+		for y := 0; y < h; y++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+			for x := 0; x < w; x++ {
+				if x&4095 == 4095 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				dstRow[x] = imageNRGBAAt(src, b.Min.X+x, b.Min.Y+y).R
+			}
 		}
 	}
 	return dst, ctx.Err()
@@ -867,62 +1013,227 @@ func photographicImageProbe(ctx context.Context, img image.Image) (photo, richCo
 		return false, false, false, false, ctx.Err()
 	}
 	stepX, stepY := max(1, w/128), max(1, h/128)
-	colors := make(map[color.NRGBA]bool, 64)
+	var palTab pngPaletteTable
 	gray := true
 	count, edges := 0, 0
 	var lastColor color.NRGBA
 	hasLast := false
-	for dy := 0; ; {
-		if err := ctx.Err(); err != nil {
-			return false, false, false, false, err
-		}
-		y := b.Min.Y + dy
-		for dx := 0; ; {
-			x := b.Min.X + dx
-			c := imageNRGBAAt(img, x, y)
-			if !hasLast || c != lastColor {
-				lastColor, hasLast = c, true
-				if gray && (c.R != c.G || c.G != c.B) {
-					gray = false
-				}
-				if len(colors) <= 256 {
-					colors[c] = true
-				}
+	switch s := img.(type) {
+	case *image.NRGBA:
+		for dy := 0; ; {
+			if err := ctx.Err(); err != nil {
+				return false, false, false, false, err
 			}
-			if dx < w-1 {
-				d := imageNRGBAAt(img, x+1, y)
-				dr := int(c.R) - int(d.R)
-				if dr < 0 {
-					dr = -dr
+			row := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+dy):]
+			for dx := 0; ; {
+				off := dx * 4
+				c := color.NRGBA{R: row[off], G: row[off+1], B: row[off+2], A: 255}
+				if !hasLast || c != lastColor {
+					lastColor, hasLast = c, true
+					if gray && (c.R != c.G || c.G != c.B) {
+						gray = false
+					}
+					if palTab.count <= 256 {
+						palTab.add(c)
+					}
 				}
-				dg := int(c.G) - int(d.G)
-				if dg < 0 {
-					dg = -dg
+				if dx < w-1 {
+					dr := int(c.R) - int(row[off+4])
+					if dr < 0 {
+						dr = -dr
+					}
+					dg := int(c.G) - int(row[off+5])
+					if dg < 0 {
+						dg = -dg
+					}
+					db := int(c.B) - int(row[off+6])
+					if db < 0 {
+						db = -db
+					}
+					if dr+dg+db > 120 {
+						edges++
+					}
+					count++
 				}
-				db := int(c.B) - int(d.B)
-				if db < 0 {
-					db = -db
+				if dx >= w-stepX {
+					break
 				}
-				if dr+dg+db > 120 {
-					edges++
-				}
-				count++
+				dx += stepX
 			}
-			if dx >= w-stepX {
+			if dy >= h-stepY {
 				break
 			}
-			dx += stepX
+			dy += stepY
 		}
-		if dy >= h-stepY {
-			break
+	case *image.RGBA:
+		for dy := 0; ; {
+			if err := ctx.Err(); err != nil {
+				return false, false, false, false, err
+			}
+			row := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+dy):]
+			for dx := 0; ; {
+				off := dx * 4
+				c := color.NRGBA{R: row[off], G: row[off+1], B: row[off+2], A: 255}
+				if !hasLast || c != lastColor {
+					lastColor, hasLast = c, true
+					if gray && (c.R != c.G || c.G != c.B) {
+						gray = false
+					}
+					if palTab.count <= 256 {
+						palTab.add(c)
+					}
+				}
+				if dx < w-1 {
+					dr := int(c.R) - int(row[off+4])
+					if dr < 0 {
+						dr = -dr
+					}
+					dg := int(c.G) - int(row[off+5])
+					if dg < 0 {
+						dg = -dg
+					}
+					db := int(c.B) - int(row[off+6])
+					if db < 0 {
+						db = -db
+					}
+					if dr+dg+db > 120 {
+						edges++
+					}
+					count++
+				}
+				if dx >= w-stepX {
+					break
+				}
+				dx += stepX
+			}
+			if dy >= h-stepY {
+				break
+			}
+			dy += stepY
 		}
-		dy += stepY
+	case *image.YCbCr:
+		ratio := s.SubsampleRatio
+		minX2 := b.Min.X >> 1
+		for dy := 0; ; {
+			if err := ctx.Err(); err != nil {
+				return false, false, false, false, err
+			}
+			y := b.Min.Y + dy
+			yRow := s.Y[s.YOffset(b.Min.X, y):]
+			cBase := s.COffset(b.Min.X, y)
+			for dx := 0; ; {
+				x := b.Min.X + dx
+				var ci int
+				switch ratio {
+				case image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio440:
+					ci = cBase + dx
+				case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+					ci = cBase + (x >> 1) - minX2
+				default:
+					ci = s.COffset(x, y)
+				}
+				r, g, bl := ycbcrToRGB8(yRow[dx], s.Cb[ci], s.Cr[ci])
+				c := color.NRGBA{R: r, G: g, B: bl, A: 255}
+				if !hasLast || c != lastColor {
+					lastColor, hasLast = c, true
+					if gray && (r != g || g != bl) {
+						gray = false
+					}
+					if palTab.count <= 256 {
+						palTab.add(c)
+					}
+				}
+				if dx < w-1 {
+					var ci2 int
+					switch ratio {
+					case image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio440:
+						ci2 = cBase + dx + 1
+					case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+						ci2 = cBase + ((x + 1) >> 1) - minX2
+					default:
+						ci2 = s.COffset(x+1, y)
+					}
+					r2, g2, bl2 := ycbcrToRGB8(yRow[dx+1], s.Cb[ci2], s.Cr[ci2])
+					dr := int(r) - int(r2)
+					if dr < 0 {
+						dr = -dr
+					}
+					dg := int(g) - int(g2)
+					if dg < 0 {
+						dg = -dg
+					}
+					db := int(bl) - int(bl2)
+					if db < 0 {
+						db = -db
+					}
+					if dr+dg+db > 120 {
+						edges++
+					}
+					count++
+				}
+				if dx >= w-stepX {
+					break
+				}
+				dx += stepX
+			}
+			if dy >= h-stepY {
+				break
+			}
+			dy += stepY
+		}
+	default:
+		for dy := 0; ; {
+			if err := ctx.Err(); err != nil {
+				return false, false, false, false, err
+			}
+			y := b.Min.Y + dy
+			for dx := 0; ; {
+				x := b.Min.X + dx
+				c := imageNRGBAAt(img, x, y)
+				if !hasLast || c != lastColor {
+					lastColor, hasLast = c, true
+					if gray && (c.R != c.G || c.G != c.B) {
+						gray = false
+					}
+					if palTab.count <= 256 {
+						palTab.add(c)
+					}
+				}
+				if dx < w-1 {
+					d := imageNRGBAAt(img, x+1, y)
+					dr := int(c.R) - int(d.R)
+					if dr < 0 {
+						dr = -dr
+					}
+					dg := int(c.G) - int(d.G)
+					if dg < 0 {
+						dg = -dg
+					}
+					db := int(c.B) - int(d.B)
+					if db < 0 {
+						db = -db
+					}
+					if dr+dg+db > 120 {
+						edges++
+					}
+					count++
+				}
+				if dx >= w-stepX {
+					break
+				}
+				dx += stepX
+			}
+			if dy >= h-stepY {
+				break
+			}
+			dy += stepY
+		}
 	}
 	edgeOK := edges*20 < count
-	if len(colors) > 256 {
+	if palTab.count > 256 {
 		return edgeOK, true, false, !gray, ctx.Err()
 	}
-	if gray && len(colors) > 32 {
+	if gray && palTab.count > 32 {
 		ag, err := imageAllGray(ctx, img)
 		return edgeOK && ag, ag, ag, err == nil, err
 	}
@@ -1079,8 +1390,7 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 	if writable == nil {
 		scanSource = pixels
 	}
-	palette := make(color.Palette, 0, 16)
-	indices := make(map[color.NRGBA]uint8, 16)
+	var palTab pngPaletteTable
 	gray, opaque := true, true
 	levels := (1 << uint(4+options.ImageQuality()*4/100)) - 1
 	quant := func(v uint8) uint8 { return uint8(((int(v)*levels + 127) / 255) * 255 / levels) }
@@ -1111,14 +1421,11 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 			lastColor, hasLast = c, true
 			gray = gray && c.R == c.G && c.G == c.B
 			opaque = opaque && c.A == 255
-			if len(palette) <= 256 {
-				if _, ok := indices[c]; !ok {
-					indices[c] = uint8(len(palette))
-					palette = append(palette, c)
-				}
+			if palTab.count <= 256 {
+				palTab.add(c)
 			}
 		}
-		if reused && options.Mode != CompressionLossy && !gray && len(palette) > 256 {
+		if reused && options.Mode != CompressionLossy && !gray && palTab.count > 256 {
 			if !opaque {
 				break
 			}
@@ -1136,22 +1443,13 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 				return nil, err
 			}
 			row := writable.Pix[writable.PixOffset(b.Min.X, y):][:rowBytes]
-			i := 0
-			for ; i+16 <= rowBytes; i += 16 {
-				if row[i+3]&row[i+7]&row[i+11]&row[i+15] != 255 {
-					opaque = false
-					break
-				}
-			}
-			for ; i < rowBytes && opaque; i += 4 {
-				if row[i+3] != 255 {
-					opaque = false
-				}
+			if !rgbaRowAllOpaque(row) {
+				opaque = false
 			}
 		}
 	}
-	if allowColor && len(palette) <= 256 {
-		p, err := buildStandardPaletted(ctx, pixels, palette, indices)
+	if allowColor && palTab.count <= 256 {
+		p, err := buildStandardPaletted(ctx, pixels, palTab.buildPalette(), &palTab)
 		if err != nil {
 			return nil, err
 		}
@@ -1168,8 +1466,8 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 	}
 	if allowGray && gray && opaque {
 		depth := 1
-		for _, entry := range palette {
-			value := entry.(color.NRGBA).R
+		for i := range palTab.count {
+			value := palTab.colors[i].R
 			if value%17 != 0 {
 				depth = 8
 				break
@@ -1236,9 +1534,9 @@ func normalizePalettedPNG(src *image.Paletted) *image.Paletted {
 }
 
 // buildStandardPaletted 构造标准*image.Paletted以命中image/png零分配快路径，原始调色板满足条件时零像素拷贝复用
-// 入参: ctx 取消上下文, src 源图像, palette 颜色表, indices 颜色到索引映射
+// 入参: ctx 取消上下文, src 源图像, palette 颜色表, indices 栈上颜色索引表
 // 返回: *image.Paletted 标准索引图像, error 取消错误
-func buildStandardPaletted(ctx context.Context, src image.Image, palette color.Palette, indices map[color.NRGBA]uint8) (*image.Paletted, error) {
+func buildStandardPaletted(ctx context.Context, src image.Image, palette color.Palette, indices *pngPaletteTable) (*image.Paletted, error) {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if pal, ok := src.(*image.Paletted); ok && len(pal.Palette) == len(palette) && len(pal.Palette) <= 256 {
@@ -1280,7 +1578,7 @@ func buildStandardPaletted(ctx context.Context, src image.Image, palette color.P
 					dstRow[x] = lastIdx
 					continue
 				}
-				idx := indices[c]
+				idx, _ := indices.lookup(c)
 				lastColor, lastIdx, hasLast = c, idx, true
 				dstRow[x] = idx
 			}
@@ -1311,7 +1609,7 @@ func buildStandardPaletted(ctx context.Context, src image.Image, palette color.P
 					dstRow[x] = lastIdx
 					continue
 				}
-				idx := indices[c]
+				idx, _ := indices.lookup(c)
 				lastColor, lastIdx, hasLast = c, idx, true
 				dstRow[x] = idx
 			}
@@ -1319,12 +1617,12 @@ func buildStandardPaletted(ctx context.Context, src image.Image, palette color.P
 	case *image.Paletted:
 		if len(s.Palette) <= 256 {
 			var remap [256]uint8
-			zeroIdx := indices[color.NRGBA{}]
+			zeroIdx, _ := indices.lookup(color.NRGBA{})
 			for i := range remap {
 				remap[i] = zeroIdx
 			}
 			for i, entry := range s.Palette {
-				remap[i] = indices[palEntryNRGBA(entry)]
+				remap[i], _ = indices.lookup(palEntryNRGBA(entry))
 			}
 			for y := 0; y < h; y++ {
 				if err := ctx.Err(); err != nil {
@@ -1349,7 +1647,7 @@ func buildStandardPaletted(ctx context.Context, src image.Image, palette color.P
 					dstRow[x] = lastIdx
 					continue
 				}
-				idx := indices[c]
+				idx, _ := indices.lookup(c)
 				lastColor, lastIdx, hasLast = c, idx, true
 				dstRow[x] = idx
 			}
@@ -1358,7 +1656,7 @@ func buildStandardPaletted(ctx context.Context, src image.Image, palette color.P
 		var remap [256]uint8
 		for i := range 256 {
 			v := uint8(i)
-			if idx, ok := indices[color.NRGBA{R: v, G: v, B: v, A: 255}]; ok {
+			if idx, ok := indices.lookup(color.NRGBA{R: v, G: v, B: v, A: 255}); ok {
 				remap[i] = idx
 			}
 		}
@@ -1384,7 +1682,7 @@ func buildStandardPaletted(ctx context.Context, src image.Image, palette color.P
 					dstRow[x] = lastIdx
 					continue
 				}
-				idx := indices[c]
+				idx, _ := indices.lookup(c)
 				lastColor, lastIdx, hasLast = c, idx, true
 				dstRow[x] = idx
 			}
@@ -4500,6 +4798,63 @@ func writePNGChunk(w io.Writer, kind string, data ...[]byte) error {
 // 返回: []byte 优化数据, error 编码错误
 func OptimizeJPEG(ctx context.Context, data []byte) ([]byte, error) {
 	return baseimage.OptimizeJPEG(ctx, data)
+}
+
+// add 向栈上开放定址调色板表登记颜色，超过256种时置溢出标记并跳过后续插入
+// 入参: c 8位非预乘颜色
+func (t *pngPaletteTable) add(c color.NRGBA) {
+	if t.count > 256 {
+		return
+	}
+	key := packNRGBA(c)
+	slot := (key * 2654435761) >> 23
+	for {
+		v := t.vals[slot]
+		if v == 0 {
+			if t.count == 256 {
+				t.count = 257
+				return
+			}
+			idx := t.count
+			t.keys[slot] = key
+			t.vals[slot] = uint16(idx + 1)
+			t.colors[idx] = c
+			t.count++
+			return
+		}
+		if t.keys[slot] == key {
+			return
+		}
+		slot = (slot + 1) & 511
+	}
+}
+
+// lookup 在栈上开放定址表中查询颜色对应的调色板索引
+// 入参: c 8位非预乘颜色
+// 返回: uint8 调色板索引, bool 是否命中
+func (t *pngPaletteTable) lookup(c color.NRGBA) (uint8, bool) {
+	key := packNRGBA(c)
+	slot := (key * 2654435761) >> 23
+	for {
+		v := t.vals[slot]
+		if v == 0 {
+			return 0, false
+		}
+		if t.keys[slot] == key {
+			return uint8(v - 1), true
+		}
+		slot = (slot + 1) & 511
+	}
+}
+
+// buildPalette 从栈上调色板表构造标准color.Palette切片
+// 返回: color.Palette 颜色表
+func (t *pngPaletteTable) buildPalette() color.Palette {
+	p := make(color.Palette, t.count)
+	for i := range t.count {
+		p[i] = t.colors[i]
+	}
+	return p
 }
 
 // Get 优先复用本次优化的编码缓冲，未命中且图像宽度符合上限时从全局池获取

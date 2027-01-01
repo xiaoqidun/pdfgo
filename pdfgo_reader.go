@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -171,11 +172,11 @@ type objectStream struct {
 	bytes       int64
 }
 
-// xrefEntry 保存交叉引用类型、文件偏移或对象流索引，纯值无指针以规避GC扫描
+// xrefEntry 保存交叉引用类型、文件偏移或对象流索引，紧凑16字节纯值无指针以规避GC扫描
 type xrefEntry struct {
 	position   int64
-	generation int64
-	kind       int64
+	generation uint32
+	kind       uint8
 	present    bool
 }
 
@@ -1202,13 +1203,13 @@ func (r *Reader) readObject(ref Reference, embedded bool, cacheResult bool) (Obj
 				return nil, err
 			}
 		}
-		if recovered, exists := index[ref.Number]; exists && recovered.generation == ref.Generation && recovered.kind == 1 {
+		if recovered, exists := index[ref.Number]; exists && int64(recovered.generation) == ref.Generation && recovered.kind == 1 {
 			entry, ok = recovered, true
 			r.setXrefEntry(ref.Number, entry)
 			r.warning(Diagnostic{Offset: entry.position, Message: fmt.Sprintf("missing cross-reference entry recovered for object %d %d", ref.Number, ref.Generation)})
 		}
 	}
-	if !ok || entry.kind == 0 || (entry.kind == 1 && entry.generation != ref.Generation) || (entry.kind == 2 && ref.Generation != 0) {
+	if !ok || entry.kind == 0 || (entry.kind == 1 && int64(entry.generation) != ref.Generation) || (entry.kind == 2 && ref.Generation != 0) {
 		return nil, nil
 	}
 	if cacheResult && r.shared != nil && entry.kind == 1 && len(r.loading) == 0 && r.warning == nil {
@@ -1250,7 +1251,7 @@ func (r *Reader) loadObjectUncached(ref Reference, entry xrefEntry, useEmbedded 
 			if found {
 				actual, value, err = r.indirect(position)
 				if err == nil && actual == ref {
-					r.setXrefEntry(ref.Number, xrefEntry{kind: 1, position: position, generation: ref.Generation})
+					r.setXrefEntry(ref.Number, xrefEntry{kind: 1, position: position, generation: uint32(ref.Generation)})
 					r.warning(Diagnostic{Offset: position, Message: fmt.Sprintf("nearby cross-reference offset recovered for object %d %d", ref.Number, ref.Generation)})
 				} else if err == nil {
 					err = fmt.Errorf("recovered cross-reference object mismatch")
@@ -1262,7 +1263,7 @@ func (r *Reader) loadObjectUncached(ref Reference, entry xrefEntry, useEmbedded 
 			if scanErr != nil && !readerStructuralError(scanErr) {
 				return nil, scanErr
 			}
-			if recovered, ok := index[ref.Number]; ok && recovered.kind == 1 && recovered.generation == ref.Generation && recovered.position != entry.position {
+			if recovered, ok := index[ref.Number]; ok && recovered.kind == 1 && int64(recovered.generation) == ref.Generation && recovered.position != entry.position {
 				actual, value, err = r.indirect(recovered.position)
 				if err == nil && actual != ref {
 					err = fmt.Errorf("recovered cross-reference object mismatch")
@@ -1705,7 +1706,7 @@ func (r *Reader) scanCrossReferences() (map[int64]xrefEntry, Dictionary, error) 
 		} else if !exists {
 			generations[ref.Number] = ref.Generation
 		}
-		index[ref.Number] = xrefEntry{kind: 1, position: start, generation: ref.Generation}
+		index[ref.Number] = xrefEntry{kind: 1, position: start, generation: uint32(ref.Generation)}
 		if dict, ok := object.(Dictionary); ok {
 			if dict["Type"] == Name("ObjStm") {
 				hasObjectStreams = true
@@ -1793,7 +1794,7 @@ func (r *Reader) scanCrossReferences() (map[int64]xrefEntry, Dictionary, error) 
 	}
 	if root, ok := trailer["Root"].(Reference); ok && root.Number == catalog.Number && root.Generation != catalog.Generation && generations[root.Number] == catalog.Generation {
 		entry := index[root.Number]
-		if entry.kind == 1 && entry.generation == catalog.Generation {
+		if entry.kind == 1 && int64(entry.generation) == catalog.Generation {
 			trailer["Root"] = catalog
 			r.warning(Diagnostic{Offset: entry.position, Message: fmt.Sprintf("stale catalog generation %d recovered as %d from unique object %d", root.Generation, catalog.Generation, catalog.Number)})
 		}
@@ -1824,7 +1825,7 @@ func (r *Reader) rebuildCompressedEntries(index map[int64]xrefEntry, trailer Dic
 	seen := map[Reference]bool{}
 	for _, ref := range containers {
 		entry := index[ref.Number]
-		if entry.kind != 1 || entry.generation != ref.Generation || seen[ref] {
+		if entry.kind != 1 || int64(entry.generation) != ref.Generation || seen[ref] {
 			continue
 		}
 		seen[ref] = true
@@ -1849,7 +1850,7 @@ func (r *Reader) rebuildCompressedEntries(index map[int64]xrefEntry, trailer Dic
 			if _, exists := candidates[id]; exists {
 				return fmt.Errorf("ambiguous recovered compressed object %d", id)
 			}
-			candidates[id] = xrefEntry{kind: 2, position: ref.Number, generation: int64(i)}
+			candidates[id] = xrefEntry{kind: 2, position: ref.Number, generation: uint32(i)}
 		}
 		local.cache.delete(ref)
 	}
@@ -2271,13 +2272,13 @@ func (r *Reader) streamExtent(start, length int64, ref Reference) (int64, int64,
 	var expected Reference
 	nextPosition := int64(1<<63 - 1)
 	xref := r.xrefTableView()
-	if entry, ok := xref.get(ref.Number); ok && entry.kind == 1 && entry.generation == ref.Generation {
+	if entry, ok := xref.get(ref.Number); ok && entry.kind == 1 && int64(entry.generation) == ref.Generation {
 		base = entry.position
 	}
 	xref.forEach(func(number int64, entry xrefEntry) bool {
 		if entry.kind == 1 && entry.position > base && entry.position < nextPosition {
 			nextPosition = entry.position
-			expected = Reference{number, entry.generation}
+			expected = Reference{number, int64(entry.generation)}
 		}
 		return true
 	})
@@ -2466,7 +2467,7 @@ func (r *Reader) applyXrefBase(base int64, trailer Dictionary, entries *xrefTabl
 		p := objectParser{data: data}
 		id, e1 := strconv.ParseInt(p.token(), 10, 64)
 		generation, e2 := strconv.ParseInt(p.token(), 10, 64)
-		if e1 != nil || e2 != nil || id != number || generation != entry.generation || p.token() != "obj" {
+		if e1 != nil || e2 != nil || id != number || generation != int64(entry.generation) || p.token() != "obj" {
 			checkErr = fmt.Errorf("inconsistent relative cross-reference object header")
 			return false
 		}
@@ -2777,7 +2778,7 @@ func (r *Reader) classicXref(p *objectParser, limit int64) (Dictionary, *xrefTab
 					}
 				}
 			}
-			kind := int64(0)
+			kind := uint8(0)
 			if state == 'n' {
 				kind = 1
 			}
@@ -2786,9 +2787,9 @@ func (r *Reader) classicXref(p *objectParser, limit int64) (Dictionary, *xrefTab
 				if entries.dense[id].present {
 					return nil, nil, p.fail("overlapping cross-reference subsections")
 				}
-				entries.dense[id] = xrefEntry{kind: kind, position: position, generation: generation, present: true}
+				entries.dense[id] = xrefEntry{kind: kind, position: position, generation: uint32(generation), present: true}
 				entries.count++
-			} else if !entries.setNew(id, xrefEntry{kind: kind, position: position, generation: generation}, denseLimit) {
+			} else if !entries.setNew(id, xrefEntry{kind: kind, position: position, generation: uint32(generation)}, denseLimit) {
 				return nil, nil, p.fail("overlapping cross-reference subsections")
 			}
 		}
@@ -2870,6 +2871,7 @@ func (r *Reader) readXrefStream(offset int64, limit int64) (Dictionary, *xrefTab
 		entries.dense = make([]xrefEntry, int(denseLen))
 	}
 	w0, w1, w2 := w[0], w[1], w[2]
+	fastSpec := w0 == 1 && (w1 == 2 || w1 == 3 || w1 == 4) && w2 <= 2
 	pos := 0
 	for i := 0; i < len(index); i += 2 {
 		first := index[i].(Integer)
@@ -2883,8 +2885,46 @@ func (r *Reader) readXrefStream(offset int64, limit int64) (Dictionary, *xrefTab
 			}
 			r.warning(Diagnostic{Offset: offset, Message: "cross-reference Index exceeds Size; complete entries retained"})
 		}
+		if fastSpec {
+			dense := entries.dense
+			denseN := int64(len(dense))
+			for j := Integer(0); j < count; j++ {
+				kind := data[pos]
+				if kind > 2 {
+					kind = 0
+				}
+				var position int64
+				switch w1 {
+				case 2:
+					position = int64(uint64(data[pos+1])<<8 | uint64(data[pos+2]))
+				case 3:
+					position = int64(uint64(data[pos+1])<<16 | uint64(data[pos+2])<<8 | uint64(data[pos+3]))
+				default:
+					position = int64(binary.BigEndian.Uint32(data[pos+1:]))
+				}
+				var generation uint32
+				switch w2 {
+				case 1:
+					generation = uint32(data[pos+1+w1])
+				case 2:
+					generation = uint32(data[pos+1+w1])<<8 | uint32(data[pos+2+w1])
+				}
+				pos += stride
+				id := int64(first + j)
+				if id >= 0 && id < denseN {
+					if dense[id].present {
+						return nil, nil, fmt.Errorf("overlapping cross-reference index")
+					}
+					dense[id] = xrefEntry{kind: kind, position: position, generation: generation, present: true}
+					entries.count++
+				} else if !entries.setNew(id, xrefEntry{kind: kind, position: position, generation: generation}, denseLimit) {
+					return nil, nil, fmt.Errorf("overlapping cross-reference index")
+				}
+			}
+			continue
+		}
 		for j := Integer(0); j < count; j++ {
-			kind := int64(1)
+			kind := uint8(1)
 			if w0 > 0 {
 				var v uint64
 				for range w0 {
@@ -2894,7 +2934,11 @@ func (r *Reader) readXrefStream(offset int64, limit int64) (Dictionary, *xrefTab
 				if v > 1<<63-1 {
 					return nil, nil, fmt.Errorf("cross-reference field overflow")
 				}
-				kind = int64(v)
+				if v > 2 {
+					kind = 0
+				} else {
+					kind = uint8(v)
+				}
 			}
 			var position int64
 			if w1 > 0 {
@@ -2908,7 +2952,7 @@ func (r *Reader) readXrefStream(offset int64, limit int64) (Dictionary, *xrefTab
 				}
 				position = int64(v)
 			}
-			var generation int64
+			var generation uint32
 			if w2 > 0 {
 				var v uint64
 				for range w2 {
@@ -2918,10 +2962,11 @@ func (r *Reader) readXrefStream(offset int64, limit int64) (Dictionary, *xrefTab
 				if v > 1<<63-1 {
 					return nil, nil, fmt.Errorf("cross-reference field overflow")
 				}
-				generation = int64(v)
-			}
-			if kind > 2 {
-				kind = 0
+				if v > math.MaxUint32 {
+					generation = math.MaxUint32
+				} else {
+					generation = uint32(v)
+				}
 			}
 			id := int64(first + j)
 			if id >= 0 && id < int64(len(entries.dense)) {
@@ -3125,7 +3170,7 @@ func (r *Reader) compressedObject(ref Reference, entry xrefEntry) (Object, error
 	if !ok || containerEntry.kind != 1 {
 		return nil, fmt.Errorf("invalid object stream reference")
 	}
-	container := Reference{entry.position, containerEntry.generation}
+	container := Reference{entry.position, int64(containerEntry.generation)}
 	var stream *objectStream
 	if r.shared != nil {
 		key := objStmKey{ref: container, lenient: r.warning != nil}
@@ -3186,7 +3231,7 @@ func (r *Reader) compressedObject(ref Reference, entry xrefEntry) (Object, error
 			clear(r.objectStreams[kept:])
 		}
 	}
-	index := entry.generation
+	index := int64(entry.generation)
 	if index < 0 || index >= int64(len(stream.ids)) || stream.ids[index] != ref.Number {
 		if r.warning == nil {
 			return nil, fmt.Errorf("object stream index mismatch")
@@ -3259,9 +3304,12 @@ func (r *Reader) readObjectStreamLimit(ref Reference, limit int64) (*objectStrea
 	}
 	pooled, data, err := stream.decodePooledWithHint(context.Background(), r, r.warning, limit, 0, 0)
 	if err != nil {
+		releaseStreamBuffer(pooled)
 		return nil, err
 	}
-	defer releaseStreamBuffer(pooled)
+	defer func() {
+		releaseStreamBuffer(pooled)
+	}()
 	if first > int64(len(data)) || count > (first+1)/4 {
 		return nil, fmt.Errorf("invalid object stream dimensions")
 	}
@@ -3273,7 +3321,54 @@ func (r *Reader) readObjectStreamLimit(ref Reference, limit int64) (*objectStrea
 	} else if maxBytes, _ := effectiveStreamLimits(r, stream); maxBytes > 0 && count > max(maxBytes, int64(objectStreamCacheLimit))/64 {
 		return nil, fmt.Errorf("%w: object stream index limit exceeded", ErrStreamLimitExceeded)
 	}
-	p := objectParser{data: data[:first]}
+	hdr := data[:first]
+	hdrLen := len(hdr)
+	pos := 0
+	scanNonNegInt := func() (int64, bool) {
+		for pos < hdrLen {
+			b := hdr[pos]
+			if pdfCharTable[b]&pdfCharSpace != 0 {
+				pos++
+			} else if b == '%' {
+				for pos < hdrLen && hdr[pos] != '\r' && hdr[pos] != '\n' {
+					pos++
+				}
+			} else {
+				break
+			}
+		}
+		if pos >= hdrLen {
+			return 0, false
+		}
+		if hdr[pos] == '+' {
+			pos++
+			if pos >= hdrLen {
+				return 0, false
+			}
+		}
+		start := pos
+		var val uint64
+		for pos < hdrLen {
+			b := hdr[pos]
+			if pdfCharTable[b]&pdfCharDigit != 0 {
+				d := uint64(b - '0')
+				if val > (math.MaxInt64-d)/10 {
+					return 0, false
+				}
+				val = val*10 + d
+				pos++
+				continue
+			}
+			if pdfCharTable[b]&pdfCharDelim == 0 {
+				return 0, false
+			}
+			break
+		}
+		if pos == start {
+			return 0, false
+		}
+		return int64(val), true
+	}
 	initial := int(min(count, int64(4096)))
 	ids := make([]int64, 0, initial)
 	offsets := make([]int64, 0, initial+1)
@@ -3281,9 +3376,9 @@ func (r *Reader) readObjectStreamLimit(ref Reference, limit int64) (*objectStrea
 	prevID := int64(0)
 	ordered := true
 	for i := int64(0); i < count; i++ {
-		id, ok1 := p.parseNonNegIntToken()
-		off, ok2 := p.parseNonNegIntToken()
-		if !ok1 || !ok2 || id <= 0 || off < 0 || off > int64(len(data))-first || (i > 0 && off <= offsets[i-1]) {
+		id, ok1 := scanNonNegInt()
+		off, ok2 := scanNonNegInt()
+		if !ok1 || !ok2 || id <= 0 || off < 0 || off > bodyLen || (i > 0 && off <= offsets[i-1]) {
 			return nil, fmt.Errorf("invalid object stream index")
 		}
 		if ordered {
@@ -3309,14 +3404,35 @@ func (r *Reader) readObjectStreamLimit(ref Reference, limit int64) (*objectStrea
 		ids = append(ids, id)
 		offsets = append(offsets, off)
 	}
-	p.skipSpace()
-	if p.pos != len(p.data) {
+	for pos < hdrLen {
+		b := hdr[pos]
+		if pdfCharTable[b]&pdfCharSpace != 0 {
+			pos++
+		} else if b == '%' {
+			for pos < hdrLen && hdr[pos] != '\r' && hdr[pos] != '\n' {
+				pos++
+			}
+		} else {
+			break
+		}
+	}
+	if pos != hdrLen {
 		return nil, fmt.Errorf("object stream index mismatch")
 	}
 	offsets = append(offsets, bodyLen)
-	body := make([]byte, bodyLen)
-	copy(body, data[first:])
-	return &objectStream{reference: ref, data: body, ids: ids, offsets: offsets, bytes: int64(cap(body)) + 8*(count*2+1)}, nil
+	var body []byte
+	var bodyCap int64
+	if pooled != nil && int64(cap(data)) <= bodyLen+bodyLen/4+4096 {
+		body = data[first:len(data):len(data)]
+		bodyCap = int64(cap(data))
+		pooled.data = nil
+		pooled = nil
+	} else {
+		body = make([]byte, bodyLen)
+		copy(body, data[first:])
+		bodyCap = int64(cap(body))
+	}
+	return &objectStream{reference: ref, data: body, ids: ids, offsets: offsets, bytes: bodyCap + 8*(count*2+1)}, nil
 }
 
 // get 查询指定对象编号的交叉引用条目

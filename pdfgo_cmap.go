@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -595,10 +595,15 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 					}
 					totalBytes += extra
 				}
-				if _, exists := target[string(first)]; !exists && uint64(len(target)) >= maxCMapEntries {
+				var key string
+				if len(first) == 1 {
+					key = singleByteCodeStrings[first[0]]
+				} else {
+					key = string(first)
+				}
+				if _, exists := target[key]; !exists && uint64(len(target)) >= maxCMapEntries {
 					return fmt.Errorf("%w: unicode cmap entry limit exceeded", ErrStreamLimitExceeded)
 				}
-				key := string(first)
 				target[key] = value
 				if trackLocal {
 					if localWritten == nil {
@@ -751,17 +756,22 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 						}
 						totalBytes += extra
 					}
-					var raw [4]byte
-					keyBytes := raw[:len(first)]
-					v := code
-					for n := len(keyBytes) - 1; n >= 0; n-- {
-						keyBytes[n] = byte(v)
-						v >>= 8
+					var key string
+					if len(first) == 1 {
+						key = singleByteCodeStrings[byte(code)]
+					} else {
+						var raw [4]byte
+						keyBytes := raw[:len(first)]
+						v := code
+						for n := len(keyBytes) - 1; n >= 0; n-- {
+							keyBytes[n] = byte(v)
+							v >>= 8
+						}
+						key = string(keyBytes)
 					}
-					if _, exists := target[string(keyBytes)]; !exists && uint64(len(target)) >= maxCMapEntries {
+					if _, exists := target[key]; !exists && uint64(len(target)) >= maxCMapEntries {
 						return fmt.Errorf("%w: unicode cmap entry limit exceeded", ErrStreamLimitExceeded)
 					}
-					key := string(keyBytes)
 					target[key] = value
 					if trackLocal {
 						if localWritten == nil {
@@ -1709,6 +1719,202 @@ func expandCompactToUnicodeMap(c1, c2 *compactUnicodeMap) UnicodeMap {
 	return out
 }
 
+// skipCMapObject 零分配跳过CMap头部与非映射区的名称、字符串、字典与数组对象，消除解析无关元数据时的堆分配
+// 入参: ctx 取消上下文, p 词法解析器
+// 返回: error 语法或取消错误
+func skipCMapObject(ctx context.Context, p *objectParser) error {
+	p.skipSpace()
+	if p.pos >= len(p.data) {
+		return p.fail("unexpected end of object")
+	}
+	if p.depth >= 256 {
+		return p.fail("object nesting limit exceeded")
+	}
+	switch p.data[p.pos] {
+	case '/':
+		p.pos++
+		for p.pos < len(p.data) && !isDelimiter(p.data[p.pos]) {
+			p.pos++
+		}
+		return nil
+	case '(':
+		p.pos++
+		nest := 1
+		for p.pos < len(p.data) && nest > 0 {
+			b := p.data[p.pos]
+			p.pos++
+			if b == '\\' {
+				if p.pos < len(p.data) {
+					p.pos++
+				}
+			} else if b == '(' {
+				nest++
+			} else if b == ')' {
+				nest--
+			}
+		}
+		if nest != 0 {
+			return p.fail("unterminated literal string")
+		}
+		return nil
+	case '<':
+		if p.pos+1 < len(p.data) && p.data[p.pos+1] == '<' {
+			p.pos += 2
+			p.depth++
+			for steps := 0; ; steps++ {
+				if ctx != nil && steps&255 == 255 {
+					if err := ctx.Err(); err != nil {
+						p.depth--
+						return err
+					}
+				}
+				p.skipSpace()
+				if p.pos+1 < len(p.data) && p.data[p.pos] == '>' && p.data[p.pos+1] == '>' {
+					p.pos += 2
+					p.depth--
+					return nil
+				}
+				if p.pos >= len(p.data) {
+					p.depth--
+					return p.fail("unterminated dictionary")
+				}
+				if err := skipCMapObject(ctx, p); err != nil {
+					p.depth--
+					return err
+				}
+			}
+		}
+		p.pos++
+		for p.pos < len(p.data) && p.data[p.pos] != '>' {
+			p.pos++
+		}
+		if p.pos >= len(p.data) {
+			return p.fail("unterminated hex string")
+		}
+		p.pos++
+		return nil
+	case '[':
+		p.pos++
+		p.depth++
+		for steps := 0; ; steps++ {
+			if ctx != nil && steps&255 == 255 {
+				if err := ctx.Err(); err != nil {
+					p.depth--
+					return err
+				}
+			}
+			p.skipSpace()
+			if p.pos < len(p.data) && p.data[p.pos] == ']' {
+				p.pos++
+				p.depth--
+				return nil
+			}
+			if p.pos >= len(p.data) {
+				p.depth--
+				return p.fail("unterminated array")
+			}
+			if err := skipCMapObject(ctx, p); err != nil {
+				p.depth--
+				return err
+			}
+		}
+	default:
+		tok := p.tokenBytes()
+		if len(tok) == 0 {
+			p.pos++
+		}
+		return nil
+	}
+}
+
+// readCompactHexBuf 零堆分配将<hex>解码入调用方固定栈数组并返回解码字节长度，未命中时保持解析位置不变
+// 入参: p 词法解析器, dst 固定16字节栈缓冲指针
+// 返回: int 解码字节数, bool 是否命中快路径
+func readCompactHexBuf(p *objectParser, dst *[16]byte) (int, bool) {
+	data := p.data
+	n := len(data)
+	pos := p.pos
+	for pos < n {
+		b := data[pos]
+		if pdfCharTable[b]&pdfCharSpace != 0 {
+			pos++
+		} else if b == '%' {
+			for pos < n && data[pos] != '\r' && data[pos] != '\n' {
+				pos++
+			}
+		} else {
+			break
+		}
+	}
+	if pos >= n || data[pos] != '<' {
+		p.pos = pos
+		return 0, false
+	}
+	if pos+5 < n && data[pos+5] == '>' {
+		h0, h1, h2, h3 := hexNibbleTable[data[pos+1]], hexNibbleTable[data[pos+2]], hexNibbleTable[data[pos+3]], hexNibbleTable[data[pos+4]]
+		if (h0|h1|h2|h3) >= 0 {
+			dst[0] = byte(h0<<4 | h1)
+			dst[1] = byte(h2<<4 | h3)
+			p.pos = pos + 6
+			return 2, true
+		}
+	}
+	if pos+3 < n && data[pos+3] == '>' {
+		h0, h1 := hexNibbleTable[data[pos+1]], hexNibbleTable[data[pos+2]]
+		if (h0|h1) >= 0 {
+			dst[0] = byte(h0<<4 | h1)
+			p.pos = pos + 4
+			return 1, true
+		}
+	}
+	if pos+1 < n && data[pos+1] == '<' {
+		p.pos = pos
+		return 0, false
+	}
+	cur := pos + 1
+	outLen := 0
+	var high byte
+	hasHigh := false
+	for cur < n {
+		b := data[cur]
+		cur++
+		if b == '>' {
+			if hasHigh {
+				if outLen >= len(dst) {
+					p.pos = pos
+					return 0, false
+				}
+				dst[outLen] = high << 4
+				outLen++
+			}
+			p.pos = cur
+			return outLen, true
+		}
+		if pdfCharTable[b]&pdfCharSpace != 0 {
+			continue
+		}
+		nib := hexNibbleTable[b]
+		if nib < 0 {
+			p.pos = pos
+			return 0, false
+		}
+		if !hasHigh {
+			high = byte(nib)
+			hasHigh = true
+		} else {
+			if outLen >= len(dst) {
+				p.pos = pos
+				return 0, false
+			}
+			dst[outLen] = high<<4 | byte(nib)
+			outLen++
+			hasHigh = false
+		}
+	}
+	p.pos = pos
+	return 0, false
+}
+
 // parseCompactToUnicodeFast 将1至2字节内嵌ToUnicode CMap直接编译入零指针compactUnicodeMap，零map分配并严格执行条目与字节上限
 // 入参: ctx 取消上下文, data 原始ToUnicode CMap字节
 // 返回: *compactUnicodeMap 1字节紧凑表, *compactUnicodeMap 2字节紧凑表, bool 是否命中快路径, error 超限、格式或取消错误
@@ -1738,7 +1944,7 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 			return c1, c2, true, nil
 		}
 		if ch := p.data[p.pos]; ch == '/' || ch == '(' || ch == '<' || ch == '[' {
-			if _, err := p.objectContext(ctx); err != nil {
+			if err := skipCMapObject(ctx, &p); err != nil {
 				return nil, nil, false, err
 			}
 			prevBytes = nil
@@ -1772,8 +1978,8 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 				}
 			}
 			var rawFrom []byte
-			if raw, ok := readCompactHex(&p, hexBuf1[:]); ok {
-				rawFrom = raw
+			if n, ok := readCompactHexBuf(&p, &hexBuf1); ok {
+				rawFrom = hexBuf1[:n]
 			} else {
 				fromObj, err := p.objectContext(ctx)
 				if err != nil {
@@ -1800,8 +2006,8 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 			}
 			if !isRange {
 				var rawTo []byte
-				if raw, ok := readCompactHex(&p, hexBuf2[:]); ok {
-					rawTo = raw
+				if n, ok := readCompactHexBuf(&p, &hexBuf2); ok {
+					rawTo = hexBuf2[:n]
 				} else {
 					toObj, err := p.objectContext(ctx)
 					if err != nil {
@@ -1851,8 +2057,8 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 				continue
 			}
 			var rawLast []byte
-			if raw, ok := readCompactHex(&p, hexBuf3[:]); ok {
-				rawLast = raw
+			if n, ok := readCompactHexBuf(&p, &hexBuf3); ok {
+				rawLast = hexBuf3[:n]
 			} else {
 				lastObj, err := p.objectContext(ctx)
 				if err != nil {
@@ -1906,8 +2112,8 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 						return nil, nil, false, nil
 					}
 					var elem []byte
-					if raw, ok := readCompactHex(&p, hexBuf2[:]); ok {
-						elem = raw
+					if n, ok := readCompactHexBuf(&p, &hexBuf2); ok {
+						elem = hexBuf2[:n]
 					} else {
 						elemObj, err := p.objectContext(ctx)
 						if err != nil {
@@ -1959,8 +2165,8 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 				continue
 			}
 			var rawTo []byte
-			if raw, ok := readCompactHex(&p, hexBuf2[:]); ok {
-				rawTo = raw
+			if n, ok := readCompactHexBuf(&p, &hexBuf2); ok {
+				rawTo = hexBuf2[:n]
 			} else {
 				toObj, err := p.objectContext(ctx)
 				if err != nil {
@@ -1975,7 +2181,18 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 			if len(rawTo) > maxCMapTargetBytes {
 				return nil, nil, false, fmt.Errorf("%w: unicode cmap value limit exceeded", ErrStreamLimitExceeded)
 			}
-			if len(rawTo) == 2 {
+			if len(rawTo) == 1 {
+				base := uint32(rawTo[0])
+				if base+uint32(span)-1 <= 0xFF {
+					perEntry := uint64(codeLen) + 2
+					if span > (maxCMapTotalBytes-totalBytes)/perEntry {
+						return nil, nil, false, nil
+					}
+					totalBytes += span * perEntry
+					targetBuilder.addRange(a, end, rune(base))
+					continue
+				}
+			} else if len(rawTo) == 2 {
 				base := uint32(rawTo[0])<<8 | uint32(rawTo[1])
 				lastCode := base + uint32(span) - 1
 				if lastCode <= 0xFFFF && (lastCode < 0xD800 || base > 0xDFFF) {

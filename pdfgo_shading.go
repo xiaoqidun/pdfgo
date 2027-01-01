@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -653,29 +653,14 @@ func meshInterpolate(weights [4]float64, colors [4][]float64, out []float64) {
 	}
 }
 
-// calculatorProgramBytes 估算已编译计算器函数指令树与条件分支的实际堆内存占用
+// calculatorProgramBytes 按每条指令保守权重估算已编译计算器函数占用的预算字节数
 // 入参: f 已编译计算器函数
 // 返回: int64 估算字节数
 func calculatorProgramBytes(f *calculatorFunction) int64 {
 	if f == nil {
 		return 0
 	}
-	size := int64(64)
-	pending := [][]calculatorInstruction{f.program}
-	for len(pending) > 0 {
-		last := len(pending) - 1
-		instructions := pending[last]
-		pending = pending[:last]
-		size += int64(cap(instructions)) * 64
-		for i := range instructions {
-			size += int64(len(instructions[i].op))
-			if cap(instructions[i].branches) > 0 {
-				size += int64(cap(instructions[i].branches)) * 24
-				pending = append(pending, instructions[i].branches...)
-			}
-		}
-	}
-	return size
+	return 64 + int64(cap(f.program))*64
 }
 
 // coordinateFunctionBytes 估算二维函数及其去重分量的采样与计算器内存占用
@@ -3596,7 +3581,10 @@ func (r *Reader) readGradientVectorNode(ctx context.Context, object Object, chan
 			return nil, err
 		}
 		f.bytes = 256 + progBytes + int64(channels)*64
-		evaluate = func(x float64, out []float64) error { return program.evaluate([]float64{x}, out) }
+		evaluate = func(x float64, out []float64) error {
+			in := [1]float64{x}
+			return program.evaluate(in[:], out)
+		}
 		if expressions, err := affineCalculator(data, 1, channels); err == nil {
 			output := make([]float64, channels)
 			if err := program.evaluate(domain[:1], output); err != nil {

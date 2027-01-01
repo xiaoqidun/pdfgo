@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -54,6 +54,9 @@ const (
 // pdfDigits200 预计算00..99两位十进制字符查找表以加速整数与定点小数直写
 const pdfDigits200 = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
 
+// batchPipelineFixedSlots 定义WriteStreamBatch复用槽位数组的固定容量上限
+const batchPipelineFixedSlots = 32
+
 // streamPDFHeader 为PDF 1.7标准文件头与二进制标记注释
 var streamPDFHeader = []byte("%PDF-1.7\n%\xE2\xE3\xCF\xD3\n")
 
@@ -102,8 +105,21 @@ var flateSliceWriterPool sync.Pool
 // sha256Pool 复用流内容去重计算使用的SHA-256哈希实例
 var sha256Pool sync.Pool
 
-// batchBufPool 复用WriteStreamBatch有界流水线各槽位的压缩输出缓冲
-var batchBufPool sync.Pool
+// batchPipelinePool 复用WriteStreamBatch定长槽位数组、压缩输出缓冲、许可通道与就绪信号
+var batchPipelinePool = sync.Pool{
+	New: func() any {
+		st := &batchPipelineState{
+			permits: make(chan struct{}, batchPipelineFixedSlots),
+		}
+		for i := range st.fixed {
+			st.fixed[i].readySig = make(chan struct{}, 1)
+		}
+		return st
+	},
+}
+
+// streamWriterBuffersPool 复用StreamWriter内部交叉引用与对象流临时缓冲，归还时截断超大分配
+var streamWriterBuffersPool sync.Pool
 
 // StreamWriterOptions 配置底层流式PDF写出器的页面树、压缩、加密与交叉引用格式
 type StreamWriterOptions struct {
@@ -127,6 +143,7 @@ type StreamBatchItem struct {
 // StreamWriter 提供支持平衡页面树、对象流分批压缩与预测器交叉引用流的PDF流式写出器，默认PDF 1.7（AES-256加密时输出PDF 2.0）
 type StreamWriter struct {
 	ctx            context.Context
+	outWriter      streamOutputWriter
 	out            *bufio.Writer
 	pos            int64
 	err            error
@@ -144,6 +161,7 @@ type StreamWriter struct {
 	pageCount      int
 	pageRefs       []Reference
 	pageParents    []Reference
+	rootNode       [1]streamPageTreeNode
 	pageTreeNodes  []streamPageTreeNode
 	objStmNums     []int
 	objStmOffsets  []int
@@ -153,12 +171,34 @@ type StreamWriter struct {
 	zlibBuf        sliceWriter
 	zlibWriter     *gfxgo.ZlibWriter
 	dedupStreams   map[[32]byte]Reference
+	bufs           *streamWriterBuffers
 }
 
-// batchSlot 保存WriteStreamBatch有界流水线中单个在飞流槽位的状态与复用缓冲
+// streamWriterBuffers 保存StreamWriter可跨实例复用的内部临时切片容器
+type streamWriterBuffers struct {
+	xref          []streamXRefEntry
+	objStmNums    []int
+	objStmOffsets []int
+	objStmHeader  []byte
+	objStmBody    []byte
+	scratchBuf    []byte
+	zlibBuf       []byte
+}
+
+// batchPipelineState 保存WriteStreamBatch有界流水线的定长槽位、许可信号量与原子游标状态
+type batchPipelineState struct {
+	fixed   [batchPipelineFixedSlots]batchSlot
+	slots   []batchSlot
+	permits chan struct{}
+	nextIdx atomic.Int64
+	stopped atomic.Bool
+}
+
+// batchSlot 保存WriteStreamBatch有界流水线中单个在飞流槽位的状态、复用缓冲与点对点就绪通道
 type batchSlot struct {
-	ready     chan struct{}
-	compBuf   *sliceWriter
+	state     atomic.Int64
+	readySig  chan struct{}
+	compBuf   sliceWriter
 	payload   []byte
 	useFlate  bool
 	encrypted bool
@@ -291,22 +331,48 @@ func NewStreamWriter(ctx context.Context, writer io.Writer, opts StreamWriterOpt
 		level = zlib.DefaultCompression
 	}
 	xrefCap := max(16, opts.PageCount*3+16)
-	xref := make([]streamXRefEntry, 1, xrefCap)
-	xref[0] = streamXRefEntry{kind: streamXRefFree, field2: 0, field3: 65535}
+	var bufs *streamWriterBuffers
+	if v := streamWriterBuffersPool.Get(); v != nil {
+		bufs = v.(*streamWriterBuffers)
+	} else {
+		bufs = &streamWriterBuffers{}
+	}
+	if cap(bufs.xref) < xrefCap {
+		bufs.xref = make([]streamXRefEntry, 1, xrefCap)
+	} else {
+		bufs.xref = bufs.xref[:1]
+	}
+	bufs.xref[0] = streamXRefEntry{kind: streamXRefFree, field2: 0, field3: 65535}
+	if cap(bufs.objStmNums) < streamObjStmBatchSize {
+		bufs.objStmNums = make([]int, 0, streamObjStmBatchSize)
+	} else {
+		bufs.objStmNums = bufs.objStmNums[:0]
+	}
+	if cap(bufs.objStmOffsets) < streamObjStmBatchSize {
+		bufs.objStmOffsets = make([]int, 0, streamObjStmBatchSize)
+	} else {
+		bufs.objStmOffsets = bufs.objStmOffsets[:0]
+	}
 	sw := &StreamWriter{
 		ctx:            ctx,
-		out:            acquireOutputBufioWriter(streamOutputWriter{ctx: ctx, writer: writer}),
+		outWriter:      streamOutputWriter{ctx: ctx, writer: writer},
 		compress:       compress,
 		compressLevel:  level,
 		legacyXRef:     opts.LegacyXRef,
 		enc:            enc,
-		xref:           xref,
+		xref:           bufs.xref,
 		pagesMediaBox:  opts.PagesMediaBox,
 		pagesResources: opts.PagesResources,
 		pageCount:      opts.PageCount,
-		objStmNums:     make([]int, 0, streamObjStmBatchSize),
-		objStmOffsets:  make([]int, 0, streamObjStmBatchSize),
+		objStmNums:     bufs.objStmNums,
+		objStmOffsets:  bufs.objStmOffsets,
+		objStmHeader:   bufs.objStmHeader[:0],
+		objStmBody:     bufs.objStmBody[:0],
+		scratchBuf:     bufs.scratchBuf[:0],
+		zlibBuf:        sliceWriter{buf: bufs.zlibBuf[:0]},
+		bufs:           bufs,
 	}
+	sw.out = acquireOutputBufioWriter(&sw.outWriter)
 	sw.catalogRef = sw.AllocRef()
 	sw.pagesRootRef = sw.AllocRef()
 	sw.initPageTree(opts.PageCount)
@@ -1115,144 +1181,205 @@ func (w *StreamWriter) WriteStreamBatch(items []StreamBatchItem, workers int) er
 		workers = len(items)
 	}
 	window := min(len(items), max(workers*2, 4))
-	slots := make([]batchSlot, window)
-	for i := range slots {
-		slots[i].ready = make(chan struct{}, 1)
+	st := batchPipelinePool.Get().(*batchPipelineState)
+	var slots []batchSlot
+	var permits chan struct{}
+	if window <= batchPipelineFixedSlots {
+		slots = st.fixed[:window]
+		permits = st.permits
+	} else {
+		if cap(st.slots) < window {
+			st.slots = make([]batchSlot, window)
+		}
+		slots = st.slots[:window]
+		for i := range slots {
+			if slots[i].readySig == nil {
+				slots[i].readySig = make(chan struct{}, 1)
+			}
+		}
+		permits = make(chan struct{}, window)
 	}
-	jobCh := make(chan int, window)
-	var aborted atomic.Bool
+	for {
+		select {
+		case <-permits:
+			continue
+		default:
+		}
+		break
+	}
+	for i := range slots {
+		slots[i].state.Store(0)
+		slots[i].payload = nil
+		slots[i].err = nil
+		select {
+		case <-slots[i].readySig:
+		default:
+		}
+		permits <- struct{}{}
+	}
+	st.nextIdx.Store(0)
+	st.stopped.Store(false)
 	lvl := gfxFlateLevel(normalizeFlateLevel(w.compressLevel))
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for range workers {
-		go func() {
-			defer wg.Done()
-			var zw *gfxgo.ZlibWriter
-			defer func() {
-				if zw != nil {
-					gfxgo.ReleaseZlibWriter(zw)
-				}
-			}()
-			for idx := range jobCh {
-				slot := &slots[idx%window]
-				if aborted.Load() {
-					slot.payload = nil
-					slot.err = nil
-					slot.ready <- struct{}{}
-					continue
-				}
-				if err := w.ctx.Err(); err != nil {
-					slot.payload = nil
-					slot.err = err
-					slot.ready <- struct{}{}
-					continue
-				}
-				it := &items[idx]
-				payload := it.Data
-				useFlate := false
-				if w.compress && it.AllowCompress && len(it.Data) > 0 && it.Dict["Filter"] == nil {
-					if slot.compBuf == nil {
-						if v := batchBufPool.Get(); v != nil {
-							slot.compBuf = v.(*sliceWriter)
-						} else {
-							slot.compBuf = &sliceWriter{}
-						}
-					}
-					slot.compBuf.buf = slot.compBuf.buf[:0]
-					if est := estimateCompressedCapacity(len(it.Data)); cap(slot.compBuf.buf) < est {
-						slot.compBuf.buf = make([]byte, 0, est)
-					}
-					if zw == nil {
-						zw = gfxgo.AcquireZlibWriter(slot.compBuf, lvl)
-					} else {
-						zw.Reset(slot.compBuf)
-					}
-					_, writeErr := zw.Write(it.Data)
-					closeErr := zw.Close()
-					if writeErr != nil {
-						slot.payload = nil
-						slot.err = writeErr
-						slot.ready <- struct{}{}
-						continue
-					}
-					if closeErr != nil {
-						slot.payload = nil
-						slot.err = closeErr
-						slot.ready <- struct{}{}
-						continue
-					}
-					payload = slot.compBuf.buf
-					useFlate = true
-				}
-				encrypted := false
-				if w.enc != nil {
-					filterName, ferr := w.enc.security.streamFilterForDict(it.Dict)
-					if ferr != nil {
-						slot.payload = nil
-						slot.err = ferr
-						slot.ready <- struct{}{}
-						continue
-					}
-					if filterName != "Identity" {
-						encPayload, eerr := w.enc.security.encryptBytes(payload, it.Ref, filterName)
-						if eerr != nil {
-							slot.payload = nil
-							slot.err = eerr
-							slot.ready <- struct{}{}
-							continue
-						}
-						payload = encPayload
-					}
-					encrypted = true
-				}
-				slot.payload = payload
-				slot.useFlate = useFlate
-				slot.encrypted = encrypted
-				slot.err = nil
-				slot.ready <- struct{}{}
-			}
-		}()
+		go w.runBatchWorker(st, slots, permits, items, window, lvl, &wg)
 	}
-	for i := range window {
-		jobCh <- i
-	}
-	submitted := window
 	var firstErr error
 	for i := range items {
 		slot := &slots[i%window]
-		<-slot.ready
+		wantReady := int64(i+1) << 1
+		if slot.state.Load() != wantReady {
+			for {
+				cur := slot.state.Load()
+				if cur == wantReady {
+					break
+				}
+				if cur&1 == 0 {
+					if !slot.state.CompareAndSwap(cur, cur|1) {
+						continue
+					}
+				}
+				<-slot.readySig
+			}
+		}
 		if slot.err != nil {
 			firstErr = slot.err
 			w.err = firstErr
-			aborted.Store(true)
 			break
 		}
 		if err := w.writeStreamBytesOpt(items[i].Ref, items[i].Dict, slot.payload, slot.useFlate, slot.encrypted); err != nil {
 			firstErr = err
-			aborted.Store(true)
 			break
 		}
 		slot.payload = nil
-		if slot.compBuf != nil && cap(slot.compBuf.buf) > 4<<20 {
+		if cap(slot.compBuf.buf) > 4<<20 {
 			slot.compBuf.buf = nil
 		}
-		if submitted < len(items) {
-			jobCh <- submitted
-			submitted++
+		if i+window < len(items) {
+			permits <- struct{}{}
 		}
 	}
-	close(jobCh)
+	st.stopped.Store(true)
+	for range workers {
+		select {
+		case permits <- struct{}{}:
+		default:
+		}
+	}
 	wg.Wait()
 	for i := range slots {
-		if slots[i].compBuf != nil {
-			if cap(slots[i].compBuf.buf) <= 4<<20 {
-				slots[i].compBuf.buf = slots[i].compBuf.buf[:0]
-				batchBufPool.Put(slots[i].compBuf)
+		if cap(slots[i].compBuf.buf) > 4<<20 {
+			slots[i].compBuf.buf = nil
+		} else {
+			slots[i].compBuf.buf = slots[i].compBuf.buf[:0]
+		}
+		slots[i].payload = nil
+		slots[i].err = nil
+	}
+	if cap(st.slots) > batchPipelineFixedSlots*4 {
+		st.slots = nil
+	}
+	batchPipelinePool.Put(st)
+	return firstErr
+}
+
+// runBatchWorker 执行WriteStreamBatch单个并发工作协程，先取有界槽位许可再领取任务以保证单槽独占无竞争
+// 入参: st 流水线协调状态, slots 当前窗口槽位切片, permits 槽位许可通道, items 流任务列表, window 窗口大小, lvl 压缩级别, wg 协程计数
+func (w *StreamWriter) runBatchWorker(st *batchPipelineState, slots []batchSlot, permits chan struct{}, items []StreamBatchItem, window int, lvl int, wg *sync.WaitGroup) {
+	defer wg.Done()
+	var zw *gfxgo.ZlibWriter
+	defer func() {
+		if zw != nil {
+			gfxgo.ReleaseZlibWriter(zw)
+		}
+	}()
+	for {
+		<-permits
+		if st.stopped.Load() {
+			return
+		}
+		idx := int(st.nextIdx.Add(1) - 1)
+		if idx >= len(items) {
+			return
+		}
+		slot := &slots[idx%window]
+		readyPhase := int64(idx+1) << 1
+		if err := w.ctx.Err(); err != nil {
+			slot.payload = nil
+			slot.err = err
+			if slot.state.Swap(readyPhase)&1 != 0 {
+				slot.readySig <- struct{}{}
 			}
-			slots[i].compBuf = nil
+			continue
+		}
+		it := &items[idx]
+		payload := it.Data
+		useFlate := false
+		if w.compress && it.AllowCompress && len(it.Data) > 0 && it.Dict["Filter"] == nil {
+			slot.compBuf.buf = slot.compBuf.buf[:0]
+			if est := estimateCompressedCapacity(len(it.Data)); cap(slot.compBuf.buf) < est {
+				slot.compBuf.buf = make([]byte, 0, est)
+			}
+			if zw == nil {
+				zw = gfxgo.AcquireZlibWriter(&slot.compBuf, lvl)
+			} else {
+				zw.Reset(&slot.compBuf)
+			}
+			_, writeErr := zw.Write(it.Data)
+			closeErr := zw.Close()
+			if writeErr != nil {
+				slot.payload = nil
+				slot.err = writeErr
+				if slot.state.Swap(readyPhase)&1 != 0 {
+					slot.readySig <- struct{}{}
+				}
+				continue
+			}
+			if closeErr != nil {
+				slot.payload = nil
+				slot.err = closeErr
+				if slot.state.Swap(readyPhase)&1 != 0 {
+					slot.readySig <- struct{}{}
+				}
+				continue
+			}
+			payload = slot.compBuf.buf
+			useFlate = true
+		}
+		encrypted := false
+		if w.enc != nil {
+			filterName, ferr := w.enc.security.streamFilterForDict(it.Dict)
+			if ferr != nil {
+				slot.payload = nil
+				slot.err = ferr
+				if slot.state.Swap(readyPhase)&1 != 0 {
+					slot.readySig <- struct{}{}
+				}
+				continue
+			}
+			if filterName != "Identity" {
+				encPayload, eerr := w.enc.security.encryptBytes(payload, it.Ref, filterName)
+				if eerr != nil {
+					slot.payload = nil
+					slot.err = eerr
+					if slot.state.Swap(readyPhase)&1 != 0 {
+						slot.readySig <- struct{}{}
+					}
+					continue
+				}
+				payload = encPayload
+			}
+			encrypted = true
+		}
+		slot.payload = payload
+		slot.useFlate = useFlate
+		slot.encrypted = encrypted
+		slot.err = nil
+		if slot.state.Swap(readyPhase)&1 != 0 {
+			slot.readySig <- struct{}{}
 		}
 	}
-	return firstErr
 }
 
 // Finish 写出平衡页面树、文档目录、信息字典、剩余对象流与交叉引用结构并刷新底层流
@@ -1340,7 +1467,7 @@ func (w *StreamWriter) Close() error {
 	return nil
 }
 
-// releaseResources 幂等归还池化的输出缓冲、zlib压缩器并安全擦除加密密钥
+// releaseResources 幂等归还池化的输出缓冲、zlib压缩器、内部缓冲并安全擦除加密密钥
 func (w *StreamWriter) releaseResources() {
 	if w.out != nil {
 		releaseOutputBufioWriter(w.out)
@@ -1353,6 +1480,52 @@ func (w *StreamWriter) releaseResources() {
 	if w.enc != nil && w.enc.security != nil {
 		clear(w.enc.security.key)
 		w.enc = nil
+	}
+	if bufs := w.bufs; bufs != nil {
+		w.bufs = nil
+		if cap(w.xref) <= 4096 {
+			bufs.xref = w.xref[:0]
+		} else {
+			bufs.xref = nil
+		}
+		if cap(w.objStmNums) <= streamObjStmBatchSize*2 {
+			bufs.objStmNums = w.objStmNums[:0]
+		} else {
+			bufs.objStmNums = nil
+		}
+		if cap(w.objStmOffsets) <= streamObjStmBatchSize*2 {
+			bufs.objStmOffsets = w.objStmOffsets[:0]
+		} else {
+			bufs.objStmOffsets = nil
+		}
+		if cap(w.objStmHeader) <= 32<<10 {
+			bufs.objStmHeader = w.objStmHeader[:0]
+		} else {
+			bufs.objStmHeader = nil
+		}
+		if cap(w.objStmBody) <= 256<<10 {
+			bufs.objStmBody = w.objStmBody[:0]
+		} else {
+			bufs.objStmBody = nil
+		}
+		if cap(w.scratchBuf) <= 64<<10 {
+			bufs.scratchBuf = w.scratchBuf[:0]
+		} else {
+			bufs.scratchBuf = nil
+		}
+		if cap(w.zlibBuf.buf) <= 256<<10 {
+			bufs.zlibBuf = w.zlibBuf.buf[:0]
+		} else {
+			bufs.zlibBuf = nil
+		}
+		w.xref = nil
+		w.objStmNums = nil
+		w.objStmOffsets = nil
+		w.objStmHeader = nil
+		w.objStmBody = nil
+		w.scratchBuf = nil
+		w.zlibBuf.buf = nil
+		streamWriterBuffersPool.Put(bufs)
 	}
 }
 
@@ -1388,20 +1561,37 @@ func (w *StreamWriter) validateRef(ref Reference) error {
 // initPageTree 自底向上构建度为64的平衡页面树并预分配全部页面及内部节点引用
 // 入参: pageCount 总页数
 func (w *StreamWriter) initPageTree(pageCount int) {
-	w.pageRefs = make([]Reference, pageCount)
-	w.pageParents = make([]Reference, pageCount)
+	if pageCount == 0 {
+		w.rootNode[0] = streamPageTreeNode{ref: w.pagesRootRef}
+		w.pageTreeNodes = w.rootNode[:1]
+		return
+	}
+	refs := make([]Reference, pageCount*2)
+	w.pageRefs = refs[:pageCount:pageCount]
+	w.pageParents = refs[pageCount : pageCount*2 : pageCount*2]
+	base := int64(len(w.xref))
+	need := len(w.xref) + pageCount
+	if cap(w.xref) < need {
+		grown := make([]streamXRefEntry, need, max(need, cap(w.xref)*2))
+		copy(grown, w.xref)
+		w.xref = grown
+	} else {
+		w.xref = w.xref[:need]
+		clear(w.xref[base:need])
+	}
 	for i := range pageCount {
-		w.pageRefs[i] = w.AllocRef()
+		w.pageRefs[i] = Reference{Number: base + int64(i)}
 	}
 	if pageCount <= streamPagesTreeDegree {
 		for i := range pageCount {
 			w.pageParents[i] = w.pagesRootRef
 		}
-		w.pageTreeNodes = []streamPageTreeNode{{
+		w.rootNode[0] = streamPageTreeNode{
 			ref:   w.pagesRootRef,
 			kids:  w.pageRefs,
 			count: pageCount,
-		}}
+		}
+		w.pageTreeNodes = w.rootNode[:1]
 		return
 	}
 	type levelItem struct {

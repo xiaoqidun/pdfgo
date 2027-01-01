@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,10 +17,10 @@ package font
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/hex"
 	"fmt"
 	"math"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/xiaoqidun/gfxgo"
 )
@@ -46,13 +46,16 @@ var type1StandardEncoding = func() [256]string {
 	return names
 }()
 
-// type1Program 保存解密后的Type1字形字节码与子程序
+// type1Program 保存Type1字形原始密文与并发安全按需懒解密缓存
 type type1Program struct {
 	name       string
 	fontMatrix [6]float64
-	glyphs     [][]byte
+	lenIV      int
+	rawGlyphs  [][]byte
+	glyphs     []atomic.Pointer[[]byte]
 	nameToGID  map[string]uint16
-	subrs      [][]byte
+	rawSubrs   [][]byte
+	subrs      []atomic.Pointer[[]byte]
 }
 
 // t1Scanner 读取Type1 PostScript词项和定长二进制块
@@ -112,7 +115,7 @@ func parseType1Face(data []byte) (*Face, error) {
 	}, nil
 }
 
-// parseType1Program 展平PFB并解密eexec与CharStrings字节码
+// parseType1Program 展平PFB、单遍原地解密eexec并对CharStrings与Subrs采用按需懒解密
 // 入参: data PFA或PFB数据
 // 返回: *type1Program 解密后的程序, error 格式错误
 func parseType1Program(data []byte) (*type1Program, error) {
@@ -128,36 +131,50 @@ func parseType1Program(data []byte) (*type1Program, error) {
 		return nil, fmt.Errorf("empty Type1 eexec data")
 	}
 	encrypted := flat[start:]
+	var decrypted []byte
 	if t1IsHex(encrypted) {
 		if end := bytes.Index(encrypted, []byte("cleartomark")); end >= 0 {
 			encrypted = encrypted[:end]
 		}
-		digits := make([]byte, 0, len(encrypted))
-		for _, c := range encrypted {
-			if t1Space(c) {
+		buf := make([]byte, 0, (len(encrypted)+1)/2)
+		r := uint16(55665)
+		var hi byte
+		hasHi := false
+		for _, ch := range encrypted {
+			if t1Space(ch) {
 				continue
 			}
-			if !t1HexDigit(c) {
+			nib, ok := t1HexNibble(ch)
+			if !ok {
 				break
 			}
-			digits = append(digits, c)
+			if !hasHi {
+				hi = nib << 4
+				hasHi = true
+			} else {
+				c := hi | nib
+				buf = append(buf, c^byte(r>>8))
+				r = (uint16(c)+r)*52845 + 22719
+				hasHi = false
+			}
 		}
-		if len(digits)%2 == 1 {
-			digits = append(digits, '0')
+		if hasHi {
+			c := hi
+			buf = append(buf, c^byte(r>>8))
 		}
-		decoded := make([]byte, hex.DecodedLen(len(digits)))
-		if _, err := hex.Decode(decoded, digits); err != nil {
-			return nil, fmt.Errorf("invalid Type1 hex eexec: %w", err)
+		if len(buf) < 4 {
+			return nil, fmt.Errorf("truncated Type1 eexec")
 		}
-		encrypted = decoded
+		decrypted = buf[4:]
+	} else {
+		if len(encrypted) < 4 {
+			return nil, fmt.Errorf("truncated Type1 eexec")
+		}
+		decrypted = t1Decrypt(encrypted, 55665)[4:]
 	}
-	if len(encrypted) < 4 {
-		return nil, fmt.Errorf("truncated Type1 eexec")
-	}
-	decrypted := t1Decrypt(encrypted, 55665)[4:]
 	sc := t1Scanner{data: decrypted}
 	lenIV := 4
-	var subrs [][]byte
+	var rawSubrs [][]byte
 	var rawGlyphs []struct {
 		name string
 		raw  []byte
@@ -197,10 +214,10 @@ func parseType1Program(data []byte) (*type1Program, error) {
 			if err != nil {
 				continue
 			}
-			for len(subrs) <= idx {
-				subrs = append(subrs, nil)
+			for len(rawSubrs) <= idx {
+				rawSubrs = append(rawSubrs, nil)
 			}
-			subrs[idx] = raw
+			rawSubrs[idx] = raw
 		default:
 			if section != "glyphs" || len(tok) < 2 || tok[0] != '/' {
 				continue
@@ -229,25 +246,39 @@ func parseType1Program(data []byte) (*type1Program, error) {
 	if len(rawGlyphs) > 65535 {
 		return nil, fmt.Errorf("Type1 glyph count exceeds 65535")
 	}
-	for i := range subrs {
-		if subrs[i] != nil {
-			subrs[i] = t1CharString(subrs[i], lenIV)
-		}
-	}
 	prog := &type1Program{
 		name:       fontName,
 		fontMatrix: mat,
-		glyphs:     make([][]byte, len(rawGlyphs)),
+		lenIV:      lenIV,
+		rawGlyphs:  make([][]byte, len(rawGlyphs)),
+		glyphs:     make([]atomic.Pointer[[]byte], len(rawGlyphs)),
 		nameToGID:  make(map[string]uint16, len(rawGlyphs)),
-		subrs:      subrs,
+		rawSubrs:   rawSubrs,
+		subrs:      make([]atomic.Pointer[[]byte], len(rawSubrs)),
 	}
 	for i, g := range rawGlyphs {
-		prog.glyphs[i] = t1CharString(g.raw, lenIV)
+		prog.rawGlyphs[i] = g.raw
 		if _, exists := prog.nameToGID[g.name]; !exists {
 			prog.nameToGID[g.name] = uint16(i)
 		}
 	}
 	return prog, nil
+}
+
+// t1HexNibble 将单个ASCII十六进制字符解码为4位数值
+// 入参: c 输入字节
+// 返回: byte 半字节值, bool 是否合法十六进制字符
+func t1HexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 // flattenPFB 展平PFB分段格式，非PFB直接返回原文
@@ -397,6 +428,36 @@ func t1Delim(b byte) bool {
 	return false
 }
 
+// glyphCode 按需并发安全懒解密并返回指定字形的明文CharString
+// 入参: gid 字形编号
+// 返回: []byte 解密后的字节码
+func (p *type1Program) glyphCode(gid uint16) []byte {
+	if int(gid) >= len(p.rawGlyphs) {
+		return nil
+	}
+	if cached := p.glyphs[gid].Load(); cached != nil {
+		return *cached
+	}
+	dec := t1CharString(p.rawGlyphs[gid], p.lenIV)
+	p.glyphs[gid].Store(&dec)
+	return dec
+}
+
+// subrCode 按需并发安全懒解密并返回指定编号的Type1子程序
+// 入参: idx 子程序编号
+// 返回: []byte 解密后的子程序字节码
+func (p *type1Program) subrCode(idx int) []byte {
+	if idx < 0 || idx >= len(p.rawSubrs) || p.rawSubrs[idx] == nil {
+		return nil
+	}
+	if cached := p.subrs[idx].Load(); cached != nil {
+		return *cached
+	}
+	dec := t1CharString(p.rawSubrs[idx], p.lenIV)
+	p.subrs[idx].Store(&dec)
+	return dec
+}
+
 // next 读取下一个PostScript词项
 // 返回: string 词项
 func (s *t1Scanner) next() string {
@@ -473,23 +534,37 @@ func (s *t1Scanner) binary(length int) ([]byte, error) {
 // 入参: gid 字形编号
 // 返回: float64 设计单位字宽, bool 是否有效
 func (p *type1Program) advance(gid uint16) (float64, bool) {
-	if int(gid) >= len(p.glyphs) {
+	if int(gid) >= len(p.rawGlyphs) {
 		return 0, false
 	}
 	vm := type1VM{prog: p, mat: p.fontMatrix, widthOnly: true}
-	_, _ = vm.exec(p.glyphs[gid], 0)
+	_, _ = vm.exec(p.glyphCode(gid), 0)
 	return vm.width, vm.hasWidth
+}
+
+// hasOutline 轻量探测Type1字形是否包含非空字节码，无需触发解密
+// 入参: gid 字形编号
+// 返回: bool 是否包含轮廓
+func (p *type1Program) hasOutline(gid uint16) bool {
+	if int(gid) >= len(p.rawGlyphs) {
+		return false
+	}
+	raw := p.rawGlyphs[gid]
+	if p.lenIV >= 0 {
+		return len(raw) > p.lenIV
+	}
+	return len(raw) > 0
 }
 
 // outline 执行Type1字形字节码输出1-EM空间矢量轮廓
 // 入参: gid 字形编号, mat 字体矩阵
 // 返回: gfxgo.Path 轮廓路径, error 执行错误
 func (p *type1Program) outline(gid uint16, mat [6]float64) (gfxgo.Path, error) {
-	if int(gid) >= len(p.glyphs) {
+	if int(gid) >= len(p.rawGlyphs) {
 		return gfxgo.Path{}, nil
 	}
 	vm := type1VM{prog: p, mat: mat}
-	if _, err := vm.exec(p.glyphs[gid], 0); err != nil {
+	if _, err := vm.exec(p.glyphCode(gid), 0); err != nil {
 		return gfxgo.Path{}, err
 	}
 	if vm.open {
@@ -632,8 +707,8 @@ func (vm *type1VM) exec(code []byte, depth int) (bool, error) {
 			if vm.n >= 1 {
 				vm.n--
 				idx := int(vm.stack[vm.n])
-				if idx >= 0 && idx < len(vm.prog.subrs) && vm.prog.subrs[idx] != nil {
-					done, err := vm.exec(vm.prog.subrs[idx], depth+1)
+				if subr := vm.prog.subrCode(idx); subr != nil {
+					done, err := vm.exec(subr, depth+1)
 					if err != nil || done {
 						return done, err
 					}
@@ -809,7 +884,7 @@ func (vm *type1VM) runSeac(asb, adx, ady float64, bchar, achar int) {
 	aName := type1StandardEncoding[achar]
 	if gid, ok := vm.prog.nameToGID[bName]; ok {
 		sub := type1VM{prog: vm.prog, mat: vm.mat, seacDepth: vm.seacDepth}
-		if _, err := sub.exec(vm.prog.glyphs[gid], 0); err == nil {
+		if _, err := sub.exec(vm.prog.glyphCode(gid), 0); err == nil {
 			if sub.open {
 				sub.pb.Close()
 			}
@@ -820,7 +895,7 @@ func (vm *type1VM) runSeac(asb, adx, ady float64, bchar, achar int) {
 		dx := adx - asb + vm.sbx
 		shiftMat := mulAffine(vm.mat, [6]float64{1, 0, 0, 1, dx, ady + vm.sby})
 		sub := type1VM{prog: vm.prog, mat: shiftMat, seacDepth: vm.seacDepth}
-		if _, err := sub.exec(vm.prog.glyphs[gid], 0); err == nil {
+		if _, err := sub.exec(vm.prog.glyphCode(gid), 0); err == nil {
 			if sub.open {
 				sub.pb.Close()
 			}

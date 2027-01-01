@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -292,7 +292,7 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, []uint64, int, error) {
 	if prog.cid && hasFDSelect {
 		topDictLen += 7
 	}
-	nameIdx, err := encodeCFFIndex(names)
+	nameIdxLen, nameOffSize, err := cffIndexLayout(names)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -300,19 +300,19 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, []uint64, int, error) {
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	strIdx, err := encodeCFFIndex(stringsIdx)
+	strIdxLen, strOffSize, err := cffIndexLayout(stringsIdx)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	gsubrIdx, err := encodeCFFIndex(newGlobalSubrs)
+	gsubrIdxLen, gsubrOffSize, err := cffIndexLayout(newGlobalSubrs)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	charStringsIdx, err := encodeCFFIndex(newCharStrings)
+	charStringsIdxLen, csOffSize, err := cffIndexLayout(newCharStrings)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	cursor := 4 + len(nameIdx) + topDictIdxLen + len(strIdx) + len(gsubrIdx)
+	cursor := 4 + nameIdxLen + topDictIdxLen + strIdxLen + gsubrIdxLen
 	newCharsetOff := 0
 	if hasCustomCharset {
 		newCharsetOff = cursor
@@ -329,13 +329,14 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, []uint64, int, error) {
 		cursor += len(fdSelectRaw)
 	}
 	newCharStringsOff := cursor
-	cursor += len(charStringsIdx)
+	cursor += charStringsIdxLen
 	if !prog.cid && topPriv.present {
 		topPriv.offset = cursor
 		cursor += len(topPriv.dictBytes) + len(topPriv.localSubrsIdx)
 	}
 	newFDArrayOff := 0
-	var fdArrayIdx []byte
+	var fdEntries [][]byte
+	var fdOffSize int
 	if prog.cid && hasFDArray {
 		newFDArrayOff = cursor
 		fdLens := make([]int, len(fdBases))
@@ -356,7 +357,7 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, []uint64, int, error) {
 				cursor += len(fdPrivs[i].dictBytes) + len(fdPrivs[i].localSubrsIdx)
 			}
 		}
-		fdEntries := make([][]byte, len(fdBases))
+		fdEntries = make([][]byte, len(fdBases))
 		for i := range fdBases {
 			buf := make([]byte, 0, fdLens[i])
 			buf = append(buf, fdBases[i]...)
@@ -367,9 +368,13 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, []uint64, int, error) {
 			}
 			fdEntries[i] = buf
 		}
-		fdArrayIdx, err = encodeCFFIndex(fdEntries)
+		var checkLen int
+		checkLen, fdOffSize, err = cffIndexLayout(fdEntries)
 		if err != nil {
 			return nil, nil, 0, err
+		}
+		if checkLen != fdIdxLen {
+			return nil, nil, 0, fmt.Errorf("CFF FDArray size mismatch")
 		}
 	}
 	topDictBytes := make([]byte, 0, topDictLen)
@@ -397,39 +402,41 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, []uint64, int, error) {
 		topDictBytes = appendCFFDictInt32(topDictBytes, newFDSelectOff)
 		topDictBytes = append(topDictBytes, 12, 37)
 	}
-	topDictIdx, err := encodeCFFIndex([][]byte{topDictBytes})
+	topItems := [1][]byte{topDictBytes}
+	topCheckLen, topOffSize, err := cffIndexLayout(topItems[:])
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	if len(topDictIdx) != topDictIdxLen {
+	if topCheckLen != topDictIdxLen {
 		return nil, nil, 0, fmt.Errorf("CFF Top DICT size mismatch")
 	}
-	out := make([]byte, 0, cursor)
-	out = append(out, 1, 0, 4, 4)
-	out = append(out, nameIdx...)
-	out = append(out, topDictIdx...)
-	out = append(out, strIdx...)
-	out = append(out, gsubrIdx...)
+	out := make([]byte, cursor)
+	out[0], out[1], out[2], out[3] = 1, 0, 4, 4
+	pos := 4
+	pos += writeCFFIndex(out[pos:], names, nameOffSize)
+	pos += writeCFFIndex(out[pos:], topItems[:], topOffSize)
+	pos += writeCFFIndex(out[pos:], stringsIdx, strOffSize)
+	pos += writeCFFIndex(out[pos:], newGlobalSubrs, gsubrOffSize)
 	if hasCustomCharset {
-		out = append(out, charsetRaw...)
+		pos += copy(out[pos:], charsetRaw)
 	}
 	if hasCustomEncoding {
-		out = append(out, encodingRaw...)
+		pos += copy(out[pos:], encodingRaw)
 	}
 	if prog.cid && hasFDSelect {
-		out = append(out, fdSelectRaw...)
+		pos += copy(out[pos:], fdSelectRaw)
 	}
-	out = append(out, charStringsIdx...)
+	pos += writeCFFIndex(out[pos:], newCharStrings, csOffSize)
 	if !prog.cid && topPriv.present {
-		out = append(out, topPriv.dictBytes...)
-		out = append(out, topPriv.localSubrsIdx...)
+		pos += copy(out[pos:], topPriv.dictBytes)
+		pos += copy(out[pos:], topPriv.localSubrsIdx)
 	}
 	if prog.cid && hasFDArray {
-		out = append(out, fdArrayIdx...)
+		pos += writeCFFIndex(out[pos:], fdEntries, fdOffSize)
 		for i := range fdPrivs {
 			if fdPrivs[i].present {
-				out = append(out, fdPrivs[i].dictBytes...)
-				out = append(out, fdPrivs[i].localSubrsIdx...)
+				pos += copy(out[pos:], fdPrivs[i].dictBytes)
+				pos += copy(out[pos:], fdPrivs[i].localSubrsIdx)
 			}
 		}
 	}
@@ -808,38 +815,59 @@ func encodedCFFIndexSize(lens []int) (int, error) {
 	return int(size), nil
 }
 
-// encodeCFFIndex 将字节条目切片编码为紧凑的CFF INDEX结构
+// cffIndexLayout 预计算CFF INDEX编码后的总字节长度与偏移宽度，避免构建中间切片
 // 入参: items 条目切片
-// 返回: []byte 编码后的INDEX字节, error 数量或偏移溢出错误
-func encodeCFFIndex(items [][]byte) ([]byte, error) {
+// 返回: int INDEX总字节长度, int 偏移字节宽度, error 数量或偏移溢出错误
+func cffIndexLayout(items [][]byte) (int, int, error) {
 	count := len(items)
 	if count == 0 {
-		return []byte{0, 0}, nil
+		return 2, 0, nil
 	}
 	if count > 0xFFFF {
-		return nil, fmt.Errorf("CFF INDEX item count %d exceeds 65535", count)
+		return 0, 0, fmt.Errorf("CFF INDEX item count %d exceeds 65535", count)
 	}
 	var total uint64
 	for _, item := range items {
 		total += uint64(len(item))
 		if total > 0xFFFFFFFF-1 {
-			return nil, fmt.Errorf("CFF INDEX offset exceeds uint32 limit")
+			return 0, 0, fmt.Errorf("CFF INDEX offset exceeds uint32 limit")
 		}
 	}
 	offSize := cffOffSize(1 + total)
 	size := 3 + uint64(count+1)*uint64(offSize) + total
 	if size > uint64(int(^uint(0)>>1)) {
-		return nil, fmt.Errorf("CFF INDEX size exceeds platform limit")
+		return 0, 0, fmt.Errorf("CFF INDEX size exceeds platform limit")
 	}
-	out := make([]byte, int(size))
-	binary.BigEndian.PutUint16(out[0:], uint16(count))
-	out[2] = byte(offSize)
+	return int(size), offSize, nil
+}
+
+// writeCFFIndex 将条目切片直接编码写入预分配目标切片并返回写入字节数
+// 入参: dst 预分配目标切片, items 条目切片, offSize 预计算偏移宽度
+// 返回: int 实际写入字节数
+func writeCFFIndex(dst []byte, items [][]byte, offSize int) int {
+	count := len(items)
+	if count == 0 {
+		dst[0], dst[1] = 0, 0
+		return 2
+	}
+	binary.BigEndian.PutUint16(dst[0:], uint16(count))
+	dst[2] = byte(offSize)
 	off := uint64(1)
 	pos := 3
 	writeOff := func(v uint64) {
-		for k := offSize - 1; k >= 0; k-- {
-			out[pos] = byte(v >> (uint(k) * 8))
+		switch offSize {
+		case 1:
+			dst[pos] = byte(v)
 			pos++
+		case 2:
+			dst[pos], dst[pos+1] = byte(v>>8), byte(v)
+			pos += 2
+		case 3:
+			dst[pos], dst[pos+1], dst[pos+2] = byte(v>>16), byte(v>>8), byte(v)
+			pos += 3
+		default:
+			binary.BigEndian.PutUint32(dst[pos:], uint32(v))
+			pos += 4
 		}
 	}
 	writeOff(off)
@@ -848,8 +876,21 @@ func encodeCFFIndex(items [][]byte) ([]byte, error) {
 		writeOff(off)
 	}
 	for _, item := range items {
-		pos += copy(out[pos:], item)
+		pos += copy(dst[pos:], item)
 	}
+	return pos
+}
+
+// encodeCFFIndex 将字节条目切片编码为紧凑的CFF INDEX结构
+// 入参: items 条目切片
+// 返回: []byte 编码后的INDEX字节, error 数量或偏移溢出错误
+func encodeCFFIndex(items [][]byte) ([]byte, error) {
+	size, offSize, err := cffIndexLayout(items)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, size)
+	writeCFFIndex(out, items, offSize)
 	return out, nil
 }
 

@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -259,13 +259,31 @@ func buildFaxEncTable(codes string) [104]faxEncEntry {
 	return table
 }
 
-// faxRowChanges 提取单行按MSB打包二值图像的颜色跳变列坐标（bit 1为白、bit 0为黑），尾部附带3个width哨兵
+// faxRowChanges 提取单行按MSB打包二值图像的颜色跳变列坐标（bit 1为白、bit 0为黑），使用64位字异或与前导零批量定位并附带3个width哨兵
 // 入参: row 单行字节切片, width 图像宽度, dst 可复用坐标切片
 // 返回: []int 跳变坐标列表
 func faxRowChanges(row []byte, width int, dst []int) []int {
 	dst = dst[:0]
 	color := 0
-	for x := 0; x < width; {
+	fill := ^uint64(0)
+	x := 0
+	for x+64 <= width {
+		w := binary.BigEndian.Uint64(row[x>>3:])
+		diff := w ^ fill
+		for diff != 0 {
+			lz := bits.LeadingZeros64(diff)
+			dst = append(dst, x+lz)
+			color ^= 1
+			fill = ^fill
+			if lz == 63 {
+				break
+			}
+			shift := uint(lz + 1)
+			diff = ((^diff) << shift) >> shift
+		}
+		x += 64
+	}
+	for x < width {
 		b := row[x>>3]
 		bitOff := x & 7
 		if bitOff == 0 && x+8 <= width {
@@ -1127,10 +1145,10 @@ func (r *faxReader) nextRow() error {
 	return err
 }
 
-// nextRowInner 执行单行解码主体并在允许坏行时按EOL重同步
+// nextRowInner 执行单行解码主体并在允许坏行时按EOL重同步，每64行检查一次取消上下文
 // 返回: error 编码结束或错误
 func (r *faxReader) nextRowInner() error {
-	if r.useSlice && r.ctx != nil {
+	if r.useSlice && r.ctx != nil && r.rows&63 == 0 {
 		if err := r.ctx.Err(); err != nil {
 			return err
 		}
@@ -1211,7 +1229,44 @@ func (r *faxReader) nextRowInner() error {
 	return nil
 }
 
-// Read 输出逐行字节对齐的传真图像样本，缓冲充足时批量填入多行减少调用开销
+// decodeInto 将完整传真行直接解码至目标缓冲区，消除每行内部缓冲到调用方的冗余拷贝
+// 入参: dst 目标输出缓冲区（长度至少为单行字节数）
+// 返回: int 写入字节数, error 编码结束或错误
+func (r *faxReader) decodeInto(dst []byte) (int, error) {
+	rowLen := len(r.row)
+	if rowLen == 0 || len(dst) < rowLen {
+		return 0, nil
+	}
+	origRow := r.row
+	written := 0
+	for written+rowLen <= len(dst) {
+		if r.err != nil {
+			r.row = origRow
+			r.offset = rowLen
+			if written > 0 {
+				return written, nil
+			}
+			return 0, r.err
+		}
+		r.row = dst[written : written+rowLen]
+		err := r.nextRow()
+		if err != nil {
+			r.err = err
+			r.row = origRow
+			r.offset = rowLen
+			if written > 0 {
+				return written, nil
+			}
+			return 0, err
+		}
+		written += rowLen
+	}
+	r.row = origRow
+	r.offset = rowLen
+	return written, nil
+}
+
+// Read 输出逐行字节对齐的传真图像样本，目标缓冲满行时直写目标切片减少拷贝开销
 // 入参: p 输出缓冲区
 // 返回: int 输出字节数, error 编码结束或错误
 func (r *faxReader) Read(p []byte) (int, error) {
@@ -1219,8 +1274,24 @@ func (r *faxReader) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 	written := 0
+	rowLen := len(r.row)
+	if r.offset < rowLen {
+		n := copy(p, r.row[r.offset:])
+		r.offset += n
+		written += n
+	}
+	if rowLen > 0 && len(p)-written >= rowLen {
+		n, err := r.decodeInto(p[written:])
+		written += n
+		if err != nil {
+			if written > 0 {
+				return written, nil
+			}
+			return 0, err
+		}
+	}
 	for written < len(p) {
-		if r.offset == len(r.row) {
+		if r.offset == rowLen {
 			if r.err != nil {
 				if written > 0 {
 					return written, nil

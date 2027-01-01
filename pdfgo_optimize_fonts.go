@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -44,7 +44,8 @@ func compactTrueType(ctx context.Context, data []byte, glyphs []uint16) ([]byte,
 	}
 	tables := make(map[string][]byte, n)
 	for i := 0; i < n; i++ {
-		tag := string(data[12+i*16 : 16+i*16])
+		record := data[12+i*16:]
+		tag := string(record[:4])
 		if _, exists := tables[tag]; exists {
 			return data, nil
 		}
@@ -52,11 +53,12 @@ func compactTrueType(ctx context.Context, data []byte, glyphs []uint16) ([]byte,
 		case "CFF ", "CFF2", "SVG ", "COLR", "CPAL", "sbix", "CBDT", "CBLC", "fvar", "gvar", "avar", "cvar", "HVAR", "MVAR", "VVAR", "bloc", "bdat":
 			return data, nil
 		}
-		table, err := fontTable(data, tag)
-		if err != nil {
+		offset := uint64(binary.BigEndian.Uint32(record[8:]))
+		length := uint64(binary.BigEndian.Uint32(record[12:]))
+		if offset > uint64(len(data)) || length > uint64(len(data))-offset {
 			return data, nil
 		}
-		tables[tag] = table
+		tables[tag] = data[offset : offset+length]
 	}
 	head, maxp, loca, glyf := tables["head"], tables["maxp"], tables["loca"], tables["glyf"]
 	if os2 := tables["OS/2"]; len(os2) >= 10 && binary.BigEndian.Uint16(os2[8:])&0x100 != 0 {
@@ -251,28 +253,34 @@ func compactTrueType(ctx context.Context, data []byte, glyphs []uint16) ([]byte,
 	}
 	searchRange := 1 << (entrySelector + 4)
 	rangeShift := tableCount*16 - searchRange
-	out := make([]byte, 12+tableCount*16)
+	sortedTags := slices.Sorted(maps.Keys(tables))
+	headerLen := 12 + tableCount*16
+	totalLen := headerLen
+	for _, tag := range sortedTags {
+		totalLen += (len(tables[tag]) + 3) &^ 3
+	}
+	out := make([]byte, totalLen)
 	copy(out[:4], data[:4])
 	binary.BigEndian.PutUint16(out[4:], uint16(tableCount))
 	binary.BigEndian.PutUint16(out[6:], uint16(searchRange))
 	binary.BigEndian.PutUint16(out[8:], uint16(entrySelector))
 	binary.BigEndian.PutUint16(out[10:], uint16(rangeShift))
 	headOffset := 0
-	for i, tag := range slices.Sorted(maps.Keys(tables)) {
+	cursor := headerLen
+	for i, tag := range sortedTags {
 		payload := tables[tag]
-		offset := len(out)
-		out = append(out, payload...)
-		for len(out)%4 != 0 {
-			out = append(out, 0)
-		}
+		offset := cursor
+		copy(out[offset:], payload)
+		padded := (len(payload) + 3) &^ 3
 		record := out[12+i*16:]
 		copy(record[:4], tag)
-		binary.BigEndian.PutUint32(record[4:], fontChecksum(out[offset:]))
+		binary.BigEndian.PutUint32(record[4:], fontChecksum(out[offset:offset+padded]))
 		binary.BigEndian.PutUint32(record[8:], uint32(offset))
 		binary.BigEndian.PutUint32(record[12:], uint32(len(payload)))
 		if tag == "head" {
 			headOffset = offset
 		}
+		cursor += padded
 	}
 	binary.BigEndian.PutUint32(out[headOffset+8:], 0xb1b0afba-fontChecksum(out))
 	if len(out) >= len(data) {

@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -30,6 +30,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"sync"
 	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
@@ -912,6 +913,9 @@ var passwordLeft = [][2]rune{
 	{0x100000, 0x10fffd},
 }
 
+// aesIVSource 为AES加密提供并发安全的4KiB CSPRNG批量IV缓存，将随机IV系统调用降至每256块一次
+var aesIVSource = aesIVBuffer{pos: 4096}
+
 // EncryptionInfo 保存标准安全处理器版本、用户权限位和所有者认证状态
 // Permissions采用ISO32000的P字段位定义，Owner为true时不受用户权限限制
 // 阅读器只解析数据，权限控制由调用方实施
@@ -933,10 +937,27 @@ type EncryptionOptions struct {
 	EncryptMetadata *bool
 }
 
-// standardSecurity 保存标准安全处理器的文件密钥及加密过滤器
+// aesIVBuffer 批量缓冲密码学安全随机字节用于按16字节分配AES CBC初始向量
+type aesIVBuffer struct {
+	mu  sync.Mutex
+	buf [4096]byte
+	pos int
+}
+
+// derivedObjectKey 保存单个间接对象按ref派生一次的复用加密方法、对象密钥及预建AES块
+type derivedObjectKey struct {
+	ready  bool
+	method Name
+	keyBuf [16]byte
+	keyLen int
+	block  cipher.Block
+}
+
+// standardSecurity 保存认证后的文件密钥、加密过滤器及并发安全预建AES-256块
 type standardSecurity struct {
 	info            EncryptionInfo
 	key             []byte
+	aes256Block     cipher.Block
 	filters         Dictionary
 	streamFilter    Name
 	stringFilter    Name
@@ -1081,6 +1102,7 @@ func buildAES256Encryption(userPass, ownerPass []byte, perms uint32, encryptMeta
 	sec := &standardSecurity{
 		info:            EncryptionInfo{Revision: 6, Permissions: perms, Owner: true},
 		key:             fileKey,
+		aes256Block:     keyBlock,
 		filters:         Dictionary{"StdCF": stdCF},
 		streamFilter:    "StdCF",
 		stringFilter:    "StdCF",
@@ -1535,6 +1557,25 @@ func encodePasswordForRevision(password []byte, revision int) ([]byte, error) {
 	return result, nil
 }
 
+// readIV 并发安全读取16字节密码学安全随机IV并即时清零已消费缓冲
+// 入参: dst 长度至少为aes.BlockSize的目标切片
+// 返回: error 随机数生成错误
+func (b *aesIVBuffer) readIV(dst []byte) error {
+	b.mu.Lock()
+	if b.pos+aes.BlockSize > len(b.buf) {
+		if _, err := rand.Read(b.buf[:]); err != nil {
+			b.mu.Unlock()
+			return err
+		}
+		b.pos = 0
+	}
+	copy(dst[:aes.BlockSize], b.buf[b.pos:b.pos+aes.BlockSize])
+	clear(b.buf[b.pos : b.pos+aes.BlockSize])
+	b.pos += aes.BlockSize
+	b.mu.Unlock()
+	return nil
+}
+
 // Encryption 返回加密信息副本，未加密文档返回nil
 // 返回: *EncryptionInfo 加密信息
 func (r *Reader) Encryption() *EncryptionInfo {
@@ -1959,6 +2000,7 @@ func (r *Reader) openAES256Security(dict Dictionary, password []byte, revision i
 	if binary.LittleEndian.Uint32(plain[:4]) != s.info.Permissions || !bytes.Equal(plain[4:8], []byte{255, 255, 255, 255}) || plain[8] != metadata || string(plain[9:12]) != "adb" {
 		return fmt.Errorf("invalid AES-256 permissions authentication")
 	}
+	s.aes256Block = block
 	for _, name := range []Name{s.streamFilter, s.stringFilter, s.embeddedFilter} {
 		if _, err := s.cryptMethod(name); err != nil {
 			return err
@@ -1969,26 +2011,78 @@ func (r *Reader) openAES256Security(dict Dictionary, password []byte, revision i
 	return nil
 }
 
-// encryptBytes 使用文件密钥与对象引用加密输出数据，并发安全且每次独立生成随机AES IV
-// 入参: data 原始数据, ref 对象引用, name 加密过滤器名称
-// 返回: []byte 加密数据, error 加密错误
-func (s *standardSecurity) encryptBytes(data []byte, ref Reference, name Name) ([]byte, error) {
+// deriveObjectKey 零堆分配派生指定间接对象与过滤器的密钥并复用AES块，AESV3直接复用预建aes256Block
+// 入参: ref 对象引用, name 加密过滤器名称, out 输出派生结果
+// 返回: error 过滤器或密钥派生错误
+func (s *standardSecurity) deriveObjectKey(ref Reference, name Name, out *derivedObjectKey) error {
 	method, err := s.cryptMethod(name)
-	if err != nil || method == "Identity" {
-		return data, err
+	if err != nil {
+		return err
 	}
-	key := s.key
-	if method != "AESV3" {
-		seed := append(bytes.Clone(s.key), byte(ref.Number), byte(ref.Number>>8), byte(ref.Number>>16), byte(ref.Generation), byte(ref.Generation>>8))
-		if method == "AESV2" {
-			seed = append(seed, 's', 'A', 'l', 'T')
+	out.method = method
+	if method == "Identity" {
+		out.ready = true
+		return nil
+	}
+	if method == "AESV3" {
+		blk := s.aes256Block
+		if blk == nil {
+			blk, err = aes.NewCipher(s.key)
+			if err != nil {
+				return err
+			}
 		}
-		sum := md5.Sum(seed)
-		clear(seed)
-		key = sum[:min(len(s.key)+5, 16)]
+		out.block = blk
+		out.ready = true
+		return nil
 	}
-	if method == "V2" {
-		c, err := rc4.NewCipher(key)
+	var seedBuf [32]byte
+	var seed []byte
+	need := len(s.key) + 5
+	if method == "AESV2" {
+		need += 4
+	}
+	if need <= len(seedBuf) {
+		seed = seedBuf[:need]
+	} else {
+		seed = make([]byte, need)
+	}
+	n := copy(seed, s.key)
+	seed[n] = byte(ref.Number)
+	seed[n+1] = byte(ref.Number >> 8)
+	seed[n+2] = byte(ref.Number >> 16)
+	seed[n+3] = byte(ref.Generation)
+	seed[n+4] = byte(ref.Generation >> 8)
+	n += 5
+	if method == "AESV2" {
+		seed[n], seed[n+1], seed[n+2], seed[n+3] = 's', 'A', 'l', 'T'
+	}
+	sum := md5.Sum(seed)
+	clear(seed)
+	out.keyLen = min(len(s.key)+5, 16)
+	copy(out.keyBuf[:out.keyLen], sum[:out.keyLen])
+	clear(sum[:])
+	if method == "AESV2" {
+		blk, err := aes.NewCipher(out.keyBuf[:out.keyLen])
+		if err != nil {
+			clear(out.keyBuf[:out.keyLen])
+			return err
+		}
+		out.block = blk
+	}
+	out.ready = true
+	return nil
+}
+
+// encryptWithDerived 使用已派生的对象密钥或预建AES块加密数据，复用4KiB随机IV缓冲
+// 入参: data 原始数据, dk 已派生对象密钥
+// 返回: []byte 加密数据, error 加密错误
+func (s *standardSecurity) encryptWithDerived(data []byte, dk *derivedObjectKey) ([]byte, error) {
+	if dk.method == "Identity" {
+		return data, nil
+	}
+	if dk.method == "V2" {
+		c, err := rc4.NewCipher(dk.keyBuf[:dk.keyLen])
 		if err != nil {
 			return nil, err
 		}
@@ -1996,21 +2090,65 @@ func (s *standardSecurity) encryptBytes(data []byte, ref Reference, name Name) (
 		c.XORKeyStream(result, data)
 		return result, nil
 	}
-	c, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
 	padding := aes.BlockSize - len(data)%aes.BlockSize
 	result := make([]byte, aes.BlockSize+len(data)+padding)
-	if _, err := rand.Read(result[:aes.BlockSize]); err != nil {
+	if err := aesIVSource.readIV(result[:aes.BlockSize]); err != nil {
 		return nil, err
 	}
 	copy(result[aes.BlockSize:], data)
 	for i := aes.BlockSize + len(data); i < len(result); i++ {
 		result[i] = byte(padding)
 	}
-	cipher.NewCBCEncrypter(c, result[:aes.BlockSize]).CryptBlocks(result[aes.BlockSize:], result[aes.BlockSize:])
+	cipher.NewCBCEncrypter(dk.block, result[:aes.BlockSize]).CryptBlocks(result[aes.BlockSize:], result[aes.BlockSize:])
 	return result, nil
+}
+
+// decryptWithDerived 使用已派生的对象密钥或预建AES块解密数据并验证PKCS#7填充
+// 入参: data 加密数据, dk 已派生对象密钥
+// 返回: []byte 解密数据, error 解密错误
+func (s *standardSecurity) decryptWithDerived(data []byte, dk *derivedObjectKey) ([]byte, error) {
+	if dk.method == "Identity" {
+		return data, nil
+	}
+	if dk.method == "V2" {
+		c, err := rc4.NewCipher(dk.keyBuf[:dk.keyLen])
+		if err != nil {
+			return nil, err
+		}
+		out := make([]byte, len(data))
+		c.XORKeyStream(out, data)
+		return out, nil
+	}
+	if len(data) == 0 {
+		return nil, nil
+	}
+	if len(data) < 2*aes.BlockSize || len(data)%aes.BlockSize != 0 {
+		return nil, fmt.Errorf("invalid AES encrypted data length")
+	}
+	out := make([]byte, len(data)-aes.BlockSize)
+	cipher.NewCBCDecrypter(dk.block, data[:aes.BlockSize]).CryptBlocks(out, data[aes.BlockSize:])
+	padding := int(out[len(out)-1])
+	if padding == 0 || padding > aes.BlockSize {
+		return nil, fmt.Errorf("invalid AES padding")
+	}
+	for _, b := range out[len(out)-padding:] {
+		if int(b) != padding {
+			return nil, fmt.Errorf("invalid AES padding")
+		}
+	}
+	return out[:len(out)-padding], nil
+}
+
+// encryptBytes 使用文件密钥与对象引用加密输出数据，并发安全且每次独立生成随机AES IV
+// 入参: data 原始数据, ref 对象引用, name 加密过滤器名称
+// 返回: []byte 加密数据, error 加密错误
+func (s *standardSecurity) encryptBytes(data []byte, ref Reference, name Name) ([]byte, error) {
+	var dk derivedObjectKey
+	if err := s.deriveObjectKey(ref, name, &dk); err != nil {
+		return nil, err
+	}
+	defer clear(dk.keyBuf[:dk.keyLen])
+	return s.encryptWithDerived(data, &dk)
 }
 
 // streamFilterForDict 按ISO 32000流字典规则确定流加密过滤器名称，自动豁免XRef、外部文件流及未加密Metadata流
@@ -2062,20 +2200,27 @@ func (s *standardSecurity) encryptObjectStrings(value Object, ref Reference) (Ob
 	if s == nil || s.stringFilter == "Identity" || value == nil {
 		return value, nil
 	}
-	enc, _, err := s.encryptObjectStringsDepth(value, ref, 0)
+	var dk derivedObjectKey
+	defer clear(dk.keyBuf[:dk.keyLen])
+	enc, _, err := s.encryptObjectStringsDepth(value, ref, &dk, 0)
 	return enc, err
 }
 
-// encryptObjectStringsDepth 带深度限制递归加密PDF对象树中的全部直接字符串并汇报容器是否发生变更
-// 入参: value PDF对象, ref 所属间接对象引用, depth 当前嵌套深度
+// encryptObjectStringsDepth 带深度限制递归加密PDF对象树中的全部直接字符串并复用按ref派生一次的密钥块
+// 入参: value PDF对象, ref 所属间接对象引用, dk 懒派生对象密钥槽, depth 当前嵌套深度
 // 返回: Object 加密后的对象, bool 对象或其子树是否发生变更, error 嵌套或加密错误
-func (s *standardSecurity) encryptObjectStringsDepth(value Object, ref Reference, depth int) (Object, bool, error) {
+func (s *standardSecurity) encryptObjectStringsDepth(value Object, ref Reference, dk *derivedObjectKey, depth int) (Object, bool, error) {
 	if depth > 256 {
 		return nil, false, fmt.Errorf("excessive PDF object nesting")
 	}
 	switch v := value.(type) {
 	case String:
-		enc, err := s.encryptBytes([]byte(v), ref, s.stringFilter)
+		if !dk.ready {
+			if err := s.deriveObjectKey(ref, s.stringFilter, dk); err != nil {
+				return nil, false, err
+			}
+		}
+		enc, err := s.encryptWithDerived([]byte(v), dk)
 		if err != nil {
 			return nil, false, err
 		}
@@ -2083,7 +2228,7 @@ func (s *standardSecurity) encryptObjectStringsDepth(value Object, ref Reference
 	case Array:
 		var cloned Array
 		for i, item := range v {
-			enc, changed, err := s.encryptObjectStringsDepth(item, ref, depth+1)
+			enc, changed, err := s.encryptObjectStringsDepth(item, ref, dk, depth+1)
 			if err != nil {
 				return nil, false, err
 			}
@@ -2110,7 +2255,7 @@ func (s *standardSecurity) encryptObjectStringsDepth(value Object, ref Reference
 			if key == "Contents" && skipContents {
 				continue
 			}
-			enc, changed, err := s.encryptObjectStringsDepth(item, ref, depth+1)
+			enc, changed, err := s.encryptObjectStringsDepth(item, ref, dk, depth+1)
 			if err != nil {
 				return nil, false, err
 			}
@@ -2220,74 +2365,42 @@ func (s *standardSecurity) cryptMethod(name Name) (Name, error) {
 // 入参: data 加密数据, ref 所属对象, name 过滤器名称
 // 返回: []byte 解密数据, error 解密错误
 func (s *standardSecurity) decryptBytes(data []byte, ref Reference, name Name) ([]byte, error) {
-	method, err := s.cryptMethod(name)
-	if err != nil || method == "Identity" {
-		return data, err
-	}
-	key := s.key
-	if method != "AESV3" {
-		seed := append(bytes.Clone(s.key), byte(ref.Number), byte(ref.Number>>8), byte(ref.Number>>16), byte(ref.Generation), byte(ref.Generation>>8))
-		if method == "AESV2" {
-			seed = append(seed, 's', 'A', 'l', 'T')
-		}
-		digest := md5.Sum(seed)
-		clear(seed)
-		key = digest[:min(len(s.key)+5, 16)]
-	}
-	if method == "V2" {
-		c, err := rc4.NewCipher(key)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]byte, len(data))
-		c.XORKeyStream(out, data)
-		return out, nil
-	}
-	if len(data) == 0 {
-		return nil, nil
-	}
-	if len(data) < 2*aes.BlockSize || len(data)%aes.BlockSize != 0 {
-		return nil, fmt.Errorf("invalid AES encrypted data length")
-	}
-	c, err := aes.NewCipher(key)
-	if err != nil {
+	var dk derivedObjectKey
+	if err := s.deriveObjectKey(ref, name, &dk); err != nil {
 		return nil, err
 	}
-	out := make([]byte, len(data)-aes.BlockSize)
-	cipher.NewCBCDecrypter(c, data[:aes.BlockSize]).CryptBlocks(out, data[aes.BlockSize:])
-	padding := int(out[len(out)-1])
-	if padding == 0 || padding > aes.BlockSize {
-		return nil, fmt.Errorf("invalid AES padding")
-	}
-	for _, b := range out[len(out)-padding:] {
-		if int(b) != padding {
-			return nil, fmt.Errorf("invalid AES padding")
-		}
-	}
-	return out[:len(out)-padding], nil
+	defer clear(dk.keyBuf[:dk.keyLen])
+	return s.decryptWithDerived(data, &dk)
 }
 
 // decryptObject 解密直接字符串与流，保留签名值和交叉引用流
 // 入参: r 阅读器, value 对象, ref 所属间接引用, embedded 是否按内嵌文件流过滤器解密
 // 返回: Object 解密对象, error 解密错误
 func (s *standardSecurity) decryptObject(r *Reader, value Object, ref Reference, embedded bool) (Object, error) {
-	return s.decryptObjectDepth(r, value, ref, embedded, 0)
+	var dk derivedObjectKey
+	defer clear(dk.keyBuf[:dk.keyLen])
+	return s.decryptObjectDepth(r, value, ref, embedded, &dk, 0)
 }
 
-// decryptObjectDepth 按最大嵌套深度递归解密直接字符串与流，保留签名值和交叉引用流
-// 入参: r 阅读器, value 对象, ref 所属间接引用, embedded 是否按内嵌文件流过滤器解密, depth 当前嵌套深度
+// decryptObjectDepth 按最大嵌套深度递归解密直接字符串与流并复用按ref派生一次的密钥块，保留签名值和交叉引用流
+// 入参: r 阅读器, value 对象, ref 所属间接引用, embedded 是否按内嵌文件流过滤器解密, dk 懒派生对象密钥槽, depth 当前嵌套深度
 // 返回: Object 解密对象, error 解密或嵌套超限错误
-func (s *standardSecurity) decryptObjectDepth(r *Reader, value Object, ref Reference, embedded bool, depth int) (Object, error) {
+func (s *standardSecurity) decryptObjectDepth(r *Reader, value Object, ref Reference, embedded bool, dk *derivedObjectKey, depth int) (Object, error) {
 	if depth > 256 {
 		return nil, fmt.Errorf("decrypt object %d %d: nesting depth limit exceeded", ref.Number, ref.Generation)
 	}
 	switch v := value.(type) {
 	case String:
-		data, err := s.decryptBytes(v, ref, s.stringFilter)
+		if !dk.ready {
+			if err := s.deriveObjectKey(ref, s.stringFilter, dk); err != nil {
+				return nil, err
+			}
+		}
+		data, err := s.decryptWithDerived(v, dk)
 		return String(data), err
 	case Array:
 		for i, item := range v {
-			decoded, err := s.decryptObjectDepth(r, item, ref, false, depth+1)
+			decoded, err := s.decryptObjectDepth(r, item, ref, false, dk, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -2310,7 +2423,7 @@ func (s *standardSecurity) decryptObjectDepth(r *Reader, value Object, ref Refer
 			if name == "Contents" && skipContents {
 				continue
 			}
-			decoded, err := s.decryptObjectDepth(r, item, ref, false, depth+1)
+			decoded, err := s.decryptObjectDepth(r, item, ref, false, dk, depth+1)
 			if err != nil {
 				return nil, fmt.Errorf("decrypt object %d %d /%s: %w", ref.Number, ref.Generation, name, err)
 			}
@@ -2324,7 +2437,7 @@ func (s *standardSecurity) decryptObjectDepth(r *Reader, value Object, ref Refer
 		if streamType == Name("XRef") {
 			return v, nil
 		}
-		if _, err := s.decryptObjectDepth(r, v.Dictionary, ref, false, depth+1); err != nil {
+		if _, err := s.decryptObjectDepth(r, v.Dictionary, ref, false, dk, depth+1); err != nil {
 			return nil, err
 		}
 		name := s.streamFilter
@@ -2371,7 +2484,11 @@ func (s *standardSecurity) decryptObjectDepth(r *Reader, value Object, ref Refer
 				return v, nil
 			}
 		}
-		v.Data, err = s.decryptBytes(v.Data, ref, name)
+		if name == s.stringFilter && dk.ready {
+			v.Data, err = s.decryptWithDerived(v.Data, dk)
+		} else {
+			v.Data, err = s.decryptBytes(v.Data, ref, name)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("decrypt stream %d %d: %w", ref.Number, ref.Generation, err)
 		}

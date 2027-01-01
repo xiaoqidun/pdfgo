@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -770,6 +770,38 @@ func (p *cffProgram) advance(gid uint16, baseMat [6]float64) (float64, float64, 
 	}
 	_, _ = vm.exec(code, 0)
 	return vm.width, mat[0], true
+}
+
+// hasOutline 轻量探测Type2 Charstring是否非空且包含轮廓绘制指令，零路径分配跳过空白字形
+// 入参: gid 字形编号
+// 返回: bool 是否包含轮廓
+func (p *cffProgram) hasOutline(gid uint16) bool {
+	if int(gid) >= len(p.charStrings) {
+		return false
+	}
+	code := p.charStrings[gid]
+	if isScrubbedCFFCharstring(code) {
+		return false
+	}
+	if len(code) == 1 && code[0] == 14 {
+		return false
+	}
+	if len(code) <= 6 && code[len(code)-1] == 14 {
+		b0 := code[0]
+		if len(code) == 2 && b0 >= 32 && b0 <= 246 {
+			return false
+		}
+		if len(code) == 3 && b0 >= 247 && b0 <= 254 {
+			return false
+		}
+		if len(code) == 4 && b0 == 28 {
+			return false
+		}
+		if len(code) == 6 && b0 == 255 {
+			return false
+		}
+	}
+	return true
 }
 
 // outline 执行Type2 Charstring生成归一化到1-EM空间的矢量轮廓

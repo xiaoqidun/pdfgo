@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -104,3 +104,43 @@ func iccLUT4DRowCMYKNEON(dst, src *byte, n int, p *iccLUTAsmParams, srcXOR uint6
 //
 //go:noescape
 func iccLUT3DRowNEON(dst, src *byte, n int, p *iccLUTAsmParams, srcXOR uint64, srcBytes, dstBytes, isXYZ int)
+
+// ycbcr444RowToNRGBA8SIMD 使用ARM64 NEON按8像素步进批量转换4:4:4/4:4:0行至不透明NRGBA8行
+// 入参: dst 目标NRGBA8行, yRow 亮度行, cbRow 蓝差行, crRow 红差行, count 像素数
+// 返回: int 已转换像素数
+func ycbcr444RowToNRGBA8SIMD(dst, yRow, cbRow, crRow []byte, count int) int {
+	if count < 8 {
+		return 0
+	}
+	n := count &^ 7
+	if len(dst)>>2 < n || len(yRow) < n || len(cbRow) < n || len(crRow) < n {
+		return 0
+	}
+	ycbcr444RowToNRGBA8NEON(&dst[0], &yRow[0], &cbRow[0], &crRow[0], n)
+	return n
+}
+
+// ycbcr42xRowToNRGBA8SIMD 使用ARM64 NEON按4色度对(8像素)步进批量转换4:2:0/4:2:2行至不透明NRGBA8行
+// 入参: dst 目标NRGBA8行, yRow 亮度行, cbRow 蓝差行, crRow 红差行, pairs 色度对数
+// 返回: int 已转换色度对数
+func ycbcr42xRowToNRGBA8SIMD(dst, yRow, cbRow, crRow []byte, pairs int) int {
+	if pairs < 4 {
+		return 0
+	}
+	n := pairs &^ 3
+	if len(dst)>>3 < n || len(yRow)>>1 < n || len(cbRow) < n || len(crRow) < n {
+		return 0
+	}
+	ycbcr42xRowToNRGBA8NEON(&dst[0], &yRow[0], &cbRow[0], &crRow[0], n)
+	return n
+}
+
+// ycbcr444RowToNRGBA8NEON 使用ARM64 NEON批量将4:4:4/4:4:0 YCbCr行转为与color.YCbCrToRGB逐bit一致的NRGBA8行
+//
+//go:noescape
+func ycbcr444RowToNRGBA8NEON(dst, yRow, cbRow, crRow *byte, count int)
+
+// ycbcr42xRowToNRGBA8NEON 使用ARM64 NEON批量将4:2:0/4:2:2 YCbCr行转为与color.YCbCrToRGB逐bit一致的NRGBA8行
+//
+//go:noescape
+func ycbcr42xRowToNRGBA8NEON(dst, yRow, cbRow, crRow *byte, pairs int)

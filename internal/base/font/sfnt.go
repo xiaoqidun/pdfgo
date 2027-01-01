@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -776,10 +776,10 @@ func lookupCmapSubtable(sub []byte, code uint32) (uint16, bool) {
 	return 0, false
 }
 
-// decodeSimpleGlyph 解码单个TrueType简单字形的点列和轮廓终点索引
-// 入参: raw 字形数据, numContours 轮廓数量, budget 资源预算
+// decodeSimpleGlyph 解码单个TrueType简单字形的点列和轮廓终点索引，优先复用调用方栈上缓冲消除小字形堆分配
+// 入参: raw 字形数据, numContours 轮廓数量, budget 资源预算, ptsBuf 可复用点缓冲, endPtsBuf 可复用终点索引缓冲
 // 返回: []ttPoint 控制点列表, []int 轮廓终点索引, error 解码错误
-func decodeSimpleGlyph(raw []byte, numContours int, budget *ttBudget) ([]ttPoint, []int, error) {
+func decodeSimpleGlyph(raw []byte, numContours int, budget *ttBudget, ptsBuf []ttPoint, endPtsBuf []int) ([]ttPoint, []int, error) {
 	if numContours > ttMaxContours || budget.contours+numContours > ttMaxContours {
 		return nil, nil, fmt.Errorf("TrueType contour limit exceeded")
 	}
@@ -788,7 +788,12 @@ func decodeSimpleGlyph(raw []byte, numContours int, budget *ttBudget) ([]ttPoint
 	if pos+numContours*2+2 > len(raw) {
 		return nil, nil, fmt.Errorf("truncated TrueType contour header")
 	}
-	endPts := make([]int, numContours)
+	var endPts []int
+	if cap(endPtsBuf) >= numContours {
+		endPts = endPtsBuf[:numContours]
+	} else {
+		endPts = make([]int, numContours)
+	}
 	lastEnd := -1
 	for i := 0; i < numContours; i++ {
 		ep := int(binary.BigEndian.Uint16(raw[pos:]))
@@ -836,7 +841,12 @@ func decodeSimpleGlyph(raw []byte, numContours int, budget *ttBudget) ([]ttPoint
 			}
 		}
 	}
-	pts := make([]ttPoint, numPoints)
+	var pts []ttPoint
+	if cap(ptsBuf) >= numPoints {
+		pts = ptsBuf[:numPoints]
+	} else {
+		pts = make([]ttPoint, numPoints)
+	}
 	var curX float64
 	for i, f := range flags {
 		pts[i].onCurve = f&0x01 != 0
@@ -1015,7 +1025,7 @@ func parsePostNames(post []byte, numGlyphs int) map[string]uint16 {
 	return m
 }
 
-// assembleSFNT 将表集合打包为标准SFNT字节流并回填表与整文件校验和
+// assembleSFNT 预计算总长度并单次精确分配打包标准SFNT字节流，原地回填表与整文件校验和
 // 入参: tables 表名到表数据映射, sfntTag 4字节SFNT签名
 // 返回: []byte 标准SFNT字节流
 func assembleSFNT(tables map[string][]byte, sfntTag uint32) []byte {
@@ -1033,48 +1043,33 @@ func assembleSFNT(tables map[string][]byte, sfntTag uint32) []byte {
 	}
 	rangeShift := uint16(numTables*16) - searchRange
 	headerLen := 12 + numTables*16
-	var body bytes.Buffer
-	type record struct {
-		tag      string
-		checksum uint32
-		offset   uint32
-		length   uint32
-	}
-	recs := make([]record, 0, numTables)
-	headOffset := -1
+	totalLen := headerLen
 	for _, tag := range tags {
-		t := tables[tag]
-		if tag == "head" && len(t) >= 12 {
-			t = bytes.Clone(t)
-			binary.BigEndian.PutUint32(t[8:12], 0)
-			headOffset = headerLen + body.Len()
-		}
-		off := uint32(headerLen + body.Len())
-		recs = append(recs, record{
-			tag:      tag,
-			checksum: sfntChecksum(t),
-			offset:   off,
-			length:   uint32(len(t)),
-		})
-		body.Write(t)
-		for body.Len()%4 != 0 {
-			body.WriteByte(0)
-		}
+		totalLen += (len(tables[tag]) + 3) &^ 3
 	}
-	out := make([]byte, headerLen+body.Len())
+	out := make([]byte, totalLen)
 	binary.BigEndian.PutUint32(out[0:4], sfntTag)
 	binary.BigEndian.PutUint16(out[4:6], uint16(numTables))
 	binary.BigEndian.PutUint16(out[6:8], searchRange)
 	binary.BigEndian.PutUint16(out[8:10], entrySelector)
 	binary.BigEndian.PutUint16(out[10:12], rangeShift)
-	for i, r := range recs {
-		pos := 12 + i*16
-		copy(out[pos:pos+4], r.tag)
-		binary.BigEndian.PutUint32(out[pos+4:pos+8], r.checksum)
-		binary.BigEndian.PutUint32(out[pos+8:pos+12], r.offset)
-		binary.BigEndian.PutUint32(out[pos+12:pos+16], r.length)
+	headOffset := -1
+	cursor := headerLen
+	for i, tag := range tags {
+		t := tables[tag]
+		off := cursor
+		copy(out[off:], t)
+		if tag == "head" && len(t) >= 12 {
+			clear(out[off+8 : off+12])
+			headOffset = off
+		}
+		recPos := 12 + i*16
+		copy(out[recPos:recPos+4], tag)
+		binary.BigEndian.PutUint32(out[recPos+4:recPos+8], sfntChecksum(out[off:off+len(t)]))
+		binary.BigEndian.PutUint32(out[recPos+8:recPos+12], uint32(off))
+		binary.BigEndian.PutUint32(out[recPos+12:recPos+16], uint32(len(t)))
+		cursor += (len(t) + 3) &^ 3
 	}
-	copy(out[headerLen:], body.Bytes())
 	if headOffset >= 0 && headOffset+12 <= len(out) {
 		adj := 0xB1B0AFBA - sfntChecksum(out)
 		binary.BigEndian.PutUint32(out[headOffset+8:headOffset+12], adj)
@@ -1160,6 +1155,86 @@ func (s *sfntFace) advance(gid uint16) (float64, bool) {
 	return float64(binary.BigEndian.Uint16(s.hmtx[idx*4:])), true
 }
 
+// hasOutline 零分配轻量判定TrueType字形是否包含非空轮廓
+// 入参: gid 字形编号
+// 返回: bool 是否包含轮廓
+func (s *sfntFace) hasOutline(gid uint16) bool {
+	var budget ttBudget
+	return s.hasOutlineDepth(gid, 0, &budget)
+}
+
+// hasOutlineDepth 递归探测简单或复合TrueType字形是否包含有效轮廓，不解码坐标与贝塞尔路径
+// 入参: gid 字形编号, depth 递归深度, budget 环检测预算
+// 返回: bool 是否包含有效轮廓
+func (s *sfntFace) hasOutlineDepth(gid uint16, depth int, budget *ttBudget) bool {
+	if depth >= ttMaxDepth || budget.hasActive(gid) || int(gid)+1 >= len(s.loca) {
+		return false
+	}
+	start := s.loca[gid]
+	end := s.loca[gid+1]
+	if end <= start || uint64(end) > uint64(len(s.glyf)) || end-start < 10 {
+		return false
+	}
+	raw := s.glyf[start:end]
+	numContours := int(int16(binary.BigEndian.Uint16(raw[0:2])))
+	if numContours == 0 {
+		return false
+	}
+	if numContours > 0 {
+		if numContours > ttMaxContours || 10+numContours*2+2 > len(raw) {
+			return false
+		}
+		prev := -1
+		for i := range numContours {
+			ep := int(binary.BigEndian.Uint16(raw[10+i*2:]))
+			if ep < prev {
+				return false
+			}
+			if ep-prev >= 2 {
+				return true
+			}
+			prev = ep
+		}
+		return false
+	}
+	budget.active[budget.activeLen] = gid
+	budget.activeLen++
+	defer func() { budget.activeLen-- }()
+	comp := raw[10:]
+	pos := 0
+	for pos+4 <= len(comp) {
+		budget.components++
+		if budget.components > ttMaxComponents {
+			return false
+		}
+		flags := binary.BigEndian.Uint16(comp[pos:])
+		child := binary.BigEndian.Uint16(comp[pos+2:])
+		pos += 4
+		if flags&0x0001 != 0 {
+			pos += 4
+		} else {
+			pos += 2
+		}
+		if flags&0x0008 != 0 {
+			pos += 2
+		} else if flags&0x0040 != 0 {
+			pos += 4
+		} else if flags&0x0080 != 0 {
+			pos += 8
+		}
+		if pos > len(comp) {
+			return false
+		}
+		if s.hasOutlineDepth(child, depth+1, budget) {
+			return true
+		}
+		if flags&0x0020 == 0 {
+			break
+		}
+	}
+	return false
+}
+
 // outline 解码TrueType字形轮廓并按字体矩阵变换到1-EM空间
 // 入参: gid 字形编号, mat 字体矩阵
 // 返回: gfxgo.Path 矢量轮廓, error 解码错误
@@ -1205,7 +1280,9 @@ func (s *sfntFace) appendGlyph(pb *gfxgo.PathBuilder, gid uint16, compMat, fontM
 		return nil
 	}
 	if numContours > 0 {
-		pts, endPts, err := decodeSimpleGlyph(raw, numContours, budget)
+		var stackPts [128]ttPoint
+		var stackEndPts [16]int
+		pts, endPts, err := decodeSimpleGlyph(raw, numContours, budget, stackPts[:0], stackEndPts[:0])
 		if err != nil {
 			return err
 		}

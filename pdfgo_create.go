@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -182,6 +183,17 @@ type PageBuilder struct {
 	stateStack []pageBuilderState
 	flushed    bool
 	err        error
+}
+
+// preparedEmbeddedFont 保存并发子集化产出的只读字体流、宽度数组与ToUnicode CMap
+type preparedEmbeddedFont struct {
+	baseFontName Name
+	cidSubtype   Name
+	fontFileKey  Name
+	fontFileDict Dictionary
+	fontData     []byte
+	wArray       Array
+	toUnicode    []byte
 }
 
 // NewDocument 创建新的空白PDF文档构建器
@@ -373,21 +385,64 @@ func buildCIDWidthArray(cids []uint16, widths map[uint16]float64, face *basefont
 	return out
 }
 
-// buildToUnicodeCMap 生成标准PDF ToUnicode CMap字节流以支持文本复制与提取
+// buildToUnicodeCMap 生成标准PDF ToUnicode CMap字节流，将连续同高字节单码点区间折叠为beginbfrange以缩减体积并加速解析
 // 入参: cids 已排序CID列表, texts CID到Unicode文本映射
 // 返回: []byte CMap字节流
 func buildToUnicodeCMap(cids []uint16, texts map[uint16]string) []byte {
-	type pair struct {
+	type charEntry struct {
 		cid  uint16
 		text string
 	}
-	var pairs []pair
-	for _, c := range cids {
-		if text := texts[c]; text != "" {
-			pairs = append(pairs, pair{cid: c, text: text})
+	type rangeEntry struct {
+		start     uint16
+		end       uint16
+		startRune uint16
+	}
+	chars := make([]charEntry, 0, len(cids))
+	var ranges []rangeEntry
+	n := len(cids)
+	for i := 0; i < n; {
+		cid := cids[i]
+		text := texts[cid]
+		if text == "" {
+			i++
+			continue
 		}
+		r, sz := utf8.DecodeRuneInString(text)
+		if sz == len(text) && r >= 0 && r <= 0xFFFF && (r < 0xD800 || r > 0xDFFF) {
+			startCID := cid
+			endCID := cid
+			startU := uint16(r)
+			endU := startU
+			j := i + 1
+			for j < n {
+				nc := cids[j]
+				if uint32(nc) != uint32(endCID)+1 || (nc&0xFF00) != (startCID&0xFF00) {
+					break
+				}
+				nt := texts[nc]
+				if nt == "" {
+					break
+				}
+				nr, nsz := utf8.DecodeRuneInString(nt)
+				if nsz != len(nt) || nr < 0 || nr > 0xFFFF || uint32(nr) != uint32(endU)+1 || (uint16(nr)&0xFF00) != (startU&0xFF00) {
+					break
+				}
+				endCID = nc
+				endU = uint16(nr)
+				j++
+			}
+			if endCID > startCID {
+				ranges = append(ranges, rangeEntry{start: startCID, end: endCID, startRune: startU})
+				i = j
+				continue
+			}
+		}
+		chars = append(chars, charEntry{cid: cid, text: text})
+		i++
 	}
 	var buf bytes.Buffer
+	buf.Grow(256 + len(ranges)*22 + len(chars)*16)
 	buf.WriteString("/CIDInit /ProcSet findresource begin\n")
 	buf.WriteString("12 dict begin\n")
 	buf.WriteString("begincmap\n")
@@ -395,11 +450,26 @@ func buildToUnicodeCMap(cids []uint16, texts map[uint16]string) []byte {
 	buf.WriteString("/CMapName /Adobe-Identity-UCS def\n")
 	buf.WriteString("/CMapType 2 def\n")
 	buf.WriteString("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
-	for i := 0; i < len(pairs); i += 100 {
-		end := min(i+100, len(pairs))
+	for i := 0; i < len(ranges); i += 100 {
+		end := min(i+100, len(ranges))
+		buf.WriteString(strconv.Itoa(end - i))
+		buf.WriteString(" beginbfrange\n")
+		for _, item := range ranges[i:end] {
+			buf.WriteByte('<')
+			writeHexUint16(&buf, item.start)
+			buf.WriteString("> <")
+			writeHexUint16(&buf, item.end)
+			buf.WriteString("> <")
+			writeHexUint16(&buf, item.startRune)
+			buf.WriteString(">\n")
+		}
+		buf.WriteString("endbfrange\n")
+	}
+	for i := 0; i < len(chars); i += 100 {
+		end := min(i+100, len(chars))
 		buf.WriteString(strconv.Itoa(end - i))
 		buf.WriteString(" beginbfchar\n")
-		for _, item := range pairs[i:end] {
+		for _, item := range chars[i:end] {
 			buf.WriteByte('<')
 			writeHexUint16(&buf, item.cid)
 			buf.WriteString("> <")
@@ -666,6 +736,54 @@ func coreFontGlyphName(baseName string, r rune) string {
 	}
 }
 
+// prepareEmbeddedFont 构建单个嵌入字体的子集字节流、宽度表与ToUnicode CMap，纯计算可并发执行
+// 入参: f 文档字体句柄
+// 返回: preparedEmbeddedFont 预计算字体数据
+func prepareEmbeddedFont(f *DocumentFont) preparedEmbeddedFont {
+	gids := make([]uint16, 0, len(f.usedGIDs)+1)
+	gids = append(gids, 0)
+	for gid := range f.usedGIDs {
+		if gid != 0 {
+			gids = append(gids, gid)
+		}
+	}
+	sort.Slice(gids, func(i, j int) bool { return gids[i] < gids[j] })
+	cids := make([]uint16, 0, len(f.usedText)+1)
+	cids = append(cids, 0)
+	for cid := range f.usedText {
+		if cid != 0 {
+			cids = append(cids, cid)
+		}
+	}
+	sort.Slice(cids, func(i, j int) bool { return cids[i] < cids[j] })
+	tag := subsetTag(f.baseName, gids)
+	res := preparedEmbeddedFont{
+		baseFontName: Name(tag + "+" + f.baseName),
+		wArray:       buildCIDWidthArray(cids, f.usedWidths, f.face),
+		toUnicode:    buildToUnicodeCMap(cids, f.usedText),
+	}
+	if f.face.Kind == basefont.KindTrueType {
+		res.cidSubtype = "CIDFontType2"
+		res.fontFileKey = "FontFile2"
+		sub, err := basefont.SubsetTTF(f.pdfFont.Program, 0, gids)
+		if err != nil {
+			sub = f.pdfFont.Program
+		}
+		res.fontData = sub
+		res.fontFileDict = Dictionary{"Length1": Integer(len(sub))}
+	} else {
+		res.cidSubtype = "CIDFontType0"
+		res.fontFileKey = "FontFile3"
+		sub, err := basefont.SubsetCFF(f.pdfFont.Program, 0, gids)
+		if err != nil {
+			sub = f.pdfFont.Program
+		}
+		res.fontData = sub
+		res.fontFileDict = Dictionary{"Subtype": Name("OpenType")}
+	}
+	return res
+}
+
 // SetInfo 设置文档标题、作者、时间等元信息；Producer为空且含其他字段时保留默认标识，传全零DocumentInfo{}清空全部元信息
 // 入参: info 元信息
 func (d *Document) SetInfo(info DocumentInfo) {
@@ -903,7 +1021,7 @@ func (d *Document) WriteTo(ctx context.Context, w io.Writer) (int64, error) {
 	return sw.BytesWritten(), nil
 }
 
-// writeResources 写出文档累计的扩展图形状态、图像与已用子集化字体资源
+// writeResources 写出文档累计的扩展图形状态、图像与已用子集化字体资源，多图与多字体在Workers>1时并发预处理并按确定性原序写出
 // 入参: ctx 取消上下文, sw 流式写出器, usedFonts 已用字体名集合
 // 返回: map[Name]Reference 扩展图形状态引用映射, map[Name]Reference 图像引用映射, map[Name]Reference 字体引用映射, error 写出错误
 func (d *Document) writeResources(ctx context.Context, sw *StreamWriter, usedFonts map[Name]bool) (map[Name]Reference, map[Name]Reference, map[Name]Reference, error) {
@@ -922,7 +1040,50 @@ func (d *Document) writeResources(ctx context.Context, sw *StreamWriter, usedFon
 		gsRefs[gs.name] = ref
 	}
 	imgRefs := make(map[Name]Reference, len(d.images))
-	for _, entry := range d.images {
+	type encodedImgRes struct {
+		stream *Stream
+		smask  *Stream
+		err    error
+	}
+	var pendingImgIdx []int
+	for idx, entry := range d.images {
+		if entry.jpeg == nil {
+			pendingImgIdx = append(pendingImgIdx, idx)
+		}
+	}
+	var preEncodedImgs []encodedImgRes
+	if d.opts.Workers > 1 && len(pendingImgIdx) > 1 {
+		preEncodedImgs = make([]encodedImgRes, len(d.images))
+		encCtx, cancelEnc := context.WithCancel(withInnerWorkers(ctx, 1))
+		defer cancelEnc()
+		workers := min(d.opts.Workers, len(pendingImgIdx))
+		var cursor atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					pos := int(cursor.Add(1) - 1)
+					if pos >= len(pendingImgIdx) {
+						return
+					}
+					if err := encCtx.Err(); err != nil {
+						return
+					}
+					imgIdx := pendingImgIdx[pos]
+					st, sm, err := encodePDFImage(encCtx, d.images[imgIdx].img, d.opts.ImageOptions)
+					preEncodedImgs[imgIdx] = encodedImgRes{stream: st, smask: sm, err: err}
+					if err != nil {
+						cancelEnc()
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	for idx, entry := range d.images {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
 		}
@@ -946,7 +1107,13 @@ func (d *Document) writeResources(ctx context.Context, sw *StreamWriter, usedFon
 			imgRefs[entry.resName] = imRef
 			continue
 		}
-		stream, smask, err := encodePDFImage(ctx, entry.img, d.opts.ImageOptions)
+		var stream, smask *Stream
+		var err error
+		if preEncodedImgs != nil {
+			stream, smask, err = preEncodedImgs[idx].stream, preEncodedImgs[idx].smask, preEncodedImgs[idx].err
+		} else {
+			stream, smask, err = encodePDFImage(ctx, entry.img, d.opts.ImageOptions)
+		}
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -963,15 +1130,50 @@ func (d *Document) writeResources(ctx context.Context, sw *StreamWriter, usedFon
 		}
 		imgRefs[entry.resName] = imRef
 	}
+	var embedFontIdx []int
+	for idx, f := range d.fonts {
+		if usedFonts[f.resName] && !f.standard {
+			embedFontIdx = append(embedFontIdx, idx)
+		}
+	}
+	var preFonts []preparedEmbeddedFont
+	if d.opts.Workers > 1 && len(embedFontIdx) > 1 {
+		preFonts = make([]preparedEmbeddedFont, len(d.fonts))
+		workers := min(d.opts.Workers, len(embedFontIdx))
+		var cursor atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					pos := int(cursor.Add(1) - 1)
+					if pos >= len(embedFontIdx) {
+						return
+					}
+					if ctx.Err() != nil {
+						return
+					}
+					fIdx := embedFontIdx[pos]
+					preFonts[fIdx] = prepareEmbeddedFont(d.fonts[fIdx])
+				}
+			}()
+		}
+		wg.Wait()
+	}
 	fontRefs := make(map[Name]Reference, len(usedFonts))
-	for _, f := range d.fonts {
+	for idx, f := range d.fonts {
 		if !usedFonts[f.resName] {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
 		}
-		ref, err := d.writeFont(sw, f)
+		var prep *preparedEmbeddedFont
+		if preFonts != nil && !f.standard {
+			prep = &preFonts[idx]
+		}
+		ref, err := d.writeFontPrepared(sw, f, prep)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -1041,10 +1243,10 @@ func (d *Document) registerParsedFace(face *basefont.Face) (*DocumentFont, error
 	return df, nil
 }
 
-// writeFont 将标准字体或子集嵌入字体对象写入流式PDF写出器
-// 入参: sw 流式PDF写出器, f 文档字体句柄
+// writeFontPrepared 将标准字体或已预计算子集嵌入字体对象写入流式PDF写出器
+// 入参: sw 流式PDF写出器, f 文档字体句柄, prep 可选已预计算子集结果
 // 返回: Reference 字体对象引用, error 写出错误
-func (d *Document) writeFont(sw *StreamWriter, f *DocumentFont) (Reference, error) {
+func (d *Document) writeFontPrepared(sw *StreamWriter, f *DocumentFont, prep *preparedEmbeddedFont) (Reference, error) {
 	if f.standard {
 		ref := sw.AllocRef()
 		dict := Dictionary{
@@ -1060,47 +1262,16 @@ func (d *Document) writeFont(sw *StreamWriter, f *DocumentFont) (Reference, erro
 		}
 		return ref, nil
 	}
-	gids := make([]uint16, 0, len(f.usedGIDs)+1)
-	gids = append(gids, 0)
-	for gid := range f.usedGIDs {
-		if gid != 0 {
-			gids = append(gids, gid)
-		}
+	var local preparedEmbeddedFont
+	if prep == nil {
+		local = prepareEmbeddedFont(f)
+		prep = &local
 	}
-	sort.Slice(gids, func(i, j int) bool { return gids[i] < gids[j] })
-	cids := make([]uint16, 0, len(f.usedText)+1)
-	cids = append(cids, 0)
-	for cid := range f.usedText {
-		if cid != 0 {
-			cids = append(cids, cid)
-		}
-	}
-	sort.Slice(cids, func(i, j int) bool { return cids[i] < cids[j] })
-	tag := subsetTag(f.baseName, gids)
-	baseFontName := Name(tag + "+" + f.baseName)
-	var fontFileKey Name
-	var fontFileDict Dictionary
-	var fontData []byte
-	var cidSubtype Name
-	if f.face.Kind == basefont.KindTrueType {
-		cidSubtype = "CIDFontType2"
-		fontFileKey = "FontFile2"
-		sub, err := basefont.SubsetTTF(f.pdfFont.Program, 0, gids)
-		if err != nil {
-			sub = f.pdfFont.Program
-		}
-		fontData = sub
-		fontFileDict = Dictionary{"Length1": Integer(len(fontData))}
-	} else {
-		cidSubtype = "CIDFontType0"
-		fontFileKey = "FontFile3"
-		sub, err := basefont.SubsetCFF(f.pdfFont.Program, 0, gids)
-		if err != nil {
-			sub = f.pdfFont.Program
-		}
-		fontData = sub
-		fontFileDict = Dictionary{"Subtype": Name("OpenType")}
-	}
+	baseFontName := prep.baseFontName
+	cidSubtype := prep.cidSubtype
+	fontFileKey := prep.fontFileKey
+	fontFileDict := prep.fontFileDict
+	fontData := prep.fontData
 	fontStreamRef := sw.AllocRef()
 	if err := sw.WriteStream(fontStreamRef, fontFileDict, fontData, d.compress); err != nil {
 		return Reference{}, err
@@ -1122,7 +1293,7 @@ func (d *Document) writeFont(sw *StreamWriter, f *DocumentFont) (Reference, erro
 	if err := sw.WriteObject(descRef, descDict); err != nil {
 		return Reference{}, err
 	}
-	wArray := buildCIDWidthArray(cids, f.usedWidths, f.face)
+	wArray := prep.wArray
 	reg, ord, supp := "Adobe", "Identity", 0
 	if r, o, s, ok := f.face.CIDSystemInfo(); ok {
 		reg, ord, supp = r, o, s
@@ -1150,7 +1321,7 @@ func (d *Document) writeFont(sw *StreamWriter, f *DocumentFont) (Reference, erro
 		return Reference{}, err
 	}
 	toUnicodeRef := sw.AllocRef()
-	if err := sw.WriteStream(toUnicodeRef, Dictionary{}, buildToUnicodeCMap(cids, f.usedText), d.compress); err != nil {
+	if err := sw.WriteStream(toUnicodeRef, Dictionary{}, prep.toUnicode, d.compress); err != nil {
 		return Reference{}, err
 	}
 	type0Ref := sw.AllocRef()

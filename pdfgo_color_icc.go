@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1131,6 +1131,44 @@ func iccXYZRGB(xyz [3]float64) [3]float64 {
 	}
 }
 
+// ycbcrRowToNRGBA8 批量将一行YCbCr样本转换为不透明NRGBA8，4:4:4与4:2:x优先命中AVX2/NEON SIMD内核
+// 入参: dst 目标4字节NRGBA行, yRow 亮度行, cbRow 蓝差行, crRow 红差行, w 像素宽度, shiftX 色度水平右移位数
+func ycbcrRowToNRGBA8(dst, yRow, cbRow, crRow []byte, w int, shiftX uint) {
+	if w <= 0 {
+		return
+	}
+	dst = dst[:w*4]
+	yRow = yRow[:w]
+	x := 0
+	if shiftX == 0 {
+		x = ycbcr444RowToNRGBA8SIMD(dst, yRow, cbRow, crRow, w)
+		for ; x < w; x++ {
+			r, g, b := ycbcrToRGB8(yRow[x], cbRow[x], crRow[x])
+			off := x * 4
+			dst[off], dst[off+1], dst[off+2], dst[off+3] = r, g, b, 255
+		}
+		return
+	}
+	if shiftX == 1 {
+		pairs := w >> 1
+		donePairs := ycbcr42xRowToNRGBA8SIMD(dst, yRow, cbRow, crRow, pairs)
+		x = donePairs << 1
+		for ; x < w; x++ {
+			ci := x >> 1
+			r, g, b := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+			off := x * 4
+			dst[off], dst[off+1], dst[off+2], dst[off+3] = r, g, b, 255
+		}
+		return
+	}
+	for ; x < w; x++ {
+		ci := x >> shiftX
+		r, g, b := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
+		off := x * 4
+		dst[off], dst[off+1], dst[off+2], dst[off+3] = r, g, b, 255
+	}
+}
+
 // reserveICC 将新增独立ICC配置的近似驻留内存计入单次颜色空间解析预算
 // 入参: r 文档阅读器, space 已解析ICC配置
 // 返回: error 超出驻留预算时返回包装ErrStreamLimitExceeded的错误
@@ -2197,7 +2235,7 @@ func (f *iccRGBFastLUT) convertRowRGBToNRGBA8(dst, src []byte, w int, srcXOR byt
 	iccMatrixRowRGBToNRGBA8(&dst[0], &src[0], w, f, uint64(srcXOR))
 }
 
-// convertRowYCbCrToNRGBA8 批量将一行YCbCr样本转换为不透明8位sRGB NRGBA行
+// convertRowYCbCrToNRGBA8 批量将一行YCbCr样本转换为不透明8位sRGB NRGBA行，先以SIMD转NRGBA8再原地走ICC汇编内核
 // 入参: dst 目标4字节NRGBA行, yRow 亮度行, cbRow 蓝差行, crRow 红差行, w 像素宽度, shiftX 色度水平右移位数, srcXOR 源分量反相掩码
 func (f *iccRGBFastLUT) convertRowYCbCrToNRGBA8(dst, yRow, cbRow, crRow []byte, w int, shiftX uint, srcXOR byte) {
 	if w <= 0 {
@@ -2205,39 +2243,26 @@ func (f *iccRGBFastLUT) convertRowYCbCrToNRGBA8(dst, yRow, cbRow, crRow []byte, 
 	}
 	dst = dst[:w*4]
 	yRow = yRow[:w]
-	if f.identitySRGB {
-		for x := range w {
-			ci := x >> shiftX
-			r, g, b := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
-			off := x * 4
-			dst[off], dst[off+1], dst[off+2], dst[off+3] = r^srcXOR, g^srcXOR, b^srcXOR, 255
+	if shiftX <= 10 {
+		const chunkPixels = 1024
+		for x := 0; x < w; x += chunkPixels {
+			n := min(chunkPixels, w-x)
+			subDst := dst[x*4 : (x+n)*4]
+			cOff := x >> shiftX
+			ycbcrRowToNRGBA8(subDst, yRow[x:x+n], cbRow[cOff:], crRow[cOff:], n, shiftX)
+			if !f.identitySRGB || srcXOR != 0 {
+				f.convertRowNRGBA8(subDst, subDst, n, srcXOR)
+			}
 		}
 		return
 	}
-	if f.allDecoupled {
-		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
-		for x := range w {
-			ci := x >> shiftX
-			sr, sg, sb := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
-			off := x * 4
-			dst[off], dst[off+1], dst[off+2], dst[off+3] = l0[sr^srcXOR], l1[sg^srcXOR], l2[sb^srcXOR], 255
-		}
-		return
-	}
-	rCol, gCol, bCol, enc := &f.rCol, &f.gCol, &f.bCol, f.enc
-	for x := range w {
-		ci := x >> shiftX
-		sr, sg, sb := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
-		rc, gc, bc := &rCol[sr^srcXOR], &gCol[sg^srcXOR], &bCol[sb^srcXOR]
-		off := x * 4
-		dst[off] = srgbEncodeLinear8(enc, rc[0]+gc[0]+bc[0])
-		dst[off+1] = srgbEncodeLinear8(enc, rc[1]+gc[1]+bc[1])
-		dst[off+2] = srgbEncodeLinear8(enc, rc[2]+gc[2]+bc[2])
-		dst[off+3] = 255
+	ycbcrRowToNRGBA8(dst, yRow, cbRow, crRow, w, shiftX)
+	if !f.identitySRGB || srcXOR != 0 {
+		f.convertRowNRGBA8(dst, dst, w, srcXOR)
 	}
 }
 
-// convertRowYCbCrToRGB8 批量将一行YCbCr样本转换为连续8位sRGB RGB行
+// convertRowYCbCrToRGB8 批量将一行YCbCr样本转换为连续8位sRGB RGB行，借栈上4KiB块缓冲零分配衔接SIMD与ICC汇编内核
 // 入参: dst 目标3字节RGB行, yRow 亮度行, cbRow 蓝差行, crRow 红差行, w 像素宽度, shiftX 色度水平右移位数, srcXOR 源分量反相掩码
 func (f *iccRGBFastLUT) convertRowYCbCrToRGB8(dst, yRow, cbRow, crRow []byte, w int, shiftX uint, srcXOR byte) {
 	if w <= 0 {
@@ -2245,34 +2270,24 @@ func (f *iccRGBFastLUT) convertRowYCbCrToRGB8(dst, yRow, cbRow, crRow []byte, w 
 	}
 	dst = dst[:w*3]
 	yRow = yRow[:w]
-	if f.identitySRGB {
-		for x := range w {
-			ci := x >> shiftX
-			r, g, b := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
-			di := x * 3
-			dst[di], dst[di+1], dst[di+2] = r^srcXOR, g^srcXOR, b^srcXOR
+	if shiftX <= 10 {
+		const chunkPixels = 1024
+		var tmp [chunkPixels * 4]byte
+		for x := 0; x < w; x += chunkPixels {
+			n := min(chunkPixels, w-x)
+			cOff := x >> shiftX
+			subTmp := tmp[:n*4]
+			ycbcrRowToNRGBA8(subTmp, yRow[x:x+n], cbRow[cOff:], crRow[cOff:], n, shiftX)
+			f.convertRowNRGBAToRGB8(dst[x*3:(x+n)*3], subTmp, n, srcXOR)
 		}
 		return
 	}
-	if f.allDecoupled {
-		l0, l1, l2 := &f.lut1D[0], &f.lut1D[1], &f.lut1D[2]
-		for x := range w {
-			ci := x >> shiftX
-			sr, sg, sb := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
-			di := x * 3
-			dst[di], dst[di+1], dst[di+2] = l0[sr^srcXOR], l1[sg^srcXOR], l2[sb^srcXOR]
-		}
-		return
-	}
-	rCol, gCol, bCol, enc := &f.rCol, &f.gCol, &f.bCol, f.enc
 	for x := range w {
 		ci := x >> shiftX
 		sr, sg, sb := ycbcrToRGB8(yRow[x], cbRow[ci], crRow[ci])
-		rc, gc, bc := &rCol[sr^srcXOR], &gCol[sg^srcXOR], &bCol[sb^srcXOR]
+		r, g, b := f.evalRGB8To8(sr^srcXOR, sg^srcXOR, sb^srcXOR)
 		di := x * 3
-		dst[di] = srgbEncodeLinear8(enc, rc[0]+gc[0]+bc[0])
-		dst[di+1] = srgbEncodeLinear8(enc, rc[1]+gc[1]+bc[1])
-		dst[di+2] = srgbEncodeLinear8(enc, rc[2]+gc[2]+bc[2])
+		dst[di], dst[di+1], dst[di+2] = r, g, b
 	}
 }
 
@@ -2982,7 +2997,7 @@ func (f *iccLUTFast) convertRowNRGBAToRGB8(dst, src []byte, w int, srcXOR byte) 
 	}
 }
 
-// convertRowYCbCrToNRGBA8 批量将一行YCbCr样本经3D查找表转换为不透明8位sRGB NRGBA行
+// convertRowYCbCrToNRGBA8 批量将一行YCbCr样本经3D查找表转换为不透明8位sRGB NRGBA行，命中SIMD时先转NRGBA8再原地走iccLUT3DRow
 // 入参: dst 目标4字节NRGBA行, yRow 亮度行, cbRow 蓝差行, crRow 红差行, w 像素宽度, shiftX 色度水平右移位数, srcXOR 源分量反相掩码
 func (f *iccLUTFast) convertRowYCbCrToNRGBA8(dst, yRow, cbRow, crRow []byte, w int, shiftX uint, srcXOR byte) {
 	if w <= 0 {
@@ -2990,6 +3005,23 @@ func (f *iccLUTFast) convertRowYCbCrToNRGBA8(dst, yRow, cbRow, crRow []byte, w i
 	}
 	dst = dst[:w*4]
 	yRow = yRow[:w]
+	if cpuHasICCSIMD && (f.simpleLab || f.simpleXYZ) && len(f.values) > 0 {
+		p, isXYZ := f.buildAsmParams()
+		if shiftX <= 10 {
+			const chunkPixels = 1024
+			for x := 0; x < w; x += chunkPixels {
+				n := min(chunkPixels, w-x)
+				subDst := dst[x*4 : (x+n)*4]
+				cOff := x >> shiftX
+				ycbcrRowToNRGBA8(subDst, yRow[x:x+n], cbRow[cOff:], crRow[cOff:], n, shiftX)
+				iccLUT3DRow(&subDst[0], &subDst[0], n, &p, uint64(srcXOR), 4, 4, isXYZ)
+			}
+			return
+		}
+		ycbcrRowToNRGBA8(dst, yRow, cbRow, crRow, w, shiftX)
+		iccLUT3DRow(&dst[0], &dst[0], w, &p, uint64(srcXOR), 4, 4, isXYZ)
+		return
+	}
 	r0, g0, b0 := ycbcrToRGB8(yRow[0], cbRow[0], crRow[0])
 	r0, g0, b0 = r0^srcXOR, g0^srcXOR, b0^srcXOR
 	pr, pg, pb := f.eval3D8(r0, g0, b0)
@@ -3009,7 +3041,7 @@ func (f *iccLUTFast) convertRowYCbCrToNRGBA8(dst, yRow, cbRow, crRow []byte, w i
 	}
 }
 
-// convertRowYCbCrToRGB8 批量将一行YCbCr样本经3D查找表转换为连续8位sRGB RGB行
+// convertRowYCbCrToRGB8 批量将一行YCbCr样本经3D查找表转换为连续8位sRGB RGB行，命中SIMD时借栈上4KiB缓冲衔接iccLUT3DRow
 // 入参: dst 目标3字节RGB行, yRow 亮度行, cbRow 蓝差行, crRow 红差行, w 像素宽度, shiftX 色度水平右移位数, srcXOR 源分量反相掩码
 func (f *iccLUTFast) convertRowYCbCrToRGB8(dst, yRow, cbRow, crRow []byte, w int, shiftX uint, srcXOR byte) {
 	if w <= 0 {
@@ -3017,6 +3049,19 @@ func (f *iccLUTFast) convertRowYCbCrToRGB8(dst, yRow, cbRow, crRow []byte, w int
 	}
 	dst = dst[:w*3]
 	yRow = yRow[:w]
+	if cpuHasICCSIMD && (f.simpleLab || f.simpleXYZ) && len(f.values) > 0 && shiftX <= 10 {
+		p, isXYZ := f.buildAsmParams()
+		const chunkPixels = 1024
+		var tmp [chunkPixels * 4]byte
+		for x := 0; x < w; x += chunkPixels {
+			n := min(chunkPixels, w-x)
+			cOff := x >> shiftX
+			subTmp := tmp[:n*4]
+			ycbcrRowToNRGBA8(subTmp, yRow[x:x+n], cbRow[cOff:], crRow[cOff:], n, shiftX)
+			iccLUT3DRow(&dst[x*3], &subTmp[0], n, &p, uint64(srcXOR), 4, 3, isXYZ)
+		}
+		return
+	}
 	r0, g0, b0 := ycbcrToRGB8(yRow[0], cbRow[0], crRow[0])
 	r0, g0, b0 = r0^srcXOR, g0^srcXOR, b0^srcXOR
 	pr, pg, pb := f.eval3D8(r0, g0, b0)

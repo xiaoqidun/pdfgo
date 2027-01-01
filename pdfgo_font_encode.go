@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -258,6 +258,15 @@ var pdfStandardNames = [256]string{
 	".notdef", "AE", ".notdef", "ordfeminine", ".notdef", ".notdef", ".notdef", ".notdef", "Lslash", "Oslash", "OE", "ordmasculine", ".notdef", ".notdef", ".notdef", ".notdef",
 	".notdef", "ae", ".notdef", ".notdef", ".notdef", "dotlessi", ".notdef", ".notdef", "lslash", "oslash", "oe", "germandbls", ".notdef", ".notdef", ".notdef", ".notdef",
 }
+
+// singleByteCodeStrings 静态缓存全部256个单字节字符码字符串，消除非复合字体编码时的重复堆分配
+var singleByteCodeStrings = func() [256]string {
+	var table [256]string
+	for i := range 256 {
+		table[i] = string([]byte{byte(i)})
+	}
+	return table
+}()
 
 // fontEncodeCache 保存按需懒构建的反向Unicode索引与已验证字符编码缓存，支持跨Fork并发读取
 type fontEncodeCache struct {
@@ -792,13 +801,10 @@ func (f *Font) characterCodesIndexed(ctx context.Context, ec *fontEncodeCache, w
 		}
 	}
 	explicitCount := len(codes)
-	var extra []string
 	if !f.composite {
-		extra = make([]string, 256)
-		for i := range 256 {
-			extra[i] = string([]byte{byte(i)})
-		}
+		codes = append(codes, singleByteCodeStrings[:]...)
 	} else if ec.cidRev != nil {
+		var extra []string
 		var cids []uint16
 		for ch := range wanted {
 			if err := ctx.Err(); err != nil {
@@ -828,12 +834,12 @@ func (f *Font) characterCodesIndexed(ctx context.Context, ec *fontEncodeCache, w
 				}
 			}
 		}
+		if len(extra) > 1 {
+			slices.Sort(extra)
+			extra = slices.Compact(extra)
+		}
+		codes = append(codes, extra...)
 	}
-	if len(extra) > 1 {
-		slices.Sort(extra)
-		extra = slices.Compact(extra)
-	}
-	codes = append(codes, extra...)
 	if f.composite && f.cidMap != nil && isPredefinedUnicodeCMap(f.encoding) {
 		var predefined []string
 		for ch := range wanted {

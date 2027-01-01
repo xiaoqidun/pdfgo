@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,6 +23,13 @@ import (
 	"strings"
 )
 
+// pdfCharClass 256字节静态词法分类表，位0表示空白，位1表示分隔符(含空白)，位2表示十进制数字
+const (
+	pdfCharSpace uint8 = 1 << iota
+	pdfCharDelim
+	pdfCharDigit
+)
+
 // fastPow10 保存float64精确可表示的10的0..22次幂查找表，保证快速浮点解析逐bit等价于strconv.ParseFloat
 var fastPow10 = [23]float64{
 	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
@@ -44,6 +51,21 @@ var hexNibbleTable = func() [256]int8 {
 	}
 	for c := byte('A'); c <= 'F'; c++ {
 		t[c] = int8(c - 'A' + 10)
+	}
+	return t
+}()
+
+// pdfCharTable 静态初始化PDF词法标志查找表，单次查表替代多分支判断
+var pdfCharTable = func() [256]uint8 {
+	var t [256]uint8
+	for _, b := range []byte{0, 9, 10, 12, 13, 32} {
+		t[b] |= pdfCharSpace | pdfCharDelim
+	}
+	for _, b := range []byte{'(', ')', '<', '>', '[', ']', '{', '}', '/', '%'} {
+		t[b] |= pdfCharDelim
+	}
+	for b := byte('0'); b <= '9'; b++ {
+		t[b] |= pdfCharDigit
 	}
 	return t
 }()
@@ -123,10 +145,18 @@ func internPDFName(raw []byte) Name {
 		return "MediaBox"
 	case "CropBox":
 		return "CropBox"
+	case "BleedBox":
+		return "BleedBox"
+	case "TrimBox":
+		return "TrimBox"
+	case "ArtBox":
+		return "ArtBox"
 	case "Contents":
 		return "Contents"
 	case "Rotate":
 		return "Rotate"
+	case "UserUnit":
+		return "UserUnit"
 	case "Font":
 		return "Font"
 	case "XObject":
@@ -149,10 +179,32 @@ func internPDFName(raw []byte) Name {
 		return "FlateDecode"
 	case "DCTDecode":
 		return "DCTDecode"
+	case "LZWDecode":
+		return "LZWDecode"
+	case "ASCII85Decode":
+		return "ASCII85Decode"
+	case "ASCIIHexDecode":
+		return "ASCIIHexDecode"
+	case "RunLengthDecode":
+		return "RunLengthDecode"
+	case "CCITTFaxDecode":
+		return "CCITTFaxDecode"
+	case "JPXDecode":
+		return "JPXDecode"
+	case "JBIG2Decode":
+		return "JBIG2Decode"
+	case "Crypt":
+		return "Crypt"
 	case "DecodeParms":
 		return "DecodeParms"
 	case "Length":
 		return "Length"
+	case "Length1":
+		return "Length1"
+	case "Length2":
+		return "Length2"
+	case "Length3":
+		return "Length3"
 	case "Width":
 		return "Width"
 	case "Height":
@@ -163,6 +215,18 @@ func internPDFName(raw []byte) Name {
 		return "Image"
 	case "Form":
 		return "Form"
+	case "ImageMask":
+		return "ImageMask"
+	case "Interpolate":
+		return "Interpolate"
+	case "Decode":
+		return "Decode"
+	case "Intent":
+		return "Intent"
+	case "RelativeColorimetric":
+		return "RelativeColorimetric"
+	case "Perceptual":
+		return "Perceptual"
 	case "DeviceRGB":
 		return "DeviceRGB"
 	case "DeviceGray":
@@ -173,14 +237,48 @@ func internPDFName(raw []byte) Name {
 		return "ICCBased"
 	case "Indexed":
 		return "Indexed"
+	case "CalRGB":
+		return "CalRGB"
+	case "CalGray":
+		return "CalGray"
+	case "Lab":
+		return "Lab"
+	case "Separation":
+		return "Separation"
+	case "DeviceN":
+		return "DeviceN"
 	case "BaseFont":
 		return "BaseFont"
+	case "FontName":
+		return "FontName"
 	case "Encoding":
 		return "Encoding"
+	case "Differences":
+		return "Differences"
 	case "ToUnicode":
 		return "ToUnicode"
 	case "FontDescriptor":
 		return "FontDescriptor"
+	case "FontFile":
+		return "FontFile"
+	case "FontFile2":
+		return "FontFile2"
+	case "FontFile3":
+		return "FontFile3"
+	case "FontBBox":
+		return "FontBBox"
+	case "Flags":
+		return "Flags"
+	case "Ascent":
+		return "Ascent"
+	case "Descent":
+		return "Descent"
+	case "CapHeight":
+		return "CapHeight"
+	case "ItalicAngle":
+		return "ItalicAngle"
+	case "StemV":
+		return "StemV"
 	case "Widths":
 		return "Widths"
 	case "FirstChar":
@@ -191,22 +289,52 @@ func internPDFName(raw []byte) Name {
 		return "DescendantFonts"
 	case "CIDSystemInfo":
 		return "CIDSystemInfo"
+	case "CIDToGIDMap":
+		return "CIDToGIDMap"
+	case "Registry":
+		return "Registry"
+	case "Ordering":
+		return "Ordering"
+	case "Supplement":
+		return "Supplement"
+	case "Identity":
+		return "Identity"
+	case "DW":
+		return "DW"
+	case "DW2":
+		return "DW2"
+	case "W2":
+		return "W2"
 	case "Type0":
 		return "Type0"
 	case "Type1":
 		return "Type1"
+	case "Type3":
+		return "Type3"
 	case "TrueType":
 		return "TrueType"
+	case "CIDFontType0":
+		return "CIDFontType0"
 	case "CIDFontType2":
 		return "CIDFontType2"
 	case "Identity-H":
 		return "Identity-H"
+	case "Identity-V":
+		return "Identity-V"
 	case "WinAnsiEncoding":
 		return "WinAnsiEncoding"
+	case "MacRomanEncoding":
+		return "MacRomanEncoding"
+	case "StandardEncoding":
+		return "StandardEncoding"
 	case "ObjStm":
 		return "ObjStm"
 	case "XRef":
 		return "XRef"
+	case "Prev":
+		return "Prev"
+	case "Index":
+		return "Index"
 	case "N":
 		return "N"
 	case "First":
@@ -221,12 +349,22 @@ func internPDFName(raw []byte) Name {
 		return "Info"
 	case "ID":
 		return "ID"
+	case "Encrypt":
+		return "Encrypt"
 	case "BBox":
 		return "BBox"
 	case "Matrix":
 		return "Matrix"
 	case "Group":
 		return "Group"
+	case "Transparency":
+		return "Transparency"
+	case "CS":
+		return "CS"
+	case "I":
+		return "I"
+	case "K":
+		return "K"
 	case "SMask":
 		return "SMask"
 	case "Mask":
@@ -237,18 +375,158 @@ func internPDFName(raw []byte) Name {
 		return "Columns"
 	case "Colors":
 		return "Colors"
+	case "EarlyChange":
+		return "EarlyChange"
+	case "Rows":
+		return "Rows"
+	case "BlackIs1":
+		return "BlackIs1"
+	case "EndOfBlock":
+		return "EndOfBlock"
+	case "EndOfLine":
+		return "EndOfLine"
+	case "EncodedByteAlign":
+		return "EncodedByteAlign"
 	case "Annots":
 		return "Annots"
+	case "Annot":
+		return "Annot"
+	case "Link":
+		return "Link"
+	case "Widget":
+		return "Widget"
 	case "Rect":
 		return "Rect"
+	case "Border":
+		return "Border"
+	case "A":
+		return "A"
+	case "S":
+		return "S"
+	case "F":
+		return "F"
+	case "P":
+		return "P"
+	case "V":
+		return "V"
+	case "R":
+		return "R"
+	case "O":
+		return "O"
+	case "U":
+		return "U"
+	case "T":
+		return "T"
+	case "AP":
+		return "AP"
+	case "AS":
+		return "AS"
+	case "DA":
+		return "DA"
+	case "FT":
+		return "FT"
+	case "URI":
+		return "URI"
+	case "GoTo":
+		return "GoTo"
+	case "Dest":
+		return "Dest"
+	case "Name":
+		return "Name"
 	case "Catalog":
 		return "Catalog"
+	case "Metadata":
+		return "Metadata"
+	case "XML":
+		return "XML"
+	case "Outlines":
+		return "Outlines"
+	case "AcroForm":
+		return "AcroForm"
+	case "Fields":
+		return "Fields"
+	case "StructTreeRoot":
+		return "StructTreeRoot"
+	case "StructParents":
+		return "StructParents"
+	case "StructParent":
+		return "StructParent"
+	case "MarkInfo":
+		return "MarkInfo"
+	case "Marked":
+		return "Marked"
+	case "CA":
+		return "CA"
+	case "ca":
+		return "ca"
+	case "BM":
+		return "BM"
+	case "Normal":
+		return "Normal"
+	case "OP":
+		return "OP"
+	case "op":
+		return "op"
+	case "OPM":
+		return "OPM"
+	case "AIS":
+		return "AIS"
+	case "SA":
+		return "SA"
+	case "SM":
+		return "SM"
+	case "ShadingType":
+		return "ShadingType"
+	case "Function":
+		return "Function"
+	case "FunctionType":
+		return "FunctionType"
+	case "Domain":
+		return "Domain"
+	case "Range":
+		return "Range"
+	case "Coords":
+		return "Coords"
+	case "Extend":
+		return "Extend"
+	case "C0":
+		return "C0"
+	case "C1":
+		return "C1"
+	case "PatternType":
+		return "PatternType"
+	case "PaintType":
+		return "PaintType"
+	case "TilingType":
+		return "TilingType"
+	case "XStep":
+		return "XStep"
+	case "YStep":
+		return "YStep"
+	case "F0":
+		return "F0"
 	case "F1":
 		return "F1"
 	case "F2":
 		return "F2"
 	case "F3":
 		return "F3"
+	case "F4":
+		return "F4"
+	case "F5":
+		return "F5"
+	case "Im0":
+		return "Im0"
+	case "Im1":
+		return "Im1"
+	case "Im2":
+		return "Im2"
+	case "GS0":
+		return "GS0"
+	case "GS1":
+		return "GS1"
+	case "GS2":
+		return "GS2"
 	}
 	return Name(raw)
 }
@@ -286,18 +564,14 @@ func parseNonNegIntBytes(raw []byte) (int64, bool) {
 // 入参: b 待检查的字节
 // 返回: bool 是否为空白字节
 func isSpace(b byte) bool {
-	return b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32
+	return pdfCharTable[b]&pdfCharSpace != 0
 }
 
 // isDelimiter 判断PDF空白字节或对象分隔符
 // 入参: b 待检查的字节
 // 返回: bool 是否为词法边界
 func isDelimiter(b byte) bool {
-	switch b {
-	case '(', ')', '<', '>', '[', ']', '{', '}', '/', '%':
-		return true
-	}
-	return isSpace(b)
+	return pdfCharTable[b]&pdfCharDelim != 0
 }
 
 // parseFastInt 无分配解析常见十进制整数，超长或非纯整数交由通用路径处理
@@ -691,7 +965,9 @@ func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 	case '[':
 		p.depth++
 		p.pos++
-		values := Array{}
+		var stack [8]Object
+		n := 0
+		var values Array
 		for steps := 0; ; steps++ {
 			if ctx != nil && steps&255 == 255 {
 				if err := ctx.Err(); err != nil {
@@ -703,19 +979,44 @@ func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 			if p.atEOF() && p.final && p.warning != nil {
 				p.warning(Diagnostic{Offset: p.baseOffset(p.pos), Message: "array closed at source EOF; parsed elements retained"})
 				p.depth--
-				return values, nil
+				if values != nil {
+					return values, nil
+				}
+				if n == 0 {
+					return Array{}, nil
+				}
+				out := make(Array, n)
+				copy(out, stack[:n])
+				return out, nil
 			}
 			if !p.atEOF() && p.data[p.pos] == ']' {
 				p.pos++
 				p.depth--
-				return values, nil
+				if values != nil {
+					return values, nil
+				}
+				if n == 0 {
+					return Array{}, nil
+				}
+				out := make(Array, n)
+				copy(out, stack[:n])
+				return out, nil
 			}
 			value, err := p.objectContext(ctx)
 			if err != nil {
 				p.depth--
 				return nil, err
 			}
-			values = append(values, value)
+			if values != nil {
+				values = append(values, value)
+			} else if n < len(stack) {
+				stack[n] = value
+				n++
+			} else {
+				values = make(Array, n+1, 16)
+				copy(values, stack[:n])
+				values[n] = value
+			}
 		}
 	}
 	raw := p.tokenBytes()
@@ -765,16 +1066,55 @@ func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 	return Real(value), nil
 }
 
-// integerOrReference 将已解析整数按上下文尝试组合为间接引用，否则回退返回整数
+// integerOrReference 通过单字节前瞻快速将已解析整数按上下文组合为间接引用，非引用场景立即回退免3遍扫描
 // 入参: value 整数值
 // 返回: Object 间接引用、整数或空对象
 func (p *objectParser) integerOrReference(value int64) Object {
-	if p.content {
+	if p.content || value < 0 || (value == 0 && p.warning == nil) {
 		return Integer(value)
 	}
 	saved := p.pos
-	if generation, ok := parseGeneration(p.tokenBytes()); ok && (value > 0 || (value == 0 && p.warning != nil)) {
-		if refRaw := p.tokenBytes(); len(refRaw) == 1 && refRaw[0] == 'R' {
+	p.skipSpace()
+	if p.atEOF() {
+		p.pos = saved
+		return Integer(value)
+	}
+	b := p.data[p.pos]
+	if pdfCharTable[b]&pdfCharDigit == 0 && b != '+' {
+		p.pos = saved
+		return Integer(value)
+	}
+	if b == '+' {
+		p.pos++
+		if p.atEOF() || pdfCharTable[p.data[p.pos]]&pdfCharDigit == 0 {
+			p.pos = saved
+			return Integer(value)
+		}
+	}
+	var generation int64
+	for !p.atEOF() {
+		c := p.data[p.pos]
+		if pdfCharTable[c]&pdfCharDigit != 0 {
+			if generation <= 65535 {
+				generation = generation*10 + int64(c-'0')
+			}
+			p.pos++
+			continue
+		}
+		if pdfCharTable[c]&pdfCharDelim == 0 {
+			p.pos = saved
+			return Integer(value)
+		}
+		break
+	}
+	if generation > 65535 {
+		p.pos = saved
+		return Integer(value)
+	}
+	p.skipSpace()
+	if !p.atEOF() && p.data[p.pos] == 'R' {
+		p.pos++
+		if p.atEOF() || pdfCharTable[p.data[p.pos]]&pdfCharDelim != 0 {
 			if value == 0 {
 				p.warning(Diagnostic{Offset: p.baseOffset(saved), Message: "zero object number in indirect reference treated as null"})
 				return nil

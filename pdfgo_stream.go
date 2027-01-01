@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -28,8 +28,10 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/andybalholm/brotli"
 	"github.com/xiaoqidun/gfxgo"
@@ -142,6 +144,26 @@ var (
 	brotliMaxDistSymDiff   = [4]uint32{73, 126, 228, 424}
 )
 
+// asciiHexDecodeTable 静态映射ASCIIHex单字节：0..15为十六进制值，-1为空白，-2为结束符>，-3为非法字节
+var asciiHexDecodeTable = func() [256]int8 {
+	var t [256]int8
+	for i := range t {
+		t[i] = -3
+	}
+	for b := '0'; b <= '9'; b++ {
+		t[b] = int8(b - '0')
+	}
+	for b := 'a'; b <= 'f'; b++ {
+		t[b] = int8(b - 'a' + 10)
+	}
+	for b := 'A'; b <= 'F'; b++ {
+		t[b] = int8(b - 'A' + 10)
+	}
+	t[0], t[9], t[10], t[12], t[13], t[32] = -1, -1, -1, -1, -1, -1
+	t['>'] = -2
+	return t
+}()
+
 // CompressionMode 选择原始、无损或有损输出策略
 type CompressionMode uint8
 
@@ -182,12 +204,12 @@ type filterRefEntry struct {
 	err   error
 }
 
-// lzwScratch 保存LZW解码字典、码长表与展开栈，借用sync.Pool避免高频栈清零与堆逃逸
+// lzwScratch 保存LZW解码字典、码长表与首字节表，借用sync.Pool避免高频栈清零与堆逃逸
 type lzwScratch struct {
-	prefixes [4096]uint16
-	lengths  [4096]uint16
-	suffixes [4096]byte
-	stack    [4096]byte
+	prefixes  [4096]uint16
+	lengths   [4096]uint16
+	suffixes  [4096]byte
+	firstByte [4096]byte
 }
 
 // contextInput 在分块读取之间检查取消
@@ -417,51 +439,88 @@ func decodeASCIIHexLimitContext(ctx context.Context, data []byte, warning func(D
 	return res, nil
 }
 
-// decodeASCIIHexPooledLimitContext 借用streamBuffer池按上限解码十六进制流，消除每流堆分配
+// decodeASCIIHexPooledLimitContext 单遍借用streamBuffer池按上限解码十六进制流，消除第一遍长度扫描与每流堆分配
 // 入参: ctx 取消上下文, data 编码数据, warning 可恢复诊断, limit 解码字节上限，非正数表示不限
 // 返回: *streamBuffer 池化缓冲句柄, []byte 解码数据视图, error 编码、超限或取消错误
 func decodeASCIIHexPooledLimitContext(ctx context.Context, data []byte, warning func(Diagnostic), limit int64) (*streamBuffer, []byte, error) {
-	end, size, err := asciiHexSize(ctx, data, warning)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	if limit > 0 && int64(size) > limit {
-		return nil, nil, fmt.Errorf("ASCIIHex %w", ErrStreamLimitExceeded)
+	est := (len(data) + 1) / 2
+	if limit > 0 && int64(est) > limit {
+		est = int(limit)
 	}
-	if size == 0 {
-		return nil, []byte{}, nil
-	}
-	sb := acquireStreamBuffer(size)
-	out := sb.data[:size]
-	index := 0
-	for n, b := range data[:end] {
+	sb := acquireStreamBuffer(min(est, 4<<20))
+	out := sb.data[:0]
+	var hi byte
+	haveHi, foundEnd, invalid := false, false, false
+	tbl := &asciiHexDecodeTable
+	for n, b := range data {
 		if n&4095 == 0 {
 			if err := ctx.Err(); err != nil {
+				sb.data = out
 				releaseStreamBuffer(sb)
 				return nil, nil, err
 			}
 		}
-		var value byte
-		switch {
-		case '0' <= b && b <= '9':
-			value = b - '0'
-		case 'a' <= b && b <= 'f':
-			value = b - 'a' + 10
-		case 'A' <= b && b <= 'F':
-			value = b - 'A' + 10
-		default:
+		v := tbl[b]
+		if v >= 0 {
+			if !haveHi {
+				hi = byte(v) << 4
+				haveHi = true
+			} else {
+				if limit > 0 && int64(len(out)) >= limit {
+					sb.data = out
+					releaseStreamBuffer(sb)
+					return nil, nil, fmt.Errorf("ASCIIHex %w", ErrStreamLimitExceeded)
+				}
+				out = append(out, hi|byte(v))
+				haveHi = false
+			}
 			continue
 		}
-		if index&1 == 0 {
-			out[index>>1] = value << 4
-		} else {
-			out[index>>1] |= value
+		if v == -1 {
+			continue
 		}
-		index++
+		if v == -2 {
+			foundEnd = true
+			break
+		}
+		if warning == nil {
+			sb.data = out
+			releaseStreamBuffer(sb)
+			return nil, nil, hex.InvalidByteError(b)
+		}
+		if !invalid {
+			warning(Diagnostic{Offset: int64(n), Message: "non-hexadecimal ASCIIHex bytes ignored"})
+			invalid = true
+		}
+	}
+	if !foundEnd {
+		if warning == nil {
+			sb.data = out
+			releaseStreamBuffer(sb)
+			return nil, nil, fmt.Errorf("missing ASCIIHex terminator")
+		}
+		warning(Diagnostic{Offset: int64(len(data)), Message: "ASCIIHex terminator missing; encoded stream boundary retained"})
+	}
+	if haveHi {
+		if limit > 0 && int64(len(out)) >= limit {
+			sb.data = out
+			releaseStreamBuffer(sb)
+			return nil, nil, fmt.Errorf("ASCIIHex %w", ErrStreamLimitExceeded)
+		}
+		out = append(out, hi)
 	}
 	if err := ctx.Err(); err != nil {
+		sb.data = out
 		releaseStreamBuffer(sb)
 		return nil, nil, err
+	}
+	if len(out) == 0 {
+		sb.data = out
+		releaseStreamBuffer(sb)
+		return nil, []byte{}, nil
 	}
 	sb.data = out
 	return sb, out, nil
@@ -522,7 +581,7 @@ func decodeLZWBytesLimitContext(ctx context.Context, data []byte, early int64, l
 	return res, consumed, nil
 }
 
-// decodeLZWPooledLimitContext 借用streamBuffer池有界解码LZW并返回消费长度，消除临时切片堆分配
+// decodeLZWPooledLimitContext 借用streamBuffer池有界解码LZW，以64位批量补位并按条目长度反向直写目标切片消stack中转
 // 入参: ctx 取消上下文, data 编码数据, early 提前增长标志, limit 解码字节上限（非正数表示不限）, expectedHint 预期解码字节数
 // 返回: *streamBuffer 池化缓冲句柄, []byte 解码数据视图, int 消费字节数, error 编码、超限或取消错误
 func decodeLZWPooledLimitContext(ctx context.Context, data []byte, early int64, limit, expectedHint int64) (*streamBuffer, []byte, int, error) {
@@ -532,8 +591,9 @@ func decodeLZWPooledLimitContext(ctx context.Context, data []byte, early int64, 
 	scratch := lzwScratchPool.Get().(*lzwScratch)
 	defer lzwScratchPool.Put(scratch)
 	prefixes := &scratch.prefixes
+	lengths := &scratch.lengths
 	suffixes := &scratch.suffixes
-	stack := &scratch.stack
+	firstBytes := &scratch.firstByte
 	sb := acquireStreamBuffer(estimateFlateCapacityHint(len(data), limit, expectedHint))
 	out := sb.data[:0]
 	var bits uint64
@@ -549,10 +609,29 @@ func decodeLZWPooledLimitContext(ctx context.Context, data []byte, early int64, 
 			}
 		}
 		if available < width {
-			for available <= 56 && position < dataLen {
-				bits = bits<<8 | uint64(data[position])
-				available += 8
-				position++
+			if position+8 <= dataLen {
+				if available == 0 {
+					bits = binary.BigEndian.Uint64(data[position:])
+					available = 64
+					position += 8
+				} else {
+					n := (64 - available) >> 3
+					shift := n << 3
+					bits = (bits << shift) | (binary.BigEndian.Uint64(data[position:]) >> (64 - shift))
+					available += shift
+					position += int(n)
+				}
+			} else {
+				if available <= 32 && position+4 <= dataLen {
+					bits = (bits << 32) | uint64(binary.BigEndian.Uint32(data[position:]))
+					available += 32
+					position += 4
+				}
+				for available <= 56 && position < dataLen {
+					bits = bits<<8 | uint64(data[position])
+					available += 8
+					position++
+				}
 			}
 			if available < width {
 				sb.data = out
@@ -575,32 +654,62 @@ func decodeLZWPooledLimitContext(ctx context.Context, data []byte, early int64, 
 			releaseStreamBuffer(sb)
 			return nil, nil, 0, fmt.Errorf("invalid LZW code %d", code)
 		}
-		current, start := code, len(stack)
-		if code == next {
-			current = previous
-		}
-		for current >= 258 {
-			start--
-			stack[start] = suffixes[current]
-			current = int(prefixes[current])
-		}
-		start--
-		stack[start] = byte(current)
-		extra := len(stack) - start
-		if code == next {
-			extra++
-		}
-		if limit > 0 && int64(len(out))+int64(extra) > limit {
-			sb.data = out
-			releaseStreamBuffer(sb)
-			return nil, nil, 0, fmt.Errorf("%w: %w", ErrStreamLimitExceeded, io.ErrShortBuffer)
-		}
-		out = append(out, stack[start:]...)
-		if code == next {
-			out = append(out, byte(current))
+		var firstChar byte
+		if code < 256 {
+			if limit > 0 && int64(len(out))+1 > limit {
+				sb.data = out
+				releaseStreamBuffer(sb)
+				return nil, nil, 0, fmt.Errorf("%w: %w", ErrStreamLimitExceeded, io.ErrShortBuffer)
+			}
+			firstChar = byte(code)
+			out = append(out, firstChar)
+		} else {
+			var entryLen int
+			if code < next {
+				entryLen = int(lengths[code])
+				firstChar = firstBytes[code]
+			} else if previous < 256 {
+				entryLen = 2
+				firstChar = byte(previous)
+			} else {
+				entryLen = int(lengths[previous]) + 1
+				firstChar = firstBytes[previous]
+			}
+			if limit > 0 && int64(len(out))+int64(entryLen) > limit {
+				sb.data = out
+				releaseStreamBuffer(sb)
+				return nil, nil, 0, fmt.Errorf("%w: %w", ErrStreamLimitExceeded, io.ErrShortBuffer)
+			}
+			oldLen := len(out)
+			newLen := oldLen + entryLen
+			if cap(out) < newLen {
+				out = slices.Grow(out, entryLen)
+			}
+			out = out[:newLen]
+			writePos := newLen - 1
+			cur := code
+			if code == next {
+				out[writePos] = firstChar
+				writePos--
+				cur = previous
+			}
+			for cur >= 258 {
+				out[writePos] = suffixes[cur]
+				writePos--
+				cur = int(prefixes[cur])
+			}
+			out[writePos] = byte(cur)
 		}
 		if previous >= 0 && next < 4096 {
-			prefixes[next], suffixes[next] = uint16(previous), byte(current)
+			prefixes[next] = uint16(previous)
+			suffixes[next] = firstChar
+			if previous < 256 {
+				lengths[next] = 2
+				firstBytes[next] = byte(previous)
+			} else {
+				lengths[next] = lengths[previous] + 1
+				firstBytes[next] = firstBytes[previous]
+			}
 			next++
 			if width < 12 && next+int(early) == 1<<width {
 				width++
@@ -632,10 +741,29 @@ func measureLZWBytesLimitContext(ctx context.Context, data []byte, early int64, 
 			}
 		}
 		if available < width {
-			for available <= 56 && position < dataLen {
-				bits = bits<<8 | uint64(data[position])
-				available += 8
-				position++
+			if position+8 <= dataLen {
+				if available == 0 {
+					bits = binary.BigEndian.Uint64(data[position:])
+					available = 64
+					position += 8
+				} else {
+					n := (64 - available) >> 3
+					shift := n << 3
+					bits = (bits << shift) | (binary.BigEndian.Uint64(data[position:]) >> (64 - shift))
+					available += shift
+					position += int(n)
+				}
+			} else {
+				if available <= 32 && position+4 <= dataLen {
+					bits = (bits << 32) | uint64(binary.BigEndian.Uint32(data[position:]))
+					available += 32
+					position += 4
+				}
+				for available <= 56 && position < dataLen {
+					bits = bits<<8 | uint64(data[position])
+					available += 8
+					position++
+				}
 			}
 			if available < width {
 				return 0, io.ErrUnexpectedEOF
@@ -700,55 +828,129 @@ func decodeASCII85LimitContext(ctx context.Context, data []byte, warning func(Di
 	return res, nil
 }
 
-// decodeASCII85PooledLimitContext 借用streamBuffer池按上限解码ASCII85，全零分组显式覆写零值防复用脏数据
+// decodeASCII85PooledLimitContext 单遍借用streamBuffer池按上限解码ASCII85，省去第一遍全量扫描与重复乘法
 // 入参: ctx 取消上下文, data 编码数据, warning 可恢复诊断, limit 解码字节上限，非正数表示不限
 // 返回: *streamBuffer 池化缓冲句柄, []byte 解码数据视图, error 编码、溢出、超限或取消错误
 func decodeASCII85PooledLimitContext(ctx context.Context, data []byte, warning func(Diagnostic), limit int64) (*streamBuffer, []byte, error) {
-	end, size, err := ascii85Size(ctx, data, warning)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	if limit > 0 && int64(size) > limit {
-		return nil, nil, fmt.Errorf("ASCII85 %w", ErrStreamLimitExceeded)
+	est := (len(data)*4)/5 + 4
+	if limit > 0 && int64(est) > limit {
+		est = int(limit)
 	}
-	if size == 0 {
-		return nil, []byte{}, nil
-	}
-	sb := acquireStreamBuffer(size)
-	out := sb.data[:size]
-	var value uint32
-	digits, position := 0, 0
-	for n, b := range data[:end] {
+	sb := acquireStreamBuffer(min(est, 4<<20))
+	out := sb.data[:0]
+	var value uint64
+	digits := 0
+	foundEnd := false
+	for n, b := range data {
 		if n&4095 == 0 {
 			if err := ctx.Err(); err != nil {
+				sb.data = out
 				releaseStreamBuffer(sb)
 				return nil, nil, err
 			}
 		}
-		if '!' <= b && b <= 'u' {
-			value = value*85 + uint32(b-'!')
-			digits++
-			if digits == 5 {
-				binary.BigEndian.PutUint32(out[position:], value)
-				position += 4
-				value, digits = 0, 0
+		if isSpace(b) {
+			continue
+		}
+		if b == '~' && n+1 < len(data) && data[n+1] == '>' {
+			foundEnd = true
+			break
+		}
+		if b == 'z' {
+			if digits != 0 {
+				sb.data = out
+				releaseStreamBuffer(sb)
+				return nil, nil, fmt.Errorf("misplaced ASCII85 zero group")
 			}
-		} else if b == 'z' {
-			out[position], out[position+1], out[position+2], out[position+3] = 0, 0, 0, 0
-			position += 4
+			if len(out) > int(^uint(0)>>1)-4 {
+				sb.data = out
+				releaseStreamBuffer(sb)
+				return nil, nil, fmt.Errorf("ASCII85 decoded length overflow")
+			}
+			if limit > 0 && int64(len(out))+4 > limit {
+				sb.data = out
+				releaseStreamBuffer(sb)
+				return nil, nil, fmt.Errorf("ASCII85 %w", ErrStreamLimitExceeded)
+			}
+			out = append(out, 0, 0, 0, 0)
+			continue
+		}
+		if b < '!' || b > 'u' {
+			sb.data = out
+			releaseStreamBuffer(sb)
+			return nil, nil, fmt.Errorf("invalid ASCII85 character")
+		}
+		value = value*85 + uint64(b-'!')
+		digits++
+		if digits == 5 {
+			if value > 1<<32-1 {
+				sb.data = out
+				releaseStreamBuffer(sb)
+				return nil, nil, fmt.Errorf("ASCII85 group overflow")
+			}
+			if len(out) > int(^uint(0)>>1)-4 {
+				sb.data = out
+				releaseStreamBuffer(sb)
+				return nil, nil, fmt.Errorf("ASCII85 decoded length overflow")
+			}
+			if limit > 0 && int64(len(out))+4 > limit {
+				sb.data = out
+				releaseStreamBuffer(sb)
+				return nil, nil, fmt.Errorf("ASCII85 %w", ErrStreamLimitExceeded)
+			}
+			out = binary.BigEndian.AppendUint32(out, uint32(value))
+			digits, value = 0, 0
 		}
 	}
-	if digits > 0 {
-		for n := digits; n < 5; n++ {
+	if !foundEnd && warning == nil {
+		sb.data = out
+		releaseStreamBuffer(sb)
+		return nil, nil, fmt.Errorf("missing ASCII85 terminator")
+	}
+	if digits == 1 {
+		sb.data = out
+		releaseStreamBuffer(sb)
+		return nil, nil, fmt.Errorf("incomplete ASCII85 group")
+	}
+	if digits > 1 {
+		for j := digits; j < 5; j++ {
 			value = value*85 + 84
 		}
-		for n := 0; n < digits-1; n++ {
-			out[position+n] = byte(value >> uint(24-8*n))
+		if value > 1<<32-1 {
+			sb.data = out
+			releaseStreamBuffer(sb)
+			return nil, nil, fmt.Errorf("ASCII85 group overflow")
+		}
+		extra := digits - 1
+		if extra > int(^uint(0)>>1)-len(out) {
+			sb.data = out
+			releaseStreamBuffer(sb)
+			return nil, nil, fmt.Errorf("ASCII85 decoded length overflow")
+		}
+		if limit > 0 && int64(len(out))+int64(extra) > limit {
+			sb.data = out
+			releaseStreamBuffer(sb)
+			return nil, nil, fmt.Errorf("ASCII85 %w", ErrStreamLimitExceeded)
+		}
+		for n := range extra {
+			out = append(out, byte(value>>uint(24-8*n)))
 		}
 	}
+	if !foundEnd {
+		warning(Diagnostic{Offset: int64(len(data)), Message: "ASCII85 terminator missing; encoded stream boundary retained"})
+	}
 	if err := ctx.Err(); err != nil {
+		sb.data = out
 		releaseStreamBuffer(sb)
 		return nil, nil, err
+	}
+	if len(out) == 0 {
+		sb.data = out
+		releaseStreamBuffer(sb)
+		return nil, []byte{}, nil
 	}
 	sb.data = out
 	return sb, out, nil
@@ -842,20 +1044,24 @@ func decodeRunLengthLimit(ctx context.Context, data []byte, warning func(Diagnos
 	return res, nil
 }
 
-// decodeRunLengthPooledLimit 借用streamBuffer池按上限解码游程流，消除临时缓冲分配
+// decodeRunLengthPooledLimit 单遍借用streamBuffer池按上限解码游程流，省去第一遍全量扫描与临时缓冲分配
 // 入参: ctx 取消上下文, data 编码数据, warning 可恢复诊断, limit 解码字节上限，非正数表示不限
 // 返回: *streamBuffer 池化缓冲句柄, []byte 解码数据视图, error 编码、超限或取消错误
 func decodeRunLengthPooledLimit(ctx context.Context, data []byte, warning func(Diagnostic), limit int64) (*streamBuffer, []byte, error) {
-	size, err := runLengthSizeLimit(ctx, data, warning, limit)
-	if err != nil || size == 0 {
+	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	sb := acquireStreamBuffer(size)
-	out := sb.data[:size]
-	position, checkpoint := 0, 0
+	est := min(len(data)*2, 4<<20)
+	if limit > 0 && int64(est) > limit {
+		est = int(limit)
+	}
+	sb := acquireStreamBuffer(est)
+	out := sb.data[:0]
+	checkpoint := 0
 	for i := 0; i < len(data); {
 		if i >= checkpoint {
 			if err := ctx.Err(); err != nil {
+				sb.data = out
 				releaseStreamBuffer(sb)
 				return nil, nil, err
 			}
@@ -864,74 +1070,76 @@ func decodeRunLengthPooledLimit(ctx context.Context, data []byte, warning func(D
 		n := int(data[i])
 		i++
 		if n == 128 {
+			if len(out) == 0 {
+				sb.data = out
+				releaseStreamBuffer(sb)
+				return nil, nil, ctx.Err()
+			}
 			sb.data = out
 			return sb, out, ctx.Err()
 		}
-		count := n + 1
 		if n < 128 {
-			copy(out[position:], data[i:i+count])
+			count := n + 1
+			if count > len(data)-i {
+				sb.data = out
+				releaseStreamBuffer(sb)
+				return nil, nil, io.ErrUnexpectedEOF
+			}
+			if count > int(^uint(0)>>1)-len(out) {
+				sb.data = out
+				releaseStreamBuffer(sb)
+				return nil, nil, fmt.Errorf("RunLength decoded length overflow")
+			}
+			if limit > 0 && int64(len(out))+int64(count) > limit {
+				sb.data = out
+				releaseStreamBuffer(sb)
+				return nil, nil, fmt.Errorf("RunLength %w", ErrStreamLimitExceeded)
+			}
+			out = append(out, data[i:i+count]...)
 			i += count
 		} else {
-			count = 257 - n
+			count := 257 - n
+			if i == len(data) {
+				sb.data = out
+				releaseStreamBuffer(sb)
+				return nil, nil, io.ErrUnexpectedEOF
+			}
+			if count > int(^uint(0)>>1)-len(out) {
+				sb.data = out
+				releaseStreamBuffer(sb)
+				return nil, nil, fmt.Errorf("RunLength decoded length overflow")
+			}
+			if limit > 0 && int64(len(out))+int64(count) > limit {
+				sb.data = out
+				releaseStreamBuffer(sb)
+				return nil, nil, fmt.Errorf("RunLength %w", ErrStreamLimitExceeded)
+			}
 			fill := data[i]
-			dst := out[position : position+count]
+			i++
+			oldLen := len(out)
+			if cap(out)-oldLen < count {
+				out = slices.Grow(out, count)
+			}
+			out = out[:oldLen+count]
+			dst := out[oldLen:]
 			for j := range dst {
 				dst[j] = fill
 			}
-			i++
 		}
-		position += count
-	}
-	sb.data = out
-	return sb, out, ctx.Err()
-}
-
-// runLengthSizeLimit 按字节上限校验游程边界、结束标记及解码长度，不分配展开样本
-// 入参: ctx 取消上下文, data 编码数据, warning 可恢复诊断, limit 解码字节上限，非正数表示不限
-// 返回: int 解码字节数, error 编码、溢出、超限或取消错误
-func runLengthSizeLimit(ctx context.Context, data []byte, warning func(Diagnostic), limit int64) (int, error) {
-	size := 0
-	checkpoint := 0
-	for i := 0; i < len(data); {
-		if i >= checkpoint {
-			if err := ctx.Err(); err != nil {
-				return 0, err
-			}
-			checkpoint = i + min(4096, len(data)-i)
-		}
-		n := int(data[i])
-		i++
-		if n == 128 {
-			return size, ctx.Err()
-		}
-		count := n + 1
-		if n > 128 {
-			count = 257 - n
-		}
-		if n < 128 {
-			if count > len(data)-i {
-				return 0, io.ErrUnexpectedEOF
-			}
-			i += count
-		} else {
-			if i == len(data) {
-				return 0, io.ErrUnexpectedEOF
-			}
-			i++
-		}
-		if count > int(^uint(0)>>1)-size {
-			return 0, fmt.Errorf("RunLength decoded length overflow")
-		}
-		if limit > 0 && int64(size)+int64(count) > limit {
-			return 0, fmt.Errorf("RunLength %w", ErrStreamLimitExceeded)
-		}
-		size += count
 	}
 	if warning != nil {
 		warning(Diagnostic{Offset: int64(len(data)), Message: "RunLength terminator missing; encoded stream boundary retained"})
-		return size, ctx.Err()
+		if len(out) == 0 {
+			sb.data = out
+			releaseStreamBuffer(sb)
+			return nil, nil, ctx.Err()
+		}
+		sb.data = out
+		return sb, out, ctx.Err()
 	}
-	return 0, fmt.Errorf("missing RunLength terminator")
+	sb.data = out
+	releaseStreamBuffer(sb)
+	return nil, nil, fmt.Errorf("missing RunLength terminator")
 }
 
 // integerDefault 读取整数属性或使用缺省值
@@ -1034,239 +1242,13 @@ func restorePredictorContext(ctx context.Context, data []byte, params Dictionary
 		}
 		line := out[y*row : (y+1)*row]
 		src := data[y*(row+1)+1 : (y+1)*(row+1)]
-		unfilterPNGRowInto(filter, line, src, previous, bpp)
+		copy(line, src)
+		if filter != 0 {
+			gfxgo.UnfilterPNGRow(filter, line, previous, bpp)
+		}
 		previous = line
 	}
 	return out, ctx.Err()
-}
-
-// unfilterPNGRowInto 源目分离一步执行PNG逆滤波，允许dst严格位于src左侧时原地前向写回且免除整行拷贝
-// 入参: filter PNG滤波器类型(0..4), dst 目标行切片, src 滤波后源行切片, prev 上一行已还原切片(首行可为nil), bpp 每像素字节数
-func unfilterPNGRowInto(filter byte, dst, src, prev []byte, bpp int) {
-	n := len(src)
-	if n == 0 {
-		return
-	}
-	dst = dst[:n]
-	switch filter {
-	case 0:
-		copy(dst, src)
-	case 1:
-		if bpp <= 1 {
-			a := src[0]
-			dst[0] = a
-			for i := 1; i < n; i++ {
-				a += src[i]
-				dst[i] = a
-			}
-			return
-		}
-		switch bpp {
-		case 2:
-			if n >= 2 {
-				a0, a1 := src[0], src[1]
-				dst[0], dst[1] = a0, a1
-				i := 2
-				for ; i+2 <= n; i += 2 {
-					a0 += src[i]
-					a1 += src[i+1]
-					dst[i], dst[i+1] = a0, a1
-				}
-				for ; i < n; i++ {
-					dst[i] = src[i] + dst[i-2]
-				}
-				return
-			}
-		case 3:
-			if n >= 3 {
-				a0, a1, a2 := src[0], src[1], src[2]
-				dst[0], dst[1], dst[2] = a0, a1, a2
-				i := 3
-				for ; i+3 <= n; i += 3 {
-					a0 += src[i]
-					a1 += src[i+1]
-					a2 += src[i+2]
-					dst[i], dst[i+1], dst[i+2] = a0, a1, a2
-				}
-				for ; i < n; i++ {
-					dst[i] = src[i] + dst[i-3]
-				}
-				return
-			}
-		case 4:
-			if n >= 4 {
-				a0, a1, a2, a3 := src[0], src[1], src[2], src[3]
-				dst[0], dst[1], dst[2], dst[3] = a0, a1, a2, a3
-				i := 4
-				for ; i+4 <= n; i += 4 {
-					a0 += src[i]
-					a1 += src[i+1]
-					a2 += src[i+2]
-					a3 += src[i+3]
-					dst[i], dst[i+1], dst[i+2], dst[i+3] = a0, a1, a2, a3
-				}
-				for ; i < n; i++ {
-					dst[i] = src[i] + dst[i-4]
-				}
-				return
-			}
-		}
-		head := min(bpp, n)
-		copy(dst[:head], src[:head])
-		for i := head; i < n; i++ {
-			dst[i] = src[i] + dst[i-bpp]
-		}
-	case 2:
-		if len(prev) == 0 {
-			copy(dst, src)
-			return
-		}
-		prev = prev[:n]
-		const loMask = 0x7f7f7f7f7f7f7f7f
-		const hiMask = 0x8080808080808080
-		i := 0
-		for ; i+8 <= n; i += 8 {
-			a := binary.LittleEndian.Uint64(src[i:])
-			b := binary.LittleEndian.Uint64(prev[i:])
-			s := ((a & loMask) + (b & loMask)) ^ ((a ^ b) & hiMask)
-			binary.LittleEndian.PutUint64(dst[i:], s)
-		}
-		for ; i < n; i++ {
-			dst[i] = src[i] + prev[i]
-		}
-	case 3:
-		if len(prev) == 0 {
-			head := min(bpp, n)
-			copy(dst[:head], src[:head])
-			for i := head; i < n; i++ {
-				dst[i] = src[i] + (dst[i-bpp] >> 1)
-			}
-			return
-		}
-		prev = prev[:n]
-		if bpp <= 1 {
-			a := src[0] + (prev[0] >> 1)
-			dst[0] = a
-			for i := 1; i < n; i++ {
-				a = src[i] + byte((uint16(a)+uint16(prev[i]))>>1)
-				dst[i] = a
-			}
-			return
-		}
-		switch bpp {
-		case 3:
-			if n >= 3 {
-				a0 := src[0] + (prev[0] >> 1)
-				a1 := src[1] + (prev[1] >> 1)
-				a2 := src[2] + (prev[2] >> 1)
-				dst[0], dst[1], dst[2] = a0, a1, a2
-				i := 3
-				for ; i+3 <= n; i += 3 {
-					a0 = src[i] + byte((uint16(a0)+uint16(prev[i]))>>1)
-					a1 = src[i+1] + byte((uint16(a1)+uint16(prev[i+1]))>>1)
-					a2 = src[i+2] + byte((uint16(a2)+uint16(prev[i+2]))>>1)
-					dst[i], dst[i+1], dst[i+2] = a0, a1, a2
-				}
-				for ; i < n; i++ {
-					dst[i] = src[i] + byte((uint16(dst[i-3])+uint16(prev[i]))>>1)
-				}
-				return
-			}
-		case 4:
-			if n >= 4 {
-				a0 := src[0] + (prev[0] >> 1)
-				a1 := src[1] + (prev[1] >> 1)
-				a2 := src[2] + (prev[2] >> 1)
-				a3 := src[3] + (prev[3] >> 1)
-				dst[0], dst[1], dst[2], dst[3] = a0, a1, a2, a3
-				i := 4
-				for ; i+4 <= n; i += 4 {
-					a0 = src[i] + byte((uint16(a0)+uint16(prev[i]))>>1)
-					a1 = src[i+1] + byte((uint16(a1)+uint16(prev[i+1]))>>1)
-					a2 = src[i+2] + byte((uint16(a2)+uint16(prev[i+2]))>>1)
-					a3 = src[i+3] + byte((uint16(a3)+uint16(prev[i+3]))>>1)
-					dst[i], dst[i+1], dst[i+2], dst[i+3] = a0, a1, a2, a3
-				}
-				for ; i < n; i++ {
-					dst[i] = src[i] + byte((uint16(dst[i-4])+uint16(prev[i]))>>1)
-				}
-				return
-			}
-		}
-		head := min(bpp, n)
-		for i := range head {
-			dst[i] = src[i] + (prev[i] >> 1)
-		}
-		for i := head; i < n; i++ {
-			dst[i] = src[i] + byte((uint16(dst[i-bpp])+uint16(prev[i]))>>1)
-		}
-	case 4:
-		if len(prev) == 0 {
-			unfilterPNGRowInto(1, dst, src, nil, bpp)
-			return
-		}
-		prev = prev[:n]
-		if bpp <= 1 {
-			c := prev[0]
-			a := src[0] + c
-			dst[0] = a
-			for i := 1; i < n; i++ {
-				b := prev[i]
-				a = src[i] + paeth(a, b, c)
-				dst[i] = a
-				c = b
-			}
-			return
-		}
-		switch bpp {
-		case 3:
-			if n >= 3 {
-				c0, c1, c2 := prev[0], prev[1], prev[2]
-				a0, a1, a2 := src[0]+c0, src[1]+c1, src[2]+c2
-				dst[0], dst[1], dst[2] = a0, a1, a2
-				i := 3
-				for ; i+3 <= n; i += 3 {
-					b0, b1, b2 := prev[i], prev[i+1], prev[i+2]
-					a0 = src[i] + paeth(a0, b0, c0)
-					a1 = src[i+1] + paeth(a1, b1, c1)
-					a2 = src[i+2] + paeth(a2, b2, c2)
-					dst[i], dst[i+1], dst[i+2] = a0, a1, a2
-					c0, c1, c2 = b0, b1, b2
-				}
-				for ; i < n; i++ {
-					dst[i] = src[i] + paeth(dst[i-3], prev[i], prev[i-3])
-				}
-				return
-			}
-		case 4:
-			if n >= 4 {
-				c0, c1, c2, c3 := prev[0], prev[1], prev[2], prev[3]
-				a0, a1, a2, a3 := src[0]+c0, src[1]+c1, src[2]+c2, src[3]+c3
-				dst[0], dst[1], dst[2], dst[3] = a0, a1, a2, a3
-				i := 4
-				for ; i+4 <= n; i += 4 {
-					b0, b1, b2, b3 := prev[i], prev[i+1], prev[i+2], prev[i+3]
-					a0 = src[i] + paeth(a0, b0, c0)
-					a1 = src[i+1] + paeth(a1, b1, c1)
-					a2 = src[i+2] + paeth(a2, b2, c2)
-					a3 = src[i+3] + paeth(a3, b3, c3)
-					dst[i], dst[i+1], dst[i+2], dst[i+3] = a0, a1, a2, a3
-					c0, c1, c2, c3 = b0, b1, b2, b3
-				}
-				for ; i < n; i++ {
-					dst[i] = src[i] + paeth(dst[i-4], prev[i], prev[i-4])
-				}
-				return
-			}
-		}
-		head := min(bpp, n)
-		for i := range head {
-			dst[i] = src[i] + prev[i]
-		}
-		for i := head; i < n; i++ {
-			dst[i] = src[i] + paeth(dst[i-bpp], prev[i], prev[i-bpp])
-		}
-	}
 }
 
 // packedSample 读取按高位优先排列的图像分量
@@ -2567,6 +2549,46 @@ func (r *Reader) decodeStreamPooledWithHint(ctx context.Context, stream *Stream,
 	return stream.decodePooledWithHint(ctx, r, r.warning, 0, 0, expectedHint)
 }
 
+// DecodeStreamView 零拷贝借用池化缓冲解码通用流，调用方须在使用完毕后调用返回的release回调归还缓冲且不得持有切片引用
+// 入参: ctx 取消上下文, stream 数据流
+// 返回: []byte 只读解码数据视图, func() 幂等归还回调, error 解码、关闭或取消错误
+func (r *Reader) DecodeStreamView(ctx context.Context, stream *Stream) ([]byte, func(), error) {
+	if ctx == nil {
+		return nil, nil, fmt.Errorf("invalid stream context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if r == nil {
+		return nil, nil, fmt.Errorf("invalid stream reader")
+	}
+	if r.isClosed() {
+		return nil, nil, os.ErrClosed
+	}
+	if stream == nil {
+		return nil, nil, fmt.Errorf("missing stream")
+	}
+	if !r.ownsObject(stream.reader, stream.cache) {
+		return nil, nil, fmt.Errorf("stream belongs to another reader")
+	}
+	pooled, data, err := stream.decodePooledWithHint(ctx, r, r.warning, 0, 0, 0)
+	if err != nil {
+		releaseStreamBuffer(pooled)
+		return nil, nil, err
+	}
+	if pooled == nil {
+		return data, func() {}, nil
+	}
+	var holder atomic.Pointer[streamBuffer]
+	holder.Store(pooled)
+	release := func() {
+		if sb := holder.Swap(nil); sb != nil {
+			releaseStreamBuffer(sb)
+		}
+	}
+	return data, release, nil
+}
+
 // DecodeStream 使用当前阅读器及背景上下文解码通用流过滤器，支持多工作视图并发解码共享流
 // 入参: stream 数据流
 // 返回: []byte 独立解码数据, error 解码或关闭错误
@@ -2792,6 +2814,24 @@ func (s *Stream) decodePooledChain(ctx context.Context, filters, params Array, r
 			finalHint := int64(0)
 			if !isIntermediate {
 				finalHint = expectedHint
+			}
+			if finalHint == 0 && dict != nil && dict["Predictor"] != nil {
+				if pred, perr := integerDefault(dict, "Predictor", 1); perr == nil && pred >= 10 && pred <= 15 {
+					if cols, cerr := integerDefault(dict, "Columns", 1); cerr == nil && cols > 0 {
+						colors, _ := integerDefault(dict, "Colors", 1)
+						bitsPerComp, _ := integerDefault(dict, "BitsPerComponent", 8)
+						if colors > 0 && bitsPerComp > 0 && cols <= (1<<20)/colors {
+							rowBytes := (cols*colors*bitsPerComp+7)/8 + 1
+							if rowBytes >= 256 {
+								est := min(rowBytes*256, int64(4<<20))
+								if maxBytes > 0 && est > maxBytes {
+									est = maxBytes
+								}
+								finalHint = est
+							}
+						}
+					}
+				}
 			}
 			hint := estimateFlateCapacityHint(len(encoded), maxBytes, finalHint)
 			directSafe := len(encoded) >= 6 && encoded[1]&0x20 == 0 && len(encoded) <= flateDirectMaxInput && (ctx.Done() == nil || len(encoded) <= 4<<20)

@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -110,12 +110,16 @@ type imageComponentView struct {
 	maximum       float64
 	maxima        []float64
 	fastSimple    bool
+	fastLUT       bool
+	decodeLUT     [4][256]float64
 	srcNRGBA      *image.NRGBA
 	srcRGBA       *image.RGBA
 	srcGray       *image.Gray
 	srcYCbCr      *image.YCbCr
 	srcNRGBA64    *image.NRGBA64
 	srcPacked1    *packedGrayImage
+	srcPackedGray *packedGrayImage
+	srcPackedRGB  *packedRGB8Image
 	srcCMYK       *image.CMYK
 	srcPackedCMYK *packedCMYKImage
 	maskGray      *image.Gray
@@ -2238,6 +2242,20 @@ func imageNativeAlpha(ctx context.Context, source image.Image) (bool, bool, erro
 	if err := validateNativePixelBuffer(pixels, stride, width, height, step); err != nil {
 		return false, true, err
 	}
+	if step == 4 && !wide {
+		rowBytes := width * 4
+		for y := 0; y < height; y++ {
+			if y&15 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, true, err
+				}
+			}
+			if !rgbaRowAllOpaque(pixels[y*stride : y*stride+rowBytes]) {
+				return false, true, ctx.Err()
+			}
+		}
+		return true, true, ctx.Err()
+	}
 	for y := 0; y < height; y++ {
 		row := pixels[y*stride:][:width*step]
 		for x := 0; x < width; x++ {
@@ -4158,7 +4176,11 @@ func (i *ImageComponents) SampleRow(coords [][2]int, dstValues [][4]float64, dst
 	b := i.Rect
 	if i.view != nil {
 		v := i.view
-		if v.fastSimple && v.mask == nil && !v.embedded {
+		if (v.fastSimple || v.fastLUT) && v.mask == nil && !v.embedded {
+			l0, l1, l2, l3 := &inv255FloatLUT, &inv255FloatLUT, &inv255FloatLUT, &inv255FloatLUT
+			if v.fastLUT {
+				l0, l1, l2, l3 = &v.decodeLUT[0], &v.decodeLUT[1], &v.decodeLUT[2], &v.decodeLUT[3]
+			}
 			switch {
 			case v.srcNRGBA != nil:
 				src := v.srcNRGBA
@@ -4172,9 +4194,29 @@ func (i *ImageComponents) SampleRow(coords [][2]int, dstValues [][4]float64, dst
 					}
 					off := (y-src.Rect.Min.Y)*src.Stride + (x-src.Rect.Min.X)*4
 					if ch > 1 {
-						dstValues[k] = [4]float64{inv255FloatLUT[src.Pix[off]], inv255FloatLUT[src.Pix[off+1]], inv255FloatLUT[src.Pix[off+2]], 0}
+						dstValues[k] = [4]float64{l0[src.Pix[off]], l1[src.Pix[off+1]], l2[src.Pix[off+2]], 0}
 					} else {
-						dstValues[k] = [4]float64{inv255FloatLUT[src.Pix[off]], 0, 0, 0}
+						dstValues[k] = [4]float64{l0[src.Pix[off]], 0, 0, 0}
+					}
+					dstAlpha[k] = 1
+				}
+				return
+			case v.srcPackedRGB != nil:
+				src := v.srcPackedRGB
+				sb := src.rect
+				ch := v.channels
+				for k := range n {
+					x, y := coords[k][0], coords[k][1]
+					if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
+						dstValues[k] = [4]float64{}
+						dstAlpha[k] = 0
+						continue
+					}
+					off := (y-sb.Min.Y)*src.stride + (x-sb.Min.X)*3
+					if ch > 1 {
+						dstValues[k] = [4]float64{l0[src.data[off]], l1[src.data[off+1]], l2[src.data[off+2]], 0}
+					} else {
+						dstValues[k] = [4]float64{l0[src.data[off]], 0, 0, 0}
 					}
 					dstAlpha[k] = 1
 				}
@@ -4190,17 +4232,36 @@ func (i *ImageComponents) SampleRow(coords [][2]int, dstValues [][4]float64, dst
 						continue
 					}
 					off := (y-src.Rect.Min.Y)*src.Stride + (x-src.Rect.Min.X)*4
-					a := src.Pix[off+3]
-					if a == 255 {
+					if src.Pix[off+3] == 255 {
 						if ch > 1 {
-							dstValues[k] = [4]float64{inv255FloatLUT[src.Pix[off]], inv255FloatLUT[src.Pix[off+1]], inv255FloatLUT[src.Pix[off+2]], 0}
+							dstValues[k] = [4]float64{l0[src.Pix[off]], l1[src.Pix[off+1]], l2[src.Pix[off+2]], 0}
 						} else {
-							dstValues[k] = [4]float64{inv255FloatLUT[src.Pix[off]], 0, 0, 0}
+							dstValues[k] = [4]float64{l0[src.Pix[off]], 0, 0, 0}
 						}
 						dstAlpha[k] = 1
 					} else {
 						dstValues[k], dstAlpha[k] = v.valuesAt(x, y)
 					}
+				}
+				return
+			case v.srcYCbCr != nil:
+				src := v.srcYCbCr
+				ch := v.channels
+				for k := range n {
+					x, y := coords[k][0], coords[k][1]
+					if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
+						dstValues[k] = [4]float64{}
+						dstAlpha[k] = 0
+						continue
+					}
+					ci := src.COffset(x, y)
+					r, g, bl := ycbcrToRGB8(src.Y[src.YOffset(x, y)], src.Cb[ci], src.Cr[ci])
+					if ch > 1 {
+						dstValues[k] = [4]float64{l0[r], l1[g], l2[bl], 0}
+					} else {
+						dstValues[k] = [4]float64{l0[r], 0, 0, 0}
+					}
+					dstAlpha[k] = 1
 				}
 				return
 			case v.srcGray != nil:
@@ -4213,11 +4274,31 @@ func (i *ImageComponents) SampleRow(coords [][2]int, dstValues [][4]float64, dst
 						dstAlpha[k] = 0
 						continue
 					}
-					g := inv255FloatLUT[src.Pix[(y-src.Rect.Min.Y)*src.Stride+(x-src.Rect.Min.X)]]
+					g := src.Pix[(y-src.Rect.Min.Y)*src.Stride+(x-src.Rect.Min.X)]
 					if ch > 1 {
-						dstValues[k] = [4]float64{g, g, g, 0}
+						dstValues[k] = [4]float64{l0[g], l1[g], l2[g], 0}
 					} else {
-						dstValues[k] = [4]float64{g, 0, 0, 0}
+						dstValues[k] = [4]float64{l0[g], 0, 0, 0}
+					}
+					dstAlpha[k] = 1
+				}
+				return
+			case v.srcPackedGray != nil && v.srcPackedGray.depth == 8:
+				src := v.srcPackedGray
+				sb := src.rect
+				ch := v.channels
+				for k := range n {
+					x, y := coords[k][0], coords[k][1]
+					if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
+						dstValues[k] = [4]float64{}
+						dstAlpha[k] = 0
+						continue
+					}
+					g := src.data[(y-sb.Min.Y)*src.stride+(x-sb.Min.X)]
+					if ch > 1 {
+						dstValues[k] = [4]float64{l0[g], l1[g], l2[g], 0}
+					} else {
+						dstValues[k] = [4]float64{l0[g], 0, 0, 0}
 					}
 					dstAlpha[k] = 1
 				}
@@ -4232,7 +4313,7 @@ func (i *ImageComponents) SampleRow(coords [][2]int, dstValues [][4]float64, dst
 						continue
 					}
 					off := (y-src.Rect.Min.Y)*src.Stride + (x-src.Rect.Min.X)*4
-					dstValues[k] = [4]float64{inv255FloatLUT[src.Pix[off]], inv255FloatLUT[src.Pix[off+1]], inv255FloatLUT[src.Pix[off+2]], inv255FloatLUT[src.Pix[off+3]]}
+					dstValues[k] = [4]float64{l0[src.Pix[off]], l1[src.Pix[off+1]], l2[src.Pix[off+2]], l3[src.Pix[off+3]]}
 					dstAlpha[k] = 1
 				}
 				return
@@ -4251,7 +4332,7 @@ func (i *ImageComponents) SampleRow(coords [][2]int, dstValues [][4]float64, dst
 						continue
 					}
 					off := (y-sb.Min.Y)*src.stride + (x-sb.Min.X)*4
-					dstValues[k] = [4]float64{inv255FloatLUT[src.data[off]^xor], inv255FloatLUT[src.data[off+1]^xor], inv255FloatLUT[src.data[off+2]^xor], inv255FloatLUT[src.data[off+3]^xor]}
+					dstValues[k] = [4]float64{l0[src.data[off]^xor], l1[src.data[off+1]^xor], l2[src.data[off+2]^xor], l3[src.data[off+3]^xor]}
 					dstAlpha[k] = 1
 				}
 				return
@@ -4332,6 +4413,70 @@ func (i *ImageComponents) SampleRow(coords [][2]int, dstValues [][4]float64, dst
 	}
 }
 
+// ReadRowValues 按行批量解包指定行y从Rect.Min.X起的非预乘颜色分量及透明度，消除百万次逐像素虚调用与边界检查
+// 入参: y 绝对图像纵坐标, dstValues 目标颜色分量切片, dstAlpha 目标透明度切片
+// 返回: int 实际写入的像素数量
+func (i *ImageComponents) ReadRowValues(y int, dstValues [][4]float64, dstAlpha []float64) int {
+	if i == nil {
+		return 0
+	}
+	b := i.Rect
+	w := b.Dx()
+	if w <= 0 || y < b.Min.Y || y >= b.Max.Y {
+		return 0
+	}
+	n := min(w, min(len(dstValues), len(dstAlpha)))
+	if n <= 0 {
+		return 0
+	}
+	if i.view != nil {
+		i.view.unpackRowValues(b.Min.X, y, n, dstValues[:n], dstAlpha[:n])
+		return n
+	}
+	channels := i.Space.Components()
+	if channels <= 0 {
+		clear(dstValues[:n])
+		clear(dstAlpha[:n])
+		return n
+	}
+	stride := channels + 1
+	dy := y - b.Min.Y
+	hi1, rowStart := bits.Mul64(uint64(dy), uint64(w))
+	hi2, base := bits.Mul64(rowStart, uint64(stride))
+	hi3, need := bits.Mul64(uint64(n), uint64(stride))
+	if hi1 == 0 && hi2 == 0 && hi3 == 0 && base <= uint64(len(i.Pix)) && need <= uint64(len(i.Pix))-base {
+		pix := i.Pix[base : base+need]
+		const inv65535 = 1.0 / 65535.0
+		switch channels {
+		case 3:
+			for x := range n {
+				off := x * 4
+				dstValues[x] = [4]float64{float64(pix[off]) * inv65535, float64(pix[off+1]) * inv65535, float64(pix[off+2]) * inv65535, 0}
+				dstAlpha[x] = float64(pix[off+3]) * inv65535
+			}
+			return n
+		case 4:
+			for x := range n {
+				off := x * 5
+				dstValues[x] = [4]float64{float64(pix[off]) * inv65535, float64(pix[off+1]) * inv65535, float64(pix[off+2]) * inv65535, float64(pix[off+3]) * inv65535}
+				dstAlpha[x] = float64(pix[off+4]) * inv65535
+			}
+			return n
+		case 1:
+			for x := range n {
+				off := x * 2
+				dstValues[x] = [4]float64{float64(pix[off]) * inv65535, 0, 0, 0}
+				dstAlpha[x] = float64(pix[off+1]) * inv65535
+			}
+			return n
+		}
+	}
+	for x := range n {
+		dstValues[x], dstAlpha[x] = i.ValuesAt(b.Min.X+x, y)
+	}
+	return n
+}
+
 // RGBA8Bytes 返回无遮罩、无色键且默认Decode的只读不透明8位RGBA像素缓冲与行跨度，不复制像素
 // 返回: []byte 按RGBA顺序交错的只读像素切片（对应Rect.Min起算）, int 行字节跨度, bool 是否满足零拷贝视图
 func (i *ImageComponents) RGBA8Bytes() ([]byte, int, bool) {
@@ -4355,6 +4500,9 @@ func (i *ImageComponents) Gray8Bytes() ([]byte, int, bool) {
 	}
 	if src := i.view.srcGray; src != nil && src.Rect == i.Rect {
 		return src.Pix, src.Stride, true
+	}
+	if src := i.view.srcPackedGray; src != nil && src.depth == 8 && src.rect == i.Rect {
+		return src.data, src.stride, true
 	}
 	return nil, 0, false
 }
@@ -4391,26 +4539,30 @@ func (i *ImageComponents) PrepareProcess(device *ColorantDevice, group *ColorSpa
 	return &ImageProcess{source: i, process: process}, nil
 }
 
-// initFastPath 预解析底层具体像素与遮罩类型，为无色键、无Matte且默认Decode的视图启用零断言快路径（含4通道CMYK）
+// initFastPath 预解析底层具体像素与遮罩类型，为无色键、无Matte的常见8位/16位/压缩源启用零断言快路径与预计算Decode查找表
 func (s *imageComponentView) initFastPath() {
 	if len(s.keys) != 0 || len(s.matte) != 0 || s.channels > 4 {
 		return
 	}
+	defaultDecode := true
 	for c := 0; c < s.channels; c++ {
 		if s.ranges[2*c] != 0 || s.ranges[2*c+1] != 1 {
-			return
+			defaultDecode = false
+			break
 		}
 	}
+	matched8 := false
+	matchedOther := false
 	if s.channels == 4 {
 		if !s.embedded {
 			switch src := s.source.(type) {
 			case *image.CMYK:
 				s.srcCMYK = src
-				s.fastSimple = true
+				matched8 = true
 			case *packedCMYKImage:
 				if src.depth == 8 {
 					s.srcPackedCMYK = src
-					s.fastSimple = true
+					matched8 = true
 				}
 			}
 		}
@@ -4418,25 +4570,47 @@ func (s *imageComponentView) initFastPath() {
 		switch src := s.source.(type) {
 		case *image.NRGBA:
 			s.srcNRGBA = src
-			s.fastSimple = true
+			matched8 = true
 		case *image.RGBA:
 			s.srcRGBA = src
-			s.fastSimple = true
+			matched8 = true
 		case *image.Gray:
 			s.srcGray = src
-			s.fastSimple = true
+			matched8 = true
 		case *image.YCbCr:
 			s.srcYCbCr = src
-			s.fastSimple = true
+			matched8 = true
+		case *packedRGB8Image:
+			s.srcPackedRGB = src
+			matched8 = true
 		case *image.NRGBA64:
-			s.srcNRGBA64 = src
-			s.fastSimple = true
+			if defaultDecode {
+				s.srcNRGBA64 = src
+				matchedOther = true
+			}
 		case *packedGrayImage:
 			if src.depth == 1 {
 				s.srcPacked1 = src
-				s.fastSimple = true
+				if defaultDecode {
+					matchedOther = true
+				}
+			} else if src.depth == 8 {
+				s.srcPackedGray = src
+				matched8 = true
 			}
 		}
+	}
+	if defaultDecode && (matched8 || matchedOther) {
+		s.fastSimple = true
+	} else if !defaultDecode && matched8 {
+		for c := 0; c < s.channels; c++ {
+			lo, hi := s.ranges[2*c], s.ranges[2*c+1]
+			for v := range 256 {
+				mapped := math.Max(0, math.Min(1, functionValue(float64(v)/255, lo, hi)))
+				s.decodeLUT[c][v] = float64(uint16(math.Round(mapped*65535))) / 65535
+			}
+		}
+		s.fastLUT = true
 	}
 	if s.mask != nil && s.mask.source.Bounds() == s.mask.bounds {
 		switch ms := s.mask.source.(type) {
@@ -4452,11 +4626,256 @@ func (s *imageComponentView) initFastPath() {
 	}
 }
 
+// unpackRowValues 批量解包整行连续像素的非预乘颜色分量与透明度，按源与遮罩类型在循环外分发以消除逐像素分支
+// 入参: startX 起始横坐标, y 纵坐标, n 像素数, dstValues 目标颜色切片, dstAlpha 目标透明度切片
+func (s *imageComponentView) unpackRowValues(startX, y, n int, dstValues [][4]float64, dstAlpha []float64) {
+	if !s.fastSimple && !s.fastLUT {
+		for x := range n {
+			dstValues[x], dstAlpha[x] = s.valuesAt(startX+x, y)
+		}
+		return
+	}
+	if s.mask == nil {
+		if !s.embedded {
+			for x := range n {
+				dstAlpha[x] = 1
+			}
+		}
+	} else if s.maskDirect {
+		if s.maskGray != nil {
+			row := s.maskGray.Pix[s.maskGray.PixOffset(startX, y) : s.maskGray.PixOffset(startX, y)+n]
+			if s.inverted {
+				for x, mv := range row {
+					dstAlpha[x] = inv255FloatLUT[255-mv]
+				}
+			} else {
+				for x, mv := range row {
+					dstAlpha[x] = inv255FloatLUT[mv]
+				}
+			}
+		} else {
+			sb := s.maskPacked1.rect
+			line := s.maskPacked1.data[(y-sb.Min.Y)*s.maskPacked1.stride:]
+			baseSX := startX - sb.Min.X
+			inv := byte(0)
+			if s.inverted {
+				inv = 1
+			}
+			for x := range n {
+				sx := baseSX + x
+				if ((line[sx>>3]>>uint(7-(sx&7)))^inv)&1 != 0 {
+					dstAlpha[x] = 1
+				} else {
+					dstAlpha[x] = 0
+				}
+			}
+		}
+	} else {
+		const inv65535 = 1.0 / 65535.0
+		for x := range n {
+			mv := imageRGBA64At(s.mask, startX+x, y).R
+			if s.inverted {
+				mv = 65535 - mv
+			}
+			dstAlpha[x] = float64(mv) * inv65535
+		}
+	}
+	l0, l1, l2, l3 := &inv255FloatLUT, &inv255FloatLUT, &inv255FloatLUT, &inv255FloatLUT
+	if s.fastLUT {
+		l0, l1, l2, l3 = &s.decodeLUT[0], &s.decodeLUT[1], &s.decodeLUT[2], &s.decodeLUT[3]
+	}
+	ch := s.channels
+	switch {
+	case s.srcCMYK != nil:
+		row := s.srcCMYK.Pix[s.srcCMYK.PixOffset(startX, y) : s.srcCMYK.PixOffset(startX, y)+n*4]
+		for x := range n {
+			off := x * 4
+			dstValues[x] = [4]float64{l0[row[off]], l1[row[off+1]], l2[row[off+2]], l3[row[off+3]]}
+		}
+	case s.srcPackedCMYK != nil:
+		sb := s.srcPackedCMYK.rect
+		base := (y-sb.Min.Y)*s.srcPackedCMYK.stride + (startX-sb.Min.X)*4
+		row := s.srcPackedCMYK.data[base : base+n*4]
+		if s.srcPackedCMYK.inverted {
+			for x := range n {
+				off := x * 4
+				dstValues[x] = [4]float64{l0[row[off]^0xFF], l1[row[off+1]^0xFF], l2[row[off+2]^0xFF], l3[row[off+3]^0xFF]}
+			}
+		} else {
+			for x := range n {
+				off := x * 4
+				dstValues[x] = [4]float64{l0[row[off]], l1[row[off+1]], l2[row[off+2]], l3[row[off+3]]}
+			}
+		}
+	case s.srcNRGBA != nil:
+		base := s.srcNRGBA.PixOffset(startX, y)
+		row := s.srcNRGBA.Pix[base : base+n*4]
+		if ch > 1 {
+			if s.embedded {
+				for x := range n {
+					off := x * 4
+					dstValues[x] = [4]float64{l0[row[off]], l1[row[off+1]], l2[row[off+2]], 0}
+					dstAlpha[x] = inv255FloatLUT[row[off+3]]
+				}
+			} else {
+				for x := range n {
+					off := x * 4
+					dstValues[x] = [4]float64{l0[row[off]], l1[row[off+1]], l2[row[off+2]], 0}
+				}
+			}
+		} else if s.embedded {
+			for x := range n {
+				off := x * 4
+				dstValues[x] = [4]float64{l0[row[off]], 0, 0, 0}
+				dstAlpha[x] = inv255FloatLUT[row[off+3]]
+			}
+		} else {
+			for x := range n {
+				dstValues[x] = [4]float64{l0[row[x*4]], 0, 0, 0}
+			}
+		}
+	case s.srcPackedRGB != nil:
+		sb := s.srcPackedRGB.rect
+		base := (y-sb.Min.Y)*s.srcPackedRGB.stride + (startX-sb.Min.X)*3
+		row := s.srcPackedRGB.data[base : base+n*3]
+		if ch > 1 {
+			for x := range n {
+				off := x * 3
+				dstValues[x] = [4]float64{l0[row[off]], l1[row[off+1]], l2[row[off+2]], 0}
+			}
+		} else {
+			for x := range n {
+				dstValues[x] = [4]float64{l0[row[x*3]], 0, 0, 0}
+			}
+		}
+	case s.srcRGBA != nil:
+		base := s.srcRGBA.PixOffset(startX, y)
+		row := s.srcRGBA.Pix[base : base+n*4]
+		for x := range n {
+			off := x * 4
+			if row[off+3] == 255 {
+				if ch > 1 {
+					dstValues[x] = [4]float64{l0[row[off]], l1[row[off+1]], l2[row[off+2]], 0}
+				} else {
+					dstValues[x] = [4]float64{l0[row[off]], 0, 0, 0}
+				}
+				if s.embedded {
+					dstAlpha[x] = 1
+				}
+			} else {
+				dstValues[x], dstAlpha[x] = s.valuesAt(startX+x, y)
+			}
+		}
+	case s.srcGray != nil:
+		base := s.srcGray.PixOffset(startX, y)
+		row := s.srcGray.Pix[base : base+n]
+		if ch > 1 {
+			for x, v := range row {
+				dstValues[x] = [4]float64{l0[v], l1[v], l2[v], 0}
+			}
+		} else {
+			for x, v := range row {
+				dstValues[x] = [4]float64{l0[v], 0, 0, 0}
+			}
+		}
+	case s.srcPackedGray != nil:
+		sb := s.srcPackedGray.rect
+		base := (y-sb.Min.Y)*s.srcPackedGray.stride + (startX - sb.Min.X)
+		row := s.srcPackedGray.data[base : base+n]
+		if ch > 1 {
+			for x, v := range row {
+				dstValues[x] = [4]float64{l0[v], l1[v], l2[v], 0}
+			}
+		} else {
+			for x, v := range row {
+				dstValues[x] = [4]float64{l0[v], 0, 0, 0}
+			}
+		}
+	case s.srcYCbCr != nil:
+		src := s.srcYCbCr
+		yRow := src.Y[src.YOffset(startX, y):]
+		ratio := src.SubsampleRatio
+		canSIMD := (ratio == image.YCbCrSubsampleRatio444 || ratio == image.YCbCrSubsampleRatio440) ||
+			((ratio == image.YCbCrSubsampleRatio422 || ratio == image.YCbCrSubsampleRatio420) && startX&1 == 0)
+		if canSIMD {
+			shiftX := uint(0)
+			if ratio == image.YCbCrSubsampleRatio422 || ratio == image.YCbCrSubsampleRatio420 {
+				shiftX = 1
+			}
+			cOff := src.COffset(startX, y)
+			cbRow := src.Cb[cOff:]
+			crRow := src.Cr[cOff:]
+			const chunk = 1024
+			var tmp [chunk * 4]byte
+			for x := 0; x < n; x += chunk {
+				m := min(chunk, n-x)
+				sub := tmp[:m*4]
+				ycbcrRowToNRGBA8(sub, yRow[x:x+m], cbRow[x>>shiftX:], crRow[x>>shiftX:], m, shiftX)
+				if ch > 1 {
+					for k := range m {
+						off := k * 4
+						dstValues[x+k] = [4]float64{l0[sub[off]], l1[sub[off+1]], l2[sub[off+2]], 0}
+					}
+				} else {
+					for k := range m {
+						dstValues[x+k] = [4]float64{l0[sub[k*4]], 0, 0, 0}
+					}
+				}
+			}
+			return
+		}
+		for x := range n {
+			ci := src.COffset(startX+x, y)
+			r, g, b := ycbcrToRGB8(yRow[x], src.Cb[ci], src.Cr[ci])
+			if ch > 1 {
+				dstValues[x] = [4]float64{l0[r], l1[g], l2[b], 0}
+			} else {
+				dstValues[x] = [4]float64{l0[r], 0, 0, 0}
+			}
+		}
+	case s.srcNRGBA64 != nil:
+		base := s.srcNRGBA64.PixOffset(startX, y)
+		row := s.srcNRGBA64.Pix[base : base+n*8]
+		const inv65535 = 1.0 / 65535.0
+		for x := range n {
+			off := x * 8
+			r := float64(uint16(row[off])<<8|uint16(row[off+1])) * inv65535
+			if ch > 1 {
+				g := float64(uint16(row[off+2])<<8|uint16(row[off+3])) * inv65535
+				b := float64(uint16(row[off+4])<<8|uint16(row[off+5])) * inv65535
+				dstValues[x] = [4]float64{r, g, b, 0}
+			} else {
+				dstValues[x] = [4]float64{r, 0, 0, 0}
+			}
+			if s.embedded {
+				dstAlpha[x] = float64(uint16(row[off+6])<<8|uint16(row[off+7])) * inv65535
+			}
+		}
+	case s.srcPacked1 != nil:
+		sb := s.srcPacked1.rect
+		line := s.srcPacked1.data[(y-sb.Min.Y)*s.srcPacked1.stride:]
+		baseSX := startX - sb.Min.X
+		for x := range n {
+			sx := baseSX + x
+			v := float64((line[sx>>3] >> uint(7-(sx&7))) & 1)
+			if ch > 1 {
+				dstValues[x] = [4]float64{v, v, v, 0}
+			} else {
+				dstValues[x] = [4]float64{v, 0, 0, 0}
+			}
+		}
+	default:
+		for x := range n {
+			dstValues[x], dstAlpha[x] = s.valuesAt(startX+x, y)
+		}
+	}
+}
+
 // valuesAt 应用Decode、色键与遮罩，保留与完整分量缓冲相同的十六位舍入
 // 入参: x 横坐标, y 纵坐标
 // 返回: [4]float64 原生非预乘颜色, float64 透明度
 func (s *imageComponentView) valuesAt(x, y int) ([4]float64, float64) {
-	if s.fastSimple {
+	if s.fastSimple || s.fastLUT {
 		var values [4]float64
 		a := 1.0
 		if s.mask != nil {
@@ -4487,14 +4906,18 @@ func (s *imageComponentView) valuesAt(x, y int) ([4]float64, float64) {
 				a = float64(mv) / 65535
 			}
 		}
+		l0, l1, l2, l3 := &inv255FloatLUT, &inv255FloatLUT, &inv255FloatLUT, &inv255FloatLUT
+		if s.fastLUT {
+			l0, l1, l2, l3 = &s.decodeLUT[0], &s.decodeLUT[1], &s.decodeLUT[2], &s.decodeLUT[3]
+		}
 		switch {
 		case s.srcCMYK != nil:
 			off := s.srcCMYK.PixOffset(x, y)
 			pix := s.srcCMYK.Pix
-			values[0] = inv255FloatLUT[pix[off]]
-			values[1] = inv255FloatLUT[pix[off+1]]
-			values[2] = inv255FloatLUT[pix[off+2]]
-			values[3] = inv255FloatLUT[pix[off+3]]
+			values[0] = l0[pix[off]]
+			values[1] = l1[pix[off+1]]
+			values[2] = l2[pix[off+2]]
+			values[3] = l3[pix[off+3]]
 			return values, a
 		case s.srcPackedCMYK != nil:
 			sb := s.srcPackedCMYK.rect
@@ -4504,62 +4927,82 @@ func (s *imageComponentView) valuesAt(x, y int) ([4]float64, float64) {
 			if s.srcPackedCMYK.inverted {
 				xor = 0xFF
 			}
-			values[0] = inv255FloatLUT[pix[off]^xor]
-			values[1] = inv255FloatLUT[pix[off+1]^xor]
-			values[2] = inv255FloatLUT[pix[off+2]^xor]
-			values[3] = inv255FloatLUT[pix[off+3]^xor]
+			values[0] = l0[pix[off]^xor]
+			values[1] = l1[pix[off+1]^xor]
+			values[2] = l2[pix[off+2]^xor]
+			values[3] = l3[pix[off+3]^xor]
 			return values, a
 		case s.srcNRGBA != nil:
 			off := s.srcNRGBA.PixOffset(x, y)
 			pix := s.srcNRGBA.Pix
-			values[0] = inv255FloatLUT[pix[off]]
+			values[0] = l0[pix[off]]
 			if s.channels > 1 {
-				values[1] = inv255FloatLUT[pix[off+1]]
-				values[2] = inv255FloatLUT[pix[off+2]]
+				values[1] = l1[pix[off+1]]
+				values[2] = l2[pix[off+2]]
 			}
 			if s.embedded {
 				a = inv255FloatLUT[pix[off+3]]
 			}
 			return values, a
+		case s.srcPackedRGB != nil:
+			sb := s.srcPackedRGB.rect
+			off := (y-sb.Min.Y)*s.srcPackedRGB.stride + (x-sb.Min.X)*3
+			pix := s.srcPackedRGB.data
+			values[0] = l0[pix[off]]
+			if s.channels > 1 {
+				values[1] = l1[pix[off+1]]
+				values[2] = l2[pix[off+2]]
+			}
+			return values, a
 		case s.srcRGBA != nil:
 			off := s.srcRGBA.PixOffset(x, y)
 			pix := s.srcRGBA.Pix
-			ra := pix[off+3]
-			if ra == 255 {
-				values[0] = inv255FloatLUT[pix[off]]
+			if pix[off+3] == 255 {
+				values[0] = l0[pix[off]]
 				if s.channels > 1 {
-					values[1] = inv255FloatLUT[pix[off+1]]
-					values[2] = inv255FloatLUT[pix[off+2]]
+					values[1] = l1[pix[off+1]]
+					values[2] = l2[pix[off+2]]
 				}
 				return values, a
 			}
-			p := imageNRGBA64At(s.srcRGBA, x, y)
-			values[0] = float64(p.R) / 65535
-			if s.channels > 1 {
-				values[1] = float64(p.G) / 65535
-				values[2] = float64(p.B) / 65535
+			if s.fastSimple {
+				p := imageNRGBA64At(s.srcRGBA, x, y)
+				values[0] = float64(p.R) / 65535
+				if s.channels > 1 {
+					values[1] = float64(p.G) / 65535
+					values[2] = float64(p.B) / 65535
+				}
+				if s.embedded {
+					a = float64(p.A) / 65535
+				}
+				return values, a
 			}
-			if s.embedded {
-				a = float64(p.A) / 65535
+		case s.srcGray != nil:
+			v := s.srcGray.Pix[s.srcGray.PixOffset(x, y)]
+			values[0] = l0[v]
+			if s.channels > 1 {
+				values[1], values[2] = l1[v], l2[v]
 			}
 			return values, a
-		case s.srcGray != nil:
-			v := inv255FloatLUT[s.srcGray.Pix[s.srcGray.PixOffset(x, y)]]
-			values[0] = v
+		case s.srcPackedGray != nil:
+			sb := s.srcPackedGray.rect
+			v := s.srcPackedGray.data[(y-sb.Min.Y)*s.srcPackedGray.stride+(x-sb.Min.X)]
+			values[0] = l0[v]
 			if s.channels > 1 {
-				values[1], values[2] = v, v
+				values[1], values[2] = l1[v], l2[v]
 			}
 			return values, a
 		case s.srcYCbCr != nil:
+			ci := s.srcYCbCr.COffset(x, y)
 			r, g, b := ycbcrToRGB8(
 				s.srcYCbCr.Y[s.srcYCbCr.YOffset(x, y)],
-				s.srcYCbCr.Cb[s.srcYCbCr.COffset(x, y)],
-				s.srcYCbCr.Cr[s.srcYCbCr.COffset(x, y)],
+				s.srcYCbCr.Cb[ci],
+				s.srcYCbCr.Cr[ci],
 			)
-			values[0] = inv255FloatLUT[r]
+			values[0] = l0[r]
 			if s.channels > 1 {
-				values[1] = inv255FloatLUT[g]
-				values[2] = inv255FloatLUT[b]
+				values[1] = l1[g]
+				values[2] = l2[b]
 			}
 			return values, a
 		case s.srcNRGBA64 != nil:

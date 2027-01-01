@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -546,7 +546,7 @@ func (r *Reader) isLiveXrefRef(ref Reference) bool {
 	if entry.kind == 2 {
 		return ref.Generation == 0
 	}
-	return entry.generation == ref.Generation
+	return int64(entry.generation) == ref.Generation
 }
 
 // baseRewriteObjectID 统计交叉引用表与原始可达对象图悬空引用中的最大对象编号

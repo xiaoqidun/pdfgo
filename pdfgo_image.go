@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -33,6 +33,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/jbig2"
@@ -69,6 +70,41 @@ type Image struct {
 	effectiveColorSpace bool
 	jpxSlot             *jpxDecoderSlot
 	jxlSlot             *jxlDecoderSlot
+	resKey              *imageResourceKeySlot
+}
+
+// imageResourceKeySlot 并发安全持有单次惰性计算的图像资源指纹快照
+type imageResourceKeySlot struct {
+	entry atomic.Pointer[imageResourceKeyEntry]
+}
+
+// imageResourceKeyEntry 保存ResourceKey结果及对应字段快照以在值拷贝改字段时准确失效
+type imageResourceKeyEntry struct {
+	key                 string
+	stream              *Stream
+	streamRef           Reference
+	dataPtr             *byte
+	dataLen             int
+	width               int
+	height              int
+	bitsPerComponent    int
+	imageMask           bool
+	interpolate         bool
+	effectiveColorSpace bool
+	intent              Name
+	colorSpaceKind      uint8
+	colorSpaceName      Name
+	colorSpaceRef       Reference
+	colorSpaceArrPtr    *Object
+	colorSpaceArrLen    int
+	decodePtr           *Object
+	decodeLen           int
+	softMaskKind        uint8
+	softMaskRef         Reference
+	maskKind            uint8
+	maskRef             Reference
+	maskArrPtr          *Object
+	maskArrLen          int
 }
 
 // ImageRawEncodingInfo 描述图像流的原始滤镜链、编码参数、色彩空间及原始流长度摘要
@@ -3591,6 +3627,28 @@ func hashPDFResourceObject(h hash.Hash, r *Reader, obj Object, depth int) {
 	}
 }
 
+// captureObjectSnap 提取常见不可变PDF对象快照，复杂字典等无法低成本比对的类型返回false以跳过缓存
+// 入参: obj PDF对象
+// 返回: uint8 类别(0=nil,1=Name,2=Reference,3=Array), Name 名称, Reference 引用, *Object 数组首元素指针, int 数组长度, bool 是否可快照缓存
+func captureObjectSnap(obj Object) (uint8, Name, Reference, *Object, int, bool) {
+	switch v := obj.(type) {
+	case nil:
+		return 0, "", Reference{}, nil, 0, true
+	case Name:
+		return 1, v, Reference{}, nil, 0, true
+	case Reference:
+		return 2, "", v, nil, 0, true
+	case Array:
+		var ptr *Object
+		if len(v) > 0 {
+			ptr = &v[0]
+		}
+		return 3, "", Reference{}, ptr, len(v), true
+	default:
+		return 0, "", Reference{}, nil, 0, false
+	}
+}
+
 // release 幂等归还解码期间借用的流缓冲、像素表面与CMYK图像句柄
 func (l *sampleLease) release() {
 	if l.buf != nil {
@@ -3969,11 +4027,55 @@ func (i *Image) SoftMaskImageContext(ctx context.Context) (*Image, []float64, er
 	return mask, matte, ctx.Err()
 }
 
-// ResourceKey 综合对象引用或流摘要、尺寸、有效色彩空间、Decode、遮罩与渲染意图返回单Reader作用域内的稳定资源复用键
+// matches 判断当前图像字段是否与快照完全一致
+// 入参: i 当前图像
+// 返回: bool 是否完全匹配
+func (e *imageResourceKeyEntry) matches(i *Image) bool {
+	if e.stream != i.Stream || e.streamRef != i.Stream.Reference || e.dataLen != len(i.Stream.Data) ||
+		e.width != i.Width || e.height != i.Height || e.bitsPerComponent != i.BitsPerComponent ||
+		e.imageMask != i.ImageMask || e.interpolate != i.Interpolate || e.effectiveColorSpace != i.effectiveColorSpace ||
+		e.intent != i.Intent || e.decodeLen != len(i.Decode) {
+		return false
+	}
+	var dataPtr *byte
+	if len(i.Stream.Data) > 0 {
+		dataPtr = &i.Stream.Data[0]
+	}
+	if e.dataPtr != dataPtr {
+		return false
+	}
+	var decodePtr *Object
+	if len(i.Decode) > 0 {
+		decodePtr = &i.Decode[0]
+	}
+	if e.decodePtr != decodePtr {
+		return false
+	}
+	csK, csN, csR, csP, csL, csOK := captureObjectSnap(i.ColorSpace)
+	if !csOK || csK != e.colorSpaceKind || csN != e.colorSpaceName || csR != e.colorSpaceRef || csP != e.colorSpaceArrPtr || csL != e.colorSpaceArrLen {
+		return false
+	}
+	smK, _, smR, _, _, smOK := captureObjectSnap(i.SoftMask)
+	if !smOK || (smK != 0 && smK != 2) || smK != e.softMaskKind || smR != e.softMaskRef {
+		return false
+	}
+	mK, _, mR, mP, mL, mOK := captureObjectSnap(i.Mask)
+	if !mOK || (mK != 0 && mK != 2 && mK != 3) || mK != e.maskKind || mR != e.maskRef || mP != e.maskArrPtr || mL != e.maskArrLen {
+		return false
+	}
+	return true
+}
+
+// ResourceKey 综合对象引用或流摘要、尺寸、有效色彩空间、Decode、遮罩与渲染意图返回单Reader作用域内的稳定资源复用键，单次惰性缓存
 // 返回: string 64位十六进制指纹，图像为空时返回空字符串
 func (i *Image) ResourceKey() string {
 	if i == nil || i.Stream == nil {
 		return ""
+	}
+	if slot := i.resKey; slot != nil {
+		if cached := slot.entry.Load(); cached != nil && cached.matches(i) {
+			return cached.key
+		}
 	}
 	h := sha256.New()
 	if i.Stream.Reference != (Reference{}) {
@@ -4015,7 +4117,50 @@ func (i *Image) ResourceKey() string {
 		hashPDFResourceObject(h, i.reader, i.Stream.Dictionary["SMaskInData"], 0)
 		hashPDFResourceObject(h, i.reader, i.Stream.Dictionary["Matte"], 0)
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	key := hex.EncodeToString(h.Sum(nil))
+	if slot := i.resKey; slot != nil && slot.entry.Load() == nil {
+		csK, csN, csR, csP, csL, csOK := captureObjectSnap(i.ColorSpace)
+		smK, _, smR, _, _, smOK := captureObjectSnap(i.SoftMask)
+		mK, _, mR, mP, mL, mOK := captureObjectSnap(i.Mask)
+		if csOK && smOK && (smK == 0 || smK == 2) && mOK && (mK == 0 || mK == 2 || mK == 3) {
+			var dataPtr *byte
+			if len(i.Stream.Data) > 0 {
+				dataPtr = &i.Stream.Data[0]
+			}
+			var decodePtr *Object
+			if len(i.Decode) > 0 {
+				decodePtr = &i.Decode[0]
+			}
+			slot.entry.CompareAndSwap(nil, &imageResourceKeyEntry{
+				key:                 key,
+				stream:              i.Stream,
+				streamRef:           i.Stream.Reference,
+				dataPtr:             dataPtr,
+				dataLen:             len(i.Stream.Data),
+				width:               i.Width,
+				height:              i.Height,
+				bitsPerComponent:    i.BitsPerComponent,
+				imageMask:           i.ImageMask,
+				interpolate:         i.Interpolate,
+				effectiveColorSpace: i.effectiveColorSpace,
+				intent:              i.Intent,
+				colorSpaceKind:      csK,
+				colorSpaceName:      csN,
+				colorSpaceRef:       csR,
+				colorSpaceArrPtr:    csP,
+				colorSpaceArrLen:    csL,
+				decodePtr:           decodePtr,
+				decodeLen:           len(i.Decode),
+				softMaskKind:        smK,
+				softMaskRef:         smR,
+				maskKind:            mK,
+				maskRef:             mR,
+				maskArrPtr:          mP,
+				maskArrLen:          mL,
+			})
+		}
+	}
+	return key
 }
 
 // HasMask 判断模板、显式、色键及JPEG2000/JXL内嵌遮罩，空引用不构成遮罩
@@ -7323,7 +7468,7 @@ func (r *Reader) readImage(ctx context.Context, object Object, resources Diction
 	if jpxDepth != 0 {
 		jpxSlot = &jpxDecoderSlot{}
 	}
-	return &Image{Width: int(w), Height: int(h), BitsPerComponent: int(bits), ColorSpace: space, Intent: intent, Decode: decode, ImageMask: mask, Interpolate: interpolate == Boolean(true), Mask: imageMask, SoftMask: dict["SMask"], Stream: stream, reader: r, effectiveColorSpace: effectiveColorSpace, jpxSlot: jpxSlot, jxlSlot: jxlSlot}, nil
+	return &Image{Width: int(w), Height: int(h), BitsPerComponent: int(bits), ColorSpace: space, Intent: intent, Decode: decode, ImageMask: mask, Interpolate: interpolate == Boolean(true), Mask: imageMask, SoftMask: dict["SMask"], Stream: stream, reader: r, effectiveColorSpace: effectiveColorSpace, jpxSlot: jpxSlot, jxlSlot: jxlSlot, resKey: &imageResourceKeySlot{}}, nil
 }
 
 // ColorModel 返回可无损表达原始采样精度的非预乘颜色模型

@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -298,6 +298,30 @@ func (f *Face) Advance(gid uint16) float64 {
 		}
 	}
 	return 500
+}
+
+// HasOutline 轻量探测指定字形是否可能具有可见轮廓，优先命中缓存并零分配跳过空白字形
+// 入参: gid 字形编号
+// 返回: bool 是否具有轮廓
+func (f *Face) HasOutline(gid uint16) bool {
+	if f == nil {
+		return false
+	}
+	if page := f.outlinePages[gid>>8].Load(); page != nil {
+		if cached := page.slots[gid&0xFF].Load(); cached != nil {
+			return cached.ok
+		}
+	}
+	switch f.Kind {
+	case KindTrueType:
+		return f.sfnt.hasOutline(gid)
+	case KindOpenTypeCFF, KindCFF:
+		return f.cff.hasOutline(gid)
+	case KindType1:
+		return f.type1.hasOutline(gid)
+	default:
+		return false
+	}
 }
 
 // Outline 返回字形在1-EM空间（Y轴向上）的矢量轮廓路径，采用两级无锁原子数组缓存

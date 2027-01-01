@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -115,4 +115,14 @@ func iccLUT4DRowCMYK(dst, src *byte, n int, p *iccLUTAsmParams, srcXOR uint64, d
 
 // iccLUT3DRow 非amd64/arm64或purego构建占位实现，不会在cpuHasICCSIMD为false时被调用
 func iccLUT3DRow(dst, src *byte, n int, p *iccLUTAsmParams, srcXOR uint64, srcBytes, dstBytes, isXYZ int) {
+}
+
+// ycbcr444RowToNRGBA8SIMD 非amd64/arm64或purego构建下返回0以走纯Go查表路径
+func ycbcr444RowToNRGBA8SIMD(dst, yRow, cbRow, crRow []byte, count int) int {
+	return 0
+}
+
+// ycbcr42xRowToNRGBA8SIMD 非amd64/arm64或purego构建下返回0以走纯Go查表路径
+func ycbcr42xRowToNRGBA8SIMD(dst, yRow, cbRow, crRow []byte, pairs int) int {
+	return 0
 }

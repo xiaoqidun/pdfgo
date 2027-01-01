@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -48,6 +48,9 @@ const (
 	maxSingleSharedRenderImageBytes = 16 << 20
 	maxSharedRenderForms            = 128
 )
+
+// maxPageGlyphXformCache 限制单页内预变换字形点序列缓存的最大条目数
+const maxPageGlyphXformCache = 2048
 
 // errSharedImageFlightPanicked 表示跨页图像singleflight解码执行者发生panic导致本次并发加载中止
 var errSharedImageFlightPanicked = errors.New("shared image flight panicked")
@@ -224,7 +227,24 @@ type type3SceneKey struct {
 	scaleBucket int
 }
 
-// sceneCache 懒初始化并跨父子sceneBuilder共享单页内的图像、软遮罩、图案与Type3字形缓存
+// glyphXformKey 按字体面、字形编号与线性仿射分量标识单页可复用的预变换轮廓
+type glyphXformKey struct {
+	fontID uint64
+	gid    uint16
+	m0     float64
+	m1     float64
+	m3     float64
+	m4     float64
+}
+
+// cachedGlyphXform 保存经线性矩阵预变换后的字形指令与控制点序列，复用时仅需平移加法
+type cachedGlyphXform struct {
+	verbs   []gfxgo.Verb
+	points  []gfxgo.Point
+	weights []float64
+}
+
+// sceneCache 懒初始化并跨父子sceneBuilder共享单页内的图像、软遮罩、图案、Type3与预变换字形缓存
 type sceneCache struct {
 	images          map[imageSurfaceKey]*cachedImageSurface
 	ownedSurfs      []*gfxgo.Surface
@@ -233,6 +253,7 @@ type sceneCache struct {
 	tilingScenes    map[tilingSceneKey]*gfxgo.Scene
 	transferFilters map[*TransferFunction]*pdfTransferFilter
 	type3Scenes     map[type3SceneKey]*gfxgo.Scene
+	glyphXforms     map[glyphXformKey]*cachedGlyphXform
 }
 
 // sceneBuilder 将PDFGo Visitor图元流增量录制为gfxgo.Scene
@@ -1094,6 +1115,131 @@ func mapBlendMode(name Name) gfxgo.BlendMode {
 	default:
 		return gfxgo.BlendNormal
 	}
+}
+
+// buildCachedGlyphXform 预计算字形轮廓经线性仿射矩阵变换后的扁平指令与控制点序列
+// 入参: p 字形轮廓, m0 矩阵a00, m1 矩阵a01, m3 矩阵a10, m4 矩阵a11
+// 返回: *cachedGlyphXform 预变换缓存条目，出现非有限坐标返回nil
+func buildCachedGlyphXform(p gfxgo.Path, m0, m1, m3, m4 float64) *cachedGlyphXform {
+	nv := p.Len()
+	if nv == 0 {
+		return nil
+	}
+	xg := &cachedGlyphXform{
+		verbs:  make([]gfxgo.Verb, 0, nv),
+		points: make([]gfxgo.Point, 0, nv*2),
+	}
+	xform := func(pt gfxgo.Point) (gfxgo.Point, bool) {
+		tp := gfxgo.Point{X: m0*pt.X + m1*pt.Y, Y: m3*pt.X + m4*pt.Y}
+		return tp, !math.IsNaN(tp.X) && !math.IsInf(tp.X, 0) && !math.IsNaN(tp.Y) && !math.IsInf(tp.Y, 0)
+	}
+	for seg := range p.Segments() {
+		xg.verbs = append(xg.verbs, seg.Verb)
+		switch seg.Verb {
+		case gfxgo.VerbMove, gfxgo.VerbLine:
+			p0, ok := xform(seg.P0)
+			if !ok {
+				return nil
+			}
+			xg.points = append(xg.points, p0)
+		case gfxgo.VerbQuad:
+			p0, ok0 := xform(seg.P0)
+			p1, ok1 := xform(seg.P1)
+			if !ok0 || !ok1 {
+				return nil
+			}
+			xg.points = append(xg.points, p0, p1)
+		case gfxgo.VerbCubic:
+			p0, ok0 := xform(seg.P0)
+			p1, ok1 := xform(seg.P1)
+			p2, ok2 := xform(seg.P2)
+			if !ok0 || !ok1 || !ok2 {
+				return nil
+			}
+			xg.points = append(xg.points, p0, p1, p2)
+		case gfxgo.VerbConic:
+			p0, ok0 := xform(seg.P0)
+			p1, ok1 := xform(seg.P1)
+			if !ok0 || !ok1 {
+				return nil
+			}
+			xg.points = append(xg.points, p0, p1)
+			xg.weights = append(xg.weights, seg.Weight)
+		}
+	}
+	return xg
+}
+
+// emitCachedGlyphXform 将已预变换字形控制点按指定平移量直接写入PathBuilder，零堆分配且与仿射变换逐bit等价
+// 入参: pb 路径构造器, xg 预变换字形缓存, tx X平移量, ty Y平移量
+func emitCachedGlyphXform(pb *gfxgo.PathBuilder, xg *cachedGlyphXform, tx, ty float64) {
+	pts := xg.points
+	ws := xg.weights
+	pi, wi := 0, 0
+	for _, v := range xg.verbs {
+		switch v {
+		case gfxgo.VerbMove:
+			p0 := pts[pi]
+			pb.MoveTo(gfxgo.Point{X: p0.X + tx, Y: p0.Y + ty})
+			pi++
+		case gfxgo.VerbLine:
+			p0 := pts[pi]
+			pb.LineTo(gfxgo.Point{X: p0.X + tx, Y: p0.Y + ty})
+			pi++
+		case gfxgo.VerbQuad:
+			p0, p1 := pts[pi], pts[pi+1]
+			pb.QuadTo(gfxgo.Point{X: p0.X + tx, Y: p0.Y + ty}, gfxgo.Point{X: p1.X + tx, Y: p1.Y + ty})
+			pi += 2
+		case gfxgo.VerbCubic:
+			p0, p1, p2 := pts[pi], pts[pi+1], pts[pi+2]
+			pb.CubicTo(gfxgo.Point{X: p0.X + tx, Y: p0.Y + ty}, gfxgo.Point{X: p1.X + tx, Y: p1.Y + ty}, gfxgo.Point{X: p2.X + tx, Y: p2.Y + ty})
+			pi += 3
+		case gfxgo.VerbConic:
+			p0, p1 := pts[pi], pts[pi+1]
+			pb.ConicTo(gfxgo.Point{X: p0.X + tx, Y: p0.Y + ty}, gfxgo.Point{X: p1.X + tx, Y: p1.Y + ty}, ws[wi])
+			pi += 2
+			wi++
+		case gfxgo.VerbClose:
+			pb.Close()
+		}
+	}
+}
+
+// addTransformedGlyphPath 将字形轮廓无临时Path分配地按仿射矩阵直写进PathBuilder
+// 入参: pb 路径构造器, p 字形轮廓, m0 矩阵a00, m1 矩阵a01, m3 矩阵a10, m4 矩阵a11, tx X平移, ty Y平移
+// 返回: bool 是否有效写入
+func addTransformedGlyphPath(pb *gfxgo.PathBuilder, p gfxgo.Path, m0, m1, m3, m4, tx, ty float64) bool {
+	if p.Empty() {
+		return false
+	}
+	for seg := range p.Segments() {
+		switch seg.Verb {
+		case gfxgo.VerbMove:
+			pb.MoveTo(gfxgo.Point{X: m0*seg.P0.X + m1*seg.P0.Y + tx, Y: m3*seg.P0.X + m4*seg.P0.Y + ty})
+		case gfxgo.VerbLine:
+			pb.LineTo(gfxgo.Point{X: m0*seg.P0.X + m1*seg.P0.Y + tx, Y: m3*seg.P0.X + m4*seg.P0.Y + ty})
+		case gfxgo.VerbQuad:
+			pb.QuadTo(
+				gfxgo.Point{X: m0*seg.P0.X + m1*seg.P0.Y + tx, Y: m3*seg.P0.X + m4*seg.P0.Y + ty},
+				gfxgo.Point{X: m0*seg.P1.X + m1*seg.P1.Y + tx, Y: m3*seg.P1.X + m4*seg.P1.Y + ty},
+			)
+		case gfxgo.VerbCubic:
+			pb.CubicTo(
+				gfxgo.Point{X: m0*seg.P0.X + m1*seg.P0.Y + tx, Y: m3*seg.P0.X + m4*seg.P0.Y + ty},
+				gfxgo.Point{X: m0*seg.P1.X + m1*seg.P1.Y + tx, Y: m3*seg.P1.X + m4*seg.P1.Y + ty},
+				gfxgo.Point{X: m0*seg.P2.X + m1*seg.P2.Y + tx, Y: m3*seg.P2.X + m4*seg.P2.Y + ty},
+			)
+		case gfxgo.VerbConic:
+			pb.ConicTo(
+				gfxgo.Point{X: m0*seg.P0.X + m1*seg.P0.Y + tx, Y: m3*seg.P0.X + m4*seg.P0.Y + ty},
+				gfxgo.Point{X: m0*seg.P1.X + m1*seg.P1.Y + tx, Y: m3*seg.P1.X + m4*seg.P1.Y + ty},
+				seg.Weight,
+			)
+		case gfxgo.VerbClose:
+			pb.Close()
+		}
+	}
+	return true
 }
 
 // release 幂等归还单页场景构建期间借用的全部池化图像表面缓冲
@@ -2244,11 +2390,7 @@ func (b *sceneBuilder) visitText(mark TextMark) error {
 				continue
 			}
 			gid, matched := rf.resolveGlyphID(mark.Font, g)
-			if !matched {
-				continue
-			}
-			_, hasOutline, oerr := face.Outline(gid)
-			if oerr != nil || !hasOutline {
+			if !matched || !face.HasOutline(gid) {
 				continue
 			}
 			items = append(items, gfxgo.GlyphItem{GID: uint32(gid), X: pos.X, Y: pos.Y})
@@ -2315,6 +2457,14 @@ func (b *sceneBuilder) visitText(mark TextMark) error {
 	}
 	b.pb.Reset()
 	inBatch := 0
+	baseM := tm.Mul(gfxgo.Scale(mark.Size*mark.HorizontalScale, mark.Size))
+	baseFinite := baseM.Finite()
+	m0, m1, m3, m4 := baseM[0], baseM[1], baseM[3], baseM[4]
+	canXformCache := baseFinite && rf.face != nil && rf.face.ID != 0
+	var fontID uint64
+	if canXformCache {
+		fontID = rf.face.ID
+	}
 	for i, g := range mark.Glyphs {
 		if i&255 == 0 {
 			if err := b.ctx.Err(); err != nil {
@@ -2330,12 +2480,66 @@ func (b *sceneBuilder) visitText(mark TextMark) error {
 		if px < minX || px > maxX || py < minY || py > maxY {
 			continue
 		}
+		if !baseFinite || math.IsNaN(px) || math.IsInf(px, 0) || math.IsNaN(py) || math.IsInf(py, 0) {
+			continue
+		}
+		if canXformCache {
+			gid, matched := rf.resolveGlyphID(mark.Font, g)
+			if !matched {
+				continue
+			}
+			key := glyphXformKey{fontID: fontID, gid: gid, m0: m0, m1: m1, m3: m3, m4: m4}
+			var xg *cachedGlyphXform
+			if b.cache.glyphXforms != nil {
+				xg = b.cache.glyphXforms[key]
+			}
+			if xg == nil {
+				outline, hasOutline, oerr := rf.face.Outline(gid)
+				if oerr != nil || !hasOutline {
+					continue
+				}
+				if len(b.cache.glyphXforms) < maxPageGlyphXformCache {
+					xg = buildCachedGlyphXform(outline, m0, m1, m3, m4)
+					if xg == nil {
+						continue
+					}
+					if b.cache.glyphXforms == nil {
+						b.cache.glyphXforms = make(map[glyphXformKey]*cachedGlyphXform, 64)
+					}
+					b.cache.glyphXforms[key] = xg
+				} else {
+					if !addTransformedGlyphPath(&b.pb, outline, m0, m1, m3, m4, px, py) {
+						continue
+					}
+					inBatch++
+					if canBatch && inBatch >= 512 {
+						if err := flushPath(b.pb.Build()); err != nil {
+							return err
+						}
+						b.pb.Reset()
+						inBatch = 0
+					}
+					continue
+				}
+			}
+			emitCachedGlyphXform(&b.pb, xg, px, py)
+			inBatch++
+			if canBatch && inBatch >= 512 {
+				if err := flushPath(b.pb.Build()); err != nil {
+					return err
+				}
+				b.pb.Reset()
+				inBatch = 0
+			}
+			continue
+		}
 		outline, ok := rf.outline(mark.Font, g)
 		if !ok {
 			continue
 		}
-		m := tm.Mul(gfxgo.Translate(pos.X, pos.Y)).Mul(gfxgo.Scale(mark.Size*mark.HorizontalScale, mark.Size))
-		b.pb.AddPath(outline, m)
+		if !addTransformedGlyphPath(&b.pb, outline, m0, m1, m3, m4, px, py) {
+			continue
+		}
 		inBatch++
 		if canBatch && inBatch >= 512 {
 			if err := flushPath(b.pb.Build()); err != nil {
@@ -3034,27 +3238,74 @@ func (b *sceneBuilder) buildMeshPaint(g *MeshGradient, alpha float64) gfxgo.Pain
 		spec.Triangles = append(spec.Triangles, mt)
 	}
 	if useFunc {
-		var samplerPool sync.Pool
+		patchCount := len(g.Patches)
+		spaceComps := 0
+		if g.Space != nil {
+			spaceComps = g.Space.Components()
+		}
+		funcComps := 0
 		if g.function != nil {
+			funcComps = len(g.function.parts)
+		}
+		var samplerPool sync.Pool
+		useSamplerPool := g.function != nil && funcComps > 16
+		if useSamplerPool {
 			samplerPool.New = func() any {
 				return g.NewSampler()
 			}
 		}
-		patchCount := len(g.Patches)
 		evalSample := func(idx int, u, v float64) gfxgo.Color {
+			if g.Space == nil {
+				return gfxgo.Transparent
+			}
 			var vals [4]float64
 			var err error
-			if g.function != nil {
+			if useSamplerPool {
 				sampler := samplerPool.Get().(*MeshSampler)
 				vals, err = sampler.ValuesAt(idx, u, v)
 				samplerPool.Put(sampler)
+			} else if g.function != nil {
+				var weights [4]float64
+				var colors [4][]float64
+				weights, colors, err = g.sourceColorsAt(idx, u, v)
+				if err == nil {
+					var x float64
+					x, err = meshFunctionInput(weights, colors)
+					if err == nil {
+						if g.function.scalar != nil {
+							var sv [4]float64
+							sv, err = g.function.scalar.evaluate(x)
+							if err == nil {
+								vals, err = g.colorValues(sv[:funcComps])
+							}
+						} else {
+							var buf [16]float64
+							in := buf[:funcComps]
+							if err = g.function.calculate(x, in); err == nil {
+								vals, err = g.colorValues(in)
+							}
+						}
+					}
+				}
 			} else {
-				vals, err = g.ValuesAt(idx, u, v)
+				var weights [4]float64
+				var colors [4][]float64
+				weights, colors, err = g.sourceColorsAt(idx, u, v)
+				if err == nil {
+					if n := len(colors[0]); n <= 16 {
+						var buf [16]float64
+						in := buf[:n]
+						meshInterpolate(weights, colors, in)
+						vals, err = g.colorValues(in)
+					} else {
+						vals, err = g.ValuesAt(idx, u, v)
+					}
+				}
 			}
-			if err != nil || g.Space == nil {
+			if err != nil {
 				return gfxgo.Transparent
 			}
-			return evalColor(vals[:g.Space.Components()])
+			return evalColor(vals[:spaceComps])
 		}
 		if patchCount > 0 {
 			spec.SamplePatch = func(patchIdx int, u, v float64) gfxgo.Color {
