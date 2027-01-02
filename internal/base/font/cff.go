@@ -168,8 +168,8 @@ type type2VM struct {
 	width       float64
 	nominal     float64
 	widthOnly   bool
-	steps       int
 	seacDepth   int
+	activeSubrs []int64
 	traceOnly   bool
 	usedRandom  bool
 	usedGlobal  []bool
@@ -768,7 +768,7 @@ func (p *cffProgram) advance(gid uint16, baseMat [6]float64) (float64, float64, 
 		nominal:     priv.nominalWidth,
 		widthOnly:   true,
 	}
-	_, _ = vm.exec(code, 0)
+	_, _ = vm.exec(code)
 	return vm.width, mat[0], true
 }
 
@@ -824,7 +824,7 @@ func (p *cffProgram) outline(gid uint16, baseMat [6]float64) (gfxgo.Path, error)
 		width:       priv.defaultWidth,
 		nominal:     priv.nominalWidth,
 	}
-	if _, err := vm.exec(code, 0); err != nil {
+	if _, err := vm.exec(code); err != nil {
 		return gfxgo.Path{}, err
 	}
 	if vm.open {
@@ -909,18 +909,23 @@ func (vm *type2VM) takeWidth(wantEven bool, extra int) {
 	}
 }
 
-// exec 解释执行Type2字形字节码
-// 入参: code 字节码切片, depth 子程序递归深度
-// 返回: bool 是否遇到endchar, error 执行错误
-func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
-	if depth > 16 {
-		return false, fmt.Errorf("Type2 subroutine recursion limit")
-	}
-	for pc := 0; pc < len(code); {
-		vm.steps++
-		if vm.steps > 1<<18 {
-			return false, fmt.Errorf("Type2 execution budget exceeded")
+// hasActiveSubr 检查子程序标识是否已在当前调用栈中
+// 入参: key 子程序唯一标识
+// 返回: bool 是否存在循环调用
+func (vm *type2VM) hasActiveSubr(key int64) bool {
+	for _, k := range vm.activeSubrs {
+		if k == key {
+			return true
 		}
+	}
+	return false
+}
+
+// exec 解释执行Type2字形字节码
+// 入参: code 字节码切片
+// 返回: bool 是否遇到endchar, error 执行错误
+func (vm *type2VM) exec(code []byte) (bool, error) {
+	for pc := 0; pc < len(code); {
 		b := code[pc]
 		pc++
 		if b >= 32 || b == 28 {
@@ -1133,7 +1138,13 @@ func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
 			if idx < len(vm.usedLocal) {
 				vm.usedLocal[idx] = true
 			}
-			done, err := vm.exec(vm.localSubrs[idx], depth+1)
+			key := int64(idx)
+			if vm.hasActiveSubr(key) {
+				return false, fmt.Errorf("cyclic Type2 local subroutine")
+			}
+			vm.activeSubrs = append(vm.activeSubrs, key)
+			done, err := vm.exec(vm.localSubrs[idx])
+			vm.activeSubrs = vm.activeSubrs[:len(vm.activeSubrs)-1]
 			if err != nil || done {
 				return done, err
 			}
@@ -1149,7 +1160,13 @@ func (vm *type2VM) exec(code []byte, depth int) (bool, error) {
 			if idx < len(vm.usedGlobal) {
 				vm.usedGlobal[idx] = true
 			}
-			done, err := vm.exec(vm.globalSubrs[idx], depth+1)
+			key := -int64(idx) - 1
+			if vm.hasActiveSubr(key) {
+				return false, fmt.Errorf("cyclic Type2 global subroutine")
+			}
+			vm.activeSubrs = append(vm.activeSubrs, key)
+			done, err := vm.exec(vm.globalSubrs[idx])
+			vm.activeSubrs = vm.activeSubrs[:len(vm.activeSubrs)-1]
 			if err != nil || done {
 				return done, err
 			}
@@ -1208,7 +1225,7 @@ func (vm *type2VM) runSeac(adx, ady float64, bchar, achar int) {
 				mat:         vm.mat,
 				seacDepth:   vm.seacDepth,
 			}
-			if _, err := sub.exec(vm.prog.charStrings[gid], 0); err == nil {
+			if _, err := sub.exec(vm.prog.charStrings[gid]); err == nil {
 				if sub.open {
 					sub.pb.Close()
 				}
@@ -1229,7 +1246,7 @@ func (vm *type2VM) runSeac(adx, ady float64, bchar, achar int) {
 				mat:         shiftMat,
 				seacDepth:   vm.seacDepth,
 			}
-			if _, err := sub.exec(vm.prog.charStrings[gid], 0); err == nil {
+			if _, err := sub.exec(vm.prog.charStrings[gid]); err == nil {
 				if sub.open {
 					sub.pb.Close()
 				}

@@ -121,9 +121,6 @@ func (p *TilingPattern) Walk(ctx context.Context, base Paint, visitor Visitor) e
 			return ctx.Err()
 		}
 	}
-	if p.depth > 64 {
-		return &UnsupportedError{Feature: "nested pattern depth"}
-	}
 	if visitor.Halftones == nil {
 		visitor.Halftones = p.halftones
 	}
@@ -329,9 +326,6 @@ func (p *pageInterpreter) tilingPattern(name Name) (*TilingPattern, error) {
 		p.tilings = &tilingPatternCache{}
 	}
 	budget := int64(formCacheLimit)
-	if maxBytes, _ := effectiveStreamLimits(p.reader, nil); maxBytes > 0 && maxBytes < budget {
-		budget = maxBytes
-	}
 	cost := int64(len(data)) + 256
 	if len(p.tilings.byStream) < 1024 && cost <= budget-p.tilings.bytes {
 		if p.tilings.byStream == nil {
@@ -373,7 +367,7 @@ func (r *Reader) readPatternColorSpaceContext(ctx context.Context, object Object
 	if array, ok := object.(Array); ok && len(array) > 0 {
 		switch array[0] {
 		case Name("Separation"):
-			space, err := r.readSeparationSpaceContext(ctx, array, effective, r.colorProfileDepth)
+			space, err := r.readSeparationSpaceContext(ctx, array, effective, 0)
 			if err != nil {
 				return nil, err
 			}
@@ -388,7 +382,7 @@ func (r *Reader) readPatternColorSpaceContext(ctx context.Context, object Object
 				separation: space,
 			}, nil
 		case Name("DeviceN"):
-			space, err := r.readDeviceNSpaceContext(ctx, array, effective, r.colorProfileDepth)
+			space, err := r.readDeviceNSpaceContext(ctx, array, effective, 0)
 			if err != nil {
 				return nil, err
 			}

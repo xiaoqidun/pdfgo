@@ -28,9 +28,6 @@ import (
 	"sync"
 )
 
-// maxCIDMetricEntries 限制CID字体横排或竖排度量数组的累计展开条目数
-const maxCIDMetricEntries = 262144
-
 // cidMetricRange 保存连续CID共用的度量，不展开逐字缓存
 type cidMetricRange[T comparable] struct {
 	first, last uint32
@@ -368,12 +365,9 @@ func type1MetricDecrypt(ctx context.Context, data []byte, seed uint16, skip int)
 }
 
 // type1MetricWidth 执行Type1前缀直到hsbw或sbw，不执行后续轮廓指令
-// 入参: ctx 取消上下文, data 字形指令, subr 子程序查找回调, args 操作数栈, steps 累计指令数, depth 调用深度
-// 返回: Point 字体空间字宽向量, bool 是否获得字宽, error 指令或资源限制错误
-func type1MetricWidth(ctx context.Context, data []byte, subr func(int) ([]byte, error), args *[]float64, steps *int, depth int) (Point, bool, error) {
-	if depth > 10 {
-		return Point{}, false, fmt.Errorf("Type1 metric subroutine nesting limit")
-	}
+// 入参: ctx 取消上下文, data 字形指令, subr 子程序查找回调, args 操作数栈, steps 累计指令数, active 活动子程序环检测栈
+// 返回: Point 字体空间字宽向量, bool 是否获得字宽, error 指令、循环或取消错误
+func type1MetricWidth(ctx context.Context, data []byte, subr func(int) ([]byte, error), args *[]float64, steps *int, active []int) (Point, bool, error) {
 	for pos := 0; pos < len(data); {
 		if *steps&255 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -381,9 +375,6 @@ func type1MetricWidth(ctx context.Context, data []byte, subr func(int) ([]byte, 
 			}
 		}
 		*steps++
-		if *steps > 100000 {
-			return Point{}, false, fmt.Errorf("Type1 metric instruction limit")
-		}
 		op := int(data[pos])
 		pos++
 		if op >= 32 {
@@ -407,9 +398,6 @@ func type1MetricWidth(ctx context.Context, data []byte, subr func(int) ([]byte, 
 				}
 				value = float64(int32(binary.BigEndian.Uint32(data[pos:])))
 				pos += 4
-			}
-			if len(*args) >= 24 {
-				return Point{}, false, fmt.Errorf("Type1 metric operand limit")
 			}
 			*args = append(*args, value)
 			continue
@@ -450,17 +438,21 @@ func type1MetricWidth(ctx context.Context, data []byte, subr func(int) ([]byte, 
 			if value < 0 || value > math.MaxInt32 || math.Trunc(value) != value {
 				return Point{}, false, fmt.Errorf("invalid Type1 metric subroutine index")
 			}
-			body, err := subr(int(value))
+			idx := int(value)
+			if slices.Contains(active, idx) {
+				return Point{}, false, fmt.Errorf("cyclic Type1 metric subroutine")
+			}
+			body, err := subr(idx)
 			if err != nil {
 				return Point{}, false, err
 			}
 			*args = a[:len(a)-1]
-			width, found, err := type1MetricWidth(ctx, body, subr, args, steps, depth+1)
+			width, found, err := type1MetricWidth(ctx, body, subr, args, steps, append(active, idx))
 			if err != nil || found {
 				return width, found, err
 			}
 		case 11:
-			if depth == 0 {
+			if len(active) == 0 {
 				return Point{}, false, fmt.Errorf("Type1 metric return outside subroutine")
 			}
 			return Point{}, false, nil
@@ -774,7 +766,7 @@ func (m *type1FontMetrics) glyphWidth(ctx context.Context, name string) (float64
 	}
 	steps := 0
 	args := make([]float64, 0, 24)
-	width, found, err := type1MetricWidth(ctx, data, func(index int) ([]byte, error) { return m.subr(ctx, index) }, &args, &steps, 0)
+	width, found, err := type1MetricWidth(ctx, data, func(index int) ([]byte, error) { return m.subr(ctx, index) }, &args, &steps, nil)
 	if err != nil {
 		return 0, fmt.Errorf("Type1 glyph %s metrics: %w", name, err)
 	}
@@ -858,7 +850,7 @@ func (m *cffFontMetrics) glyphWidth(ctx context.Context, gid uint16) (float64, e
 				return nil, fmt.Errorf("missing Type1 metric subroutine")
 			}
 			return m.locals[index], nil
-		}, &args, &steps, 0)
+		}, &args, &steps, nil)
 		if err != nil {
 			return 0, err
 		}
@@ -867,7 +859,7 @@ func (m *cffFontMetrics) glyphWidth(ctx context.Context, gid uint16) (float64, e
 		}
 		width = value
 	} else {
-		value, found, err := m.type2Width(ctx, m.chars[gid], &args, &steps, 0)
+		value, found, err := m.type2Width(ctx, m.chars[gid], &args, &steps, nil)
 		if err != nil {
 			return 0, err
 		}
@@ -897,12 +889,9 @@ func (m *cffFontMetrics) glyphWidth(ctx context.Context, gid uint16) (float64, e
 }
 
 // type2Width 解释Type2首个宽度操作符及必要子程序，区分缺省和明确零宽度
-// 入参: ctx 取消上下文, data 字形指令, args 操作数栈, steps 累计指令数, depth 调用深度
-// 返回: float64 字体空间横向字宽, bool 是否获得字宽, error 指令或资源限制错误
-func (m *cffFontMetrics) type2Width(ctx context.Context, data []byte, args *[]float64, steps *int, depth int) (float64, bool, error) {
-	if depth > 10 {
-		return 0, false, fmt.Errorf("CFF metric subroutine nesting limit")
-	}
+// 入参: ctx 取消上下文, data 字形指令, args 操作数栈, steps 累计指令数, active 活动子程序环检测栈
+// 返回: float64 字体空间横向字宽, bool 是否获得字宽, error 指令、循环或取消错误
+func (m *cffFontMetrics) type2Width(ctx context.Context, data []byte, args *[]float64, steps *int, active []int64) (float64, bool, error) {
 	for pos := 0; pos < len(data); {
 		if *steps&255 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -910,9 +899,6 @@ func (m *cffFontMetrics) type2Width(ctx context.Context, data []byte, args *[]fl
 			}
 		}
 		*steps++
-		if *steps > 100000 {
-			return 0, false, fmt.Errorf("CFF metric instruction limit")
-		}
 		op := int(data[pos])
 		pos++
 		if op >= 32 || op == 28 {
@@ -942,9 +928,6 @@ func (m *cffFontMetrics) type2Width(ctx context.Context, data []byte, args *[]fl
 				}
 				value = float64(int32(binary.BigEndian.Uint32(data[pos:]))) / 65536
 				pos += 4
-			}
-			if len(*args) >= 48 {
-				return 0, false, fmt.Errorf("CFF metric operand limit")
 			}
 			*args = append(*args, value)
 			continue
@@ -991,13 +974,20 @@ func (m *cffFontMetrics) type2Width(ctx context.Context, data []byte, args *[]fl
 			if index < 0 || index >= float64(len(subrs)) || math.Trunc(index) != index {
 				return 0, false, fmt.Errorf("invalid CFF metric subroutine index")
 			}
+			subrKey := int64(int(index))
+			if op == 29 {
+				subrKey = -subrKey - 1
+			}
+			if slices.Contains(active, subrKey) {
+				return 0, false, fmt.Errorf("cyclic CFF metric subroutine")
+			}
 			*args = a[:len(a)-1]
-			width, found, err := m.type2Width(ctx, subrs[int(index)], args, steps, depth+1)
+			width, found, err := m.type2Width(ctx, subrs[int(index)], args, steps, append(active, subrKey))
 			if err != nil || found {
 				return width, found, err
 			}
 		case 11:
-			if depth == 0 {
+			if len(active) == 0 {
 				return 0, false, fmt.Errorf("CFF metric return outside subroutine")
 			}
 			return 0, false, nil
@@ -1022,7 +1012,7 @@ func (m *ttfFontMetrics) glyphWidth(id uint16) float64 {
 
 // readVerticalMetricsContext 读取竖排度量并响应本次取消
 // 入参: ctx 取消上下文, font 字体资源, metrics CID字体字典
-// 返回: error 读取、超限或取消错误
+// 返回: error 读取或取消错误
 func (r *Reader) readVerticalMetricsContext(ctx context.Context, font *Font, metrics Dictionary) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1053,7 +1043,6 @@ func (r *Reader) readVerticalMetricsContext(ctx context.Context, font *Font, met
 		return fmt.Errorf("invalid CID vertical metrics")
 	}
 	var builder cidMetricBuilder[VerticalMetrics]
-	entries := 0
 	for n := 0; n < len(array); {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1075,11 +1064,6 @@ func (r *Reader) readVerticalMetricsContext(ctx context.Context, font *Font, met
 			if len(values)%3 != 0 || int64(len(values)/3)+int64(start) > 65536 {
 				return fmt.Errorf("invalid CID vertical range")
 			}
-			count := len(values) / 3
-			if count > maxCIDMetricEntries-entries {
-				return fmt.Errorf("%w: CID vertical metric entry limit exceeded", ErrStreamLimitExceeded)
-			}
-			entries += count
 			for i := 0; i < len(values); i += 3 {
 				if (i/3)&255 == 0 {
 					if err := ctx.Err(); err != nil {
@@ -1097,10 +1081,6 @@ func (r *Reader) readVerticalMetricsContext(ctx context.Context, font *Font, met
 			if !ok || end < start || end > 65535 || len(array)-n < 3 {
 				return fmt.Errorf("invalid CID vertical range")
 			}
-			if entries >= maxCIDMetricEntries {
-				return fmt.Errorf("%w: CID vertical metric entry limit exceeded", ErrStreamLimitExceeded)
-			}
-			entries++
 			metric, err := r.verticalMetric(array[n : n+3])
 			if err != nil {
 				return err

@@ -26,9 +26,6 @@ import (
 	"reflect"
 )
 
-// maxActionWalkSteps 限制WalkActions单次遍历最大访问步数，防止有向无环图引起指数级展开
-const maxActionWalkSteps = 65536
-
 // ErrInvalidAction 表示已识别的动作结构或参数错误，不包含资源读取和取消错误
 var ErrInvalidAction = errors.New("invalid action")
 
@@ -174,7 +171,7 @@ type OpenAction struct {
 	Action      Dictionary
 }
 
-// wrapActionError 将动作解析期产生的结构或参数错误统一包装为ErrInvalidAction，保留读取、认证、超限、取消、关闭及未支持错误
+// wrapActionError 将动作解析期产生的结构或参数错误统一包装为ErrInvalidAction，保留读取、认证、取消、关闭及未支持错误
 // 入参: err 原始错误
 // 返回: error 包装后的错误
 func wrapActionError(err error) error {
@@ -188,9 +185,9 @@ func wrapActionError(err error) error {
 	return fmt.Errorf("%w: %w", ErrInvalidAction, err)
 }
 
-// WalkActions 按动作及Next顺序遍历动作链，允许不同分支共享动作并限制访问步数
+// WalkActions 按动作及Next顺序遍历动作链，允许不同分支共享动作
 // 入参: ctx 取消上下文, object 起始动作, visit 动作访问器
-// 返回: error 类型、循环引用、步数超限或访问器错误
+// 返回: error 类型、循环引用、取消或访问器错误
 func (r *Reader) WalkActions(ctx context.Context, object Object, visit func(ActionInfo) error) error {
 	if r == nil || ctx == nil {
 		return fmt.Errorf("invalid action context")
@@ -219,7 +216,6 @@ func (r *Reader) WalkActions(ctx context.Context, object Object, visit func(Acti
 		dict   Dictionary
 	}
 	var normalized map[uintptr]normalizedAction
-	steps := 0
 	for len(stack) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -234,10 +230,6 @@ func (r *Reader) WalkActions(ctx context.Context, object Object, visit func(Acti
 				delete(activeRefs, frame.leaveRef)
 			}
 			continue
-		}
-		steps++
-		if steps > maxActionWalkSteps {
-			return fmt.Errorf("%w: action chain limit exceeded", ErrInvalidAction)
 		}
 		ref, err := r.resolveIndirectReference(frame.object)
 		if err != nil {
@@ -305,9 +297,6 @@ func (r *Reader) WalkActions(ctx context.Context, object Object, visit func(Acti
 		}
 		stack = append(stack, actionFrame{object: dict, leave: id, leaveRef: leaveRef})
 		if list, ok := next.(Array); ok {
-			if len(stack)+len(list) > maxActionWalkSteps*2 {
-				return fmt.Errorf("%w: action chain limit exceeded", ErrInvalidAction)
-			}
 			for i := len(list) - 1; i >= 0; i-- {
 				stack = append(stack, actionFrame{object: list[i]})
 			}
@@ -358,7 +347,7 @@ func (r *Reader) actionDictionary(ctx context.Context, object Object, kind Name)
 
 // ReadResetFormAction 按PDF标准表238和表239解析重置范围及排除标志
 // 入参: ctx 取消上下文, object 动作字典或引用
-// 返回: ResetFormAction 重置范围, error 字段、标志、引用、超限或取消错误
+// 返回: ResetFormAction 重置范围, error 字段、标志、引用或取消错误
 func (r *Reader) ReadResetFormAction(ctx context.Context, object Object) (ResetFormAction, error) {
 	var result ResetFormAction
 	dict, err := r.actionDictionary(ctx, object, "ResetForm")
@@ -410,7 +399,7 @@ func (r *Reader) ReadImportDataAction(ctx context.Context, object Object) (Impor
 
 // ReadHideAction 按PDF标准表210解析注解及字段的隐藏或显示目标
 // 入参: ctx 取消上下文, object 动作字典或引用
-// 返回: HideAction 目标和可见性操作, error 目标、标志、超限或取消错误
+// 返回: HideAction 目标和可见性操作, error 目标、标志或取消错误
 func (r *Reader) ReadHideAction(ctx context.Context, object Object) (HideAction, error) {
 	result := HideAction{Hide: true}
 	dict, err := r.actionDictionary(ctx, object, "Hide")
@@ -442,9 +431,9 @@ func (r *Reader) ReadHideAction(ctx context.Context, object Object) (HideAction,
 
 // actionTargets 读取动作目标，区分字段引用与注解引用，不修改源字典
 // 入参: ctx 取消上下文, objects 混合目标数组, annotations 是否限定注解引用
-// 返回: []ActionTarget 引用和字段名称, error 结构、文字、超限或取消错误
+// 返回: []ActionTarget 引用和字段名称, error 结构、文字或取消错误
 func (r *Reader) actionTargets(ctx context.Context, objects Array, annotations bool) ([]ActionTarget, error) {
-	budget := newTextStringBudget(r)
+	budget := newTextStringBudget()
 	result := make([]ActionTarget, 0, len(objects))
 	for _, object := range objects {
 		if err := ctx.Err(); err != nil {
@@ -455,7 +444,7 @@ func (r *Reader) actionTargets(ctx context.Context, objects Array, annotations b
 			return nil, err
 		}
 		if text, ok := value.(String); ok {
-			name, err := budget.decodeString(ref, text, "action target")
+			name, err := budget.decodeString(ref, text)
 			if err != nil {
 				return nil, wrapActionError(err)
 			}
@@ -482,7 +471,7 @@ func (r *Reader) actionTargets(ctx context.Context, objects Array, annotations b
 
 // ReadExternalGoToAction 解析单个跨文件或嵌入文件跳转，检测目标路径循环
 // 入参: ctx 取消上下文, object 动作字典或间接引用
-// 返回: ExternalGoToAction 目标信息, error 类型、必填项目、路径、超限或取消错误
+// 返回: ExternalGoToAction 目标信息, error 类型、必填项目、路径或取消错误
 func (r *Reader) ReadExternalGoToAction(ctx context.Context, object Object) (ExternalGoToAction, error) {
 	if r == nil || ctx == nil {
 		return ExternalGoToAction{}, fmt.Errorf("invalid action context")
@@ -562,14 +551,11 @@ func (r *Reader) ReadExternalGoToAction(ctx context.Context, object Object) (Ext
 	}
 	seen := map[uintptr]bool{}
 	seenRefs := map[Reference]bool{}
-	budget := newTextStringBudget(r)
+	budget := newTextStringBudget()
 	rawCache := map[Reference][]byte{}
 	for value != nil {
 		if err := ctx.Err(); err != nil {
 			return result, err
-		}
-		if len(result.Target) >= maxActionWalkSteps {
-			return result, fmt.Errorf("%w: embedded target path limit exceeded", ErrInvalidAction)
 		}
 		if ref, ok := rawTarget.(Reference); ok {
 			if seenRefs[ref] {
@@ -686,7 +672,7 @@ func (r *Reader) ResolveRemoteDestination(ctx context.Context, remote RemoteDest
 
 // ReadEmbeddedTargetFile 定位当前文档中的子文件，不解码内容，不推测父文档
 // 入参: ctx 取消上下文, target 子文件路径的一步
-// 返回: FileSpecification 内嵌文件说明, error 路径、目标缺失、结构、超限或取消错误
+// 返回: FileSpecification 内嵌文件说明, error 路径、目标缺失、结构或取消错误
 func (r *Reader) ReadEmbeddedTargetFile(ctx context.Context, target EmbeddedTarget) (FileSpecification, error) {
 	if ctx == nil {
 		return FileSpecification{}, fmt.Errorf("invalid embedded target context")
@@ -698,7 +684,7 @@ func (r *Reader) ReadEmbeddedTargetFile(ctx context.Context, target EmbeddedTarg
 	if target.Name != nil {
 		dict["N"] = *target.Name
 	}
-	budget := newTextStringBudget(r)
+	budget := newTextStringBudget()
 	target, err := r.readEmbeddedTargetContext(ctx, dict, &budget, nil)
 	if err != nil {
 		return FileSpecification{}, err
@@ -753,9 +739,9 @@ func (r *Reader) ReadEmbeddedTargetFile(ctx context.Context, target EmbeddedTarg
 	return file, ctx.Err()
 }
 
-// readEmbeddedTargetContext 在取消上下文与文本预算内检查单步路径字段，复用共享间接字节串
-// 入参: ctx 取消上下文, dict 目标字典, budget 文本解码预算, rawCache 原始字节串缓存
-// 返回: EmbeddedTarget 路径一步, error 字段类型、组合、超限或取消错误
+// readEmbeddedTargetContext 在取消上下文内检查单步路径字段并复用共享间接字节串与文本解码缓存
+// 入参: ctx 取消上下文, dict 目标字典, budget 文本解码去重缓存, rawCache 原始字节串缓存
+// 返回: EmbeddedTarget 路径一步, error 字段类型、组合或取消错误
 func (r *Reader) readEmbeddedTargetContext(ctx context.Context, dict Dictionary, budget *textStringBudget, rawCache map[Reference][]byte) (EmbeddedTarget, error) {
 	var refs [4]Reference
 	var values [4]Object
@@ -795,9 +781,6 @@ func (r *Reader) readEmbeddedTargetContext(ctx context.Context, dict Dictionary,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := budget.consume(int64(len(data)), "embedded target"); err != nil {
-			return nil, err
-		}
 		return cloneRaw(ref, data), nil
 	}
 	if values[1] != nil {
@@ -824,14 +807,8 @@ func (r *Reader) readEmbeddedTargetContext(ctx context.Context, dict Dictionary,
 		case String:
 			ref := refs[index+2]
 			if index == 1 {
-				decoded, err := budget.decodeString(ref, value, "embedded target")
-				if err != nil {
+				if _, err := budget.decodeString(ref, value); err != nil {
 					return result, err
-				}
-				if extra := int64(len(value)) - int64(len(decoded)); extra > 0 {
-					if err := budget.consume(extra, "embedded target"); err != nil {
-						return result, err
-					}
 				}
 				values[index+2] = cloneRaw(ref, value)
 			} else {
@@ -851,7 +828,7 @@ func (r *Reader) readEmbeddedTargetContext(ctx context.Context, dict Dictionary,
 
 // embeddedTargetAnnotation 按原始Annots索引或NM文本名称查找附件，页名称保留原始字节
 // 入参: ctx 取消上下文, target 注解选择路径
-// 返回: Object 附件文件说明, error 目标缺失、结构、超限或取消错误
+// 返回: Object 附件文件说明, error 目标缺失、结构或取消错误
 func (r *Reader) embeddedTargetAnnotation(ctx context.Context, target EmbeddedTarget) (Object, error) {
 	var reference Reference
 	if name, ok := target.Page.(String); ok {
@@ -889,8 +866,8 @@ func (r *Reader) embeddedTargetAnnotation(ctx context.Context, target EmbeddedTa
 		}
 		chosen = annotations[index]
 	} else {
-		budget := newTextStringBudget(r)
-		name, err := budget.decodeString(Reference{}, target.Annotation.(String), "embedded target")
+		budget := newTextStringBudget()
+		name, err := budget.decodeString(Reference{}, target.Annotation.(String))
 		if err != nil {
 			return nil, err
 		}
@@ -927,7 +904,7 @@ func (r *Reader) embeddedTargetAnnotation(ctx context.Context, target EmbeddedTa
 			if !ok {
 				return nil, fmt.Errorf("invalid annotation name")
 			}
-			decoded, err := budget.decodeString(nameRef, text, "embedded target")
+			decoded, err := budget.decodeString(nameRef, text)
 			if err != nil {
 				return nil, err
 			}

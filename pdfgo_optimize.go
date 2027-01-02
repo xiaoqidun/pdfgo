@@ -30,6 +30,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -88,6 +89,7 @@ type pdfOutput struct {
 	ctxBytes      int
 	ctxChecked    bool
 	scratch       []byte
+	active        map[objectHashNode]struct{}
 }
 
 // smaskOptInfo 缓存共享软遮罩的不透明与预混合检测结果
@@ -300,12 +302,12 @@ func recompressPDFBytesLevel(ctx context.Context, data []byte, level int) ([]byt
 		releaseBytesReader(br)
 	}()
 	var result bytes.Buffer
-	output := &optimizationBuffer{buffer: &result, limit: min(len(data), optimizationBufferLimit)}
+	output := &optimizationBuffer{buffer: &result, limit: len(data)}
 	encoder := optimizationCompressorLevel(output, level)
 	defer releaseOptimizationCompressorLevel(encoder, level)
-	n, err := io.Copy(encoder, io.LimitReader(&contextInput{ctx: ctx, reader: input}, optimizationBufferLimit+1))
+	_, err = io.Copy(encoder, &contextInput{ctx: ctx, reader: input})
 	closeErr := encoder.Close()
-	if err != nil || closeErr != nil || n > optimizationBufferLimit || result.Len() >= len(data) {
+	if err != nil || closeErr != nil || result.Len() >= len(data) {
 		return data, ctx.Err()
 	}
 	return result.Bytes(), ctx.Err()
@@ -487,7 +489,7 @@ func buildBalancedPageTree(ctx context.Context, trailer Dictionary, refs []Refer
 	maxDepth := 0
 	var walk func(ref Reference, depth int, attrs inheritedAttrs, isRoot bool) bool
 	walk = func(ref Reference, depth int, attrs inheritedAttrs, isRoot bool) bool {
-		if ctx.Err() != nil || depth > 256 || seenNodes[ref] || isStream[ref] {
+		if ctx.Err() != nil || seenNodes[ref] || isStream[ref] {
 			return false
 		}
 		dict, ok := metadata[ref].(Dictionary)
@@ -564,32 +566,52 @@ func buildBalancedPageTree(ctx context.Context, trailer Dictionary, refs []Refer
 		for _, page := range pages {
 			pageSet[page.ref] = true
 		}
-		var hasExternalRef func(val Object, depth int) bool
-		hasExternalRef = func(val Object, depth int) bool {
-			if depth > 256 {
-				return true
-			}
+		var extActive map[objectHashNode]struct{}
+		var hasExternalRef func(val Object) bool
+		hasExternalRef = func(val Object) bool {
 			switch v := val.(type) {
 			case Reference:
 				return oldInternal[resolveAlias(v)]
 			case Array:
+				if len(v) > 0 {
+					key := objectHashNode{ptr: reflect.ValueOf(v).Pointer(), kind: 1, n: len(v)}
+					if _, seen := extActive[key]; seen {
+						return false
+					}
+					if extActive == nil {
+						extActive = make(map[objectHashNode]struct{}, 8)
+					}
+					extActive[key] = struct{}{}
+					defer delete(extActive, key)
+				}
 				for _, item := range v {
-					if hasExternalRef(item, depth+1) {
+					if hasExternalRef(item) {
 						return true
 					}
 				}
 			case Dictionary:
+				if len(v) > 0 {
+					key := objectHashNode{ptr: dictPointer(v), kind: 2}
+					if _, seen := extActive[key]; seen {
+						return false
+					}
+					if extActive == nil {
+						extActive = make(map[objectHashNode]struct{}, 8)
+					}
+					extActive[key] = struct{}{}
+					defer delete(extActive, key)
+				}
 				for _, item := range v {
-					if hasExternalRef(item, depth+1) {
+					if hasExternalRef(item) {
 						return true
 					}
 				}
 			case *Stream:
-				return hasExternalRef(v.Dictionary, depth+1)
+				return hasExternalRef(v.Dictionary)
 			}
 			return false
 		}
-		if hasExternalRef(trailer, 0) {
+		if hasExternalRef(trailer) {
 			return nil, ctx.Err()
 		}
 		for _, ref := range refs {
@@ -604,7 +626,7 @@ func buildBalancedPageTree(ctx context.Context, trailer Dictionary, refs []Refer
 					if key == "Kids" {
 						continue
 					}
-					if hasExternalRef(item, 0) {
+					if hasExternalRef(item) {
 						return nil, ctx.Err()
 					}
 				}
@@ -616,14 +638,14 @@ func buildBalancedPageTree(ctx context.Context, trailer Dictionary, refs []Refer
 						if key == "Parent" {
 							continue
 						}
-						if hasExternalRef(item, 0) {
+						if hasExternalRef(item) {
 							return nil, ctx.Err()
 						}
 					}
 				}
 				continue
 			}
-			if hasExternalRef(metadata[ref], 0) {
+			if hasExternalRef(metadata[ref]) {
 				return nil, ctx.Err()
 			}
 		}
@@ -751,7 +773,7 @@ func hashLazyReplacementImage(ctx context.Context, item *lazyReplacementImage, a
 	hash := sha256.New()
 	hash.Write([]byte("lazyimage\x00"))
 	out := pdfOutput{ctx: ctx, writer: hash, aliases: aliases}
-	if err := out.object(item.baseDict, Reference{}, 0, false); err != nil {
+	if err := out.object(item.baseDict, Reference{}, false); err != nil {
 		return [32]byte{}, err
 	}
 	var flags [2]byte
@@ -1191,13 +1213,11 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 			cur = resolved
 		}
 	}
-	var collect func(Object, int) error
-	collect = func(value Object, depth int) error {
+	var collectActive map[objectHashNode]struct{}
+	var collect func(Object) error
+	collect = func(value Object) error {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		if depth > 256 {
-			return fmt.Errorf("excessive PDF object nesting")
 		}
 		switch v := value.(type) {
 		case Reference:
@@ -1225,12 +1245,34 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 				dataRefs = append(dataRefs, v)
 			}
 		case Array:
+			if len(v) > 0 {
+				key := objectHashNode{ptr: reflect.ValueOf(v).Pointer(), kind: 1, n: len(v)}
+				if _, seen := collectActive[key]; seen {
+					return nil
+				}
+				if collectActive == nil {
+					collectActive = make(map[objectHashNode]struct{}, 8)
+				}
+				collectActive[key] = struct{}{}
+				defer delete(collectActive, key)
+			}
 			for _, item := range v {
-				if err := collect(item, depth+1); err != nil {
+				if err := collect(item); err != nil {
 					return err
 				}
 			}
 		case Dictionary:
+			if len(v) > 0 {
+				key := objectHashNode{ptr: dictPointer(v), kind: 2}
+				if _, seen := collectActive[key]; seen {
+					return nil
+				}
+				if collectActive == nil {
+					collectActive = make(map[objectHashNode]struct{}, 8)
+				}
+				collectActive[key] = struct{}{}
+				defer delete(collectActive, key)
+			}
 			if ref, ok := v["SMask"].(Reference); ok && (replacements[ref] != nil || lazyImages[ref] != nil) {
 				if _, original := r.xrefEntry(ref.Number); original {
 					return fmt.Errorf("cannot replace a soft-mask image")
@@ -1285,16 +1327,16 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 				}
 			}
 			for _, item := range v {
-				if err := collect(item, depth+1); err != nil {
+				if err := collect(item); err != nil {
 					return err
 				}
 			}
 		case *Stream:
-			return collect(v.Dictionary, depth+1)
+			return collect(v.Dictionary)
 		}
 		return nil
 	}
-	if err := collect(trailer, 0); err != nil {
+	if err := collect(trailer); err != nil {
 		return report, err
 	}
 	scanned := make(map[Reference]bool)
@@ -1468,7 +1510,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		if embeddedFiles[ref] {
 			scannedEmbedded[ref] = true
 		}
-		if err = collect(value, 0); err != nil {
+		if err = collect(value); err != nil {
 			return report, err
 		}
 		if signed {
@@ -1515,7 +1557,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 	}
 	protecting = true
 	for _, root := range maskRoots {
-		if err := collect(root, 0); err != nil {
+		if err := collect(root); err != nil {
 			return report, err
 		}
 	}
@@ -1537,14 +1579,14 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 				r.cache.delete(maskRefs[i])
 			}
 		}
-		if err := collect(value, 0); err != nil {
+		if err := collect(value); err != nil {
 			return report, err
 		}
 	}
 	protecting = false
 	protectingScale = true
 	for _, root := range noDownsampleRoots {
-		if err := collect(root, 0); err != nil {
+		if err := collect(root); err != nil {
 			return report, err
 		}
 	}
@@ -1554,7 +1596,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		}
 		ref := noDownsampleRefs[i]
 		if value, found := metadata[ref]; found {
-			if err := collect(value, 0); err != nil {
+			if err := collect(value); err != nil {
 				return report, err
 			}
 		}
@@ -1562,7 +1604,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 	protectingScale = false
 	preservingData = true
 	for _, root := range dataRoots {
-		if err := collect(root, 0); err != nil {
+		if err := collect(root); err != nil {
 			return report, err
 		}
 	}
@@ -1580,7 +1622,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		if !found {
 			return report, fmt.Errorf("missing PDF optimization object metadata")
 		}
-		if err := collect(value, 0); err != nil {
+		if err := collect(value); err != nil {
 			return report, err
 		}
 	}
@@ -1687,11 +1729,9 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 			return report, err
 		}
 		refCounts := make(map[Reference]int)
-		var countRefs func(Object, int)
-		countRefs = func(val Object, depth int) {
-			if depth > 256 {
-				return
-			}
+		var countActive map[objectHashNode]struct{}
+		var countRefs func(Object)
+		countRefs = func(val Object) {
 			switch v := val.(type) {
 			case Reference:
 				if canonical, ok := out.aliases[v]; ok {
@@ -1699,18 +1739,40 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 				}
 				refCounts[v]++
 			case Array:
+				if len(v) > 0 {
+					key := objectHashNode{ptr: reflect.ValueOf(v).Pointer(), kind: 1, n: len(v)}
+					if _, seen := countActive[key]; seen {
+						return
+					}
+					if countActive == nil {
+						countActive = make(map[objectHashNode]struct{}, 8)
+					}
+					countActive[key] = struct{}{}
+					defer delete(countActive, key)
+				}
 				for _, item := range v {
-					countRefs(item, depth+1)
+					countRefs(item)
 				}
 			case Dictionary:
+				if len(v) > 0 {
+					key := objectHashNode{ptr: dictPointer(v), kind: 2}
+					if _, seen := countActive[key]; seen {
+						return
+					}
+					if countActive == nil {
+						countActive = make(map[objectHashNode]struct{}, 8)
+					}
+					countActive[key] = struct{}{}
+					defer delete(countActive, key)
+				}
 				for _, item := range v {
-					countRefs(item, depth+1)
+					countRefs(item)
 				}
 			}
 		}
-		countRefs(trailer, 0)
+		countRefs(trailer)
 		for _, ref := range refs {
-			countRefs(metadata[ref], 0)
+			countRefs(metadata[ref])
 		}
 		for _, ref := range refs {
 			if !isStream[ref] || lossless[ref] || colorConflicts[ref] || exactData[ref] || protectedAliases[ref] || lazyImages[ref] != nil || replacements[ref] != nil || fontUpdates[ref] != nil {
@@ -1772,7 +1834,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 	for _, ref := range refs {
 		maxID = max(maxID, ref.Number)
 	}
-	limit := int64(math.MaxInt32) - int64(len(lazyImages)) - int64(len(refs)/32) - 1024
+	limit := int64(math.MaxInt64) - int64(len(lazyImages)) - int64(len(refs)/32) - 1024
 	if maxID > limit {
 		return report, fmt.Errorf("PDF object number exceeds output limit")
 	}
@@ -1950,7 +2012,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		out.scratch = append(out.scratch, ' ')
 		out.scratch = strconv.AppendInt(out.scratch, ref.Generation, 10)
 		out.scratch = append(out.scratch, " obj\n"...)
-		if err := out.appendObject(value, ref, 0, true); err != nil {
+		if err := out.appendObject(value, ref, true); err != nil {
 			out.resetScratch()
 			return err
 		}
@@ -2318,10 +2380,10 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 				}
 			}
 		}
-		value = r.optimizedFontNames(value, fontTags, out.aliases, 0)
+		value = r.optimizedFontNames(value, fontTags, out.aliases)
 		if _, stream := value.(*Stream); packed && !stream && ref.Generation == 0 && !out.unencrypted[ref] {
 			plain.resetScratch()
-			if err := plain.appendObject(value, ref, 0, false); err != nil {
+			if err := plain.appendObject(value, ref, false); err != nil {
 				return report, err
 			}
 			group = append(group, ref)
@@ -2456,7 +2518,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 			return err
 		}
 		var line [20]byte
-		if maxID+1 > max(int64(len(entries))*4+1024, 65536) || maxID >= maxXrefEntries {
+		if maxID+1 > max(int64(len(entries))*4+1024, 65536) {
 			if _, err := io.WriteString(out, "xref\n0 1\n0000000000 65535 f \n"); err != nil {
 				return report, err
 			}
@@ -2543,7 +2605,7 @@ func (r *Reader) rewriteTo(ctx context.Context, writer io.Writer, options Optimi
 		if _, err := io.WriteString(out, "trailer\n"); err != nil {
 			return report, err
 		}
-		if err := out.object(trailer, Reference{}, 0, false); err != nil {
+		if err := out.object(trailer, Reference{}, false); err != nil {
 			return report, err
 		}
 	}
@@ -2596,8 +2658,7 @@ func (r *Reader) workerReader(warning func(Diagnostic)) *Reader {
 		security:        security,
 		warning:         warning,
 		decodeWorkers:   1,
-		maxStreamBytes:  r.maxStreamBytes,
-		maxFilterChain:  r.maxFilterChain,
+		cachePolicy:     r.cachePolicy,
 		jbig2Globals:    r.jbig2Globals,
 		owner:           owner,
 		ownerHasWarning: r.rootHasWarning(),
@@ -2807,9 +2868,6 @@ func (r *Reader) optimizeStreamSizeWithJBIG2(ctx context.Context, s *Stream, opt
 // 入参: ctx 取消上下文, s 原始流, options 压缩配置, size 像素需求, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩, allowJBIG2 是否允许输出JBIG2Decode
 // 返回: *Stream 输出流, error 编码错误
 func (r *Reader) optimizeStreamEncoding(ctx context.Context, s *Stream, options CompressionOptions, size image.Point, colorResources Dictionary, ignoreSMask, allowJBIG2 bool) (*Stream, error) {
-	if len(s.Data) > optimizationBufferLimit {
-		return s, ctx.Err()
-	}
 	dict, err := r.optimizationImageDictionary(s)
 	if err != nil {
 		return s, ctx.Err()
@@ -2868,7 +2926,7 @@ func (r *Reader) optimizeDataStreamLevel(ctx context.Context, s *Stream, level i
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(s.Data) > optimizationBufferLimit || s.Dictionary["F"] != nil {
+	if s.Dictionary["F"] != nil {
 		return s, nil
 	}
 	filters, params, err := s.filterChain(r)
@@ -2918,11 +2976,11 @@ func (r *Reader) optimizeDataStreamLevel(ctx context.Context, s *Stream, level i
 				}
 				var decodeErr error
 				if filter == Name("ASCII85Decode") {
-					data, decodeErr = decodeASCII85LimitContext(ctx, data, nil, optimizationBufferLimit)
+					data, decodeErr = decodeASCII85Context(ctx, data, nil)
 				} else {
-					data, decodeErr = decodeASCIIHexLimitContext(ctx, data, nil, optimizationBufferLimit)
+					data, decodeErr = decodeASCIIHexContext(ctx, data, nil)
 				}
-				if decodeErr != nil || len(data) > optimizationBufferLimit {
+				if decodeErr != nil {
 					decodeOK = false
 					break
 				}
@@ -2955,22 +3013,10 @@ func (r *Reader) optimizeDataStreamLevel(ctx context.Context, s *Stream, level i
 			return s, ctx.Err()
 		}
 	}
-	decodedLimit := int64(len(s.Data))
 	for _, filter := range filters {
 		if filter != Name("LZWDecode") && filter != Name("ASCII85Decode") && filter != Name("ASCIIHexDecode") && filter != Name("RunLengthDecode") {
 			return s, nil
 		}
-		factor := int64(2)
-		switch filter {
-		case Name("LZWDecode"):
-			factor = 4096
-		case Name("RunLengthDecode"):
-			factor = 128
-		}
-		if decodedLimit > optimizationBufferLimit/factor {
-			return s, nil
-		}
-		decodedLimit *= factor
 	}
 	data, e := r.DecodeStreamContext(ctx, s)
 	if e != nil {
@@ -3092,10 +3138,11 @@ func (r *Reader) reencodedStream(source *Stream, data []byte, filter Name) (*Str
 // 返回: *Stream 输出流, error 编码错误
 func (r *Reader) encodeLosslessPixels(ctx context.Context, source, cryptSource *Stream, img image.Image, channels int) (*Stream, error) {
 	b := img.Bounds()
-	if !pixelsWithinBudget(int64(b.Dx()), int64(b.Dy()), optimizationBufferLimit/int64(channels)) {
-		return nil, io.ErrShortBuffer
+	_, total, err := imageBufferSize(b.Dx(), b.Dy(), channels)
+	if err != nil {
+		return nil, err
 	}
-	pixels := make([]byte, b.Dx()*b.Dy()*channels)
+	pixels := make([]byte, total)
 	for y := 0; y < b.Dy(); y++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -3154,13 +3201,6 @@ func (r *Reader) optimizeImagePixelsWithOptions(ctx context.Context, stream *Str
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	limit := optimizationBufferLimit
-	if maxBytes, _ := effectiveStreamLimits(r, stream); maxBytes > 0 && maxBytes < int64(limit) {
-		limit = int(maxBytes)
-	}
-	if len(stream.Data) > limit {
-		return stream, ctx.Err()
-	}
 	d, err := r.optimizationImageDictionary(stream)
 	if err != nil {
 		return stream, ctx.Err()
@@ -3177,7 +3217,7 @@ func (r *Reader) optimizeImagePixelsWithOptions(ctx context.Context, stream *Str
 		bits = 1
 	}
 	if bits == 1 {
-		return r.optimizeBilevelImage(ctx, stream, d, level, allowJBIG2, limit)
+		return r.optimizeBilevelImage(ctx, stream, d, level, allowJBIG2)
 	}
 	if isMask || (bits != 2 && bits != 4 && bits != 8 && bits != 16) {
 		return stream, nil
@@ -3203,11 +3243,11 @@ func (r *Reader) optimizeImagePixelsWithOptions(ctx context.Context, stream *Str
 	}
 	w, _ := d["Width"].(Integer)
 	h, _ := d["Height"].(Integer)
-	if w <= 0 || h <= 0 || w > 1<<20 || h > 1<<20 {
+	if w <= 0 || h <= 0 || int64(int(w)) != int64(w) || int64(int(h)) != int64(h) {
 		return stream, nil
 	}
 	rowBytes, expected, err := imageSampleSize(int(w), int(h), channels, bits)
-	if err != nil || expected <= 0 || expected > limit {
+	if err != nil || expected <= 0 {
 		return stream, nil
 	}
 	filters, params, err := stream.filterChain(r)
@@ -3232,11 +3272,11 @@ func (r *Reader) optimizeImagePixelsWithOptions(ctx context.Context, stream *Str
 			releaseBytesReader(br)
 			return stream, nil
 		}
-		pixels, err = readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1), estimateFlateCapacityHint(len(stream.Data), int64(expected), int64(limit)))
+		pixels, err = readAllEstimated(&contextInput{ctx: ctx, reader: input}, estimateFlateCapacityHint(len(stream.Data), int64(expected)))
 		input.Close()
 		releaseZlibReader(input)
 		releaseBytesReader(br)
-		if err != nil || len(pixels) > limit {
+		if err != nil {
 			return stream, ctx.Err()
 		}
 		dict, _ := params[0].(Dictionary)
@@ -3246,7 +3286,7 @@ func (r *Reader) optimizeImagePixelsWithOptions(ctx context.Context, stream *Str
 		}
 	} else {
 		pixels, err = r.DecodeStreamContext(ctx, stream)
-		if err != nil || len(pixels) > limit {
+		if err != nil {
 			return stream, ctx.Err()
 		}
 	}
@@ -3257,7 +3297,7 @@ func (r *Reader) optimizeImagePixelsWithOptions(ctx context.Context, stream *Str
 	bestSize := pdfStreamByteSize(ctx, best)
 	encode := func(data []byte, row, bpp, outBits, colors int, cs Object) error {
 		var buffer bytes.Buffer
-		limitBuf := &optimizationBuffer{buffer: &buffer, limit: min(len(best.Data)+256, optimizationBufferLimit)}
+		limitBuf := &optimizationBuffer{buffer: &buffer, limit: len(best.Data) + 256}
 		zw := optimizationCompressorLevel(limitBuf, level)
 		defer releaseOptimizationCompressorLevel(zw, level)
 		prior := make([]byte, row)
@@ -3372,9 +3412,9 @@ func (r *Reader) optimizeImagePixelsWithOptions(ctx context.Context, stream *Str
 }
 
 // optimizeBilevelImage 对1-bit二值图像流在PNG Predictor+Flate、CCITT Group 4与JBIG2之间无损择小
-// 入参: ctx 取消上下文, stream 原始图像流, d 解析后的图像字典, level Flate压缩级别, allowJBIG2 是否允许JBIG2输出, limit 解码上限
+// 入参: ctx 取消上下文, stream 原始图像流, d 解析后的图像字典, level Flate压缩级别, allowJBIG2 是否允许JBIG2输出
 // 返回: *Stream 更小的无损流或原始流, error 取消或编码错误
-func (r *Reader) optimizeBilevelImage(ctx context.Context, stream *Stream, d Dictionary, level int, allowJBIG2 bool, limit int) (*Stream, error) {
+func (r *Reader) optimizeBilevelImage(ctx context.Context, stream *Stream, d Dictionary, level int, allowJBIG2 bool) (*Stream, error) {
 	isMask := d["ImageMask"] == Boolean(true)
 	if !isMask {
 		space := d["ColorSpace"]
@@ -3391,11 +3431,11 @@ func (r *Reader) optimizeBilevelImage(ctx context.Context, stream *Stream, d Dic
 	}
 	w, _ := d["Width"].(Integer)
 	h, _ := d["Height"].(Integer)
-	if w <= 0 || h <= 0 || w > 1<<20 || h > 1<<20 {
+	if w <= 0 || h <= 0 || int64(int(w)) != int64(w) || int64(int(h)) != int64(h) {
 		return stream, nil
 	}
 	rowBytes, expected, err := imageSampleSize(int(w), int(h), 1, 1)
-	if err != nil || expected <= 0 || expected > limit {
+	if err != nil || expected <= 0 {
 		return stream, nil
 	}
 	filters, _, err := stream.filterChain(r)
@@ -3435,7 +3475,7 @@ func (r *Reader) optimizeBilevelImage(ctx context.Context, stream *Stream, d Dic
 		}
 	}
 	var predBuf bytes.Buffer
-	predLimit := &optimizationBuffer{buffer: &predBuf, limit: min(len(best.Data)+256, optimizationBufferLimit)}
+	predLimit := &optimizationBuffer{buffer: &predBuf, limit: len(best.Data) + 256}
 	zw := optimizationCompressorLevel(predLimit, level)
 	prior := make([]byte, rowBytes)
 	rowFilters := [2][]byte{make([]byte, rowBytes+1), make([]byte, rowBytes+1)}
@@ -3471,27 +3511,29 @@ func (r *Reader) optimizeBilevelImage(ctx context.Context, stream *Stream, d Dic
 	} else if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if allowJBIG2 && int64(w)*int64(h) <= 16<<20 {
-		gray := image.NewGray(image.Rect(0, 0, int(w), int(h)))
-		for y := 0; y < int(h); y++ {
-			if y&63 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
+	if allowJBIG2 {
+		if _, _, berr := imageBufferSize(int(w), int(h), 1); berr == nil {
+			gray := image.NewGray(image.Rect(0, 0, int(w), int(h)))
+			for y := 0; y < int(h); y++ {
+				if y&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				srcRow := pixels[y*rowBytes : (y+1)*rowBytes]
+				dstRow := gray.Pix[y*gray.Stride : y*gray.Stride+int(w)]
+				for x := 0; x < int(w); x++ {
+					if srcRow[x>>3]&(0x80>>uint(x&7)) != 0 {
+						dstRow[x] = 255
+					}
 				}
 			}
-			srcRow := pixels[y*rowBytes : (y+1)*rowBytes]
-			dstRow := gray.Pix[y*gray.Stride : y*gray.Stride+int(w)]
-			for x := 0; x < int(w); x++ {
-				if srcRow[x>>3]&(0x80>>uint(x&7)) != 0 {
-					dstRow[x] = 255
-				}
+			var jbBuf bytes.Buffer
+			if jerr := jbig2.EncodeEmbeddedContext(ctx, &jbBuf, gray, nil); jerr == nil && jbBuf.Len() > 0 {
+				tryCandidate(Name("JBIG2Decode"), nil, jbBuf.Bytes())
+			} else if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-		}
-		var jbBuf bytes.Buffer
-		if jerr := jbig2.EncodeEmbeddedContext(ctx, &jbBuf, gray, nil); jerr == nil && jbBuf.Len() > 0 {
-			tryCandidate(Name("JBIG2Decode"), nil, jbBuf.Bytes())
-		} else if ctx.Err() != nil {
-			return nil, ctx.Err()
 		}
 	}
 	return best, ctx.Err()
@@ -3507,19 +3549,39 @@ func (r *Reader) optimizationAliases(ctx context.Context, refs []Reference, isSt
 	toUnicode := make(map[Reference]bool)
 	extGStates := make(map[Reference]bool)
 	resources := make(map[Reference]bool)
-	var collect func(Object, int)
-	collect = func(value Object, depth int) {
-		if depth > 256 {
-			return
-		}
+	var aliasActive map[objectHashNode]struct{}
+	var collect func(Object)
+	collect = func(value Object) {
 		switch v := value.(type) {
 		case Array:
+			if len(v) > 0 {
+				key := objectHashNode{ptr: reflect.ValueOf(v).Pointer(), kind: 1, n: len(v)}
+				if _, seen := aliasActive[key]; seen {
+					return
+				}
+				if aliasActive == nil {
+					aliasActive = make(map[objectHashNode]struct{}, 8)
+				}
+				aliasActive[key] = struct{}{}
+				defer delete(aliasActive, key)
+			}
 			for _, item := range v {
-				collect(item, depth+1)
+				collect(item)
 			}
 		case *Stream:
-			collect(v.Dictionary, depth+1)
+			collect(v.Dictionary)
 		case Dictionary:
+			if len(v) > 0 {
+				key := objectHashNode{ptr: dictPointer(v), kind: 2}
+				if _, seen := aliasActive[key]; seen {
+					return
+				}
+				if aliasActive == nil {
+					aliasActive = make(map[objectHashNode]struct{}, 8)
+				}
+				aliasActive[key] = struct{}{}
+				defer delete(aliasActive, key)
+			}
 			if v["Type"] == Name("FontDescriptor") {
 				for _, key := range []Name{"FontFile", "FontFile2", "FontFile3"} {
 					if ref, ok := v[key].(Reference); ok {
@@ -3553,7 +3615,7 @@ func (r *Reader) optimizationAliases(ctx context.Context, refs []Reference, isSt
 				}
 			}
 			for _, item := range v {
-				collect(item, depth+1)
+				collect(item)
 			}
 		}
 	}
@@ -3561,7 +3623,7 @@ func (r *Reader) optimizationAliases(ctx context.Context, refs []Reference, isSt
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		collect(metadata[ref], 0)
+		collect(metadata[ref])
 	}
 	canonicalOf := func(ref Reference) Reference {
 		for range 8 {
@@ -3596,7 +3658,7 @@ func (r *Reader) optimizationAliases(ctx context.Context, refs []Reference, isSt
 			hash.Reset()
 			hash.Write([]byte(tag))
 			out.resetScratch()
-			if err := out.appendDictionary(dict, Reference{}, 0, false, -2); err != nil {
+			if err := out.appendDictionary(dict, Reference{}, false, -2); err != nil {
 				return err
 			}
 			if err := out.flushScratch(); err != nil {
@@ -3668,7 +3730,7 @@ func (r *Reader) optimizationAliases(ctx context.Context, refs []Reference, isSt
 				}
 				hash.Reset()
 				hash.Write([]byte(tag))
-				if err := out.object(dict, Reference{}, 0, false); err != nil {
+				if err := out.object(dict, Reference{}, false); err != nil {
 					return err
 				}
 				hash.Sum(key[:0])
@@ -3714,7 +3776,7 @@ func (r *Reader) optimizationAliases(ctx context.Context, refs []Reference, isSt
 			}
 			hash.Reset()
 			hash.Write([]byte("resources2\x00"))
-			if err := out.object(dict, Reference{}, 0, false); err != nil {
+			if err := out.object(dict, Reference{}, false); err != nil {
 				return nil, err
 			}
 			hash.Sum(key[:0])
@@ -3772,23 +3834,20 @@ func (w *pdfOutput) resetScratch() {
 }
 
 // object 编码PDF对象到复用缓冲并一次性写出，保留aliases、live及加密语义
-// 入参: value 对象, ref 所属间接对象, depth 嵌套深度, encrypt 是否加密
+// 入参: value 对象, ref 所属间接对象, encrypt 是否加密
 // 返回: error 编码或写入错误
-func (w *pdfOutput) object(value Object, ref Reference, depth int, encrypt bool) error {
-	if err := w.appendObject(value, ref, depth, encrypt); err != nil {
+func (w *pdfOutput) object(value Object, ref Reference, encrypt bool) error {
+	if err := w.appendObject(value, ref, encrypt); err != nil {
 		w.resetScratch()
 		return err
 	}
 	return w.flushScratch()
 }
 
-// appendObject 将PDF对象零分配追加到暂存缓冲，超大复合对象分段刷出
-// 入参: value 对象, ref 所属间接对象, depth 嵌套深度, encrypt 是否加密
+// appendObject 将PDF对象零分配追加到暂存缓冲，超大复合对象分段刷出并通过活动指针集防循环引用
+// 入参: value 对象, ref 所属间接对象, encrypt 是否加密
 // 返回: error 编码或写入错误
-func (w *pdfOutput) appendObject(value Object, ref Reference, depth int, encrypt bool) error {
-	if depth > 256 {
-		return fmt.Errorf("excessive PDF object nesting")
-	}
+func (w *pdfOutput) appendObject(value Object, ref Reference, encrypt bool) error {
 	if w.unencrypted[ref] {
 		encrypt = false
 	}
@@ -3844,18 +3903,29 @@ func (w *pdfOutput) appendObject(value Object, ref Reference, depth int, encrypt
 		w.scratch = strconv.AppendInt(w.scratch, v.Generation, 10)
 		w.scratch = append(w.scratch, " R"...)
 	case Array:
+		if len(v) > 0 {
+			key := objectHashNode{ptr: reflect.ValueOf(v).Pointer(), kind: 1, n: len(v)}
+			if _, seen := w.active[key]; seen {
+				return fmt.Errorf("cyclic PDF object reference")
+			}
+			if w.active == nil {
+				w.active = make(map[objectHashNode]struct{}, 8)
+			}
+			w.active[key] = struct{}{}
+			defer delete(w.active, key)
+		}
 		w.scratch = append(w.scratch, '[')
 		for i, item := range v {
 			if i > 0 {
 				w.scratch = append(w.scratch, ' ')
 			}
-			if err := w.appendObject(item, ref, depth+1, encrypt); err != nil {
+			if err := w.appendObject(item, ref, encrypt); err != nil {
 				return err
 			}
 		}
 		w.scratch = append(w.scratch, ']')
 	case Dictionary:
-		return w.appendDictionary(v, ref, depth, encrypt, -1)
+		return w.appendDictionary(v, ref, encrypt, -1)
 	case *Stream:
 		data := v.Data
 		dict := v.Dictionary
@@ -3896,7 +3966,7 @@ func (w *pdfOutput) appendObject(value Object, ref Reference, depth int, encrypt
 				return err
 			}
 		}
-		if err := w.appendDictionary(dict, ref, depth+1, encrypt, len(data)); err != nil {
+		if err := w.appendDictionary(dict, ref, encrypt, len(data)); err != nil {
 			return err
 		}
 		w.scratch = append(w.scratch, "\nstream\n"...)
@@ -3916,11 +3986,19 @@ func (w *pdfOutput) appendObject(value Object, ref Reference, depth int, encrypt
 }
 
 // appendDictionary 将字典按键序写入暂存缓冲，streamLength非负时原地覆盖Length键避免克隆字典
-// 入参: dict PDF字典, ref 所属间接对象, depth 嵌套深度, encrypt 是否加密, streamLength 流长度或负值
+// 入参: dict PDF字典, ref 所属间接对象, encrypt 是否加密, streamLength 流长度或负值
 // 返回: error 编码或写入错误
-func (w *pdfOutput) appendDictionary(dict Dictionary, ref Reference, depth int, encrypt bool, streamLength int) error {
-	if depth > 256 {
-		return fmt.Errorf("excessive PDF object nesting")
+func (w *pdfOutput) appendDictionary(dict Dictionary, ref Reference, encrypt bool, streamLength int) error {
+	if len(dict) > 0 {
+		key := objectHashNode{ptr: dictPointer(dict), kind: 2}
+		if _, seen := w.active[key]; seen {
+			return fmt.Errorf("cyclic PDF object reference")
+		}
+		if w.active == nil {
+			w.active = make(map[objectHashNode]struct{}, 8)
+		}
+		w.active[key] = struct{}{}
+		defer delete(w.active, key)
 	}
 	var keyBuf [16]Name
 	keys := keyBuf[:0]
@@ -3954,7 +4032,7 @@ func (w *pdfOutput) appendDictionary(dict Dictionary, ref Reference, depth int, 
 		w.scratch = append(w.scratch, ' ')
 		if streamLength >= 0 && key == "Length" {
 			w.scratch = strconv.AppendInt(w.scratch, int64(streamLength), 10)
-		} else if err := w.appendObject(dict[key], ref, depth+1, encrypt); err != nil {
+		} else if err := w.appendObject(dict[key], ref, encrypt); err != nil {
 			return err
 		}
 		w.scratch = append(w.scratch, '\n')

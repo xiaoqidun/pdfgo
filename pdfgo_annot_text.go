@@ -184,7 +184,7 @@ func annotationLetters(ctx context.Context, font *Font, text string) ([]annotati
 
 // annotationLetterLookup 收集所需Unicode字符对应的原字体编码和度量
 // 入参: ctx 取消上下文, font 字体, wanted 所需字符
-// 返回: map[rune]annotationLetter 字符编码, error 解码、超限或取消错误
+// 返回: map[rune]annotationLetter 字符编码, error 解码或取消错误
 func annotationLetterLookup(ctx context.Context, font *Font, wanted map[rune]bool) (map[rune]annotationLetter, error) {
 	entries, err := font.characterLookup(ctx, wanted)
 	if err != nil {
@@ -227,7 +227,7 @@ func annotationLineWidth(letters []annotationLetter, state graphicsState, size f
 
 // annotationLines 按显式换行和词边界折行，长词按字符拆分
 // 入参: ctx 取消上下文, letters 字符, state 文字状态, size 字号, width 可用宽度, multiline 是否多行
-// 返回: [][]annotationLetter 排版行, error 行数超限或取消错误
+// 返回: [][]annotationLetter 排版行, error 取消错误
 func annotationLines(ctx context.Context, letters []annotationLetter, state graphicsState, size, width float64, multiline bool) ([][]annotationLetter, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -247,9 +247,6 @@ func annotationLines(ctx context.Context, letters []annotationLetter, state grap
 		}
 		letter := letters[i]
 		if letter.text == '\n' {
-			if len(lines) >= maxAnnotationRichLines {
-				return nil, fmt.Errorf("%w: text line limit exceeded", ErrStreamLimitExceeded)
-			}
 			lines = append(lines, letters[start:i])
 			start, lastBreak, advance = i+1, -1, 0
 			continue
@@ -267,9 +264,6 @@ func annotationLines(ctx context.Context, letters []annotationLetter, state grap
 			if lastBreak >= start {
 				end = lastBreak + 1
 			}
-			if len(lines) >= maxAnnotationRichLines {
-				return nil, fmt.Errorf("%w: text line limit exceeded", ErrStreamLimitExceeded)
-			}
 			lines = append(lines, letters[start:end])
 			start, lastBreak, advance = end, -1, 0
 			i = end - 1
@@ -279,9 +273,6 @@ func annotationLines(ctx context.Context, letters []annotationLetter, state grap
 		if unicode.IsSpace(letter.text) && letter.text != '\u00a0' && letter.text != '\u2007' && letter.text != '\u202f' {
 			lastBreak = i
 		}
-	}
-	if len(lines) >= maxAnnotationRichLines {
-		return nil, fmt.Errorf("%w: text line limit exceeded", ErrStreamLimitExceeded)
 	}
 	return append(lines, letters[start:]), ctx.Err()
 }
@@ -449,7 +440,7 @@ func annotationVerticalBounds(letter annotationLetter, state graphicsState, size
 
 // ReadAnnotationText 读取注解文本字段并响应取消，RC和RV允许文本流，其他字段要求文本字符串
 // 入参: ctx 取消上下文, annotation 注解, field 文本字段名
-// 返回: string Unicode文本, error 引用、类型、编码、超限或取消错误
+// 返回: string Unicode文本, error 引用、类型、编码或取消错误
 func (r *Reader) ReadAnnotationText(ctx context.Context, annotation Annotation, field Name) (string, error) {
 	var warning func(Diagnostic)
 	if r != nil {
@@ -460,7 +451,7 @@ func (r *Reader) ReadAnnotationText(ctx context.Context, annotation Annotation, 
 
 // readAnnotationText 按指定警告回调读取注解文本并响应取消，取消错误不作为异常字段忽略
 // 入参: ctx 取消上下文, annotation 注解, field 文本字段名, warning 异常字段警告，空值使用严格检查
-// 返回: string Unicode文本, error 引用、类型、编码、超限或取消错误
+// 返回: string Unicode文本, error 引用、类型、编码或取消错误
 func (r *Reader) readAnnotationText(ctx context.Context, annotation Annotation, field Name, warning func(Diagnostic)) (string, error) {
 	if ctx == nil {
 		return "", fmt.Errorf("missing annotation text context")
@@ -475,14 +466,9 @@ func (r *Reader) readAnnotationText(ctx context.Context, annotation Annotation, 
 	if err != nil || value == nil {
 		return "", err
 	}
-	limit := annotationRichContentLimit(r)
 	var data String
 	switch value := value.(type) {
 	case String:
-		if len(value) > 3 && (len(value)-3)/2 > limit {
-			err = fmt.Errorf("%w: annotation text limit exceeded", ErrStreamLimitExceeded)
-			break
-		}
 		data = value
 	case *Stream:
 		if field != "RC" && field != "RV" {
@@ -494,7 +480,7 @@ func (r *Reader) readAnnotationText(ctx context.Context, annotation Annotation, 
 			break
 		}
 		var decoded []byte
-		decoded, err = r.decodeAnnotationTextStream(ctx, value, int64(limit))
+		decoded, err = r.decodeAnnotationTextStream(ctx, value)
 		data = String(decoded)
 	default:
 		err = fmt.Errorf("invalid annotation %s: expected text string", field)
@@ -502,9 +488,6 @@ func (r *Reader) readAnnotationText(ctx context.Context, annotation Annotation, 
 	var text string
 	if err == nil {
 		text, err = DecodeTextString(data)
-		if err == nil && len(text) > limit {
-			err = fmt.Errorf("%w: annotation text limit exceeded", ErrStreamLimitExceeded)
-		}
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -540,22 +523,22 @@ func (r *Reader) formDefaults() (Dictionary, error) {
 	return form, nil
 }
 
-// decodeAnnotationTextStream 按指定字节上限解码注解文本流，不放大默认流上限
-// 入参: ctx 取消上下文, stream 数据流, limit 最大解压字节数
-// 返回: []byte 独立解码数据, error 解码、超限或取消错误
-func (r *Reader) decodeAnnotationTextStream(ctx context.Context, stream *Stream, limit int64) ([]byte, error) {
+// decodeAnnotationTextStream 解码注解文本流
+// 入参: ctx 取消上下文, stream 数据流
+// 返回: []byte 独立解码数据, error 解码或取消错误
+func (r *Reader) decodeAnnotationTextStream(ctx context.Context, stream *Stream) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if !r.ownsObject(stream.reader, stream.cache) {
 		return nil, fmt.Errorf("stream belongs to another reader")
 	}
-	return stream.decodeWithLimit(ctx, r, r.warning, 0, limit)
+	return stream.decodeWith(ctx, r, r.warning)
 }
 
 // annotationTextString 读取文本字符串或文本流，并统一换行符
 // 入参: ctx 取消上下文, object 文本对象
-// 返回: string Unicode文本, error 引用、类型、编码、超限或取消错误
+// 返回: string Unicode文本, error 引用、类型、编码或取消错误
 func (r *Reader) annotationTextString(ctx context.Context, object Object) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -572,7 +555,7 @@ func (r *Reader) annotationTextString(ctx context.Context, object Object) (strin
 
 // annotationTextStringValue 解码已解析的文本字符串或文本流，并统一换行符
 // 入参: ctx 取消上下文, value 已解析对象
-// 返回: string Unicode文本, error 类型、编码、超限或取消错误
+// 返回: string Unicode文本, error 类型、编码或取消错误
 func (r *Reader) annotationTextStringValue(ctx context.Context, value Object) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -580,20 +563,16 @@ func (r *Reader) annotationTextStringValue(ctx context.Context, value Object) (s
 	if value == nil {
 		return "", nil
 	}
-	limit := annotationRichContentLimit(r)
 	var data []byte
 	var err error
 	switch value := value.(type) {
 	case String:
-		if len(value) > 3 && (len(value)-3)/2 > limit {
-			return "", fmt.Errorf("%w: annotation text limit exceeded", ErrStreamLimitExceeded)
-		}
 		data = value
 	case *Stream:
 		if value == nil {
 			return "", fmt.Errorf("missing annotation text stream")
 		}
-		data, err = r.decodeAnnotationTextStream(ctx, value, int64(limit))
+		data, err = r.decodeAnnotationTextStream(ctx, value)
 		if err != nil {
 			return "", err
 		}
@@ -604,9 +583,6 @@ func (r *Reader) annotationTextStringValue(ctx context.Context, value Object) (s
 	if err != nil {
 		return "", err
 	}
-	if len(text) > limit {
-		return "", fmt.Errorf("%w: annotation text limit exceeded", ErrStreamLimitExceeded)
-	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -615,7 +591,7 @@ func (r *Reader) annotationTextStringValue(ctx context.Context, value Object) (s
 
 // widgetAppearance 为缺少外观的控件生成当前值的静态外观
 // 入参: ctx 取消上下文, page 页面, annotation 控件
-// 返回: *Stream 外观流, error 属性、能力、超限或取消错误
+// 返回: *Stream 外观流, error 属性、能力或取消错误
 func (r *Reader) widgetAppearance(ctx context.Context, page *Page, annotation Annotation) (*Stream, error) {
 	field, err := r.ReadField(annotation)
 	if err != nil {
@@ -627,7 +603,7 @@ func (r *Reader) widgetAppearance(ctx context.Context, page *Page, annotation An
 
 // variableTextAppearance 生成普通文本和按钮外观，保留字体编码和绘图状态
 // 入参: ctx 取消上下文, page 页面, annotation 注解或控件
-// 返回: *Stream 外观流, error 边界、不支持的布局、资源、超限或取消错误
+// 返回: *Stream 外观流, error 边界、不支持的布局、资源或取消错误
 func (r *Reader) variableTextAppearance(ctx context.Context, page *Page, annotation Annotation) (*Stream, error) {
 	if annotation.Subtype == "FreeText" {
 		return r.freeTextAppearance(ctx, page, annotation)
@@ -708,8 +684,7 @@ func (r *Reader) variableTextAppearance(ctx context.Context, page *Page, annotat
 			writeAnnotationOperation(&content, "re f", frame.XMin, frame.YMin, fw, fh)
 		}
 	}
-	contentLimit := annotationRichContentLimit(r)
-	stroke, err := r.writeAnnotationStroke(ctx, &content, border, contentLimit)
+	stroke, err := r.writeAnnotationStroke(ctx, &content, border)
 	if err != nil {
 		return nil, err
 	}
@@ -758,16 +733,13 @@ func (r *Reader) variableTextAppearance(ctx context.Context, page *Page, annotat
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if content.Len() > contentLimit {
-		return nil, fmt.Errorf("%w: widget appearance content limit exceeded", ErrStreamLimitExceeded)
-	}
 	stream.Data = []byte(content.String())
 	return stream, nil
 }
 
 // annotationCaptionFont 选择能够编码或整形标题的横排字体，不修改源资源
 // 入参: ctx 取消上下文, resources 可用资源, text 标题文字
-// 返回: *annotationCaptionText 字体与文字, error 字体、编码、超限或取消错误
+// 返回: *annotationCaptionText 字体与文字, error 字体、编码或取消错误
 func (r *Reader) annotationCaptionFont(ctx context.Context, resources Dictionary, text string) (*annotationCaptionText, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -830,11 +802,11 @@ func (r *Reader) annotationCaptionFont(ctx context.Context, resources Dictionary
 
 // encodeAnnotationCaption 使用源字体生成标题字形与编码，复杂文字通过整形后端定位
 // 入参: ctx 取消上下文, font 源字体, object 字体资源, text 标题原文
-// 返回: *annotationCaptionText 字体与文字, error 整形、编码、超限或取消错误
+// 返回: *annotationCaptionText 字体与文字, error 整形、编码或取消错误
 func (r *Reader) encodeAnnotationCaption(ctx context.Context, font *Font, object Object, text string) (*annotationCaptionText, error) {
 	result := &annotationCaptionText{font: font, object: object}
 	if r.textShaper != nil && annotationNeedsShaping(text) {
-		s := &annotationShaper{ctx: ctx, shape: r.textShaper, font: font, cache: make(map[annotationShapeKey]*annotationShapedLine), entries: make(map[uint16]fontEncodedGlyph), maxBytes: annotationRichContentLimit(r)}
+		s := &annotationShaper{ctx: ctx, shape: r.textShaper, font: font, cache: make(map[annotationShapeKey]*annotationShapedLine), entries: make(map[uint16]fontEncodedGlyph)}
 		if _, err := s.prepare(text); err != nil {
 			return nil, err
 		}
@@ -858,7 +830,7 @@ func (r *Reader) encodeAnnotationCaption(ctx context.Context, font *Font, object
 
 // writeAnnotationText 按字段值和默认外观生成裁剪后的文字内容
 // 入参: ctx 取消上下文, annotation 注解, mk 外观属性, flags 字段标志, frame 内框, border 边框, resources 字体资源, content 内容
-// 返回: error 布局、字体、编码、超限或取消错误
+// 返回: error 布局、字体、编码或取消错误
 func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation, mk Dictionary, flags Integer, frame Rectangle, border *annotationBorder, resources Dictionary, content *strings.Builder) error {
 	dict := annotation.Dictionary
 	free := annotation.Subtype == "FreeText"
@@ -911,9 +883,6 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 		}
 		if !free && dict["FT"] == Name("Btn") {
 			if raw, ok := annotationRawSingleByte(value); ok {
-				if len(raw) > annotationRichContentLimit(r) {
-					return fmt.Errorf("%w: annotation text limit exceeded", ErrStreamLimitExceeded)
-				}
 				rawButton = raw
 			}
 		}
@@ -929,18 +898,10 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 			text = choice.Values[0]
 		}
 	} else {
-		contentLimit := annotationRichContentLimit(r)
 		var builder strings.Builder
 		for i, option := range choice.Options[choice.TopIndex:] {
 			if err := ctx.Err(); err != nil {
 				return err
-			}
-			extra := len(option.Label)
-			if i > 0 {
-				extra++
-			}
-			if extra > contentLimit-builder.Len() {
-				return fmt.Errorf("%w: choice field text limit exceeded", ErrStreamLimitExceeded)
 			}
 			if i > 0 {
 				builder.WriteByte('\n')
@@ -1061,7 +1022,6 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 		}
 		return layout.write(p, content)
 	}
-	contentLimit := annotationRichContentLimit(r)
 	size := p.state.fontSize
 	if list && size == 0 {
 		size = math.Min(12, height)
@@ -1146,9 +1106,6 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 				}
 				content.WriteString("q 0.153 0.392 0.714 rg\n")
 				writeAnnotationOperation(content, "re f Q", x, top, width, leading)
-				if content.Len() > contentLimit {
-					return fmt.Errorf("%w: text appearance content limit exceeded", ErrStreamLimitExceeded)
-				}
 			}
 		}
 		content.WriteString("Q\n")
@@ -1158,9 +1115,6 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 	}
 	fmt.Fprintf(content, "BT\n0 g 0 G 1 w [] 0 d\n%s\n/%s ", stateContent, escapeAnnotationName(fontName))
 	writeAnnotationOperation(content, "Tf", size)
-	if content.Len() > contentLimit {
-		return fmt.Errorf("%w: text appearance content limit exceeded", ErrStreamLimitExceeded)
-	}
 	lineWidth := width
 	if list {
 		lineWidth = math.Inf(1)
@@ -1191,9 +1145,6 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 				return err
 			}
 			fmt.Fprintf(content, "<%x> Tj\n", letter.code)
-			if content.Len() > contentLimit {
-				return fmt.Errorf("%w: text appearance content limit exceeded", ErrStreamLimitExceeded)
-			}
 		}
 	} else {
 		for i, line := range lines {
@@ -1210,9 +1161,6 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 				if _, selected := slices.BinarySearch(choice.Selected, choice.TopIndex+i); selected {
 					content.WriteString("1 g\n")
 				}
-				if content.Len() > contentLimit {
-					return fmt.Errorf("%w: text appearance content limit exceeded", ErrStreamLimitExceeded)
-				}
 			}
 			left := x + float64(align)*(width-annotationLineWidth(line, p.state, size))/2
 			if err := writeAnnotationTextMatrix(content, matrix, left, baseline-float64(i)*leading); err != nil {
@@ -1224,16 +1172,10 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 					if err := ctx.Err(); err != nil {
 						return err
 					}
-					if content.Len() > contentLimit {
-						return fmt.Errorf("%w: text appearance content limit exceeded", ErrStreamLimitExceeded)
-					}
 				}
 				fmt.Fprintf(content, "%x", letter.code)
 			}
 			content.WriteString("> Tj\n")
-			if content.Len() > contentLimit {
-				return fmt.Errorf("%w: text appearance content limit exceeded", ErrStreamLimitExceeded)
-			}
 		}
 	}
 	content.WriteString("ET\n")
@@ -1241,9 +1183,6 @@ func (r *Reader) writeAnnotationText(ctx context.Context, annotation Annotation,
 		content.WriteString("EMC\n")
 	}
 	content.WriteString("Q\n")
-	if content.Len() > contentLimit {
-		return fmt.Errorf("%w: text appearance content limit exceeded", ErrStreamLimitExceeded)
-	}
 	return ctx.Err()
 }
 
@@ -1267,7 +1206,7 @@ func (r *Reader) annotationComb(dict Dictionary, flags Integer) (int, error) {
 
 // annotationTextState 解析默认外观的字体和文字状态，保留合法绘图操作
 // 入参: ctx 取消上下文, object 默认外观, resources 外观资源
-// 返回: *pageInterpreter 文字状态, Name 字体名, string 状态操作, error 操作、资源、超限或取消错误
+// 返回: *pageInterpreter 文字状态, Name 字体名, string 状态操作, error 操作、资源或取消错误
 func (r *Reader) annotationTextState(ctx context.Context, object Object, resources Dictionary) (*pageInterpreter, Name, string, error) {
 	value, err := r.Resolve(object)
 	if err != nil {
@@ -1280,7 +1219,6 @@ func (r *Reader) annotationTextState(ctx context.Context, object Object, resourc
 	p := &pageInterpreter{reader: r, resources: resources, ctx: ctx, inText: true, textMatrix: Identity(), lineMatrix: Identity(), state: newDefaultGraphicsState(Identity())}
 	var fontName Name
 	var stateContent strings.Builder
-	contentLimit := annotationRichContentLimit(r)
 	var gsCache annotationGraphicsStateCache
 	matrices := 0
 	hasFont := false
@@ -1330,14 +1268,8 @@ func (r *Reader) annotationTextState(ctx context.Context, object Object, resourc
 					return err
 				}
 				stateContent.WriteByte(' ')
-				if stateContent.Len() > contentLimit {
-					return fmt.Errorf("%w: default appearance content limit exceeded", ErrStreamLimitExceeded)
-				}
 			}
 			stateContent.WriteString(op.Operator + "\n")
-			if stateContent.Len() > contentLimit {
-				return fmt.Errorf("%w: default appearance content limit exceeded", ErrStreamLimitExceeded)
-			}
 		}
 		return nil
 	})
@@ -1468,7 +1400,7 @@ func (r *Reader) annotationDefaultColor(ctx context.Context, object Object, reso
 
 // write 按字体纵向度量生成外观，自右向左分列，按Q调整文字块的水平对齐
 // 入参: p 默认文字状态, content 外观内容
-// 返回: error 排版、度量、超限或取消错误
+// 返回: error 排版、度量或取消错误
 func (v annotationVerticalText) write(p *pageInterpreter, content *strings.Builder) error {
 	ctx, state := p.ctx, p.state
 	ex := state.readExtra()
@@ -1532,7 +1464,6 @@ func (v annotationVerticalText) write(p *pageInterpreter, content *strings.Build
 	if list {
 		right = v.frame.XMax
 	}
-	limit := annotationRichContentLimit(p.reader)
 	content.WriteString("q\n")
 	writeAnnotationOperation(content, "re W n", v.clip.XMin, v.clip.YMin, v.clip.XMax-v.clip.XMin, v.clip.YMax-v.clip.YMin)
 	if list {
@@ -1552,9 +1483,6 @@ func (v annotationVerticalText) write(p *pageInterpreter, content *strings.Build
 				content.WriteString("q 0.153 0.392 0.714 rg\n")
 				writeAnnotationOperation(content, "cm", v.matrix[:]...)
 				writeAnnotationOperation(content, "re f Q", left, v.frame.YMin, column.advance, height)
-				if content.Len() > limit {
-					return fmt.Errorf("%w: vertical text appearance content limit exceeded", ErrStreamLimitExceeded)
-				}
 			}
 			edge -= column.advance
 		}
@@ -1567,9 +1495,6 @@ func (v annotationVerticalText) write(p *pageInterpreter, content *strings.Build
 		content.WriteString("0 g 0 G 1 w [] 0 d\n" + v.defaults)
 		fmt.Fprintf(content, "/%s ", escapeAnnotationName(v.font))
 		writeAnnotationOperation(content, "Tf", size)
-		if content.Len() > limit {
-			return fmt.Errorf("%w: vertical text appearance content limit exceeded", ErrStreamLimitExceeded)
-		}
 	}
 	for i, column := range columns {
 		if err := ctx.Err(); err != nil {
@@ -1585,9 +1510,6 @@ func (v annotationVerticalText) write(p *pageInterpreter, content *strings.Build
 			writeAnnotationOperation(content, "Tf", size)
 			if selected {
 				content.WriteString("1 g\n")
-			}
-			if content.Len() > limit {
-				return fmt.Errorf("%w: vertical text appearance content limit exceeded", ErrStreamLimitExceeded)
 			}
 		}
 		x, y := right-column.bounds.XMax, v.frame.YMax-column.bounds.YMax
@@ -1608,9 +1530,6 @@ func (v annotationVerticalText) write(p *pageInterpreter, content *strings.Build
 					return err
 				}
 				fmt.Fprintf(content, "<%x> Tj\n", letter.code)
-				if content.Len() > limit {
-					return fmt.Errorf("%w: vertical text appearance content limit exceeded", ErrStreamLimitExceeded)
-				}
 			}
 		} else {
 			if err := v.position(content, x, y); err != nil {
@@ -1622,16 +1541,10 @@ func (v annotationVerticalText) write(p *pageInterpreter, content *strings.Build
 					if err := ctx.Err(); err != nil {
 						return err
 					}
-					if content.Len() > limit {
-						return fmt.Errorf("%w: vertical text appearance content limit exceeded", ErrStreamLimitExceeded)
-					}
 				}
 				fmt.Fprintf(content, "%x", letter.code)
 			}
 			content.WriteString("> Tj\n")
-			if content.Len() > limit {
-				return fmt.Errorf("%w: vertical text appearance content limit exceeded", ErrStreamLimitExceeded)
-			}
 		}
 		right -= column.advance
 	}
@@ -1640,9 +1553,6 @@ func (v annotationVerticalText) write(p *pageInterpreter, content *strings.Build
 		content.WriteString("EMC\n")
 	}
 	content.WriteString("Q\n")
-	if content.Len() > limit {
-		return fmt.Errorf("%w: vertical text appearance content limit exceeded", ErrStreamLimitExceeded)
-	}
 	return ctx.Err()
 }
 
@@ -1660,16 +1570,13 @@ func (v annotationVerticalText) position(content *strings.Builder, x, y float64)
 
 // columns 按显式换行和可用高度划分竖排文字，选择列表的每项独占一列
 // 入参: ctx 取消上下文, state 文字状态, size 字号
-// 返回: []annotationVerticalColumn 文字列, float64 文字块宽度, error 度量、超限或取消错误
+// 返回: []annotationVerticalColumn 文字列, float64 文字块宽度, error 度量或取消错误
 func (v annotationVerticalText) columns(ctx context.Context, state graphicsState, size float64) ([]annotationVerticalColumn, float64, error) {
 	ex := state.readExtra()
 	var columns []annotationVerticalColumn
 	start, pen := 0, 0.0
 	var bounds Rectangle
 	appendColumn := func(end int) error {
-		if len(columns) >= maxAnnotationRichLines {
-			return fmt.Errorf("%w: vertical text column limit exceeded", ErrStreamLimitExceeded)
-		}
 		if end == start {
 			bounds = Rectangle{-size * ex.hscale / 2, 0, size * ex.hscale / 2, 0}
 		}

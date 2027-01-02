@@ -58,13 +58,6 @@ type mediaActionWalker struct {
 	onStream         func(*Stream, Reference, Dictionary) error
 }
 
-// pixelsWithinBudget 判断宽高像素数是否合法且不超过上限，避免整数乘法溢出
-// 入参: width 宽度, height 高度, limit 像素上限
-// 返回: bool 是否满足预算要求
-func pixelsWithinBudget(width, height, limit int64) bool {
-	return width > 0 && height > 0 && limit > 0 && width <= limit/height
-}
-
 // isFatalOptimizationReadError 判断错误是否属于必须向上传播的取消、关闭、认证、读取或安全错误
 // 入参: ctx 取消上下文, err 待检查错误
 // 返回: bool 是否为不可忽略的致命读取错误
@@ -213,19 +206,27 @@ func pdfImagePhotographic(ctx context.Context, img image.Image, gray bool) (bool
 }
 
 // stripInlineStreams 将对象树中直嵌的流替换为12字节占位引用，避免体积估算重复计费
-// 入参: value PDF对象, depth 嵌套深度
+// 入参: value PDF对象, active 活动容器环检测集合
 // 返回: Object 替换后的对象, bool 是否发生变更
-func stripInlineStreams(value Object, depth int) (Object, bool) {
-	if depth > 64 {
-		return value, false
-	}
+func stripInlineStreams(value Object, active map[objectHashNode]struct{}) (Object, bool) {
 	switch v := value.(type) {
 	case *Stream:
 		return Reference{Number: 10000000}, true
 	case Dictionary:
+		if ptr := dictPointer(v); ptr != 0 {
+			key := objectHashNode{kind: 2, ptr: ptr}
+			if _, exists := active[key]; exists {
+				return value, false
+			}
+			if active == nil {
+				active = make(map[objectHashNode]struct{}, 8)
+			}
+			active[key] = struct{}{}
+			defer delete(active, key)
+		}
 		var out Dictionary
 		for k, item := range v {
-			replaced, changed := stripInlineStreams(item, depth+1)
+			replaced, changed := stripInlineStreams(item, active)
 			if changed {
 				if out == nil {
 					out = maps.Clone(v)
@@ -237,9 +238,20 @@ func stripInlineStreams(value Object, depth int) (Object, bool) {
 			return out, true
 		}
 	case Array:
+		if len(v) > 0 {
+			key := objectHashNode{kind: 1, ptr: reflect.ValueOf(v).Pointer(), n: len(v)}
+			if _, exists := active[key]; exists {
+				return value, false
+			}
+			if active == nil {
+				active = make(map[objectHashNode]struct{}, 8)
+			}
+			active[key] = struct{}{}
+			defer delete(active, key)
+		}
 		var out Array
 		for i, item := range v {
-			replaced, changed := stripInlineStreams(item, depth+1)
+			replaced, changed := stripInlineStreams(item, active)
 			if changed {
 				if out == nil {
 					out = slices.Clone(v)
@@ -263,23 +275,27 @@ func pdfStreamByteSize(ctx context.Context, s *Stream) int64 {
 	}
 	dict := maps.Clone(s.Dictionary)
 	dict["Length"] = Integer(len(s.Data))
-	if stripped, changed := stripInlineStreams(dict, 0); changed {
+	if stripped, changed := stripInlineStreams(dict, nil); changed {
 		dict = stripped.(Dictionary)
 	}
 	out := pdfOutput{ctx: ctx, writer: io.Discard}
-	if err := out.object(dict, Reference{}, 0, false); err != nil {
+	if err := out.object(dict, Reference{}, false); err != nil {
 		return int64(len(s.Data))
 	}
 	return out.count + int64(len(s.Data)) + 18
 }
 
-// pdfObjectsEqual 递归比较两个PDF对象的结构等价性，超深或流对象不等时返回否
-// 入参: a 对象一, b 对象二, depth 递归深度
+// pdfObjectsEqual 递归比较两个PDF对象的结构等价性，遇到循环或流对象不等时返回否
+// 入参: a 对象一, b 对象二
 // 返回: bool 是否结构等价
-func pdfObjectsEqual(a, b Object, depth int) bool {
-	if depth > 32 {
-		return false
-	}
+func pdfObjectsEqual(a, b Object) bool {
+	return pdfObjectsEqualRec(a, b, nil)
+}
+
+// pdfObjectsEqualRec 带双侧环检测递归比较两个PDF对象的结构等价性
+// 入参: a 对象一, b 对象二, active 活动容器对集合
+// 返回: bool 是否结构等价
+func pdfObjectsEqualRec(a, b Object, active map[[2]objectHashNode]struct{}) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
@@ -307,8 +323,22 @@ func pdfObjectsEqual(a, b Object, depth int) bool {
 		if !ok || len(va) != len(vb) {
 			return false
 		}
+		if len(va) > 0 {
+			pair := [2]objectHashNode{
+				{kind: 1, ptr: reflect.ValueOf(va).Pointer(), n: len(va)},
+				{kind: 1, ptr: reflect.ValueOf(vb).Pointer(), n: len(vb)},
+			}
+			if _, exists := active[pair]; exists {
+				return true
+			}
+			if active == nil {
+				active = make(map[[2]objectHashNode]struct{}, 8)
+			}
+			active[pair] = struct{}{}
+			defer delete(active, pair)
+		}
 		for i := range va {
-			if !pdfObjectsEqual(va[i], vb[i], depth+1) {
+			if !pdfObjectsEqualRec(va[i], vb[i], active) {
 				return false
 			}
 		}
@@ -318,9 +348,20 @@ func pdfObjectsEqual(a, b Object, depth int) bool {
 		if !ok || len(va) != len(vb) {
 			return false
 		}
+		if pa, pb := dictPointer(va), dictPointer(vb); pa != 0 && pb != 0 {
+			pair := [2]objectHashNode{{kind: 2, ptr: pa}, {kind: 2, ptr: pb}}
+			if _, exists := active[pair]; exists {
+				return true
+			}
+			if active == nil {
+				active = make(map[[2]objectHashNode]struct{}, 8)
+			}
+			active[pair] = struct{}{}
+			defer delete(active, pair)
+		}
 		for k, av := range va {
 			bv, exists := vb[k]
-			if !exists || !pdfObjectsEqual(av, bv, depth+1) {
+			if !exists || !pdfObjectsEqualRec(av, bv, active) {
 				return false
 			}
 		}
@@ -384,41 +425,17 @@ func (r *Reader) optimizeJPXImage(ctx context.Context, stream *Stream, options C
 		scale := math.Max(float64(size.X)/float64(source.Width), float64(size.Y)/float64(source.Height))
 		if scale > 0 && scale < 1 {
 			downscale = true
-			w, h := math.Ceil(float64(source.Width)*scale), math.Ceil(float64(source.Height)*scale)
-			if !(w > 0 && h > 0 && w <= float64(optimizationBufferLimit/8)/h) {
-				return stream, ctx.Err()
-			}
 		}
 	}
 	if !downscale {
 		size = image.Point{}
-	}
-	if !pixelsWithinBudget(int64(source.Width), int64(source.Height), optimizationBufferLimit/8) {
-		if !downscale {
-			return stream, ctx.Err()
-		}
-		data, _, err := source.encodedFileContext(ctx, "JPXDecode")
-		if err != nil {
-			return stream, ctx.Err()
-		}
-		code, err := jpxCodestream(data)
-		if err != nil {
-			return stream, ctx.Err()
-		}
-		maxBytes, _ := effectiveStreamLimits(source.reader, source.Stream)
-		opts := source.jpxDecodeOptions(false, maxBytes)
-		opts.Workers = 1
-		reduce, err := jpxReductionWithOptions(ctx, data, code, size, opts)
-		if err != nil || reduce == 0 {
-			return stream, ctx.Err()
-		}
 	}
 	decoded, err := source.DecodeImageSizeContext(ctx, size)
 	if err != nil {
 		return stream, ctx.Err()
 	}
 	b := decoded.Bounds()
-	if !pixelsWithinBudget(int64(b.Dx()), int64(b.Dy()), optimizationBufferLimit/4) {
+	if b.Dx() <= 0 || b.Dy() <= 0 {
 		return stream, ctx.Err()
 	}
 	wantGray := targetSpace == Name("DeviceGray")
@@ -470,35 +487,17 @@ func (r *Reader) optimizeJXLImage(ctx context.Context, stream *Stream, options C
 		scale := math.Max(float64(size.X)/float64(source.Width), float64(size.Y)/float64(source.Height))
 		if scale > 0 && scale < 1 {
 			downscale = true
-			w, h := math.Ceil(float64(source.Width)*scale), math.Ceil(float64(source.Height)*scale)
-			if !(w > 0 && h > 0 && w <= float64(optimizationBufferLimit/8)/h) {
-				return stream, ctx.Err()
-			}
 		}
 	}
 	if !downscale {
 		size = image.Point{}
-	}
-	if !pixelsWithinBudget(int64(source.Width), int64(source.Height), optimizationBufferLimit/8) {
-		if !downscale {
-			return stream, ctx.Err()
-		}
-		data, _, err := source.encodedFileContext(ctx, "JXLDecode")
-		if err != nil {
-			return stream, ctx.Err()
-		}
-		maxBytes, _ := effectiveStreamLimits(r, stream)
-		reduce, err := jxlReduction(ctx, data, size, maxBytes)
-		if err != nil || reduce <= 1 {
-			return stream, ctx.Err()
-		}
 	}
 	decoded, err := source.DecodeImageSizeContext(ctx, size)
 	if err != nil {
 		return stream, ctx.Err()
 	}
 	b := decoded.Bounds()
-	if !pixelsWithinBudget(int64(b.Dx()), int64(b.Dy()), optimizationBufferLimit/4) {
+	if b.Dx() <= 0 || b.Dy() <= 0 {
 		return stream, ctx.Err()
 	}
 	wantGray := targetSpace == Name("DeviceGray")
@@ -649,7 +648,7 @@ func (r *Reader) isInvertedCMYKDecodeValue(value Object) bool {
 // 返回: *Stream 编码后的图像流或空值, error 取消或编码错误
 func (r *Reader) encodePDFImageLossy(ctx context.Context, orig *Stream, img image.Image, wantGray bool, options CompressionOptions, sourceJPEG bool, colorResources Dictionary) (*Stream, error) {
 	b := img.Bounds()
-	if !pixelsWithinBudget(int64(b.Dx()), int64(b.Dy()), optimizationBufferLimit/4) {
+	if b.Dx() <= 0 || b.Dy() <= 0 {
 		return nil, ctx.Err()
 	}
 	if wantGray {
@@ -715,7 +714,6 @@ func (r *Reader) encodePDFImageLossy(ctx context.Context, orig *Stream, img imag
 	}
 	jpegSource = jpegZeroOrigin(jpegSource)
 	var data bytes.Buffer
-	limit := &optimizationBuffer{buffer: &data, limit: optimizationBufferLimit}
 	jb := jpegSource.Bounds()
 	workers := innerWorkersFromContext(ctx)
 	if workers <= 0 {
@@ -724,14 +722,11 @@ func (r *Reader) encodePDFImageLossy(ctx context.Context, orig *Stream, img imag
 			workers = 0
 		}
 	}
-	if err := gfxgo.EncodeJPEGContext(ctx, limit, jpegSource, gfxgo.JPEGEncodeOptions{
+	if err := gfxgo.EncodeJPEGContext(ctx, &data, jpegSource, gfxgo.JPEGEncodeOptions{
 		Quality:        options.ImageQuality(),
 		Workers:        workers,
 		OptimizeCoding: true,
 	}); err != nil {
-		if limit.exceeded {
-			return nil, ctx.Err()
-		}
 		return nil, err
 	}
 	encoded := data.Bytes()
@@ -748,7 +743,7 @@ func (r *Reader) encodePDFImageLossy(ctx context.Context, orig *Stream, img imag
 	return result, ctx.Err()
 }
 
-// isSMaskOpaque 检测软遮罩流是否全部不透明，超限或无法解码时保守返回否
+// isSMaskOpaque 检测软遮罩流是否全部不透明，无法解码时保守返回否
 // 入参: ctx 取消上下文, smask 软遮罩流
 // 返回: bool 是否全不透明, error 取消错误
 func (r *Reader) isSMaskOpaque(ctx context.Context, smask *Stream) (bool, error) {
@@ -759,7 +754,7 @@ func (r *Reader) isSMaskOpaque(ctx context.Context, smask *Stream) (bool, error)
 	if err != nil || maskImg.ImageMask || maskImg.ColorSpace != Name("DeviceGray") || maskImg.Mask != nil || maskImg.SoftMask != nil {
 		return false, ctx.Err()
 	}
-	if !pixelsWithinBudget(int64(maskImg.Width), int64(maskImg.Height), optimizationBufferLimit/4) {
+	if maskImg.Width <= 0 || maskImg.Height <= 0 {
 		return false, ctx.Err()
 	}
 	decoded, err := maskImg.DecodeImageContext(ctx)
@@ -767,7 +762,7 @@ func (r *Reader) isSMaskOpaque(ctx context.Context, smask *Stream) (bool, error)
 		return false, ctx.Err()
 	}
 	b := decoded.Bounds()
-	if !pixelsWithinBudget(int64(b.Dx()), int64(b.Dy()), optimizationBufferLimit/4) {
+	if b.Dx() <= 0 || b.Dy() <= 0 {
 		return false, ctx.Err()
 	}
 	return imageMaskOpaque(ctx, decoded, false)
@@ -832,10 +827,6 @@ func (r *Reader) optimizationValue(value Object) (Object, error) {
 // 入参: ctx 取消上下文, stream 原始流, filters 过滤器链, params 解码参数链
 // 返回: *Stream 剥壳后的内层流，不支持时为空, error 取消错误
 func (r *Reader) unwrapImageStream(ctx context.Context, stream *Stream, filters, params Array) (*Stream, error) {
-	limit := optimizationBufferLimit
-	if maxBytes, _ := effectiveStreamLimits(r, stream); maxBytes > 0 && maxBytes < int64(limit) {
-		limit = int(maxBytes)
-	}
 	data := stream.Data
 	for i, filter := range filters[:len(filters)-1] {
 		if err := ctx.Err(); err != nil {
@@ -851,14 +842,14 @@ func (r *Reader) unwrapImageStream(ctx context.Context, stream *Stream, filters,
 				releaseBytesReader(br)
 				return nil, nil
 			}
-			data, err = readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1), estimateFlateCapacity(len(data), int64(limit)))
+			data, err = readAllEstimated(&contextInput{ctx: ctx, reader: input}, estimateFlateCapacity(len(data)))
 			closeErr := input.Close()
 			releaseZlibReader(input)
 			releaseBytesReader(br)
 			if err == nil {
 				err = closeErr
 			}
-			if err == nil && len(data) <= limit {
+			if err == nil {
 				data, err = restorePredictorContext(ctx, data, dict)
 			}
 		case Name("LZWDecode"):
@@ -866,20 +857,20 @@ func (r *Reader) unwrapImageStream(ctx context.Context, stream *Stream, filters,
 			if e != nil {
 				return nil, nil
 			}
-			data, _, err = decodeLZWBytesLimitContext(ctx, data, early, int64(limit))
+			data, _, err = decodeLZWBytesContext(ctx, data, early)
 			if err == nil {
 				data, err = restorePredictorContext(ctx, data, dict)
 			}
 		case Name("ASCIIHexDecode"):
-			data, err = decodeASCIIHexLimitContext(ctx, data, nil, int64(limit))
+			data, err = decodeASCIIHexContext(ctx, data, nil)
 		case Name("ASCII85Decode"):
-			data, err = decodeASCII85LimitContext(ctx, data, nil, int64(limit))
+			data, err = decodeASCII85Context(ctx, data, nil)
 		case Name("RunLengthDecode"):
-			data, err = decodeRunLengthLimit(ctx, data, nil, int64(limit))
+			data, err = decodeRunLength(ctx, data, nil)
 		default:
 			return nil, nil
 		}
-		if err != nil || len(data) > limit {
+		if err != nil {
 			return nil, ctx.Err()
 		}
 	}
@@ -904,14 +895,19 @@ func (r *Reader) unwrapImageStream(ctx context.Context, stream *Stream, filters,
 // 返回: Object 解析结果, Reference 最终对象引用, error 循环或读取错误
 func (r *Reader) resolveOptimizationObjectRef(value Object, cached map[Reference]bool, cycleErr string) (Object, Reference, error) {
 	var ref Reference
-	for n := 0; ; n++ {
+	var seen map[Reference]bool
+	for {
 		next, ok := value.(Reference)
 		if !ok {
 			return value, ref, nil
 		}
-		if n > 32 {
+		if seen[next] {
 			return nil, Reference{}, fmt.Errorf("%s", cycleErr)
 		}
+		if seen == nil {
+			seen = make(map[Reference]bool, 4)
+		}
+		seen[next] = true
 		ref = next
 		var err error
 		value, err = r.Object(ref)
@@ -924,7 +920,7 @@ func (r *Reader) resolveOptimizationObjectRef(value Object, cached map[Reference
 	}
 }
 
-// walkImageAlternates 遍历图像Alternates备用图像数组并回调有效备用图像流引用，检测循环、超深与损坏结构
+// walkImageAlternates 遍历图像Alternates备用图像数组并回调有效备用图像流引用，检测循环与损坏结构
 // 入参: ctx 取消上下文, stream 主图像流, rootRef 主图像引用, resolveObjectRef 间接引用解析函数, visit 备用图像引用回调
 // 返回: bool 遍历是否出现环路, bool 结构是否完整可解析, error 回调、致命读取或取消错误
 func (r *Reader) walkImageAlternates(ctx context.Context, stream *Stream, rootRef Reference, resolveObjectRef func(Object) (Object, Reference, error), visit func(Reference) error) (bool, bool, error) {
@@ -932,14 +928,15 @@ func (r *Reader) walkImageAlternates(ctx context.Context, stream *Stream, rootRe
 		return false, true, nil
 	}
 	type altNode struct {
-		stream *Stream
-		depth  int
+		stream   *Stream
+		fromRoot bool
 	}
 	seen := make(map[Reference]bool)
 	if rootRef.Number > 0 {
 		seen[rootRef] = true
 	}
-	queue := []altNode{{stream: stream, depth: 0}}
+	seenStreams := map[*Stream]bool{stream: true}
+	queue := []altNode{{stream: stream, fromRoot: true}}
 	cyclic := false
 	for i := 0; i < len(queue); i++ {
 		if err := ctx.Err(); err != nil {
@@ -948,9 +945,6 @@ func (r *Reader) walkImageAlternates(ctx context.Context, stream *Stream, rootRe
 		cur := queue[i]
 		if cur.stream == nil || cur.stream.Dictionary["Alternates"] == nil {
 			continue
-		}
-		if cur.depth >= 32 {
-			return cyclic, false, nil
 		}
 		altObj, _, err := resolveObjectRef(cur.stream.Dictionary["Alternates"])
 		if err != nil {
@@ -1007,24 +1001,22 @@ func (r *Reader) walkImageAlternates(ctx context.Context, stream *Stream, rootRe
 			}
 			if imgRef.Number > 0 {
 				if seen[imgRef] {
-					if cur.depth > 0 || imgRef == rootRef {
+					if !cur.fromRoot || imgRef == rootRef {
 						cyclic = true
 					}
 					continue
-				}
-				if len(seen) >= 4096 {
-					return cyclic, false, nil
 				}
 				seen[imgRef] = true
 				if err := visit(imgRef); err != nil {
 					return cyclic, false, err
 				}
+			} else if seenStreams[imgStream] {
+				cyclic = true
+				continue
 			}
+			seenStreams[imgStream] = true
 			if imgStream.Dictionary["Alternates"] != nil {
-				if len(queue) >= 4096 {
-					return cyclic, false, nil
-				}
-				queue = append(queue, altNode{stream: imgStream, depth: cur.depth + 1})
+				queue = append(queue, altNode{stream: imgStream})
 			}
 		}
 	}
@@ -1064,7 +1056,6 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 		return r.resolveOptimizationObjectRef(value, cached, "cyclic image reference")
 	}
 	errUnsafe := errors.New("global unsafe")
-	errPlacementLimit := errors.New("image placement limit exceeded")
 	markImageUnsafe := func(stream *Stream, ref Reference, target map[Reference]bool) (bool, error) {
 		if ref.Number > 0 {
 			target[ref] = true
@@ -1078,16 +1069,22 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 		}
 		return ok, nil
 	}
-	var markResourcesUnsafe func(Dictionary, map[Reference]bool, map[Reference]bool, int) (bool, error)
-	markResourcesUnsafe = func(res Dictionary, target map[Reference]bool, visited map[Reference]bool, depth int) (bool, error) {
+	var markResourcesUnsafe func(Dictionary, map[Reference]bool, map[Reference]bool, map[uintptr]bool) (bool, error)
+	markResourcesUnsafe = func(res Dictionary, target map[Reference]bool, visited map[Reference]bool, visitedDicts map[uintptr]bool) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if depth > 32 {
-			return false, nil
-		}
 		if res == nil {
 			return true, nil
+		}
+		if ptr := dictPointer(res); ptr != 0 {
+			if visitedDicts == nil {
+				visitedDicts = make(map[uintptr]bool, 8)
+			}
+			if visitedDicts[ptr] {
+				return true, nil
+			}
+			visitedDicts[ptr] = true
 		}
 		if res["XObject"] != nil {
 			val, err := r.Resolve(res["XObject"])
@@ -1153,7 +1150,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 								if !ok {
 									return false, nil
 								}
-								ok, err := markResourcesUnsafe(childDict, target, visited, depth+1)
+								ok, err := markResourcesUnsafe(childDict, target, visited, visitedDicts)
 								if err != nil {
 									return false, err
 								}
@@ -1205,7 +1202,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 							return false, nil
 						}
 						if childDict, ok := childVal.(Dictionary); ok {
-							ok, err := markResourcesUnsafe(childDict, target, visited, depth+1)
+							ok, err := markResourcesUnsafe(childDict, target, visited, visitedDicts)
 							if err != nil {
 								return false, err
 							}
@@ -1266,7 +1263,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 							return false, nil
 						}
 						if childDict, ok := childVal.(Dictionary); ok {
-							ok, err := markResourcesUnsafe(childDict, target, visited, depth+1)
+							ok, err := markResourcesUnsafe(childDict, target, visited, visitedDicts)
 							if err != nil {
 								return false, err
 							}
@@ -1300,7 +1297,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 		}
 		return res, nil
 	}
-	markType3Fonts := func(res Dictionary, target map[Reference]bool, seenRes map[uintptr]Dictionary, budget *int) error {
+	markType3Fonts := func(res Dictionary, target map[Reference]bool, seenRes map[uintptr]Dictionary) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -1311,13 +1308,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 			if _, seen := seenRes[ptr]; seen {
 				return nil
 			}
-			if len(seenRes) < 65536 {
-				seenRes[ptr] = res
-			}
-		}
-		*budget--
-		if *budget < 0 {
-			return errUnsafe
+			seenRes[ptr] = res
 		}
 		val, err := r.Resolve(res["Font"])
 		if err != nil {
@@ -1335,10 +1326,6 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 		for _, entry := range fonts {
 			if err := ctx.Err(); err != nil {
 				return err
-			}
-			*budget--
-			if *budget < 0 {
-				return errUnsafe
 			}
 			obj, ref, err := resolveObjectRef(entry)
 			if err != nil {
@@ -1373,10 +1360,6 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 									return err
 								}
 							}
-							*budget--
-							if *budget < 0 {
-								return errUnsafe
-							}
 							target[item] = true
 						}
 						continue
@@ -1391,7 +1374,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 				}
 				if childDict, ok := childVal.(Dictionary); ok {
 					sub := make(map[Reference]bool)
-					ok, err := markResourcesUnsafe(childDict, sub, map[Reference]bool{ref: true}, 0)
+					ok, err := markResourcesUnsafe(childDict, sub, map[Reference]bool{ref: true}, nil)
 					if err != nil {
 						return err
 					}
@@ -1399,7 +1382,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 					if ok {
 						resEntry.refs = slices.Collect(maps.Keys(sub))
 					}
-					if ref.Number > 0 && len(type3OwnCache) < 65536 {
+					if ref.Number > 0 {
 						type3OwnCache[ref] = resEntry
 					}
 					if !ok {
@@ -1433,10 +1416,6 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 					if err := ctx.Err(); err != nil {
 						return err
 					}
-					*budget--
-					if *budget < 0 {
-						return errUnsafe
-					}
 					procObj, procRef, err := resolveObjectRef(procEntry)
 					if err != nil {
 						if isFatalOptimizationReadError(ctx, err) {
@@ -1460,13 +1439,13 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 					if !ok {
 						continue
 					}
-					data, err := r.optimizationContentData(ctx, procStream, optimizationBufferLimit)
+					data, err := r.optimizationContentData(ctx, procStream)
 					if err != nil {
 						if isFatalOptimizationReadError(ctx, err) {
 							return err
 						}
 						procsRes.fallback = true
-						if procRef.Number > 0 && len(type3ProcCache) < 65536 {
+						if procRef.Number > 0 {
 							type3ProcCache[procRef] = type3ProcsResult{fallback: true}
 						}
 						break
@@ -1486,24 +1465,24 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 							return walkErr
 						}
 						procsRes.fallback = true
-						if procRef.Number > 0 && len(type3ProcCache) < 65536 {
+						if procRef.Number > 0 {
 							type3ProcCache[procRef] = type3ProcsResult{fallback: true}
 						}
 						break
 					}
-					if procRef.Number > 0 && len(type3ProcCache) < 65536 {
+					if procRef.Number > 0 {
 						type3ProcCache[procRef] = type3ProcsResult{names: slices.Collect(maps.Keys(procNames))}
 					}
 				}
 				if !procsRes.fallback && len(nameSet) > 0 {
 					procsRes.names = slices.Collect(maps.Keys(nameSet))
 				}
-				if ref.Number > 0 && len(type3FontProcsCache) < 65536 {
+				if ref.Number > 0 {
 					type3FontProcsCache[ref] = procsRes
 				}
 			}
 			if procsRes.fallback {
-				ok, err := markResourcesUnsafe(res, target, map[Reference]bool{ref: true}, 0)
+				ok, err := markResourcesUnsafe(res, target, map[Reference]bool{ref: true}, nil)
 				if err != nil {
 					return err
 				}
@@ -1532,10 +1511,6 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 			for _, name := range procsRes.names {
 				if err := ctx.Err(); err != nil {
 					return err
-				}
-				*budget--
-				if *budget < 0 {
-					return errUnsafe
 				}
 				xobj, xref, err := resolveObjectRef(xobjects[name])
 				if err != nil {
@@ -1568,7 +1543,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 					if err != nil {
 						return err
 					}
-					ok, err := markResourcesUnsafe(fRes, target, map[Reference]bool{xref: true}, 0)
+					ok, err := markResourcesUnsafe(fRes, target, map[Reference]bool{xref: true}, nil)
 					if err != nil {
 						return err
 					}
@@ -1580,46 +1555,36 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 		}
 		return ctx.Err()
 	}
-	recordPlacement := func(ref Reference, matrix Matrix, collector map[imagePlacementKey]struct{}, localUnsafe map[Reference]bool) bool {
+	recordPlacement := func(ref Reference, matrix Matrix, collector map[imagePlacementKey]struct{}, localUnsafe map[Reference]bool) {
 		if ref.Number <= 0 {
-			return true
+			return
 		}
 		for _, value := range matrix[:4] {
 			if math.IsNaN(value) || math.IsInf(value, 0) {
 				localUnsafe[ref] = true
-				return true
+				return
 			}
 		}
 		if collector != nil {
 			key := imagePlacementKey{ref: ref, a: matrix[0], b: matrix[1], c: matrix[2], d: matrix[3]}
-			if _, exists := collector[key]; !exists {
-				if len(collector) >= 10000 {
-					return false
-				}
-				collector[key] = struct{}{}
-			}
-			return true
+			collector[key] = struct{}{}
+			return
 		}
 		w := math.Ceil(math.Nextafter(math.Hypot(matrix[0], matrix[1])*float64(dpi)/72, math.Inf(-1)))
 		h := math.Ceil(math.Nextafter(math.Hypot(matrix[2], matrix[3])*float64(dpi)/72, math.Inf(-1)))
-		if math.IsNaN(w) || math.IsNaN(h) || math.IsInf(w, 0) || math.IsInf(h, 0) || w > 1<<30 || h > 1<<30 {
+		if math.IsNaN(w) || math.IsNaN(h) || math.IsInf(w, 0) || math.IsInf(h, 0) || w > float64(math.MaxInt/2) || h > float64(math.MaxInt/2) {
 			localUnsafe[ref] = true
-			return true
+			return
 		}
 		old := sizes[ref]
 		sizes[ref] = image.Pt(max(old.X, max(1, int(w))), max(old.Y, max(1, int(h))))
-		return true
 	}
 	recordImagePlacement := func(stream *Stream, ref Reference, matrix Matrix, collector map[imagePlacementKey]struct{}, localUnsafe map[Reference]bool) error {
-		if !recordPlacement(ref, matrix, collector, localUnsafe) {
-			return errPlacementLimit
-		}
+		recordPlacement(ref, matrix, collector, localUnsafe)
 		var altRefs []Reference
 		cyclic, ok, err := r.walkImageAlternates(ctx, stream, ref, resolveObjectRef, func(altRef Reference) error {
 			altRefs = append(altRefs, altRef)
-			if !recordPlacement(altRef, matrix, collector, localUnsafe) {
-				return errPlacementLimit
-			}
+			recordPlacement(altRef, matrix, collector, localUnsafe)
 			return nil
 		})
 		if err != nil {
@@ -1638,7 +1603,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 		}
 		return nil
 	}
-	applyCachedForm := func(entry *cachedFormImages, parentMatrix Matrix, budget *int, collector map[imagePlacementKey]struct{}, localUnsafe map[Reference]bool) error {
+	applyCachedForm := func(entry *cachedFormImages, parentMatrix Matrix, collector map[imagePlacementKey]struct{}, localUnsafe map[Reference]bool) error {
 		if entry.opaqueError {
 			return errUnsafe
 		}
@@ -1656,24 +1621,17 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 					return err
 				}
 			}
-			*budget--
-			if *budget < 0 {
-				return errUnsafe
-			}
 			combined := parentMatrix.Mul(Matrix{item.a, item.b, item.c, item.d, 0, 0})
-			if !recordPlacement(item.ref, combined, collector, localUnsafe) {
-				return errPlacementLimit
-			}
+			recordPlacement(item.ref, combined, collector, localUnsafe)
 		}
 		return ctx.Err()
 	}
-	var walk func([]byte, Dictionary, Matrix, int, *int, map[imagePlacementKey]struct{}, map[Reference]bool, map[uintptr]Dictionary) error
-	walkPatterns := func(resources Dictionary, initialMatrix Matrix, depth int, budget *int, collector map[imagePlacementKey]struct{}, localUnsafe map[Reference]bool, type3Seen map[uintptr]Dictionary) error {
+	activePatStreams := make(map[*Stream]bool)
+	activeFormStreams := make(map[*Stream]bool)
+	var walk func([]byte, Dictionary, Matrix, map[imagePlacementKey]struct{}, map[Reference]bool, map[uintptr]Dictionary) error
+	walkPatterns := func(resources Dictionary, initialMatrix Matrix, collector map[imagePlacementKey]struct{}, localUnsafe map[Reference]bool, type3Seen map[uintptr]Dictionary) error {
 		if resources == nil || resources["Pattern"] == nil {
 			return nil
-		}
-		if depth > 32 {
-			return errUnsafe
 		}
 		val, err := r.Resolve(resources["Pattern"])
 		if err != nil {
@@ -1690,10 +1648,6 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if *budget <= 0 {
-				return errUnsafe
-			}
-			*budget--
 			if patRef, ok := entry.(Reference); ok && patRef.Number > 0 {
 				if active := patternActive[patRef]; active != 0 {
 					if active == 2 {
@@ -1702,7 +1656,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 					continue
 				}
 				if cachedEntry, ok := patternCache[patRef]; ok {
-					if err := applyCachedForm(cachedEntry, initialMatrix, budget, collector, localUnsafe); err != nil {
+					if err := applyCachedForm(cachedEntry, initialMatrix, collector, localUnsafe); err != nil {
 						return err
 					}
 					continue
@@ -1723,7 +1677,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 					continue
 				}
 				if cachedEntry, ok := patternCache[ref]; ok {
-					if err := applyCachedForm(cachedEntry, initialMatrix, budget, collector, localUnsafe); err != nil {
+					if err := applyCachedForm(cachedEntry, initialMatrix, collector, localUnsafe); err != nil {
 						return err
 					}
 					continue
@@ -1731,6 +1685,9 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 			}
 			patStream, ok := obj.(*Stream)
 			if !ok {
+				continue
+			}
+			if activePatStreams[patStream] {
 				continue
 			}
 			kind, err := r.Resolve(patStream.Dictionary["PatternType"])
@@ -1782,7 +1739,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 				if matrixErr {
 					subUnsafe := make(map[Reference]bool)
 					cachedEntry := &cachedFormImages{}
-					ok, markErr := markResourcesUnsafe(patRes, subUnsafe, map[Reference]bool{ref: true}, 0)
+					ok, markErr := markResourcesUnsafe(patRes, subUnsafe, map[Reference]bool{ref: true}, nil)
 					if markErr != nil {
 						return markErr
 					}
@@ -1792,20 +1749,21 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 						cachedEntry.unsafe = slices.Collect(maps.Keys(subUnsafe))
 					}
 					patternCache[ref] = cachedEntry
-					if err := applyCachedForm(cachedEntry, initialMatrix, budget, collector, localUnsafe); err != nil {
+					if err := applyCachedForm(cachedEntry, initialMatrix, collector, localUnsafe); err != nil {
 						return err
 					}
 					continue
 				}
 				patternActive[ref] = 2
-				patternBudget := 100000
+				activePatStreams[patStream] = true
 				subCollector := make(map[imagePlacementKey]struct{})
 				subUnsafe := make(map[Reference]bool)
-				content, decodeErr := r.optimizationContentData(ctx, patStream, optimizationBufferLimit)
+				content, decodeErr := r.optimizationContentData(ctx, patStream)
 				walkErr := decodeErr
 				if walkErr == nil {
-					walkErr = walk(content, patRes, patMatrix, depth+1, &patternBudget, subCollector, subUnsafe, make(map[uintptr]Dictionary))
+					walkErr = walk(content, patRes, patMatrix, subCollector, subUnsafe, make(map[uintptr]Dictionary))
 				}
+				delete(activePatStreams, patStream)
 				delete(patternActive, ref)
 				if isFatalOptimizationReadError(ctx, walkErr) || errors.Is(walkErr, errUnsafe) {
 					return walkErr
@@ -1813,7 +1771,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 				var cachedEntry *cachedFormImages
 				if walkErr != nil {
 					cachedEntry = &cachedFormImages{}
-					ok, markErr := markResourcesUnsafe(patRes, subUnsafe, map[Reference]bool{ref: true}, 0)
+					ok, markErr := markResourcesUnsafe(patRes, subUnsafe, map[Reference]bool{ref: true}, nil)
 					if markErr != nil {
 						return markErr
 					}
@@ -1829,13 +1787,13 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 					}
 				}
 				patternCache[ref] = cachedEntry
-				if err := applyCachedForm(cachedEntry, initialMatrix, budget, collector, localUnsafe); err != nil {
+				if err := applyCachedForm(cachedEntry, initialMatrix, collector, localUnsafe); err != nil {
 					return err
 				}
 				continue
 			}
 			if matrixErr {
-				ok, markErr := markResourcesUnsafe(patRes, localUnsafe, map[Reference]bool{ref: true}, 0)
+				ok, markErr := markResourcesUnsafe(patRes, localUnsafe, map[Reference]bool{ref: true}, nil)
 				if markErr != nil {
 					return markErr
 				}
@@ -1847,11 +1805,13 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 			if ref.Number > 0 {
 				patternActive[ref] = 1
 			}
-			content, decodeErr := r.optimizationContentData(ctx, patStream, optimizationBufferLimit)
+			activePatStreams[patStream] = true
+			content, decodeErr := r.optimizationContentData(ctx, patStream)
 			walkErr := decodeErr
 			if walkErr == nil {
-				walkErr = walk(content, patRes, initialMatrix.Mul(patMatrix), depth+1, budget, collector, localUnsafe, type3Seen)
+				walkErr = walk(content, patRes, initialMatrix.Mul(patMatrix), collector, localUnsafe, type3Seen)
 			}
+			delete(activePatStreams, patStream)
 			if ref.Number > 0 {
 				delete(patternActive, ref)
 			}
@@ -1859,10 +1819,10 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 				return walkErr
 			}
 			if walkErr != nil {
-				if errors.Is(walkErr, errUnsafe) || errors.Is(walkErr, errPlacementLimit) {
+				if errors.Is(walkErr, errUnsafe) {
 					return walkErr
 				}
-				ok, markErr := markResourcesUnsafe(patRes, localUnsafe, map[Reference]bool{ref: true}, 0)
+				ok, markErr := markResourcesUnsafe(patRes, localUnsafe, map[Reference]bool{ref: true}, nil)
 				if markErr != nil {
 					return markErr
 				}
@@ -1873,18 +1833,12 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 		}
 		return ctx.Err()
 	}
-	walk = func(data []byte, resources Dictionary, matrix Matrix, depth int, budget *int, collector map[imagePlacementKey]struct{}, localUnsafe map[Reference]bool, type3Seen map[uintptr]Dictionary) error {
-		if depth > 32 {
-			return errUnsafe
-		}
+	walk = func(data []byte, resources Dictionary, matrix Matrix, collector map[imagePlacementKey]struct{}, localUnsafe map[Reference]bool, type3Seen map[uintptr]Dictionary) error {
 		initialMatrix := matrix
 		var stack []Matrix
 		err := walkOperationsBorrowed(ctx, data, func(op Operation) error {
 			switch op.Operator {
 			case "q":
-				if len(stack) >= 100000 {
-					return fmt.Errorf("image placement state limit exceeded")
-				}
 				stack = append(stack, matrix)
 			case "Q":
 				if len(stack) == 0 {
@@ -1904,10 +1858,6 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 					}
 				}
 			case "Do":
-				*budget--
-				if *budget < 0 {
-					return fmt.Errorf("image placement operation limit exceeded")
-				}
 				if len(op.Operands) != 1 {
 					return fmt.Errorf("invalid image placement")
 				}
@@ -1966,9 +1916,9 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 					}
 					if resValue != nil && ref.Number > 0 {
 						if entry, ok := formCache[ref]; ok {
-							return applyCachedForm(entry, matrix, budget, collector, localUnsafe)
+							return applyCachedForm(entry, matrix, collector, localUnsafe)
 						}
-						if formActive[ref] {
+						if formActive[ref] || activeFormStreams[stream] {
 							return fmt.Errorf("cyclic image form reference")
 						}
 						childResources, ok := resValue.(Dictionary)
@@ -1977,14 +1927,15 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 							return fmt.Errorf("invalid image form resources")
 						}
 						formActive[ref] = true
-						formBudget := 100000
+						activeFormStreams[stream] = true
 						subCollector := make(map[imagePlacementKey]struct{})
 						subUnsafe := make(map[Reference]bool)
-						content, decodeErr := r.optimizationContentData(ctx, stream, optimizationBufferLimit)
+						content, decodeErr := r.optimizationContentData(ctx, stream)
 						walkErr := decodeErr
 						if walkErr == nil {
-							walkErr = walk(content, childResources, formMatrix, depth+1, &formBudget, subCollector, subUnsafe, make(map[uintptr]Dictionary))
+							walkErr = walk(content, childResources, formMatrix, subCollector, subUnsafe, make(map[uintptr]Dictionary))
 						}
+						delete(activeFormStreams, stream)
 						delete(formActive, ref)
 						if isFatalOptimizationReadError(ctx, walkErr) || errors.Is(walkErr, errUnsafe) {
 							return walkErr
@@ -1992,7 +1943,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 						var entry *cachedFormImages
 						if walkErr != nil {
 							entry = &cachedFormImages{}
-							ok, markErr := markResourcesUnsafe(childResources, subUnsafe, map[Reference]bool{ref: true}, 0)
+							ok, markErr := markResourcesUnsafe(childResources, subUnsafe, map[Reference]bool{ref: true}, nil)
 							if markErr != nil {
 								return markErr
 							}
@@ -2008,7 +1959,10 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 							}
 						}
 						formCache[ref] = entry
-						return applyCachedForm(entry, matrix, budget, collector, localUnsafe)
+						return applyCachedForm(entry, matrix, collector, localUnsafe)
+					}
+					if (ref.Number > 0 && formActive[ref]) || activeFormStreams[stream] {
+						return fmt.Errorf("cyclic image form reference")
 					}
 					childResources := resources
 					if resValue != nil {
@@ -2018,12 +1972,18 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 						}
 						childResources = dict
 					}
+					if ref.Number > 0 {
+						formActive[ref] = true
+						defer delete(formActive, ref)
+					}
+					activeFormStreams[stream] = true
+					defer delete(activeFormStreams, stream)
 					child := matrix.Mul(formMatrix)
-					content, err := r.optimizationContentData(ctx, stream, optimizationBufferLimit)
+					content, err := r.optimizationContentData(ctx, stream)
 					if err != nil {
 						return err
 					}
-					return walk(content, childResources, child, depth+1, budget, collector, localUnsafe, type3Seen)
+					return walk(content, childResources, child, collector, localUnsafe, type3Seen)
 				}
 			}
 			return nil
@@ -2031,10 +1991,10 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 		if err != nil {
 			return err
 		}
-		if err := markType3Fonts(resources, localUnsafe, type3Seen, budget); err != nil {
+		if err := markType3Fonts(resources, localUnsafe, type3Seen); err != nil {
 			return err
 		}
-		return walkPatterns(resources, initialMatrix, depth, budget, collector, localUnsafe, type3Seen)
+		return walkPatterns(resources, initialMatrix, collector, localUnsafe, type3Seen)
 	}
 	walkAnnotationStream := func(page *Page, unit float64, rect Rectangle, rectValid bool, apStream *Stream) error {
 		apRes, err := resolveFormResources(apStream, page.Resources)
@@ -2045,7 +2005,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 			if isFatalOptimizationReadError(ctx, cause) {
 				return cause
 			}
-			ok, markErr := markResourcesUnsafe(apRes, unsafe, map[Reference]bool{}, 0)
+			ok, markErr := markResourcesUnsafe(apRes, unsafe, map[Reference]bool{}, nil)
 			if markErr != nil {
 				return markErr
 			}
@@ -2087,12 +2047,11 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 		scaleX := (rect.XMax - rect.XMin) / (maxX - minX)
 		scaleY := (rect.YMax - rect.YMin) / (maxY - minY)
 		apMatrix := Matrix{unit * scaleX, 0, 0, unit * scaleY, 0, 0}.Mul(formMatrix)
-		content, err := r.optimizationContentData(ctx, apStream, optimizationBufferLimit)
+		content, err := r.optimizationContentData(ctx, apStream)
 		if err != nil {
 			return failSafe(err)
 		}
-		apBudget := 100000
-		if err := walk(content, apRes, apMatrix, 0, &apBudget, nil, unsafe, make(map[uintptr]Dictionary)); err != nil {
+		if err := walk(content, apRes, apMatrix, nil, unsafe, make(map[uintptr]Dictionary)); err != nil {
 			if isFatalOptimizationReadError(ctx, err) {
 				return err
 			}
@@ -2155,7 +2114,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 				if err != nil {
 					return err
 				}
-				ok, markErr := markResourcesUnsafe(res, unsafe, map[Reference]bool{ref: true}, 0)
+				ok, markErr := markResourcesUnsafe(res, unsafe, map[Reference]bool{ref: true}, nil)
 				if markErr != nil {
 					return markErr
 				}
@@ -2200,7 +2159,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 				if clipRes == nil {
 					return errUnsafe
 				}
-				ok, markErr := markResourcesUnsafe(clipRes, unsafe, map[Reference]bool{ref: true}, 0)
+				ok, markErr := markResourcesUnsafe(clipRes, unsafe, map[Reference]bool{ref: true}, nil)
 				if markErr != nil {
 					return markErr
 				}
@@ -2367,7 +2326,7 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 				}
 			}
 			if annotDict["A"] != nil {
-				if err := mediaWalker.walkAction(annotDict["A"], page.Resources, map[Reference]bool{}, 0); err != nil {
+				if err := mediaWalker.walkAction(annotDict["A"], page.Resources, map[Reference]bool{}, nil); err != nil {
 					return err
 				}
 			}
@@ -2387,11 +2346,11 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 			return err
 		}
 		var content bytes.Buffer
-		if _, err := page.WriteContent(ctx, &optimizationBuffer{buffer: &content, limit: optimizationBufferLimit}); err != nil {
+		if _, err := page.WriteContent(ctx, &content); err != nil {
 			if isFatalOptimizationReadError(ctx, err) {
 				return err
 			}
-			ok, markErr := markResourcesUnsafe(page.Resources, unsafe, map[Reference]bool{}, 0)
+			ok, markErr := markResourcesUnsafe(page.Resources, unsafe, map[Reference]bool{}, nil)
 			if markErr != nil {
 				return markErr
 			}
@@ -2400,15 +2359,14 @@ func (r *Reader) imageOutputSizes(ctx context.Context, dpi int) (map[Reference]i
 			}
 			return nil
 		}
-		pageBudget := 100000
-		if err := walk(content.Bytes(), page.Resources, Matrix{unit, 0, 0, unit, 0, 0}, 0, &pageBudget, nil, unsafe, make(map[uintptr]Dictionary)); err != nil {
+		if err := walk(content.Bytes(), page.Resources, Matrix{unit, 0, 0, unit, 0, 0}, nil, unsafe, make(map[uintptr]Dictionary)); err != nil {
 			if isFatalOptimizationReadError(ctx, err) {
 				return err
 			}
 			if errors.Is(err, errUnsafe) {
 				return errUnsafe
 			}
-			ok, markErr := markResourcesUnsafe(page.Resources, unsafe, map[Reference]bool{}, 0)
+			ok, markErr := markResourcesUnsafe(page.Resources, unsafe, map[Reference]bool{}, nil)
 			if markErr != nil {
 				return markErr
 			}
@@ -2462,9 +2420,17 @@ func (r *Reader) resolveAnnotationPageResources(ctx context.Context, anObj Objec
 		return nil, ctx.Err()
 	}
 	nodeObj := anDict["P"]
-	for step := 0; step < 32 && nodeObj != nil; step++ {
+	seenRefs := make(map[Reference]bool)
+	seenDicts := make(map[uintptr]bool)
+	for nodeObj != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if ref, ok := nodeObj.(Reference); ok {
+			if seenRefs[ref] {
+				break
+			}
+			seenRefs[ref] = true
 		}
 		pVal, pErr := r.Resolve(nodeObj)
 		if pErr != nil {
@@ -2479,6 +2445,12 @@ func (r *Reader) resolveAnnotationPageResources(ctx context.Context, anObj Objec
 		pDict, ok := pVal.(Dictionary)
 		if !ok {
 			break
+		}
+		if ptr := dictPointer(pDict); ptr != 0 {
+			if seenDicts[ptr] {
+				break
+			}
+			seenDicts[ptr] = true
 		}
 		if pDict["Resources"] != nil {
 			if err := ctx.Err(); err != nil {
@@ -2509,9 +2481,10 @@ func (r *Reader) resolveAnnotationPageResources(ctx context.Context, anObj Objec
 // 返回: map[Reference]Dictionary 图像到默认颜色空间资源的映射, map[Reference]bool 存在默认颜色空间冲突的图像集合, error 取消或致命读取错误
 func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Reference, metadata map[Reference]Object, aliases map[Reference]Reference) (map[Reference]Dictionary, map[Reference]bool, error) {
 	hasDefault := false
-	var scanDict func(Object, int)
-	scanDict = func(value Object, depth int) {
-		if hasDefault || depth > 32 {
+	var scanActive map[objectHashNode]struct{}
+	var scanDict func(Object)
+	scanDict = func(value Object) {
+		if hasDefault {
 			return
 		}
 		switch v := value.(type) {
@@ -2520,15 +2493,37 @@ func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Referenc
 				hasDefault = true
 				return
 			}
+			if ptr := dictPointer(v); ptr != 0 {
+				key := objectHashNode{kind: 2, ptr: ptr}
+				if _, exists := scanActive[key]; exists {
+					return
+				}
+				if scanActive == nil {
+					scanActive = make(map[objectHashNode]struct{}, 8)
+				}
+				scanActive[key] = struct{}{}
+				defer delete(scanActive, key)
+			}
 			for _, item := range v {
-				scanDict(item, depth+1)
+				scanDict(item)
 				if hasDefault {
 					return
 				}
 			}
 		case Array:
+			if len(v) > 0 {
+				key := objectHashNode{kind: 1, ptr: reflect.ValueOf(v).Pointer(), n: len(v)}
+				if _, exists := scanActive[key]; exists {
+					return
+				}
+				if scanActive == nil {
+					scanActive = make(map[objectHashNode]struct{}, 8)
+				}
+				scanActive[key] = struct{}{}
+				defer delete(scanActive, key)
+			}
 			for _, item := range v {
-				scanDict(item, depth+1)
+				scanDict(item)
 				if hasDefault {
 					return
 				}
@@ -2539,7 +2534,7 @@ func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Referenc
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		scanDict(metadata[ref], 0)
+		scanDict(metadata[ref])
 		if hasDefault {
 			break
 		}
@@ -2593,7 +2588,7 @@ func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Referenc
 			result[ref] = defs
 			return
 		}
-		if !pdfObjectsEqual(prev, defs, 0) {
+		if !pdfObjectsEqual(prev, defs) {
 			conflict[ref] = true
 			delete(result, ref)
 		}
@@ -2605,7 +2600,8 @@ func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Referenc
 	visitedOwn := make(map[Reference]bool)
 	visitedInherited := make(map[colorResVisitKey]Dictionary)
 	active := make(map[Reference]bool)
-	budget := 100000
+	activeStreams := make(map[*Stream]bool)
+	activeRes := make(map[uintptr]bool)
 	overflow := false
 	recordImage := func(stream *Stream, ref Reference, defs Dictionary) {
 		record(ref, defs)
@@ -2621,10 +2617,13 @@ func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Referenc
 			overflow = true
 		}
 	}
-	var walkRes func(Dictionary, int)
-	walkStreamRes := func(stream *Stream, ref Reference, inheritedRes Dictionary, nextDepth int) {
+	var walkRes func(Dictionary)
+	walkStreamRes := func(stream *Stream, ref Reference, inheritedRes Dictionary) {
 		if canonical, aliased := aliases[ref]; aliased {
 			ref = canonical
+		}
+		if activeStreams[stream] {
+			return
 		}
 		childRes := inheritedRes
 		hasOwnRes := false
@@ -2647,7 +2646,9 @@ func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Referenc
 				}
 				visitedOwn[ref] = true
 			}
-			walkRes(childRes, nextDepth)
+			activeStreams[stream] = true
+			walkRes(childRes)
+			delete(activeStreams, stream)
 			return
 		}
 		if ref.Number > 0 {
@@ -2658,30 +2659,26 @@ func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Referenc
 			if _, seen := visitedInherited[key]; seen {
 				return
 			}
-			if len(visitedInherited) >= 65536 {
-				overflow = true
-				return
-			}
 			visitedInherited[key] = inheritedRes
 			active[ref] = true
 		}
-		walkRes(childRes, nextDepth)
+		activeStreams[stream] = true
+		walkRes(childRes)
+		delete(activeStreams, stream)
 		if ref.Number > 0 {
 			delete(active, ref)
 		}
 	}
-	walkRes = func(res Dictionary, depth int) {
+	walkRes = func(res Dictionary) {
 		if res == nil || overflow || fatalErr != nil || ctx.Err() != nil {
 			return
 		}
-		if depth > 32 {
-			overflow = true
-			return
-		}
-		budget--
-		if budget < 0 {
-			overflow = true
-			return
+		if ptr := dictPointer(res); ptr != 0 {
+			if activeRes[ptr] {
+				return
+			}
+			activeRes[ptr] = true
+			defer delete(activeRes, ptr)
 		}
 		defs := extractDefaults(res)
 		if fatalErr != nil {
@@ -2723,7 +2720,7 @@ func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Referenc
 					case Name("Image"):
 						recordImage(stream, ref, defs)
 					case Name("Form"):
-						walkStreamRes(stream, ref, res, depth+1)
+						walkStreamRes(stream, ref, res)
 					}
 				}
 			}
@@ -2752,7 +2749,7 @@ func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Referenc
 					if !ok {
 						continue
 					}
-					walkStreamRes(stream, ref, res, depth+1)
+					walkStreamRes(stream, ref, res)
 				}
 			}
 		}
@@ -2812,7 +2809,7 @@ func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Referenc
 						continue
 					}
 					if rDict, ok := rVal.(Dictionary); ok {
-						walkRes(rDict, depth+1)
+						walkRes(rDict)
 					}
 				}
 			}
@@ -2831,7 +2828,7 @@ func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Referenc
 				apRes = rDict
 			}
 		}
-		walkRes(apRes, 0)
+		walkRes(apRes)
 	}
 	walkMediaStream := func(stream *Stream, ref Reference, pageRes Dictionary) error {
 		sub, err := r.Resolve(stream.Dictionary["Subtype"])
@@ -2850,7 +2847,7 @@ func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Referenc
 			recordImage(stream, ref, defs)
 			return fatalErr
 		case Name("Form"):
-			walkStreamRes(stream, ref, pageRes, 0)
+			walkStreamRes(stream, ref, pageRes)
 			return fatalErr
 		}
 		return nil
@@ -2881,7 +2878,7 @@ func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Referenc
 	err := r.WalkPages(ctx, func(_ int, page *Page) error {
 		defer r.cache.prune(cached)
 		defer clear(visitedInherited)
-		walkRes(page.Resources, 0)
+		walkRes(page.Resources)
 		if fatalErr != nil {
 			return fatalErr
 		}
@@ -2977,7 +2974,7 @@ func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Referenc
 						}
 					}
 					if annotDict["A"] != nil {
-						if err := mediaWalker.walkAction(annotDict["A"], page.Resources, map[Reference]bool{}, 0); err != nil {
+						if err := mediaWalker.walkAction(annotDict["A"], page.Resources, map[Reference]bool{}, nil); err != nil {
 							return err
 						}
 					}
@@ -3030,7 +3027,7 @@ func (r *Reader) imageDefaultColorResources(ctx context.Context, refs []Referenc
 // 入参: ctx 取消上下文, orig 原始流, baseline 体积比较基准流, w 宽度, h 高度, space 源颜色空间, targetSpace 目标设备颜色空间, options 压缩配置, size 像素需求, colorResources 可选默认颜色空间资源, ignoreSMask 是否忽略外部软遮罩, sourceJPEG 原流是否为JPEG编码
 // 返回: *Stream 更小的候选流或空值, error 取消或编码错误
 func (r *Reader) optimizePDFDecodedImage(ctx context.Context, orig, baseline *Stream, w, h Integer, space Object, targetSpace Name, options CompressionOptions, size image.Point, colorResources Dictionary, ignoreSMask, sourceJPEG bool) (*Stream, error) {
-	if !pixelsWithinBudget(int64(w), int64(h), optimizationBufferLimit/8) {
+	if w <= 0 || h <= 0 {
 		return nil, ctx.Err()
 	}
 	if lossyColorConflict(space, targetSpace, colorResources) {
@@ -3052,7 +3049,7 @@ func (r *Reader) optimizePDFDecodedImage(ctx context.Context, orig, baseline *St
 		return nil, err
 	}
 	b := resized.Bounds()
-	if !pixelsWithinBudget(int64(b.Dx()), int64(b.Dy()), optimizationBufferLimit/4) {
+	if b.Dx() <= 0 || b.Dy() <= 0 {
 		return nil, ctx.Err()
 	}
 	wantGray := targetSpace == Name("DeviceGray")
@@ -3135,7 +3132,7 @@ func (r *Reader) optimizePDFDCTImage(ctx context.Context, orig *Stream, dict, dc
 					return losslessResult, ctx.Err()
 				}
 			}
-			if !pixelsWithinBudget(int64(config.Width), int64(config.Height), optimizationBufferLimit/4) {
+			if config.Width <= 0 || config.Height <= 0 {
 				return losslessResult, ctx.Err()
 			}
 			jpegSurf, err := gfxgo.DecodeJPEGToSurfacePooledContext(ctx, bestData, gfxgo.JPEGDecodeOptions{Workers: r.decodeWorkers})
@@ -3165,7 +3162,7 @@ func (r *Reader) optimizePDFDCTImage(ctx context.Context, orig *Stream, dict, dc
 		if invertedCMYK || r.isIdentityDecode(dict["Decode"], 4) {
 			if source, err := r.ReadImage(orig); err == nil {
 				jpegData, frame, transform, tagged, err := source.jpegReadTransformContext(ctx, bestData, dctParams)
-				if err == nil && frame.components == 4 && pixelsWithinBudget(int64(frame.width), int64(frame.height), optimizationBufferLimit/4) {
+				if err == nil && frame.components == 4 && frame.width > 0 && frame.height > 0 {
 					ct := gfxgo.JPEGColorTransformAuto
 					if !tagged {
 						if transform {
@@ -3240,7 +3237,7 @@ func (r *Reader) optimizePDFPixelImage(ctx context.Context, orig *Stream, dict D
 	}
 	w, _ := dict["Width"].(Integer)
 	h, _ := dict["Height"].(Integer)
-	if w <= 0 || h <= 0 || w > 1<<20 || h > 1<<20 {
+	if w <= 0 || h <= 0 || w > Integer(math.MaxInt) || h > Integer(math.MaxInt) {
 		return nil, ctx.Err()
 	}
 	hasDefaultOverride := space == Name("DeviceRGB") && colorResources["DefaultRGB"] != nil || space == Name("DeviceGray") && colorResources["DefaultGray"] != nil || space == Name("DeviceCMYK") && colorResources["DefaultCMYK"] != nil
@@ -3248,11 +3245,8 @@ func (r *Reader) optimizePDFPixelImage(ctx context.Context, orig *Stream, dict D
 	if space == Name("DeviceGray") {
 		channels = 1
 	}
-	limit := optimizationBufferLimit
-	if maxBytes, _ := effectiveStreamLimits(r, orig); maxBytes > 0 && maxBytes < int64(limit) {
-		limit = int(maxBytes)
-	}
-	if !hasDefaultOverride && dict["BitsPerComponent"] == Integer(8) && (space == Name("DeviceRGB") || space == Name("DeviceGray")) && r.isIdentityDecode(dict["Decode"], channels) && (len(filters) == 0 || len(filters) == 1 && filters[0] == Name("FlateDecode")) && pixelsWithinBudget(int64(w), int64(h), optimizationBufferLimit/4) && pixelsWithinBudget(int64(w), int64(h), int64(limit)/int64(channels)) {
+	_, expectedPixels, sizeErr := imageBufferSize(int(w), int(h), channels)
+	if !hasDefaultOverride && dict["BitsPerComponent"] == Integer(8) && (space == Name("DeviceRGB") || space == Name("DeviceGray")) && r.isIdentityDecode(dict["Decode"], channels) && (len(filters) == 0 || len(filters) == 1 && filters[0] == Name("FlateDecode")) && sizeErr == nil {
 		pixels := orig.Data
 		var decodeErr error
 		if len(filters) == 1 {
@@ -3260,7 +3254,7 @@ func (r *Reader) optimizePDFPixelImage(ctx context.Context, orig *Stream, dict D
 			input, openErr := acquireZlibReader(br)
 			decodeErr = openErr
 			if decodeErr == nil {
-				pixels, decodeErr = readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1), estimateFlateCapacityHint(len(orig.Data), int64(limit), int64(w)*int64(h)*int64(channels)))
+				pixels, decodeErr = readAllEstimated(&contextInput{ctx: ctx, reader: input}, estimateFlateCapacityHint(len(orig.Data), int64(expectedPixels)))
 				closeErr := input.Close()
 				releaseZlibReader(input)
 				if decodeErr == nil {
@@ -3268,12 +3262,12 @@ func (r *Reader) optimizePDFPixelImage(ctx context.Context, orig *Stream, dict D
 				}
 			}
 			releaseBytesReader(br)
-			if decodeErr == nil && len(pixels) <= limit {
+			if decodeErr == nil {
 				pdict, _ := params[0].(Dictionary)
 				pixels, decodeErr = restorePredictorContext(ctx, pixels, pdict)
 			}
 		}
-		if decodeErr == nil && len(pixels) <= limit && int64(len(pixels)) == int64(w)*int64(h)*int64(channels) {
+		if decodeErr == nil && len(pixels) == expectedPixels {
 			var img image.Image
 			if channels == 1 {
 				img = &image.Gray{Pix: pixels, Stride: int(w), Rect: image.Rect(0, 0, int(w), int(h))}
@@ -3424,7 +3418,7 @@ func (r *Reader) optimizeStreamWithOwnedSMaskWithJBIG2(ctx context.Context, main
 		if err != nil {
 			return nil, nil, false, err
 		}
-		if !pixelsWithinBudget(int64(mw), int64(mh), optimizationBufferLimit/8) || mainDict["Mask"] != nil || mainDict["ImageMask"] == Boolean(true) {
+		if mw <= 0 || mh <= 0 || mainDict["Mask"] != nil || mainDict["ImageMask"] == Boolean(true) {
 			return finish(baseMain, baseSMask, false)
 		}
 		source, err := r.readOptimizationImage(mainStream, colorResources)
@@ -3446,7 +3440,7 @@ func (r *Reader) optimizeStreamWithOwnedSMaskWithJBIG2(ctx context.Context, main
 			}
 		}
 		b := decoded.Bounds()
-		if !pixelsWithinBudget(int64(b.Dx()), int64(b.Dy()), optimizationBufferLimit/8) {
+		if b.Dx() <= 0 || b.Dy() <= 0 {
 			return finish(baseMain, baseSMask, false)
 		}
 		rgbImg := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
@@ -3501,7 +3495,7 @@ func (r *Reader) optimizeStreamWithOwnedSMaskWithJBIG2(ctx context.Context, main
 		}
 		return finish(baseMain, baseSMask, false)
 	}
-	if downscale && pixelsWithinBudget(int64(sw), int64(sh), optimizationBufferLimit/4) {
+	if downscale && sw > 0 && sh > 0 {
 		scaledMain, err := r.optimizeStreamSizeWithJBIG2(ctx, mainStream, options, size, colorResources, true, allowJBIG2)
 		if err != nil {
 			return nil, nil, false, err
@@ -3531,10 +3525,9 @@ func (r *Reader) optimizeStreamWithOwnedSMaskWithJBIG2(ctx context.Context, main
 					delete(smaskBase.Dictionary, "DecodeParms")
 					scaledSMask, err := r.encodeLosslessPixels(ctx, &smaskBase, smaskStream, resizedMask, 1)
 					if err != nil {
-						if !errors.Is(err, io.ErrShortBuffer) {
-							return nil, nil, false, err
-						}
-					} else if pdfStreamByteSize(ctx, scaledMain)+pdfStreamByteSize(ctx, scaledSMask) < pdfStreamByteSize(ctx, mainStream)+pdfStreamByteSize(ctx, baseSMask) {
+						return nil, nil, false, err
+					}
+					if pdfStreamByteSize(ctx, scaledMain)+pdfStreamByteSize(ctx, scaledSMask) < pdfStreamByteSize(ctx, mainStream)+pdfStreamByteSize(ctx, baseSMask) {
 						return finish(scaledMain, scaledSMask, false)
 					}
 				}
@@ -3549,10 +3542,10 @@ func (r *Reader) optimizeStreamWithOwnedSMaskWithJBIG2(ctx context.Context, main
 }
 
 // walkMediaClip 递归展开媒体片段字典链并回调底层流对象
-// 入参: clipObj 媒体片段或流对象, pageRes 宿主页面资源, visited 已访问引用集合, depth 递归深度
+// 入参: clipObj 媒体片段或流对象, pageRes 宿主页面资源, visited 已访问引用集合, visitedDicts 已访问直接字典集合
 // 返回: error 回调、致命读取或取消错误
-func (w mediaActionWalker) walkMediaClip(clipObj Object, pageRes Dictionary, visited map[Reference]bool, depth int) error {
-	if clipObj == nil || depth > 32 {
+func (w mediaActionWalker) walkMediaClip(clipObj Object, pageRes Dictionary, visited map[Reference]bool, visitedDicts map[uintptr]bool) error {
+	if clipObj == nil {
 		return nil
 	}
 	if err := w.ctx.Err(); err != nil {
@@ -3578,16 +3571,25 @@ func (w mediaActionWalker) walkMediaClip(clipObj Object, pageRes Dictionary, vis
 	case *Stream:
 		return w.onStream(v, ref, pageRes)
 	case Dictionary:
-		return w.walkMediaClip(v["D"], pageRes, visited, depth+1)
+		if ptr := dictPointer(v); ptr != 0 {
+			if visitedDicts == nil {
+				visitedDicts = make(map[uintptr]bool, 4)
+			}
+			if visitedDicts[ptr] {
+				return nil
+			}
+			visitedDicts[ptr] = true
+		}
+		return w.walkMediaClip(v["D"], pageRes, visited, visitedDicts)
 	}
 	return nil
 }
 
 // walkRendition 递归展开渲染方案及其子渲染数组，遍历关联媒体片段
-// 入参: rendObj 渲染对象, pageRes 宿主页面资源, visited 已访问引用集合, depth 递归深度
+// 入参: rendObj 渲染对象, pageRes 宿主页面资源, visited 已访问引用集合, visitedDicts 已访问直接字典集合
 // 返回: error 回调、致命读取或取消错误
-func (w mediaActionWalker) walkRendition(rendObj Object, pageRes Dictionary, visited map[Reference]bool, depth int) error {
-	if rendObj == nil || depth > 32 {
+func (w mediaActionWalker) walkRendition(rendObj Object, pageRes Dictionary, visited map[Reference]bool, visitedDicts map[uintptr]bool) error {
+	if rendObj == nil {
 		return nil
 	}
 	if err := w.ctx.Err(); err != nil {
@@ -3610,7 +3612,16 @@ func (w mediaActionWalker) walkRendition(rendObj Object, pageRes Dictionary, vis
 	if !ok {
 		return nil
 	}
-	if err := w.walkMediaClip(dict["C"], pageRes, nil, 0); err != nil {
+	if ptr := dictPointer(dict); ptr != 0 {
+		if visitedDicts == nil {
+			visitedDicts = make(map[uintptr]bool, 4)
+		}
+		if visitedDicts[ptr] {
+			return nil
+		}
+		visitedDicts[ptr] = true
+	}
+	if err := w.walkMediaClip(dict["C"], pageRes, nil, nil); err != nil {
 		return err
 	}
 	if dict["R"] != nil {
@@ -3623,7 +3634,7 @@ func (w mediaActionWalker) walkRendition(rendObj Object, pageRes Dictionary, vis
 		}
 		if arr, ok := arrVal.(Array); ok {
 			for _, item := range arr {
-				if err := w.walkRendition(item, pageRes, visited, depth+1); err != nil {
+				if err := w.walkRendition(item, pageRes, visited, visitedDicts); err != nil {
 					return err
 				}
 			}
@@ -3633,10 +3644,10 @@ func (w mediaActionWalker) walkRendition(rendObj Object, pageRes Dictionary, vis
 }
 
 // walkAction 遍历动作及Next链，提取Rendition动作关联的媒体片段并回溯注解页面资源
-// 入参: actionObj 动作对象或数组, pageRes 宿主页面资源, visited 已访问引用集合, depth 递归深度
+// 入参: actionObj 动作对象或数组, pageRes 宿主页面资源, visited 已访问引用集合, visitedObjs 已访问直接对象集合
 // 返回: error 回调、致命读取或取消错误
-func (w mediaActionWalker) walkAction(actionObj Object, pageRes Dictionary, visited map[Reference]bool, depth int) error {
-	if actionObj == nil || depth > 32 {
+func (w mediaActionWalker) walkAction(actionObj Object, pageRes Dictionary, visited map[Reference]bool, visitedObjs map[objectHashNode]struct{}) error {
+	if actionObj == nil {
 		return nil
 	}
 	if err := w.ctx.Err(); err != nil {
@@ -3657,12 +3668,32 @@ func (w mediaActionWalker) walkAction(actionObj Object, pageRes Dictionary, visi
 	}
 	switch v := obj.(type) {
 	case Array:
+		if len(v) > 0 {
+			key := objectHashNode{kind: 1, ptr: reflect.ValueOf(v).Pointer(), n: len(v)}
+			if _, exists := visitedObjs[key]; exists {
+				return nil
+			}
+			if visitedObjs == nil {
+				visitedObjs = make(map[objectHashNode]struct{}, 4)
+			}
+			visitedObjs[key] = struct{}{}
+		}
 		for _, item := range v {
-			if err := w.walkAction(item, pageRes, visited, depth+1); err != nil {
+			if err := w.walkAction(item, pageRes, visited, visitedObjs); err != nil {
 				return err
 			}
 		}
 	case Dictionary:
+		if ptr := dictPointer(v); ptr != 0 {
+			key := objectHashNode{kind: 2, ptr: ptr}
+			if _, exists := visitedObjs[key]; exists {
+				return nil
+			}
+			if visitedObjs == nil {
+				visitedObjs = make(map[objectHashNode]struct{}, 4)
+			}
+			visitedObjs[key] = struct{}{}
+		}
 		s, err := w.reader.Resolve(v["S"])
 		if err != nil {
 			if isFatalOptimizationReadError(w.ctx, err) {
@@ -3679,12 +3710,12 @@ func (w mediaActionWalker) walkAction(actionObj Object, pageRes Dictionary, visi
 					return resErr
 				}
 			}
-			if err := w.walkRendition(v["R"], fallbackRes, map[Reference]bool{}, 0); err != nil {
+			if err := w.walkRendition(v["R"], fallbackRes, map[Reference]bool{}, nil); err != nil {
 				return err
 			}
 		}
 		if v["Next"] != nil {
-			if err := w.walkAction(v["Next"], pageRes, visited, depth+1); err != nil {
+			if err := w.walkAction(v["Next"], pageRes, visited, visitedObjs); err != nil {
 				return err
 			}
 		}
@@ -3711,7 +3742,7 @@ func (w mediaActionWalker) walkAdditionalActions(aaObj Object, pageRes Dictionar
 		return nil
 	}
 	for _, entry := range aaDict {
-		if err := w.walkAction(entry, pageRes, map[Reference]bool{}, 0); err != nil {
+		if err := w.walkAction(entry, pageRes, map[Reference]bool{}, nil); err != nil {
 			return err
 		}
 	}
@@ -3723,7 +3754,7 @@ func (w mediaActionWalker) walkAdditionalActions(aaObj Object, pageRes Dictionar
 // 返回: error 回调、致命读取或取消错误
 func (w mediaActionWalker) walkCatalog(catalog Dictionary) error {
 	if catalog["OpenAction"] != nil {
-		if err := w.walkAction(catalog["OpenAction"], nil, map[Reference]bool{}, 0); err != nil {
+		if err := w.walkAction(catalog["OpenAction"], nil, map[Reference]bool{}, nil); err != nil {
 			return err
 		}
 	}
@@ -3736,9 +3767,10 @@ func (w mediaActionWalker) walkCatalog(catalog Dictionary) error {
 				return namesErr
 			}
 		} else if namesDict, ok := namesVal.(Dictionary); ok && namesDict["Renditions"] != nil {
-			var walkRenditionTree func(Object, map[Reference]bool, int) error
-			walkRenditionTree = func(nodeObj Object, seen map[Reference]bool, depth int) error {
-				if nodeObj == nil || depth > 32 {
+			seenDicts := map[uintptr]bool{}
+			var walkRenditionTree func(Object, map[Reference]bool) error
+			walkRenditionTree = func(nodeObj Object, seen map[Reference]bool) error {
+				if nodeObj == nil {
 					return nil
 				}
 				if err := w.ctx.Err(); err != nil {
@@ -3761,6 +3793,12 @@ func (w mediaActionWalker) walkCatalog(catalog Dictionary) error {
 				if !ok {
 					return nil
 				}
+				if ptr := dictPointer(dict); ptr != 0 {
+					if seenDicts[ptr] {
+						return nil
+					}
+					seenDicts[ptr] = true
+				}
 				if dict["Names"] != nil {
 					if pairsVal, pairErr := w.reader.Resolve(dict["Names"]); pairErr != nil {
 						if isFatalOptimizationReadError(w.ctx, pairErr) {
@@ -3768,7 +3806,7 @@ func (w mediaActionWalker) walkCatalog(catalog Dictionary) error {
 						}
 					} else if pairs, ok := pairsVal.(Array); ok {
 						for i := 1; i < len(pairs); i += 2 {
-							if rErr := w.walkRendition(pairs[i], nil, map[Reference]bool{}, 0); rErr != nil {
+							if rErr := w.walkRendition(pairs[i], nil, map[Reference]bool{}, nil); rErr != nil {
 								return rErr
 							}
 						}
@@ -3781,7 +3819,7 @@ func (w mediaActionWalker) walkCatalog(catalog Dictionary) error {
 						}
 					} else if kids, ok := kidsVal.(Array); ok {
 						for _, kid := range kids {
-							if kErr := walkRenditionTree(kid, seen, depth+1); kErr != nil {
+							if kErr := walkRenditionTree(kid, seen); kErr != nil {
 								return kErr
 							}
 						}
@@ -3789,15 +3827,16 @@ func (w mediaActionWalker) walkCatalog(catalog Dictionary) error {
 				}
 				return nil
 			}
-			if err := walkRenditionTree(namesDict["Renditions"], map[Reference]bool{}, 0); err != nil {
+			if err := walkRenditionTree(namesDict["Renditions"], map[Reference]bool{}); err != nil {
 				return err
 			}
 		}
 	}
 	if catalog["Outlines"] != nil {
 		outlineSeen := map[Reference]bool{}
+		outlineDicts := map[uintptr]bool{}
 		outlineQueue := []Object{catalog["Outlines"]}
-		for i := 0; i < len(outlineQueue) && i < 100000; i++ {
+		for i := 0; i < len(outlineQueue); i++ {
 			if cErr := w.ctx.Err(); cErr != nil {
 				return cErr
 			}
@@ -3818,8 +3857,14 @@ func (w mediaActionWalker) walkCatalog(catalog Dictionary) error {
 			if !ok {
 				continue
 			}
+			if ptr := dictPointer(dict); ptr != 0 {
+				if outlineDicts[ptr] {
+					continue
+				}
+				outlineDicts[ptr] = true
+			}
 			if dict["A"] != nil {
-				if aErr := w.walkAction(dict["A"], nil, map[Reference]bool{}, 0); aErr != nil {
+				if aErr := w.walkAction(dict["A"], nil, map[Reference]bool{}, nil); aErr != nil {
 					return aErr
 				}
 			}

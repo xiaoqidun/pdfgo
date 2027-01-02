@@ -21,11 +21,7 @@ import (
 	"io"
 	"math"
 	"os"
-	"reflect"
 )
-
-// maxRepeatedPageNodes 限制诊断模式下页面树非循环重复节点的累计重访次数，防止DAG指数展开
-const maxRepeatedPageNodes = 4096
 
 // Rectangle 表示PDF用户空间中的矩形坐标
 type Rectangle struct {
@@ -53,10 +49,9 @@ type pageAttributes struct {
 	rotation  Object
 }
 
-// limitedBuffer 将写入数据缓存在内存中，超出正数字节上限时中止写入
-type limitedBuffer struct {
-	buf   *streamBuffer
-	limit int64
+// pageContentBuffer 将多段页面内容流写入池化缓冲
+type pageContentBuffer struct {
+	buf *streamBuffer
 }
 
 // WalkPages 按页面顺序访问页面，不执行动作或访问外部资源
@@ -85,8 +80,6 @@ func (r *Reader) WalkPages(ctx context.Context, visit func(int, *Page) error) er
 	}
 	seen := map[Reference]bool{}
 	active := map[Reference]bool{}
-	var seenDicts map[uintptr]Dictionary
-	repeated := 0
 	index := 0
 	type frame struct {
 		kids  Array
@@ -125,25 +118,9 @@ func (r *Reader) WalkPages(ctx context.Context, visit func(int, *Page) error) er
 			return fmt.Errorf("invalid page tree node")
 		}
 		if ref.Number == 0 {
-			identity := reflect.ValueOf(dict).Pointer()
-			if seenDicts == nil {
-				seenDicts = map[uintptr]Dictionary{}
-			}
-			if _, exists := seenDicts[identity]; exists {
-				repeated++
-				if repeated > maxRepeatedPageNodes {
-					return fmt.Errorf("%w: repeated page tree node limit exceeded", ErrStreamLimitExceeded)
-				}
-			} else {
-				seenDicts[identity] = dict
-			}
 			r.warning(Diagnostic{Message: "direct dictionary in page tree retained"})
 		} else {
 			if seen[ref] {
-				repeated++
-				if repeated > maxRepeatedPageNodes {
-					return fmt.Errorf("%w: repeated page tree node limit exceeded", ErrStreamLimitExceeded)
-				}
 				r.warning(Diagnostic{Message: "repeated non-cyclic page tree node retained"})
 			}
 			seen[ref] = true
@@ -185,9 +162,6 @@ func (r *Reader) WalkPages(ctx context.Context, visit func(int, *Page) error) er
 			if !ok {
 				return fmt.Errorf("invalid page tree kids")
 			}
-			if len(stack) >= 8192 {
-				return fmt.Errorf("excessive page tree depth")
-			}
 			if ref.Number != 0 {
 				active[ref] = true
 			}
@@ -214,20 +188,17 @@ func (p *Page) Content() ([]byte, error) {
 	return p.ContentContext(context.Background())
 }
 
-// Write 校验累计字节上限后追加数据
+// Write 追加页面内容字节到池化缓冲
 // 入参: p 待写入字节
-// 返回: int 已写字节数, error 超限错误
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if b.limit > 0 && int64(len(p)) > b.limit-int64(len(b.buf.data)) {
-		return 0, fmt.Errorf("page content %w", ErrStreamLimitExceeded)
-	}
+// 返回: int 已写字节数, error 错误信息
+func (b *pageContentBuffer) Write(p []byte) (int, error) {
 	b.buf.data = append(b.buf.data, p...)
 	return len(p), nil
 }
 
-// readContentPooled 按生效流字节上限借池读取页面内容流，单流页面零拷贝复用缓冲池，调用方用毕须归还
+// readContentPooled 旁路流缓存并借池读取页面内容流，单流页面零拷贝复用缓冲池，调用方用毕须归还
 // 入参: ctx 取消上下文
-// 返回: *streamBuffer 可归还池化缓冲（可能为nil）, []byte 只读页面内容字节, error 读取、超限、关闭或取消错误
+// 返回: *streamBuffer 可归还池化缓冲（可能为nil）, []byte 只读页面内容字节, error 读取、关闭或取消错误
 func (p *Page) readContentPooled(ctx context.Context) (*streamBuffer, []byte, error) {
 	if p == nil || p.reader == nil || ctx == nil {
 		return nil, nil, fmt.Errorf("invalid page reader")
@@ -238,8 +209,7 @@ func (p *Page) readContentPooled(ctx context.Context) (*streamBuffer, []byte, er
 	if p.reader.isClosed() {
 		return nil, nil, os.ErrClosed
 	}
-	maxBytes, _ := effectiveStreamLimits(p.reader, nil)
-	value, err := p.reader.Resolve(p.Dictionary["Contents"])
+	value, err := p.reader.resolveStreamUncached(p.Dictionary["Contents"])
 	if err != nil {
 		return nil, nil, err
 	}
@@ -250,7 +220,7 @@ func (p *Page) readContentPooled(ctx context.Context) (*streamBuffer, []byte, er
 	if stream, ok := value.(*Stream); ok {
 		single = stream
 	} else if array, ok := value.(Array); ok && len(array) == 1 {
-		resolved, err := p.reader.Resolve(array[0])
+		resolved, err := p.reader.resolveStreamUncached(array[0])
 		if err != nil {
 			return nil, nil, err
 		}
@@ -269,17 +239,14 @@ func (p *Page) readContentPooled(ctx context.Context) (*streamBuffer, []byte, er
 		if err != nil {
 			return nil, nil, err
 		}
-		if err = ctx.Err(); err == nil && maxBytes > 0 && int64(len(data)) > maxBytes {
-			err = fmt.Errorf("page content %w", ErrStreamLimitExceeded)
-		}
-		if err != nil {
+		if err = ctx.Err(); err != nil {
 			releaseStreamBuffer(pooled)
 			return nil, nil, err
 		}
 		return pooled, data, nil
 	}
 	buf := acquireStreamBuffer(0)
-	out := limitedBuffer{buf: buf, limit: maxBytes}
+	out := pageContentBuffer{buf: buf}
 	if _, err := p.WriteContent(ctx, &out); err != nil {
 		releaseStreamBuffer(buf)
 		return nil, nil, err
@@ -287,9 +254,9 @@ func (p *Page) readContentPooled(ctx context.Context) (*streamBuffer, []byte, er
 	return buf, buf.data, nil
 }
 
-// readContentBytes 按生效流字节上限读取并拼接页面内容流，返回独立字节副本
+// readContentBytes 读取并拼接页面内容流，返回独立字节副本
 // 入参: ctx 取消上下文
-// 返回: []byte 页面内容字节, error 读取、超限、关闭或取消错误
+// 返回: []byte 页面内容字节, error 读取、关闭或取消错误
 func (p *Page) readContentBytes(ctx context.Context) ([]byte, error) {
 	pooled, data, err := p.readContentPooled(ctx)
 	if err != nil {
@@ -327,7 +294,7 @@ func (p *Page) WriteContent(ctx context.Context, writer io.Writer) (int64, error
 	if p.reader.isClosed() {
 		return 0, os.ErrClosed
 	}
-	value, err := p.reader.Resolve(p.Dictionary["Contents"])
+	value, err := p.reader.resolveStreamUncached(p.Dictionary["Contents"])
 	if err != nil {
 		return 0, err
 	}
@@ -343,7 +310,7 @@ func (p *Page) WriteContent(ctx context.Context, writer io.Writer) (int64, error
 		if err := ctx.Err(); err != nil {
 			return written, err
 		}
-		resolved, err := p.reader.Resolve(object)
+		resolved, err := p.reader.resolveStreamUncached(object)
 		if err != nil {
 			return written, err
 		}
@@ -441,7 +408,7 @@ func (r *Reader) readPage(ref Reference, dict Dictionary, attrs pageAttributes) 
 		if err != nil {
 			return nil, err
 		}
-		if unit <= 0 || unit > 75000 {
+		if unit <= 0 || math.IsNaN(unit) || math.IsInf(unit, 0) {
 			return nil, fmt.Errorf("invalid page user unit")
 		}
 	}

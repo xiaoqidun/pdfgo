@@ -60,10 +60,8 @@ type DestinationViewport struct {
 	ContentBounds *Rectangle
 }
 
-// textStringBudget 在单次批量读取中缓存共享间接文本字符串并限制累计解码字节数
+// textStringBudget 在单次批量读取中缓存共享间接文本字符串
 type textStringBudget struct {
-	limit int64
-	used  int64
 	cache map[Reference]string
 }
 
@@ -115,17 +113,16 @@ func destinationFinite(value float64) bool {
 	return !math.IsNaN(value) && !math.IsInf(value, 0)
 }
 
-// newTextStringBudget 创建受流解压上限和十六兆字节双重约束的文本解码预算
-// 入参: reader 关联阅读器
-// 返回: textStringBudget 文本解码预算
-func newTextStringBudget(reader *Reader) textStringBudget {
-	return textStringBudget{limit: int64(annotationRichContentLimit(reader))}
+// newTextStringBudget 创建单次批量读取使用的间接文本字符串去重缓存
+// 返回: textStringBudget 文本解码缓存
+func newTextStringBudget() textStringBudget {
+	return textStringBudget{}
 }
 
 // WalkOutlines 按先序访问文档目录，包括折叠节点的子项，不限制层级
 // 配置Warning时跳过损坏、循环或格式异常的目录根及目录项，保留可访问条目并记录诊断
 // 入参: ctx 取消上下文, visit 零基层级和目录项的访问函数
-// 返回: error 目录结构、文本、循环、超限、读取、解密、认证或访问错误
+// 返回: error 目录结构、文本、循环、读取、解密、认证或访问错误
 func (r *Reader) WalkOutlines(ctx context.Context, visit func(int, OutlineItem) error) error {
 	if r == nil || ctx == nil {
 		return fmt.Errorf("invalid outline context")
@@ -177,7 +174,7 @@ func (r *Reader) WalkOutlines(ctx context.Context, visit func(int, OutlineItem) 
 	if id := reflect.ValueOf(outlines).Pointer(); id != 0 {
 		seenDicts[id] = outlines
 	}
-	budget := newTextStringBudget(r)
+	budget := newTextStringBudget()
 	for len(stack) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -257,7 +254,7 @@ func (r *Reader) WalkOutlines(ctx context.Context, visit func(int, OutlineItem) 
 			continue
 		}
 		item := OutlineItem{Reference: targetRef, Dictionary: dict, Destination: dict["Dest"], Action: dict["A"]}
-		item.Title, err = budget.decodeString(titleRef, text, "outline")
+		item.Title, err = budget.decodeString(titleRef, text)
 		if err != nil {
 			if !r.recoverAuxiliary(err) {
 				return err
@@ -900,9 +897,6 @@ func (r *Reader) lookupNumberTreeNode(ctx context.Context, node Object, key int6
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	if depth > 64 {
-		return nil, false, fmt.Errorf("number tree depth exceeded")
-	}
 	if ref, ok := node.(Reference); ok {
 		if seenRefs[ref] {
 			err := fmt.Errorf("repeated number tree node")
@@ -1412,7 +1406,7 @@ func (r *Reader) numberTreeLimits(obj Object) (int64, int64, bool, error) {
 
 // WalkEmbeddedFiles 枚举文档名称树中的附件，不解码数据、不读取外部文件
 // 入参: ctx 取消上下文, visit 名称树原始键和文件说明的访问函数
-// 返回: error 名称树、文件说明、超限或访问错误
+// 返回: error 名称树、文件说明或访问错误
 func (r *Reader) WalkEmbeddedFiles(ctx context.Context, visit func(string, FileSpecification) error) error {
 	if r == nil || ctx == nil {
 		return fmt.Errorf("invalid embedded files context")
@@ -1438,9 +1432,9 @@ func (r *Reader) WalkEmbeddedFiles(ctx context.Context, visit func(string, FileS
 	if !ok {
 		return fmt.Errorf("invalid names dictionary")
 	}
-	budget := newTextStringBudget(r)
+	budget := newTextStringBudget()
 	return r.WalkNameTree(ctx, names["EmbeddedFiles"], func(name string, object Object) error {
-		file, err := r.readFileSpecificationContext(ctx, object, &budget, "embedded file")
+		file, err := r.readFileSpecificationContext(ctx, object, &budget)
 		if err != nil {
 			return err
 		}
@@ -1468,37 +1462,17 @@ func (r *Reader) catalogDictionary() (Dictionary, error) {
 	return catalog, nil
 }
 
-// consume 累计逻辑文本字节数，超过上限时返回超限错误
-// 入参: size 新增字节数, label 场景描述
-// 返回: error 超限错误
-func (b *textStringBudget) consume(size int64, label string) error {
-	if size < 0 || size > b.limit-b.used {
-		return fmt.Errorf("%w: %s text size limit exceeded", ErrStreamLimitExceeded, label)
-	}
-	b.used += size
-	return nil
-}
-
-// decodeString 按间接引用复用已解码文本字符串并执行字节预算控制
-// 入参: ref 文本对象最终间接引用, data 原始PDF字符串, label 场景描述
-// 返回: string 解码文本, error 解码或超限错误
-func (b *textStringBudget) decodeString(ref Reference, data String, label string) (string, error) {
+// decodeString 按间接引用复用已解码文本字符串
+// 入参: ref 文本对象最终间接引用, data 原始PDF字符串
+// 返回: string 解码文本, error 解码错误
+func (b *textStringBudget) decodeString(ref Reference, data String) (string, error) {
 	if ref != (Reference{}) {
 		if cached, ok := b.cache[ref]; ok {
-			if err := b.consume(int64(len(cached)), label); err != nil {
-				return "", err
-			}
 			return cached, nil
 		}
 	}
-	if len(data) > 3 && int64((len(data)-3)/2) > b.limit-b.used {
-		return "", fmt.Errorf("%w: %s text size limit exceeded", ErrStreamLimitExceeded, label)
-	}
 	text, err := DecodeTextString(data)
 	if err != nil {
-		return "", err
-	}
-	if err := b.consume(int64(len(text)), label); err != nil {
 		return "", err
 	}
 	if ref != (Reference{}) {
@@ -1512,7 +1486,7 @@ func (b *textStringBudget) decodeString(ref Reference, data String, label string
 
 // ReadChoiceField 读取选择字段，区分显示文字和导出值，不执行交互动作
 // 入参: annotation 字段控件
-// 返回: ChoiceField 选择状态, error 字段、选项或超限错误
+// 返回: ChoiceField 选择状态, error 字段或选项错误
 func (r *Reader) ReadChoiceField(annotation Annotation) (ChoiceField, error) {
 	field, err := r.ReadField(annotation)
 	if err != nil {
@@ -1521,9 +1495,9 @@ func (r *Reader) ReadChoiceField(annotation Annotation) (ChoiceField, error) {
 	return r.readChoiceFieldContext(context.Background(), field)
 }
 
-// readChoiceFieldContext 在取消上下文和文本预算内解码已合并继承属性的选择字段
+// readChoiceFieldContext 在取消上下文内解码已合并继承属性的选择字段并复用间接文本缓存
 // 入参: ctx 取消上下文, field 字段属性
-// 返回: ChoiceField 选择状态, error 数据不一致、超限或取消错误
+// 返回: ChoiceField 选择状态, error 数据不一致或取消错误
 func (r *Reader) readChoiceFieldContext(ctx context.Context, field Dictionary) (ChoiceField, error) {
 	var result ChoiceField
 	if err := ctx.Err(); err != nil {
@@ -1551,7 +1525,7 @@ func (r *Reader) readChoiceFieldContext(ctx context.Context, field Dictionary) (
 	if value != nil && !ok {
 		return result, fmt.Errorf("invalid choice options")
 	}
-	budget := newTextStringBudget(r)
+	budget := newTextStringBudget()
 	var pairCache map[Reference]ChoiceOption
 	result.Options = make([]ChoiceOption, 0, len(options))
 	byValue := make(map[string]int, len(options))
@@ -1565,9 +1539,6 @@ func (r *Reader) readChoiceFieldContext(ctx context.Context, field Dictionary) (
 		}
 		if ref != (Reference{}) {
 			if cached, exists := pairCache[ref]; exists {
-				if err := budget.consume(int64(len(cached.Value))+int64(len(cached.Label)), "choice field"); err != nil {
-					return result, err
-				}
 				result.Options = append(result.Options, cached)
 				if _, seen := byValue[cached.Value]; seen {
 					byValue[cached.Value] = -1
@@ -1602,7 +1573,7 @@ func (r *Reader) readChoiceFieldContext(ctx context.Context, field Dictionary) (
 			if !ok {
 				return result, fmt.Errorf("invalid choice text string")
 			}
-			export, err = budget.decodeString(ref, text, "choice field")
+			export, err = budget.decodeString(ref, text)
 			if err != nil {
 				return result, err
 			}
@@ -1739,9 +1710,9 @@ func (r *Reader) readChoiceFieldContext(ctx context.Context, field Dictionary) (
 	return result, ctx.Err()
 }
 
-// choiceString 在文本预算内解码选择字段中的文本字符串并复用共享引用
-// 入参: ctx 取消上下文, object 字符串或引用, budget 文本解码预算
-// 返回: string Unicode文字, error 类型、编码、超限或取消错误
+// choiceString 解码选择字段中的文本字符串并按间接引用去重缓存
+// 入参: ctx 取消上下文, object 字符串或引用, budget 文本解码去重缓存
+// 返回: string Unicode文字, error 类型、编码或取消错误
 func (r *Reader) choiceString(ctx context.Context, object Object, budget *textStringBudget) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -1754,5 +1725,5 @@ func (r *Reader) choiceString(ctx context.Context, object Object, budget *textSt
 	if !ok {
 		return "", fmt.Errorf("invalid choice text string")
 	}
-	return budget.decodeString(ref, text, "choice field")
+	return budget.decodeString(ref, text)
 }

@@ -74,12 +74,10 @@ type outputIntentProfile struct {
 	err     error
 }
 
-// outputIntentReadState 跟踪单次输出意图读取的文本预算、配置预算与共享ICC缓存
+// outputIntentReadState 跟踪单次输出意图读取的文本去重与共享ICC缓存
 type outputIntentReadState struct {
-	textBudget   textStringBudget
-	profileLimit int64
-	profileUsed  int64
-	profiles     map[Reference]outputIntentProfile
+	textBudget textStringBudget
+	profiles   map[Reference]outputIntentProfile
 }
 
 // isFatalReaderError 判断错误是否为不可恢复的读取、解密、认证、关闭或取消错误
@@ -88,7 +86,7 @@ type outputIntentReadState struct {
 func isFatalReaderError(err error) bool {
 	var read *ReadError
 	var security *objectSecurityError
-	return errors.As(err, &read) || errors.As(err, &security) || errors.Is(err, ErrPassword) || errors.Is(err, ErrStreamLimitExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrClosed)
+	return errors.As(err, &read) || errors.As(err, &security) || errors.Is(err, ErrPassword) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrClosed)
 }
 
 // ParseDate 解析PDF日期，省略字段使用标准默认值，接受Adobe规范的结尾时区引号
@@ -266,24 +264,10 @@ func DecodeTextString(value String) (string, error) {
 	return string(runes), nil
 }
 
-// consumeProfile 累计输出意图ICC配置逻辑字节数，超过上限时返回超限错误
-// 入参: size 新增配置字节数
-// 返回: error 超限错误
-func (s *outputIntentReadState) consumeProfile(size int64) error {
-	if s.profileLimit <= 0 {
-		return nil
-	}
-	if size > s.profileLimit-s.profileUsed {
-		return fmt.Errorf("%w: output intent profile size limit exceeded", ErrStreamLimitExceeded)
-	}
-	s.profileUsed += size
-	return nil
-}
-
 // OutputIntents 读取并验证文档输出意图，不将目标配置应用到普通屏显
 // 配置Warning时诊断无效辅助字段并返回可读取的部分，无效配置的Space为空，原始对象保持不变
 // 入参: ctx 取消上下文
-// 返回: []OutputIntent 按文档顺序排列的输出条件, error 字典、字段、ICC、超限或取消错误
+// 返回: []OutputIntent 按文档顺序排列的输出条件, error 字典、字段、ICC或取消错误
 func (r *Reader) OutputIntents(ctx context.Context) ([]OutputIntent, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("invalid output intents context")
@@ -310,15 +294,11 @@ func (r *Reader) OutputIntents(ctx context.Context) ([]OutputIntent, error) {
 		}
 		return nil, err
 	}
-	profileLimit, _ := effectiveStreamLimits(r, nil)
-	state := outputIntentReadState{textBudget: newTextStringBudget(r), profileLimit: profileLimit}
+	state := outputIntentReadState{textBudget: newTextStringBudget()}
 	result := make([]OutputIntent, 0, min(len(array), 64))
 	for n, object := range array {
 		if err := ctx.Err(); err != nil {
 			return nil, err
-		}
-		if n >= 4096 {
-			return nil, fmt.Errorf("%w: output intents count limit exceeded", ErrStreamLimitExceeded)
 		}
 		intent, err := r.readOutputIntent(ctx, object, &state)
 		if err != nil {
@@ -334,8 +314,8 @@ func (r *Reader) OutputIntents(ctx context.Context) ([]OutputIntent, error) {
 }
 
 // readOutputIntent 解析输出条件并验证嵌入配置，不使用ICCBased的备用空间掩盖无效目标配置
-// 入参: ctx 取消上下文, object 输出意图字典或引用, state 共享预算与配置缓存状态
-// 返回: OutputIntent 输出条件, error 定义、配置、超限或取消错误
+// 入参: ctx 取消上下文, object 输出意图字典或引用, state 共享文本去重与配置缓存状态
+// 返回: OutputIntent 输出条件, error 定义、配置或取消错误
 func (r *Reader) readOutputIntent(ctx context.Context, object Object, state *outputIntentReadState) (OutputIntent, error) {
 	var result OutputIntent
 	if err := ctx.Err(); err != nil {
@@ -384,7 +364,7 @@ func (r *Reader) readOutputIntent(ctx context.Context, object Object, state *out
 		if !ok {
 			return result, fmt.Errorf("invalid output intent %s", field.key)
 		}
-		*field.target, err = state.textBudget.decodeString(ref, text, "output intent")
+		*field.target, err = state.textBudget.decodeString(ref, text)
 		if err != nil {
 			return result, err
 		}
@@ -406,9 +386,6 @@ func (r *Reader) readOutputIntent(ctx context.Context, object Object, state *out
 	}
 	if profileRef != (Reference{}) {
 		if cached, exists := state.profiles[profileRef]; exists {
-			if err := state.consumeProfile(int64(len(cached.profile))); err != nil {
-				return result, err
-			}
 			result.Profile = cached.profile
 			result.Space = cached.space
 			return result, cached.err
@@ -417,9 +394,6 @@ func (r *Reader) readOutputIntent(ctx context.Context, object Object, state *out
 	data, err := r.DecodeStreamContext(ctx, stream)
 	if err != nil {
 		return result, fmt.Errorf("DestOutputProfile: %w", err)
-	}
-	if err := state.consumeProfile(int64(len(data))); err != nil {
-		return result, err
 	}
 	result.Profile = data
 	result.Space, err = NewICCColorSpace(data)
@@ -445,7 +419,7 @@ func (r *Reader) readOutputIntent(ctx context.Context, object Object, state *out
 
 // Info 读取文档信息字典，解码PDF文本字符串，日期保留原文以免丢失精度
 // 配置Warning时诊断无效辅助字段并读取其他文本，原始对象保持不变
-// 返回: DocumentInfo 文档信息, error 字典、字段类型或超限错误
+// 返回: DocumentInfo 文档信息, error 字典或字段类型错误
 func (r *Reader) Info() (DocumentInfo, error) {
 	result := DocumentInfo{Trapped: "Unknown"}
 	if r == nil {
@@ -469,7 +443,7 @@ func (r *Reader) Info() (DocumentInfo, error) {
 		}
 		return result, err
 	}
-	budget := newTextStringBudget(r)
+	budget := newTextStringBudget()
 	for _, key := range slices.Sorted(maps.Keys(dict)) {
 		ref, value, err := r.resolveIndirect(dict[key])
 		if err != nil {
@@ -501,7 +475,7 @@ func (r *Reader) Info() (DocumentInfo, error) {
 			}
 			return result, err
 		}
-		decoded, err := budget.decodeString(ref, text, "document info")
+		decoded, err := budget.decodeString(ref, text)
 		if err != nil {
 			if r.recoverAuxiliary(err) {
 				continue

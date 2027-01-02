@@ -33,11 +33,13 @@ import (
 	"unicode/utf8"
 )
 
-// maxFontCacheEntries 限制单个Reader常驻缓存的字体最大条数
-const maxFontCacheEntries = 256
-
-// maxFontCacheBytes 限制单个Reader常驻缓存的字体总字节上限
-const maxFontCacheBytes int64 = 128 << 20
+// 字体常驻与流式缓存容量阈值
+const (
+	maxFontCacheEntries             = 256
+	maxFontCacheBytes         int64 = 128 << 20
+	streamingFontCacheEntries       = 64
+	streamingFontCacheBytes   int64 = 24 << 20
+)
 
 // maxType3CharProcCacheBytes 限制单个Type3字体常驻缓存的CharProc解压字节上限
 const maxType3CharProcCacheBytes int64 = 8 << 20
@@ -198,6 +200,8 @@ type fontRuntimeCache struct {
 	encode          atomic.Pointer[fontEncodeCache]
 	type3Stream     atomic.Pointer[type3CharProcCache]
 	decode          atomic.Pointer[fontDecodeFastTable]
+	simpleRender    atomic.Pointer[simpleFontDecodeTable]
+	simpleText      atomic.Pointer[simpleFontDecodeTable]
 	reverseUnicode  atomic.Pointer[fontReverseUnicodeTable]
 	programHashOnce sync.Once
 	programHash     [32]byte
@@ -208,6 +212,12 @@ type fontRuntimeCache struct {
 	compactU2       *compactUnicodeMap
 	unicodeErr      error
 	unicodeWarn     string
+}
+
+// simpleFontDecodeTable 缓存非复合简单字体0..255单字节码的扁平只读解码结果
+type simpleFontDecodeTable struct {
+	glyphs [256]Glyph
+	ready  [256]bool
 }
 
 // fontReverseUnicodeTable 惰性缓存内嵌TrueType/OpenType字体的GID到Unicode反查映射
@@ -1611,7 +1621,6 @@ func recordReverseUnicode(dst map[uint16]rune, gid uint16, glyphCount uint32, r 
 // 入参: ctx 取消上下文, table 已校验cmap子表, glyphCount 字体总字形数, dst 目标映射
 // 返回: error 取消错误
 func populateReverseUnicodeFromCmap(ctx context.Context, table []byte, glyphCount uint32, dst map[uint16]rune) error {
-	const maxEntries = 262144
 	u16 := func(n int) uint16 { return binary.BigEndian.Uint16(table[n:]) }
 	steps := 0
 	switch u16(0) {
@@ -1641,9 +1650,6 @@ func populateReverseUnicodeFromCmap(ctx context.Context, table []byte, glyphCoun
 			rAddr := rangeOff + s*2
 			for c := startCode; c <= endCode; c++ {
 				steps++
-				if steps > maxEntries {
-					return nil
-				}
 				if steps&4095 == 0 {
 					if err := ctx.Err(); err != nil {
 						return err
@@ -1666,7 +1672,7 @@ func populateReverseUnicodeFromCmap(ctx context.Context, table []byte, glyphCoun
 		}
 	case 6:
 		first, count := uint32(u16(6)), uint32(u16(8))
-		for i := uint32(0); i < count && steps < maxEntries; i++ {
+		for i := uint32(0); i < count; i++ {
 			steps++
 			if steps&4095 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -1677,7 +1683,7 @@ func populateReverseUnicodeFromCmap(ctx context.Context, table []byte, glyphCoun
 		}
 	case 10:
 		first, count := binary.BigEndian.Uint32(table[12:]), binary.BigEndian.Uint32(table[16:])
-		for i := uint32(0); i < count && steps < maxEntries; i++ {
+		for i := uint32(0); i < count; i++ {
 			steps++
 			if steps&4095 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -1706,9 +1712,6 @@ func populateReverseUnicodeFromCmap(ctx context.Context, table []byte, glyphCoun
 			}
 			for c := start; c <= end; c++ {
 				steps++
-				if steps > maxEntries {
-					return nil
-				}
 				if steps&4095 == 0 {
 					if err := ctx.Err(); err != nil {
 						return err
@@ -1791,22 +1794,40 @@ func (r *Reader) ReadFont(object Object) (*Font, error) {
 
 // ReadFontContext 读取字体及映射，解码和度量展开使用本次取消上下文并跨Fork共享已解析字体
 // 入参: ctx 取消上下文, object 字体字典或引用
-// 返回: *Font 完整字体资源, error 读取、超限或取消错误
+// 返回: *Font 完整字体资源, error 读取或取消错误
 func (r *Reader) ReadFontContext(ctx context.Context, object Object) (*Font, error) {
 	return r.readFontContext(ctx, object, false)
 }
 
-// readFontForRender 面向纯图形渲染路径读取字体，内嵌字体延迟解析ToUnicode CMap
+// fontCacheLimits 返回当前缓存策略生效的字体最大缓存条数与总字节预算
+// 返回: int 最大条数, int64 最大字节预算
+func (r *Reader) fontCacheLimits() (int, int64) {
+	if r != nil && r.cachePolicy == CacheStreaming {
+		return streamingFontCacheEntries, streamingFontCacheBytes
+	}
+	return maxFontCacheEntries, maxFontCacheBytes
+}
+
+// fontCacheLimits 返回共享缓存生效的字体最大缓存条数与总字节预算
+// 返回: int 最大条数, int64 最大字节预算
+func (s *readerSharedCache) fontCacheLimits() (int, int64) {
+	if s != nil && s.streaming {
+		return streamingFontCacheEntries, streamingFontCacheBytes
+	}
+	return maxFontCacheEntries, maxFontCacheBytes
+}
+
+// readFontForRender 面向内部渲染路径读取字体，按需挂起ToUnicode供零指针compactUnicodeMap直解
 // 入参: ctx 取消上下文, object 字体字典或引用
-// 返回: *Font 字体资源, error 读取、超限或取消错误
+// 返回: *Font 字体资源, error 读取或取消错误
 func (r *Reader) readFontForRender(ctx context.Context, object Object) (*Font, error) {
 	return r.readFontContext(ctx, object, true)
 }
 
-// readFontContext 读取字体及映射，按需控制内嵌字体是否延迟解析ToUnicode CMap
-// 入参: ctx 取消上下文, object 字体字典或引用, lazyEmbeddedToUnicode 是否延迟解析内嵌字体ToUnicode
-// 返回: *Font 字体资源, error 读取、超限或取消错误
-func (r *Reader) readFontContext(ctx context.Context, object Object, lazyEmbeddedToUnicode bool) (*Font, error) {
+// readFontContext 读取字体及映射，按需控制是否延迟解析ToUnicode CMap
+// 入参: ctx 取消上下文, object 字体字典或引用, lazyToUnicode 是否延迟解析ToUnicode
+// 返回: *Font 字体资源, error 读取或取消错误
+func (r *Reader) readFontContext(ctx context.Context, object Object, lazyToUnicode bool) (*Font, error) {
 	if r == nil || ctx == nil {
 		return nil, fmt.Errorf("invalid font context")
 	}
@@ -1818,12 +1839,12 @@ func (r *Reader) readFontContext(ctx context.Context, object Object, lazyEmbedde
 	}
 	ref, indirect := object.(Reference)
 	if !indirect {
-		return r.readFontUncached(ctx, object, lazyEmbeddedToUnicode)
+		return r.readFontUncached(ctx, object, lazyToUnicode)
 	}
 	if r.shared == nil {
 		if font := r.fonts[ref]; font != nil {
 			r.touchLocalFont(ref)
-			if !lazyEmbeddedToUnicode && font.toUnicodePending() {
+			if !lazyToUnicode && font.toUnicodePending() {
 				materialized, err := font.materializeUnicode(ctx, r)
 				if err != nil {
 					return nil, err
@@ -1833,7 +1854,7 @@ func (r *Reader) readFontContext(ctx context.Context, object Object, lazyEmbedde
 			}
 			return font, nil
 		}
-		font, err := r.readFontUncached(ctx, object, lazyEmbeddedToUnicode)
+		font, err := r.readFontUncached(ctx, object, lazyToUnicode)
 		if err != nil {
 			return nil, err
 		}
@@ -1849,7 +1870,7 @@ func (r *Reader) readFontContext(ctx context.Context, object Object, lazyEmbedde
 		}
 		cached := node.entry
 		r.shared.fontMu.RUnlock()
-		if !lazyEmbeddedToUnicode && cached.font.toUnicodePending() {
+		if !lazyToUnicode && cached.font.toUnicodePending() {
 			materialized, warnMsg, err := cached.font.materializeUnicodeWithWarning(ctx, r)
 			if err != nil {
 				return nil, err
@@ -1879,7 +1900,7 @@ func (r *Reader) readFontContext(ctx context.Context, object Object, lazyEmbedde
 	}
 	r.shared.fontMu.RUnlock()
 	if r.loadingFonts[ref] {
-		return r.readFontUncached(ctx, object, lazyEmbeddedToUnicode)
+		return r.readFontUncached(ctx, object, lazyToUnicode)
 	}
 	loaded, err := r.shared.fontFlight.do(ctx, key, func() (cachedFont, error) {
 		r.shared.fontMu.RLock()
@@ -1905,7 +1926,7 @@ func (r *Reader) readFontContext(ctx context.Context, object Object, lazyEmbedde
 			}
 			defer func() { r.warning = origWarning }()
 		}
-		font, parseErr := r.readFontUncached(ctx, object, lazyEmbeddedToUnicode)
+		font, parseErr := r.readFontUncached(ctx, object, lazyToUnicode)
 		if parseErr != nil {
 			if origWarning != nil {
 				for _, w := range warnings {
@@ -1925,7 +1946,7 @@ func (r *Reader) readFontContext(ctx context.Context, object Object, lazyEmbedde
 	if err != nil {
 		return nil, err
 	}
-	if !lazyEmbeddedToUnicode && loaded.font.toUnicodePending() {
+	if !lazyToUnicode && loaded.font.toUnicodePending() {
 		materialized, warnMsg, merr := loaded.font.materializeUnicodeWithWarning(ctx, r)
 		if merr != nil {
 			return nil, merr
@@ -1954,14 +1975,15 @@ func (r *Reader) readFontContext(ctx context.Context, object Object, lazyEmbedde
 	return loaded.font, nil
 }
 
-// storeSharedFont 按条目数与总字节上限逐个淘汰旧项并将已解析字体存入共享Clock缓存
+// storeSharedFont 按当前缓存策略条目数与总字节上限逐个淘汰旧项并将已解析字体存入共享Clock缓存
 // 入参: key 字体缓存键, entry 缓存条目
 func (r *Reader) storeSharedFont(key fontCacheKey, entry cachedFont) {
+	s := r.shared
+	maxEntries, maxBytes := s.fontCacheLimits()
 	cost := fontMemoryBytes(entry.font)
-	if cost > maxFontCacheBytes {
+	if cost > maxBytes {
 		return
 	}
-	s := r.shared
 	s.fontMu.Lock()
 	defer s.fontMu.Unlock()
 	if r.isClosed() {
@@ -1986,7 +2008,7 @@ func (r *Reader) storeSharedFont(key fontCacheKey, entry cachedFont) {
 		s.fontCacheBytes += cost
 	}
 	syncLocal := r.isUnsharedRoot()
-	for len(s.fonts) > maxFontCacheEntries || s.fontCacheBytes > maxFontCacheBytes {
+	for len(s.fonts) > maxEntries || s.fontCacheBytes > maxBytes {
 		evictedKey, ok := s.evictOneSharedFontLocked(node)
 		if !ok {
 			break
@@ -2005,9 +2027,9 @@ func (r *Reader) storeSharedFont(key fontCacheKey, entry cachedFont) {
 }
 
 // readFontUncached 解析字体字典、映射与内嵌字体程序，不读写缓存
-// 入参: ctx 取消上下文, object 字体字典或引用, lazyEmbeddedToUnicode 是否延迟解析内嵌字体ToUnicode
-// 返回: *Font 解析后的字体资源, error 读取、超限或取消错误
-func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbeddedToUnicode bool) (*Font, error) {
+// 入参: ctx 取消上下文, object 字体字典或引用, lazyToUnicode 是否延迟解析ToUnicode
+// 返回: *Font 解析后的字体资源, error 读取或取消错误
+func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyToUnicode bool) (*Font, error) {
 	object, err := r.Resolve(object)
 	if err != nil {
 		return nil, err
@@ -2061,7 +2083,7 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbedd
 			font.symbolic = descriptorFlags&4 != 0
 			if font.symbolic {
 				for _, key := range []Name{"FontFile2", "FontFile3", "FontFile"} {
-					value, err := r.Resolve(d[key])
+					value, err := r.resolveStreamUncached(d[key])
 					if err != nil {
 						return nil, err
 					}
@@ -2132,7 +2154,6 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbedd
 				return nil, fmt.Errorf("invalid CID widths")
 			}
 			var builder cidMetricBuilder[float64]
-			entries := 0
 			for n := 0; n < len(array); {
 				if err := ctx.Err(); err != nil {
 					return nil, err
@@ -2155,10 +2176,6 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbedd
 					if int64(len(widths))+int64(start) > 65536 {
 						return nil, fmt.Errorf("excessive CID width range")
 					}
-					if len(widths) > maxCIDMetricEntries-entries {
-						return nil, fmt.Errorf("%w: CID width entry limit exceeded", ErrStreamLimitExceeded)
-					}
-					entries += len(widths)
 					for j, value := range widths {
 						if j&255 == 0 {
 							if err := ctx.Err(); err != nil {
@@ -2176,10 +2193,6 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbedd
 					if !ok || end < start || end > 65535 || n >= len(array) {
 						return nil, fmt.Errorf("invalid CID width range")
 					}
-					if entries >= maxCIDMetricEntries {
-						return nil, fmt.Errorf("%w: CID width entry limit exceeded", ErrStreamLimitExceeded)
-					}
-					entries++
 					width, err := r.number(array[n])
 					if err != nil {
 						return nil, err
@@ -2453,7 +2466,7 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbedd
 			}
 		}
 		for _, key := range []Name{"FontFile2", "FontFile3", "FontFile"} {
-			value, err := r.Resolve(d[key])
+			value, err := r.resolveStreamUncached(d[key])
 			if err != nil {
 				return nil, err
 			}
@@ -2486,10 +2499,10 @@ func (r *Reader) readFontUncached(ctx context.Context, object Object, lazyEmbedd
 		}
 	}
 	if dict["ToUnicode"] != nil {
-		if lazyEmbeddedToUnicode && len(font.Program) > 0 {
+		if lazyToUnicode {
 			font.toUnicodeObject = dict["ToUnicode"]
 		} else {
-			font.Unicode, err = r.readUnicodeCMapContext(ctx, dict["ToUnicode"], nil, nil, 0)
+			font.Unicode, err = r.readUnicodeCMapContext(ctx, dict["ToUnicode"], nil, nil)
 			if err != nil {
 				if cause := ctx.Err(); cause != nil {
 					return nil, cause
@@ -2857,11 +2870,12 @@ func (r *Reader) touchLocalFont(ref Reference) {
 	r.fontLRUHead = node
 }
 
-// cacheFont 在条目数与总字节上限内按LRU逐个淘汰并缓存已解析字体
+// cacheFont 在当前缓存策略条目数与总字节上限内按LRU逐个淘汰并缓存已解析字体
 // 入参: ref 字体间接引用, font 已解析字体
 func (r *Reader) cacheFont(ref Reference, font *Font) {
+	maxEntries, maxBytes := r.fontCacheLimits()
 	cost := fontMemoryBytes(font)
-	if cost > maxFontCacheBytes {
+	if cost > maxBytes {
 		return
 	}
 	if r.fonts == nil {
@@ -2886,7 +2900,7 @@ func (r *Reader) cacheFont(ref Reference, font *Font) {
 		r.fonts[ref] = font
 		r.fontCacheBytes += cost
 	}
-	for (len(r.fonts) > maxFontCacheEntries || r.fontCacheBytes > maxFontCacheBytes) && r.fontLRUTail != nil && r.fontLRUTail.ref != ref {
+	for (len(r.fonts) > maxEntries || r.fontCacheBytes > maxBytes) && r.fontLRUTail != nil && r.fontLRUTail.ref != ref {
 		victim := r.fontLRUTail
 		r.fontLRUTail = victim.prev
 		if r.fontLRUTail != nil {
@@ -3178,7 +3192,7 @@ func (f *Font) loadLazyUnicodeFast(ctx context.Context, r *Reader) (*fontDecodeF
 		}
 	}
 	if err == nil && !fastOK {
-		uni, err = reader.readUnicodeCMapContext(ctx, f.toUnicodeObject, nil, nil, 0)
+		uni, err = reader.readUnicodeCMapContext(ctx, f.toUnicodeObject, nil, nil)
 	}
 	if err != nil {
 		if cause := ctx.Err(); cause != nil {
@@ -3251,7 +3265,7 @@ func (f *Font) loadLazyUnicode(ctx context.Context, r *Reader) (UnicodeMap, stri
 			defer tmp.Close()
 			reader = tmp
 		}
-		uni, err := reader.readUnicodeCMapContext(ctx, f.toUnicodeObject, nil, nil, 0)
+		uni, err := reader.readUnicodeCMapContext(ctx, f.toUnicodeObject, nil, nil)
 		return uni, "", err
 	}
 	_, uni, warn, err := f.loadLazyUnicodeFast(ctx, r)
@@ -3413,6 +3427,166 @@ func (f *Font) decodeIntoRender(ctx context.Context, r *Reader, data []byte, dst
 	return f.decodeIntoInternal(ctx, r, data, dst, false)
 }
 
+// simpleDecodeTable 惰性构建并原子缓存非复合简单字体的256槽扁平解码表，取消时中止且不写入残缺表
+// 入参: ctx 取消上下文, core 标准字体度量, ft 零指针快速Unicode表, unicodeMap 回退Unicode映射, skipText 是否跳过文本填充
+// 返回: *simpleFontDecodeTable 只读扁平解码表, error 取消错误
+func (f *Font) simpleDecodeTable(ctx context.Context, core *coreFontMetrics, ft *fontDecodeFastTable, unicodeMap UnicodeMap, skipText bool) (*simpleFontDecodeTable, error) {
+	slot := &f.runtime.simpleText
+	if skipText {
+		slot = &f.runtime.simpleRender
+	}
+	if cached := slot.Load(); cached != nil {
+		return cached, nil
+	}
+	tbl := new(simpleFontDecodeTable)
+	type3Scale := 0.0
+	isType3 := f.Subtype == Name("Type3")
+	if isType3 {
+		if f.type3Matrix[1] != 0 {
+			type3Scale = math.Hypot(f.type3Matrix[0], f.type3Matrix[1]) * 1000
+		} else {
+			type3Scale = f.type3Matrix[0] * 1000
+		}
+	}
+	isType1 := f.Subtype == Name("Type1") || f.Subtype == Name("MMType1")
+	var rawBuf [1]byte
+	for code := uint32(0); code < 256; code++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		rawBuf[0] = byte(code)
+		var text string
+		var ok bool
+		explicitUnicode := false
+		if !skipText {
+			text, ok = f.lookupUnicodeFast(ft, unicodeMap, rawBuf[:], code)
+			explicitUnicode = ok
+		}
+		name := ""
+		if !(f.simpleCmap != nil && f.symbolic) {
+			name = f.simpleGlyphName(code, core)
+		}
+		if !skipText && !ok && name != "" && name != ".notdef" {
+			if f.Name == "ZapfDingbats" {
+				text, ok = glyphNameUnicodeDingbat(name)
+			} else {
+				text, ok = glyphNameUnicode(name)
+			}
+		}
+		if core != nil && name != "" {
+			if _, exists := core.widths[name]; !exists {
+				name = ".notdef"
+			}
+		}
+		if name == ".notdef" {
+			ok = true
+		}
+		if !ok && f.cffGlyphs != nil {
+			ok = true
+		}
+		if !ok && isType1 && len(f.Program) != 0 {
+			ok = true
+		}
+		if !ok && (f.simpleCmap != nil || f.post != nil) {
+			ok = true
+		}
+		if !ok {
+			if skipText {
+				continue
+			}
+			if isType3 {
+				text = ""
+			} else {
+				continue
+			}
+		}
+		var glyphID uint16
+		if f.ttfMetrics != nil {
+			id, err := f.resolvedSimpleGlyphContext(ctx, code, name)
+			if err != nil {
+				if cause := ctx.Err(); cause != nil {
+					return nil, cause
+				}
+				continue
+			}
+			glyphID = id
+		}
+		width, widthOK := f.simpleWidth(code)
+		if !widthOK {
+			width = f.defaultWidth
+			if f.ttfMetrics != nil {
+				width, widthOK = f.ttfMetrics.glyphWidth(glyphID), true
+			}
+			if f.widthCount == 0 && core != nil {
+				if standardWidth, found := core.widths[name]; found {
+					width = standardWidth
+					widthOK = true
+				}
+			}
+		}
+		if isType3 {
+			width *= type3Scale
+		}
+		if !widthOK && width == 0 && f.widthCount == 0 && !f.defaultWidthDeclared && !f.MissingWidths && (core == nil || name != ".notdef") {
+			continue
+		}
+		glyph := Glyph{Code: code, Text: text, Width: width, WordSpace: code == 32}
+		if f.Vertical {
+			var vOK bool
+			glyph.Vertical, vOK = f.verticals.get(code)
+			if !vOK {
+				glyph.Vertical = VerticalMetrics{Advance: f.defaultVertical[1], Origin: Point{width / 2, f.defaultVertical[0]}}
+			}
+		}
+		if isType1 || isType3 {
+			glyph.Name = name
+		}
+		if f.ttfMetrics != nil {
+			glyph.ID, glyph.HasID = glyphID, true
+		} else if f.simpleCmap != nil || f.post != nil {
+			id, err := f.resolvedSimpleGlyphContext(ctx, code, name)
+			if err != nil {
+				if cause := ctx.Err(); cause != nil {
+					return nil, cause
+				}
+				continue
+			}
+			glyph.ID, glyph.HasID = id, true
+		}
+		if f.cffGlyphs != nil {
+			glyph.ID, glyph.HasID = f.cffGlyphs[code], true
+			if mapped, found := f.cffNames[code]; found {
+				glyph.Name = mapped
+			} else {
+				glyph.Name = name
+			}
+		}
+		if !skipText && !explicitUnicode && glyph.Text == "" && name != ".notdef" {
+			if glyph.HasID && glyph.ID != 0 && len(f.Program) >= 12 {
+				continue
+			}
+			if glyph.Name != "" && glyph.Name != ".notdef" {
+				if f.Name == "ZapfDingbats" {
+					if revText, revOK := glyphNameUnicodeDingbat(glyph.Name); revOK {
+						glyph.Text = revText
+					}
+				} else if revText, revOK := glyphNameUnicode(glyph.Name); revOK {
+					glyph.Text = revText
+				}
+			}
+		}
+		tbl.glyphs[code] = glyph
+		tbl.ready[code] = true
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if slot.CompareAndSwap(nil, tbl) {
+		return tbl, nil
+	}
+	return slot.Load(), nil
+}
+
 // decodeIntoInternal 执行文字串解码并按needText控制是否解析和填充Unicode文本
 // 入参: ctx 取消上下文, r 可选阅读器, data 原始文字字节, dst 可选目标Glyph切片, needText 是否需要Unicode文本
 // 返回: []Glyph 追加后的字符信息切片, error 解码或取消错误
@@ -3458,10 +3632,14 @@ func (f *Font) decodeIntoInternal(ctx context.Context, r *Reader, data []byte, d
 	var unicodeMap UnicodeMap
 	var ft *fontDecodeFastTable
 	if !skipText {
+		var warnMsg string
 		var err error
-		ft, unicodeMap, _, err = f.loadLazyUnicodeFast(ctx, r)
+		ft, unicodeMap, warnMsg, err = f.loadLazyUnicodeFast(ctx, r)
 		if err != nil {
 			return nil, err
+		}
+		if warnMsg != "" && r != nil && r.warning != nil {
+			r.warning(Diagnostic{Message: warnMsg})
 		}
 	}
 	need := len(dst) + len(data)/step
@@ -3471,32 +3649,74 @@ func (f *Font) decodeIntoInternal(ctx context.Context, r *Reader, data []byte, d
 		dst = grown
 	}
 	glyphs := dst
-	for n := 0; n < len(data); n += step {
+	startPos := 0
+	if !f.composite && f.cidMap == nil && f.runtime != nil && type1Metrics == nil && cffMetrics == nil {
+		st, err := f.simpleDecodeTable(ctx, core, ft, unicodeMap, skipText)
+		if err != nil {
+			return nil, err
+		}
+		for i, b := range data {
+			if i&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			if !st.ready[b] {
+				startPos = i
+				goto slowLoop
+			}
+			glyphs = append(glyphs, st.glyphs[b])
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return glyphs, nil
+	}
+slowLoop:
+	identity2 := f.cidMap != nil && f.cidMap.identity2
+	for n := startPos; n < len(data); n += step {
 		if len(glyphs)&255 == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
 		valid := true
-		if f.cidMap != nil {
-			var err error
-			step, valid, err = f.cidMap.nextWithSteps(ctx, data[n:], nil, 0)
-			if err != nil {
-				return nil, err
+		var raw []byte
+		var code, cid uint32
+		if identity2 {
+			if n+2 <= len(data) {
+				step = 2
+				raw = data[n : n+2]
+				code = uint32(raw[0])<<8 | uint32(raw[1])
+				cid = code
+			} else {
+				step = 1
+				valid = false
+				raw = data[n : n+1]
+				code = uint32(raw[0])
+				cid = 0
 			}
-		}
-		raw := data[n : n+step]
-		code := uint32(codeNumber(raw))
-		cid := code
-		if f.cidMap != nil {
-			cid16, err := f.cidMap.lookupValidated(raw, valid)
-			if err != nil {
-				return nil, err
+		} else {
+			if f.cidMap != nil {
+				var err error
+				step, valid, err = f.cidMap.nextWithSteps(ctx, data[n:])
+				if err != nil {
+					return nil, err
+				}
 			}
-			cid = uint32(cid16)
+			raw = data[n : n+step]
+			code = uint32(codeNumber(raw))
+			cid = code
+			if f.cidMap != nil {
+				cid16, err := f.cidMap.lookupValidated(raw, valid)
+				if err != nil {
+					return nil, err
+				}
+				cid = uint32(cid16)
+			}
 		}
 		if f.composite && len(f.Program) != 0 && !f.hasCIDGlyph(cid) {
-			if f.cidMap != nil {
+			if f.cidMap != nil && !identity2 {
 				cid = uint32(f.cidMap.undefined(raw))
 			} else {
 				cid = 0
@@ -3509,7 +3729,16 @@ func (f *Font) decodeIntoInternal(ctx context.Context, r *Reader, data []byte, d
 		var ok bool
 		explicitUnicode := false
 		if !skipText {
-			text, ok = f.lookupUnicodeFast(ft, unicodeMap, raw, cid)
+			if identity2 && step == 2 && ft != nil {
+				if ft.c2 != nil {
+					text, ok = ft.c2.lookup(uint16(code))
+				}
+				if !ok && f.cidUnicodeCompact != nil {
+					text, ok = f.cidUnicodeCompact.lookup(uint16(cid))
+				}
+			} else {
+				text, ok = f.lookupUnicodeFast(ft, unicodeMap, raw, cid)
+			}
 			explicitUnicode = ok
 		}
 		name := ""

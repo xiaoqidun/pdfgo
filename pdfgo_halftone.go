@@ -29,14 +29,17 @@ import (
 	"sort"
 )
 
-// maxHalftoneThresholdBytes 限制单次半色调解析展开为16位阈值表的累计总字节上限
-const maxHalftoneThresholdBytes int64 = 64 << 20
-
 // maxHalftoneCacheEntries 限制单个Reader常驻缓存的网屏最大条数
 const maxHalftoneCacheEntries = 256
 
 // maxHalftoneCacheBytes 限制单个Reader常驻缓存的网屏总字节上限
-const maxHalftoneCacheBytes int64 = maxHalftoneThresholdBytes * 2
+const maxHalftoneCacheBytes int64 = 128 << 20
+
+// streamingHalftoneCacheEntries 限制流式模式下常驻缓存的网屏最大条数
+const streamingHalftoneCacheEntries = 8
+
+// streamingHalftoneCacheBytes 限制流式模式下常驻缓存的网屏总字节上限
+const streamingHalftoneCacheBytes int64 = 4 << 20
 
 // errMissingHalftoneThreshold 标识缺失阈值流，不混淆引用、网屏类型或解码错误
 var errMissingHalftoneThreshold = errors.New("missing halftone threshold stream")
@@ -47,13 +50,9 @@ type halftoneCacheEntry struct {
 	used     bool
 }
 
-// halftoneReadState 保存单次半色调解析的累计阈值与完整内存预算及子网屏去重表
+// halftoneReadState 保存单次半色调解析的子网屏去重表
 type halftoneReadState struct {
-	limit          int64
-	bytes          int64
-	thresholdLimit int64
-	thresholdBytes int64
-	cached         map[Reference]halftoneCacheEntry
+	cached map[Reference]halftoneCacheEntry
 }
 
 // Halftone 保存设备空间半色调定义，连续色调显示不需要网屏化
@@ -77,13 +76,12 @@ type Halftone struct {
 // HalftoneOptions 保存设备网屏参数，分量值采用黑零白一的加色形式
 // Origin指定设备像素原点，不自动换算用户坐标或分辨率
 type HalftoneOptions struct {
-	Resolution    float64
-	Bits          int
-	Colorant      Name
-	Transfer      Object
-	Named         map[string]*Halftone
-	MaxCellPixels int
-	Origin        image.Point
+	Resolution float64
+	Bits       int
+	Colorant   Name
+	Transfer   Object
+	Named      map[string]*Halftone
+	Origin     image.Point
 }
 
 // HalftoneScreen 保存独立于阅读器的设备网屏，编译后可并发读取
@@ -295,28 +293,22 @@ func predefinedSpot(name Name) (func(float64, float64) float64, error) {
 	return nil, &UnsupportedError{Feature: "spot function " + string(name)}
 }
 
-// newHalftoneReadState 创建受生效流限制约束的单次半色调解析状态
+// newHalftoneReadState 创建单次半色调解析状态
 // 返回: *halftoneReadState 解析状态
 func (r *Reader) newHalftoneReadState() *halftoneReadState {
-	thresholdLimit := maxHalftoneThresholdBytes
-	limit := maxHalftoneThresholdBytes
-	if maxBytes, _ := effectiveStreamLimits(r, nil); maxBytes > 0 {
-		if maxBytes < thresholdLimit {
-			thresholdLimit = maxBytes
-		}
-		if maxBytes < limit {
-			limit = max(maxBytes, 4096)
-		}
-	}
-	return &halftoneReadState{limit: limit, thresholdLimit: thresholdLimit}
+	return &halftoneReadState{}
 }
 
-// cacheHalftone 在条目数与总字节上限内缓存已解析网屏，超限时清空旧缓存
+// cacheHalftone 按缓存策略在条目数与总字节预算内缓存已解析网屏，超限时清空旧缓存
 // 入参: ref 网屏间接引用, h 已解析网屏
 // 返回: bool 是否已写入缓存
 func (r *Reader) cacheHalftone(ref Reference, h *Halftone) bool {
+	maxEntries, maxBytes := maxHalftoneCacheEntries, maxHalftoneCacheBytes
+	if r.cachePolicy == CacheStreaming {
+		maxEntries, maxBytes = streamingHalftoneCacheEntries, streamingHalftoneCacheBytes
+	}
 	cost := halftoneMemoryBytes(h)
-	if cost > maxHalftoneCacheBytes {
+	if cost > maxBytes {
 		return false
 	}
 	if r.halftones == nil {
@@ -329,7 +321,7 @@ func (r *Reader) cacheHalftone(ref Reference, h *Halftone) bool {
 		} else {
 			entries++
 		}
-		if entries > maxHalftoneCacheEntries || cost > maxHalftoneCacheBytes-(r.halftoneCacheBytes-oldCost) {
+		if entries > maxEntries || cost > maxBytes-(r.halftoneCacheBytes-oldCost) {
 			clear(r.halftones)
 			r.halftoneCacheBytes = 0
 			oldCost = 0
@@ -339,17 +331,6 @@ func (r *Reader) cacheHalftone(ref Reference, h *Halftone) bool {
 	r.halftones[ref] = h
 	r.halftoneCacheBytes += cost
 	return true
-}
-
-// reserveMemory 从半色调解析内存预算中扣减指定字节数
-// 入参: cost 待扣减字节数
-// 返回: error 超出预算时返回包装ErrStreamLimitExceeded的错误
-func (s *halftoneReadState) reserveMemory(cost int64) error {
-	if cost < 0 || cost > s.limit-s.bytes {
-		return fmt.Errorf("%w: halftone memory limit exceeded", ErrStreamLimitExceeded)
-	}
-	s.bytes += cost
-	return nil
 }
 
 // ReadHalftone 读取类型1、5、6、10和16的网屏定义，Default返回空值
@@ -546,17 +527,11 @@ func (r *Reader) readHalftone(ctx context.Context, object Object, component bool
 		return nil, fmt.Errorf("invalid halftone object type")
 	}
 	if !ok {
-		if err := state.reserveMemory(halftoneMemoryBytes(h)); err != nil {
-			return nil, err
-		}
 		return h, nil
 	}
 	if kind == 5 {
 		if component || isStream {
 			return nil, fmt.Errorf("invalid component halftone type")
-		}
-		if err := state.reserveMemory(halftoneMemoryBytes(h)); err != nil {
-			return nil, err
 		}
 		h.Components = make(map[Name]*Halftone)
 		for _, key := range slices.Sorted(maps.Keys(dict)) {
@@ -575,15 +550,6 @@ func (r *Reader) readHalftone(ctx context.Context, object Object, component bool
 						h.Components[key] = cached.halftone
 						continue
 					}
-					thresholdCost := int64(len(cached.halftone.Thresholds)) * 2
-					if thresholdCost > state.thresholdLimit-state.thresholdBytes {
-						return nil, fmt.Errorf("%w: halftone threshold memory limit exceeded", ErrStreamLimitExceeded)
-					}
-					memCost := halftoneMemoryBytes(cached.halftone)
-					if err := state.reserveMemory(memCost); err != nil {
-						return nil, err
-					}
-					state.thresholdBytes += thresholdCost
 					copied, err := cloneHalftoneContext(ctx, cached.halftone)
 					if err != nil {
 						return nil, err
@@ -653,9 +619,6 @@ func (r *Reader) readHalftone(ctx context.Context, object Object, component bool
 			}
 			h.AccurateScreens = bool(flag)
 		}
-		if err := state.reserveMemory(halftoneMemoryBytes(h)); err != nil {
-			return nil, err
-		}
 		return h, nil
 	}
 	if kind != 6 && kind != 10 && kind != 16 {
@@ -708,22 +671,18 @@ func (r *Reader) readHalftone(ctx context.Context, object Object, component bool
 	if kind == 10 {
 		pairs = [][2]int{{h.Xsquare, h.Xsquare}, {h.Ysquare, h.Ysquare}}
 	}
-	if err := state.reserveMemory(halftoneMemoryBytes(h)); err != nil {
-		return nil, err
-	}
 	var count uint64
-	remainingBytes := min(state.thresholdLimit-state.thresholdBytes, state.limit-state.bytes)
-	remainingPixels := uint64(remainingBytes / 2)
+	maxPixels := uint64(math.MaxInt) / 2
 	for _, pair := range pairs {
 		if pair[0] == 0 {
 			continue
 		}
-		if uint64(pair[1]) > remainingPixels/uint64(pair[0]) {
-			return nil, fmt.Errorf("%w: halftone threshold memory limit exceeded", ErrStreamLimitExceeded)
+		if uint64(pair[1]) > maxPixels/uint64(pair[0]) {
+			return nil, fmt.Errorf("halftone threshold size overflow")
 		}
 		area := uint64(pair[0]) * uint64(pair[1])
-		if area > remainingPixels-count {
-			return nil, fmt.Errorf("%w: halftone threshold memory limit exceeded", ErrStreamLimitExceeded)
+		if area > maxPixels-count {
+			return nil, fmt.Errorf("halftone threshold size overflow")
 		}
 		count += area
 	}
@@ -742,9 +701,6 @@ func (r *Reader) readHalftone(ctx context.Context, object Object, component bool
 	if count != limit || uint64(len(data))%width != 0 {
 		return nil, fmt.Errorf("invalid halftone threshold length")
 	}
-	thresholdCost := int64(count) * 2
-	state.thresholdBytes += thresholdCost
-	state.bytes += thresholdCost
 	h.Thresholds = make([]uint16, int(count))
 	for i := range h.Thresholds {
 		if kind == 16 {
@@ -767,17 +723,20 @@ func (h *Halftone) IdentityTransfer(reader *Reader) (bool, error) {
 // 入参: ctx 取消上下文, reader 备用阅读器
 // 返回: bool 是否恒等, error 引用、递归、关闭或取消错误
 func (h *Halftone) identityTransferContext(ctx context.Context, reader *Reader) (bool, error) {
-	var check func(*Halftone, *Reader, int) (bool, error)
-	check = func(node *Halftone, r *Reader, depth int) (bool, error) {
+	seen := make(map[*Halftone]bool)
+	var check func(*Halftone, *Reader) (bool, error)
+	check = func(node *Halftone, r *Reader) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
 		if node == nil {
 			return true, nil
 		}
-		if depth >= 32 {
-			return false, fmt.Errorf("halftone recursion limit exceeded")
+		if seen[node] {
+			return false, fmt.Errorf("cyclic halftone reference")
 		}
+		seen[node] = true
+		defer delete(seen, node)
 		if !r.ownsObject(node.reader, node.cache) {
 			forked := node.reader.Fork(ForkOptions{})
 			defer forked.Close()
@@ -799,14 +758,14 @@ func (h *Halftone) identityTransferContext(ctx context.Context, reader *Reader) 
 			}
 		}
 		for _, part := range node.Components {
-			identity, err := check(part, r, depth+1)
+			identity, err := check(part, r)
 			if err != nil || !identity {
 				return identity, err
 			}
 		}
 		return true, nil
 	}
-	return check(h, reader, 0)
+	return check(h, reader)
 }
 
 // component 选择原生分量网屏，缺省使用Default且禁止嵌套类型5
@@ -898,16 +857,9 @@ func (r *Reader) compileHalftone(ctx context.Context, h *Halftone, options Halft
 	if depth < 1 || depth > 16 {
 		return nil, fmt.Errorf("invalid halftone output depth")
 	}
-	limit := options.MaxCellPixels
-	if limit == 0 {
-		limit = 1 << 20
-	}
-	if limit < 1 {
-		return nil, fmt.Errorf("invalid halftone cell limit")
-	}
 	s := &HalftoneScreen{width: h.Width, height: h.Height, width2: h.Width2, height2: h.Height2, xsign: 1, ysign: 1, levels: (1 << depth) - 1}
 	if h.Type == 1 {
-		if err := r.spotThresholds(ctx, s, h, options.Resolution, limit); err != nil {
+		if err := r.spotThresholds(ctx, s, h, options.Resolution); err != nil {
 			return nil, err
 		}
 	} else {
@@ -919,7 +871,7 @@ func (r *Reader) compileHalftone(ctx context.Context, h *Halftone, options Halft
 		if s.width < 1 || s.height < 1 {
 			return nil, fmt.Errorf("invalid halftone first rectangle")
 		}
-		count, err := s.cellPixels(limit)
+		count, err := s.cellPixels()
 		if err != nil {
 			return nil, err
 		}
@@ -1045,16 +997,15 @@ func (r *Reader) compileHalftone(ctx context.Context, h *Halftone, options Halft
 	return s, nil
 }
 
-// cellPixels 验证双矩形尺寸并在乘法前检查设备容量
-// 入参: limit 最大像素数
-// 返回: int 像素数, error 尺寸或容量错误
-func (s *HalftoneScreen) cellPixels(limit int) (int, error) {
+// cellPixels 验证双矩形尺寸并在乘法前检查整型溢出
+// 返回: int 像素数, error 尺寸或溢出错误
+func (s *HalftoneScreen) cellPixels() (int, error) {
 	count := 0
 	for _, rect := range [][2]int{{s.width, s.height}, {s.width2, s.height2}} {
 		if rect == [2]int{} {
 			continue
 		}
-		if rect[0] < 1 || rect[1] < 1 || rect[0] > (limit-count)/rect[1] {
+		if rect[0] < 1 || rect[1] < 1 || rect[0] > (math.MaxInt-count)/rect[1] {
 			return 0, fmt.Errorf("invalid or oversized halftone cell")
 		}
 		count += rect[0] * rect[1]
@@ -1341,9 +1292,9 @@ func (f *SpotFunction) Evaluate(x, y float64) (float64, error) {
 }
 
 // spotThresholds 按网点函数排序设备像素，精确模式使用16倍边长的超网格
-// 入参: ctx 取消上下文, s 输出网屏, h 网点定义, resolution 设备分辨率, limit 像素上限
-// 返回: error 设备参数、容量或函数错误
-func (r *Reader) spotThresholds(ctx context.Context, s *HalftoneScreen, h *Halftone, resolution float64, limit int) error {
+// 入参: ctx 取消上下文, s 输出网屏, h 网点定义, resolution 设备分辨率
+// 返回: error 设备参数、溢出或函数错误
+func (r *Reader) spotThresholds(ctx context.Context, s *HalftoneScreen, h *Halftone, resolution float64) error {
 	if resolution <= 0 || math.IsInf(resolution, 0) || math.IsNaN(resolution) || h.Frequency <= 0 || math.IsInf(h.Frequency, 0) || math.IsNaN(h.Frequency) || math.IsInf(h.Angle, 0) || math.IsNaN(h.Angle) {
 		return fmt.Errorf("invalid spot screen device parameters")
 	}
@@ -1354,12 +1305,13 @@ func (r *Reader) spotThresholds(ctx context.Context, s *HalftoneScreen, h *Halft
 	angle := math.Mod(h.Angle, 360) * math.Pi / 180
 	length := resolution / h.Frequency * factor
 	a, b := math.Round(length*math.Cos(angle)), math.Round(length*math.Sin(angle))
-	if math.IsInf(length, 0) || math.Abs(a) > math.Sqrt(float64(limit)) || math.Abs(b) > math.Sqrt(float64(limit)) {
+	maxSide := math.Sqrt(float64(math.MaxInt))
+	if math.IsInf(length, 0) || math.Abs(a) > maxSide || math.Abs(b) > maxSide {
 		return fmt.Errorf("oversized spot screen cell")
 	}
 	s.width, s.height = int(math.Abs(a)), int(math.Abs(a))
 	s.width2, s.height2 = int(math.Abs(b)), int(math.Abs(b))
-	count, err := s.cellPixels(limit)
+	count, err := s.cellPixels()
 	if err != nil {
 		return err
 	}

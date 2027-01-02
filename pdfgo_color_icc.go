@@ -31,20 +31,17 @@ import (
 	"sync/atomic"
 )
 
-// maxColorSpaceParseNodes 限制单次颜色空间解析允许访问的最大节点数，防止共享DAG指数展开
-const maxColorSpaceParseNodes = 4096
-
-// maxColorProfileCacheEntries 限制单个Reader常驻缓存的ICC配置最大条数
+// maxColorProfileCacheEntries 限制默认模式下常驻缓存的ICC配置最大条数
 const maxColorProfileCacheEntries = 256
 
-// maxCanonicalDigestNodes 限制颜色空间规范摘要允许遍历的最大对象节点数
-const maxCanonicalDigestNodes = 4096
+// maxColorProfileCacheBytes 限制默认模式下常驻缓存的ICC配置总字节预算
+const maxColorProfileCacheBytes int64 = 64 << 20
 
-// maxCanonicalDigestBytes 限制颜色空间规范摘要允许参与SHA-256计算的最大总字节数
-const maxCanonicalDigestBytes int64 = 4 << 20
+// streamingColorProfileCacheEntries 限制流式模式下常驻缓存的ICC配置最大条数
+const streamingColorProfileCacheEntries = 16
 
-// maxICCLUTBytes 限制单个ICC配置展开多维查找表与管线浮点网格的累计内存上限
-const maxICCLUTBytes int64 = 64 << 20
+// streamingColorProfileCacheBytes 限制流式模式下常驻缓存的ICC配置总字节预算
+const streamingColorProfileCacheBytes int64 = 8 << 20
 
 // errICCSourceProfileClass 区分非源配置类别，不将设备链接或抽象变换替换为设备色
 var errICCSourceProfileClass = errors.New("invalid ICC source profile class")
@@ -85,16 +82,15 @@ type separationCacheKey struct {
 	effective bool
 }
 
-// colorParseState 保存单次颜色空间解析的节点与ICC内存预算及配置流、备用空间与分色缓存
+// colorParseState 保存单次颜色空间解析的环检测及配置流、备用空间与分色缓存
 type colorParseState struct {
-	nodes        int
-	iccBytes     int64
-	iccSeen      *shadingByteTracker
-	iccV5        map[iccStreamKey]bool
-	iccSpaces    map[iccStreamKey]*iccColorSpace
-	iccAltSpaces map[iccAltCacheKey]*iccColorSpace
-	iccRecover   map[iccStreamKey]bool
-	separations  map[separationCacheKey]*separationSpace
+	iccV5         map[iccStreamKey]bool
+	iccSpaces     map[iccStreamKey]*iccColorSpace
+	iccAltSpaces  map[iccAltCacheKey]*iccColorSpace
+	iccRecover    map[iccStreamKey]bool
+	separations   map[separationCacheKey]*separationSpace
+	activeStreams map[*Stream]bool
+	activeArrays  map[uintptr]bool
 }
 
 // iccRGBSpace 保存RGB矩阵曲线配置文件到sRGB的变换
@@ -229,20 +225,18 @@ type iccLUTFast struct {
 	enc               *srgbEncodeLUT
 }
 
-// colorParseICCLimit 计算单次颜色空间解析允许累计驻留的ICC字节上限
-// 入参: r 文档阅读器
-// 返回: int64 驻留字节上限
-func colorParseICCLimit(r *Reader) int64 {
-	limit := maxICCLUTBytes * 2
-	if maxBytes, _ := effectiveStreamLimits(r, nil); maxBytes > 0 && maxBytes < maxICCLUTBytes {
-		limit = max(maxBytes*2, 4096)
+// colorProfileCacheLimits 返回当前缓存策略生效的ICC配置最大条数与总字节预算
+// 返回: int 最大条数, int64 最大字节预算
+func (r *Reader) colorProfileCacheLimits() (int, int64) {
+	if r != nil && (r.cachePolicy == CacheStreaming || r.shared != nil && r.shared.streaming) {
+		return streamingColorProfileCacheEntries, streamingColorProfileCacheBytes
 	}
-	return limit
+	return maxColorProfileCacheEntries, maxColorProfileCacheBytes
 }
 
-// consumeColorParseNode 复用或建立单次颜色空间解析状态并扣减节点预算
+// consumeColorParseNode 复用或建立单次颜色空间解析状态并响应取消
 // 入参: ctx 取消上下文
-// 返回: context.Context 携带解析状态的上下文, *colorParseState 解析状态, error 取消或预算超限错误
+// 返回: context.Context 携带解析状态的上下文, *colorParseState 解析状态, error 取消错误
 func consumeColorParseNode(ctx context.Context) (context.Context, *colorParseState, error) {
 	if err := ctx.Err(); err != nil {
 		return ctx, nil, err
@@ -251,10 +245,6 @@ func consumeColorParseNode(ctx context.Context) (context.Context, *colorParseSta
 	if state == nil {
 		state = &colorParseState{}
 		ctx = context.WithValue(ctx, colorParseStateKey{}, state)
-	}
-	state.nodes++
-	if state.nodes > maxColorSpaceParseNodes {
-		return ctx, state, fmt.Errorf("%w: color space parse limit exceeded", ErrStreamLimitExceeded)
 	}
 	return ctx, state, nil
 }
@@ -320,13 +310,12 @@ func parseICCColorSpace(data []byte, count int, key [32]byte) (*iccColorSpace, e
 	default:
 		space.intent = "RelativeColorimetric"
 	}
-	budget := maxICCLUTBytes
 	if tags["A2B0"] != nil {
-		space.lut, err = parseICCLUTSpace(data, tags, &budget)
+		space.lut, err = parseICCLUTSpace(data, tags)
 	} else if count == 1 {
-		space.gray, err = parseICCGray(data, &budget)
+		space.gray, err = parseICCGray(data)
 	} else if count == 3 && !space.lab {
-		space.rgb, err = parseICCRGB(data, &budget)
+		space.rgb, err = parseICCRGB(data)
 	} else {
 		err = fmt.Errorf("missing ICC A2B0 transform")
 	}
@@ -348,10 +337,6 @@ func parseICCColorSpace(data []byte, count int, key [32]byte) (*iccColorSpace, e
 			if reused {
 				continue
 			}
-			elements, sized := iccProcessElementsFloatCount(tag)
-			if sized && (elements > math.MaxInt64/8 || elements*8 > budget) {
-				return nil, fmt.Errorf("ICC %s: %w: ICC lookup table memory limit exceeded", name, ErrStreamLimitExceeded)
-			}
 			transform, err := parseICCProcessElements(tag)
 			var unsupported *UnsupportedError
 			if errors.As(err, &unsupported) {
@@ -363,11 +348,6 @@ func parseICCColorSpace(data []byte, count int, key [32]byte) (*iccColorSpace, e
 			if transform.input != int(count) || transform.output != 3 {
 				return nil, fmt.Errorf("invalid ICC %s channels", name)
 			}
-			if sized {
-				if err := iccReserveLUTBytes(&budget, elements); err != nil {
-					return nil, fmt.Errorf("ICC %s: %w", name, err)
-				}
-			}
 			space.toFloat[n] = transform
 		}
 	}
@@ -376,140 +356,10 @@ func parseICCColorSpace(data []byte, count int, key [32]byte) (*iccColorSpace, e
 	return space, nil
 }
 
-// iccProcessElementsFloatCount 解析前估算mpet标签中去重元素的float64数组总元素数
-// 入参: data mpet标签数据
-// 返回: int64 估算元素总数, bool 是否为可估算的合法mpet头结构
-func iccProcessElementsFloatCount(data []byte) (int64, bool) {
-	if len(data) < 16 || string(data[:4]) != "mpet" {
-		return 0, false
-	}
-	count := uint64(binary.BigEndian.Uint32(data[12:]))
-	if count > maxICCProcessElements {
-		return 0, false
-	}
-	blocks, err := iccProcessBlocks(data, 16, count)
-	if err != nil {
-		return 0, false
-	}
-	seen := make(map[*byte]bool, len(blocks))
-	var total int64
-	for _, block := range blocks {
-		if seen[&block[0]] {
-			continue
-		}
-		seen[&block[0]] = true
-		kind := string(block[:4])
-		in := uint64(binary.BigEndian.Uint16(block[8:]))
-		out := uint64(binary.BigEndian.Uint16(block[10:]))
-		if in == 0 || out == 0 {
-			return 0, false
-		}
-		var elems uint64
-		switch kind {
-		case "cvst":
-			if in != out {
-				return 0, false
-			}
-			curveBlocks, err := iccProcessBlocks(block, 12, in)
-			if err != nil {
-				return 0, false
-			}
-			curveSeen := make(map[*byte]bool, len(curveBlocks))
-			for _, curve := range curveBlocks {
-				if curveSeen[&curve[0]] {
-					continue
-				}
-				curveSeen[&curve[0]] = true
-				n, ok := iccSegmentedCurveFloatCount(curve)
-				if !ok {
-					return 0, false
-				}
-				if n > math.MaxUint64-elems {
-					return math.MaxInt64, true
-				}
-				elems += n
-			}
-		case "matf":
-			if len(block) < 12 || out > uint64(len(block)-12)/4/(in+1) {
-				return 0, false
-			}
-			elems = out * (in + 1)
-		case "clut":
-			if in > 16 || len(block) < 28 {
-				return 0, false
-			}
-			elems = out
-			for n := uint64(0); n < in; n++ {
-				g := uint64(block[12+n])
-				if g < 2 || elems > uint64(len(block)-28)/4/g {
-					return 0, false
-				}
-				elems *= g
-			}
-		default:
-			continue
-		}
-		if elems > uint64(math.MaxInt64-total) {
-			return math.MaxInt64, true
-		}
-		total += int64(elems)
-	}
-	return total, true
-}
-
-// iccSegmentedCurveFloatCount 估算单条curf分段曲线的float64元素总数
-// 入参: data curf分段曲线数据
-// 返回: uint64 估算元素总数, bool 是否为可估算的合法curf结构
-func iccSegmentedCurveFloatCount(data []byte) (uint64, bool) {
-	if len(data) < 12 || string(data[:4]) != "curf" {
-		return 0, false
-	}
-	count := int(binary.BigEndian.Uint16(data[8:]))
-	if count == 0 || count-1 > (len(data)-12)/4 {
-		return 0, false
-	}
-	total := uint64(count - 1)
-	seg := data[12+4*(count-1):]
-	for n := 0; n < count; n++ {
-		if len(seg) < 12 {
-			return 0, false
-		}
-		var add uint64
-		switch string(seg[:4]) {
-		case "parf":
-			fn := int(binary.BigEndian.Uint16(seg[8:]))
-			counts := [...]uint64{4, 5, 5}
-			if fn >= len(counts) {
-				return 0, false
-			}
-			add = counts[fn]
-		case "samf":
-			if n == 0 || n == count-1 {
-				return 0, false
-			}
-			add = uint64(binary.BigEndian.Uint32(seg[8:]))
-			if add == 0 {
-				return 0, false
-			}
-		default:
-			return 0, false
-		}
-		if add > uint64(len(seg)-12)/4 {
-			return 0, false
-		}
-		if add > math.MaxUint64-total {
-			return math.MaxUint64, true
-		}
-		total += add
-		seg = seg[12+4*add:]
-	}
-	return total, true
-}
-
-// parseICCRGB 校验ICC标签边界并读取D50矩阵和色调曲线，共享曲线标签去重并扣减内存预算
-// 入参: data 配置文件数据, budget 剩余字节预算指针
-// 返回: *iccRGBSpace 颜色变换, error 配置或预算错误
-func parseICCRGB(data []byte, budget *int64) (*iccRGBSpace, error) {
+// parseICCRGB 校验ICC标签边界并读取D50矩阵和色调曲线，共享曲线标签去重
+// 入参: data 配置文件数据
+// 返回: *iccRGBSpace 颜色变换, error 配置错误
+func parseICCRGB(data []byte) (*iccRGBSpace, error) {
 	tags, err := iccTags(data, "RGB ")
 	if err != nil {
 		return nil, err
@@ -539,7 +389,7 @@ func parseICCRGB(data []byte, budget *int64) (*iccRGBSpace, error) {
 		if reused {
 			continue
 		}
-		s.curves[i], err = iccCurve(trc, budget)
+		s.curves[i], err = iccCurve(trc)
 		if err != nil {
 			return nil, err
 		}
@@ -548,10 +398,10 @@ func parseICCRGB(data []byte, budget *int64) (*iccRGBSpace, error) {
 	return s, nil
 }
 
-// parseICCGray 读取灰度曲线，使用ICC定义的D50连接空间并扣减内存预算
-// 入参: data 配置文件数据, budget 剩余字节预算指针
-// 返回: *iccGraySpace 灰度颜色变换, error 配置或预算错误
-func parseICCGray(data []byte, budget *int64) (*iccGraySpace, error) {
+// parseICCGray 读取灰度曲线，使用ICC定义的D50连接空间
+// 入参: data 配置文件数据
+// 返回: *iccGraySpace 灰度颜色变换, error 配置错误
+func parseICCGray(data []byte) (*iccGraySpace, error) {
 	tags, err := iccTags(data, "GRAY")
 	if err != nil {
 		return nil, err
@@ -560,7 +410,7 @@ func parseICCGray(data []byte, budget *int64) (*iccGraySpace, error) {
 	if len(white) != 20 || string(white[:4]) != "XYZ " {
 		return nil, &UnsupportedError{Feature: "ICC gray white point"}
 	}
-	curve, err := iccCurve(tags["kTRC"], budget)
+	curve, err := iccCurve(tags["kTRC"])
 	if err != nil {
 		return nil, err
 	}
@@ -653,10 +503,10 @@ func iccProfileDirectory(data []byte, model string) (map[string][]byte, error) {
 	return tags, nil
 }
 
-// iccCurve 在可选字节预算内读取ICC采样曲线或参数曲线并校验定义域
-// 入参: data 色调曲线标签数据, budget 可选剩余字节预算指针
-// 返回: iccToneCurve 色调曲线, error 格式、预算或能力错误
-func iccCurve(data []byte, budget *int64) (iccToneCurve, error) {
+// iccCurve 读取ICC采样曲线或参数曲线并校验定义域
+// 入参: data 色调曲线标签数据
+// 返回: iccToneCurve 色调曲线, error 格式或能力错误
+func iccCurve(data []byte) (iccToneCurve, error) {
 	if len(data) < 12 {
 		return iccToneCurve{}, fmt.Errorf("invalid ICC tone curve length")
 	}
@@ -711,11 +561,6 @@ func iccCurve(data []byte, budget *int64) (iccToneCurve, error) {
 		curve := iccToneCurve{parameters: []float64{float64(gamma) / 256}}
 		curve.initLUT8()
 		return curve, nil
-	}
-	if n > 1 && budget != nil {
-		if err := iccReserveBytes(budget, int64(n)*2); err != nil {
-			return iccToneCurve{}, err
-		}
 	}
 	curve := make([]uint16, int(n))
 	for j := range curve {
@@ -918,31 +763,10 @@ func validateICCSourceHeader(data []byte, count int) error {
 	return nil
 }
 
-// iccReserveBytes 从ICC查找表预算中扣减指定字节数
-// 入参: budget 剩余字节预算指针, size 新增字节数
-// 返回: error 超出预算时返回包装ErrStreamLimitExceeded的错误
-func iccReserveBytes(budget *int64, size int64) error {
-	if size < 0 || size > *budget {
-		return fmt.Errorf("%w: ICC lookup table memory limit exceeded", ErrStreamLimitExceeded)
-	}
-	*budget -= size
-	return nil
-}
-
-// iccReserveLUTBytes 从ICC查找表预算中扣减指定数量float64元素的内存字节
-// 入参: budget 剩余字节预算指针, elements 新增float64元素数
-// 返回: error 超出预算时返回包装ErrStreamLimitExceeded的错误
-func iccReserveLUTBytes(budget *int64, elements int64) error {
-	if elements < 0 || elements > math.MaxInt64/8 {
-		return fmt.Errorf("%w: ICC lookup table memory limit exceeded", ErrStreamLimitExceeded)
-	}
-	return iccReserveBytes(budget, elements*8)
-}
-
-// parseICCLUTSpace 读取ICC源空间的正向查找表，共享标签去重并受累计内存预算约束
-// 入参: data 配置文件数据, tags 已校验的标签, budget 剩余查找表字节预算指针
-// 返回: *iccLUTSpace 颜色变换, error 格式、能力或预算错误
-func parseICCLUTSpace(data []byte, tags map[string][]byte, budget *int64) (*iccLUTSpace, error) {
+// parseICCLUTSpace 读取ICC源空间的正向查找表，共享标签去重
+// 入参: data 配置文件数据, tags 已校验的标签
+// 返回: *iccLUTSpace 颜色变换, error 格式或能力错误
+func parseICCLUTSpace(data []byte, tags map[string][]byte) (*iccLUTSpace, error) {
 	s := &iccLUTSpace{pcs: string(data[20:24])}
 	switch string(data[16:20]) {
 	case "GRAY":
@@ -966,7 +790,7 @@ func parseICCLUTSpace(data []byte, tags map[string][]byte, budget *int64) (*iccL
 			if s.toPCS[i] != nil {
 				continue
 			}
-			lut, err := iccLookupTransform(tag, s.components, 3, s.pcs, false, budget)
+			lut, err := iccLookupTransform(tag, s.components, 3, s.pcs, false)
 			if err != nil {
 				return nil, fmt.Errorf("ICC %s: %w", name, err)
 			}
@@ -979,14 +803,14 @@ func parseICCLUTSpace(data []byte, tags map[string][]byte, budget *int64) (*iccL
 	return s, nil
 }
 
-// iccLookupTransform 在给定字节预算内按变换方向校验查找表通道、PCS编码及矩阵
-// 入参: data 标签数据, input 输入通道, output 输出通道, pcs 连接空间, inverse 是否逆向, budget 剩余字节预算指针
-// 返回: *iccLUT 查找表, error 无效变换或预算错误
-func iccLookupTransform(data []byte, input, output int, pcs string, inverse bool, budget *int64) (*iccLUT, error) {
+// iccLookupTransform 按变换方向校验查找表通道、PCS编码及矩阵
+// 入参: data 标签数据, input 输入通道, output 输出通道, pcs 连接空间, inverse 是否逆向
+// 返回: *iccLUT 查找表, error 无效变换错误
+func iccLookupTransform(data []byte, input, output int, pcs string, inverse bool) (*iccLUT, error) {
 	if len(data) >= 4 && (string(data[:4]) == "mAB " && inverse || string(data[:4]) == "mBA " && !inverse) {
 		return nil, fmt.Errorf("invalid ICC lookup direction")
 	}
-	lut, err := parseICCLUT(data, budget)
+	lut, err := parseICCLUT(data)
 	if err != nil {
 		return nil, err
 	}
@@ -1002,12 +826,12 @@ func iccLookupTransform(data []byte, input, output int, pcs string, inverse bool
 	return lut, nil
 }
 
-// parseICCLUT 解析ICC查找表及多阶段变换，按实际数据长度校验维数并约束展开内存
-// 入参: data 标签数据, budget 剩余字节预算指针
-// 返回: *iccLUT 查找表, error 格式或预算错误
-func parseICCLUT(data []byte, budget *int64) (*iccLUT, error) {
+// parseICCLUT 解析ICC查找表及多阶段变换，按实际数据长度校验维数
+// 入参: data 标签数据
+// 返回: *iccLUT 查找表, error 格式错误
+func parseICCLUT(data []byte) (*iccLUT, error) {
 	if len(data) >= 4 && (string(data[:4]) == "mAB " || string(data[:4]) == "mBA ") {
-		return parseICCPipeline(data, budget)
+		return parseICCPipeline(data)
 	}
 	if len(data) < 48 {
 		return nil, fmt.Errorf("invalid ICC lookup table header")
@@ -1041,9 +865,6 @@ func parseICCLUT(data []byte, budget *int64) (*iccLUT, error) {
 	}
 	if input*in+count+output*out > (len(data)-offset)/width {
 		return nil, fmt.Errorf("truncated ICC lookup table")
-	}
-	if err := iccReserveLUTBytes(budget, int64(input)*int64(in)+int64(count)+int64(output)*int64(out)); err != nil {
-		return nil, err
 	}
 	for i := range s.matrix {
 		s.matrix[i] = float64(int32(binary.BigEndian.Uint32(data[12+4*i:]))) / 65536
@@ -1169,25 +990,6 @@ func ycbcrRowToNRGBA8(dst, yRow, cbRow, crRow []byte, w int, shiftX uint) {
 	}
 }
 
-// reserveICC 将新增独立ICC配置的近似驻留内存计入单次颜色空间解析预算
-// 入参: r 文档阅读器, space 已解析ICC配置
-// 返回: error 超出驻留预算时返回包装ErrStreamLimitExceeded的错误
-func (s *colorParseState) reserveICC(r *Reader, space *iccColorSpace) error {
-	if space == nil {
-		return nil
-	}
-	if s.iccSeen == nil {
-		s.iccSeen = &shadingByteTracker{}
-	}
-	size := iccProfileMemoryBytes(space, s.iccSeen)
-	limit := colorParseICCLimit(r)
-	if size > limit-s.iccBytes {
-		return fmt.Errorf("%w: ICC color space memory limit exceeded", ErrStreamLimitExceeded)
-	}
-	s.iccBytes += size
-	return nil
-}
-
 // ICCSource 返回ICC源模型及实际分量范围，不分配配置副本
 // 返回: Name GRAY、RGB、CMYK或Lab，非ICC空间为空, [8]float64 各分量的上下限
 func (s *ColorSpace) ICCSource() (Name, [8]float64) {
@@ -1255,7 +1057,107 @@ func (r *Reader) iccProfileStream(object Array) (*Stream, Integer, error) {
 	return stream, count, nil
 }
 
-// lookupICCRef 从文档级缓存按间接引用查询已验证ICC配置或v5标记，消除重复Flate解压与SHA-256
+// clockPutICCProfile 将ICC配置写入Clock循环链表缓存并按条目数与字节预算单条淘汰，超出单条预算时跳过驻留
+// 入参: m 配置缓存表指针, hand Clock指针的地址, totalBytes 当前缓存字节数地址, key SHA-256配置摘要, space 已解析配置, cost 估算字节数, maxEntries 最大条数, maxBytes 最大总字节
+func clockPutICCProfile(m *map[[32]byte]*iccProfileNode, hand **iccProfileNode, totalBytes *int64, key [32]byte, space *iccColorSpace, cost int64, maxEntries int, maxBytes int64) {
+	if cost > maxBytes || maxEntries <= 0 {
+		return
+	}
+	if *m == nil {
+		*m = make(map[[32]byte]*iccProfileNode, min(maxEntries, 16))
+	}
+	if existing := (*m)[key]; existing != nil {
+		*totalBytes += cost - existing.cost
+		existing.space = space
+		existing.cost = cost
+		existing.refBit.Store(1)
+		return
+	}
+	for len(*m) >= maxEntries || *totalBytes+cost > maxBytes {
+		cur := *hand
+		if cur == nil {
+			break
+		}
+		for cur.refBit.Load() != 0 {
+			cur.refBit.Store(0)
+			cur = cur.next
+		}
+		delete(*m, cur.key)
+		*totalBytes -= cur.cost
+		if cur.next == cur {
+			*hand = nil
+		} else {
+			cur.prev.next = cur.next
+			cur.next.prev = cur.prev
+			*hand = cur.next
+		}
+		cur.prev, cur.next, cur.space = nil, nil, nil
+	}
+	node := &iccProfileNode{key: key, space: space, cost: cost}
+	node.refBit.Store(1)
+	if *hand == nil {
+		node.prev, node.next = node, node
+		*hand = node
+	} else {
+		tail := (*hand).prev
+		tail.next = node
+		node.prev = tail
+		node.next = *hand
+		(*hand).prev = node
+	}
+	(*m)[key] = node
+	*totalBytes += cost
+}
+
+// clockPutICCRef 将间接引用ICC映射写入Clock循环链表缓存并按条目数单条淘汰
+// 入参: m 引用缓存表指针, hand Clock指针的地址, key 间接引用缓存键, entry 缓存条目, maxEntries 最大条数
+func clockPutICCRef(m *map[iccRefCacheKey]*iccRefNode, hand **iccRefNode, key iccRefCacheKey, entry iccRefCacheEntry, maxEntries int) {
+	if maxEntries <= 0 {
+		return
+	}
+	if *m == nil {
+		*m = make(map[iccRefCacheKey]*iccRefNode, min(maxEntries, 16))
+	}
+	if existing := (*m)[key]; existing != nil {
+		existing.entry = entry
+		existing.refBit.Store(1)
+		return
+	}
+	for len(*m) >= maxEntries {
+		cur := *hand
+		if cur == nil {
+			break
+		}
+		for cur.refBit.Load() != 0 {
+			cur.refBit.Store(0)
+			cur = cur.next
+		}
+		delete(*m, cur.key)
+		if cur.next == cur {
+			*hand = nil
+		} else {
+			cur.prev.next = cur.next
+			cur.next.prev = cur.prev
+			*hand = cur.next
+		}
+		cur.prev, cur.next, cur.entry = nil, nil, iccRefCacheEntry{}
+	}
+	node := &iccRefNode{key: key, entry: entry}
+	node.refBit.Store(1)
+	if *hand == nil {
+		node.prev, node.next = node, node
+		*hand = node
+	} else {
+		tail := (*hand).prev
+		tail.next = node
+		node.prev = tail
+		node.next = *hand
+		(*hand).prev = node
+	}
+	(*m)[key] = node
+}
+
+// lookupICCRef 从文档级Clock缓存按间接引用查询已验证ICC配置或v5标记，消除重复Flate解压与SHA-256
 // 入参: stream ICC流对象, count 声明通道数
 // 返回: iccRefCacheEntry 缓存项, bool 是否命中
 func (r *Reader) lookupICCRef(stream *Stream, count int) (iccRefCacheEntry, bool) {
@@ -1264,46 +1166,55 @@ func (r *Reader) lookupICCRef(stream *Stream, count int) (iccRefCacheEntry, bool
 	}
 	key := iccRefCacheKey{ref: stream.Reference, count: count}
 	if r.shared == nil {
-		entry, ok := r.iccByRef[key]
-		return entry, ok
+		node := r.iccByRef[key]
+		if node == nil {
+			return iccRefCacheEntry{}, false
+		}
+		if node.refBit.Load() == 0 {
+			node.refBit.Store(1)
+		}
+		return node.entry, true
 	}
 	r.shared.iccMu.RLock()
-	entry, ok := r.shared.iccByRef[key]
+	node := r.shared.iccByRef[key]
+	if node == nil {
+		r.shared.iccMu.RUnlock()
+		return iccRefCacheEntry{}, false
+	}
+	if node.refBit.Load() == 0 {
+		node.refBit.Store(1)
+	}
+	entry := node.entry
 	r.shared.iccMu.RUnlock()
-	return entry, ok
+	return entry, true
 }
 
-// storeICCRef 将已成功验证的间接引用ICC配置写入文档级缓存
+// storeICCRef 将已成功验证的间接引用ICC配置写入文档级Clock缓存
 // 入参: stream ICC流对象, count 声明通道数, space 已解析配置（v5为空）, isV5 是否为v5配置文件
 func (r *Reader) storeICCRef(stream *Stream, count int, space *iccColorSpace, isV5 bool) {
 	if r == nil || stream == nil || stream.Reference.Number <= 0 || !r.ownsObject(stream.reader, stream.cache) {
 		return
 	}
+	maxEntries, maxBytes := r.colorProfileCacheLimits()
+	if space != nil && iccProfileCacheBytes(space) > maxBytes {
+		return
+	}
 	key := iccRefCacheKey{ref: stream.Reference, count: count}
+	entry := iccRefCacheEntry{space: space, isV5: isV5}
 	if r.shared == nil {
-		if r.iccByRef == nil {
-			r.iccByRef = make(map[iccRefCacheKey]iccRefCacheEntry, 8)
-		} else if len(r.iccByRef) >= maxColorProfileCacheEntries {
-			clear(r.iccByRef)
-		}
-		r.iccByRef[key] = iccRefCacheEntry{space: space, isV5: isV5}
+		clockPutICCRef(&r.iccByRef, &r.iccRefHand, key, entry, maxEntries)
 		return
 	}
 	r.shared.iccMu.Lock()
 	if !r.isClosed() {
-		if r.shared.iccByRef == nil {
-			r.shared.iccByRef = make(map[iccRefCacheKey]iccRefCacheEntry, 8)
-		} else if len(r.shared.iccByRef) >= maxColorProfileCacheEntries {
-			clear(r.shared.iccByRef)
-		}
-		r.shared.iccByRef[key] = iccRefCacheEntry{space: space, isV5: isV5}
+		clockPutICCRef(&r.shared.iccByRef, &r.shared.iccRefHand, key, entry, maxEntries)
 	}
 	r.shared.iccMu.Unlock()
 }
 
 // readICCSourceSpaceContext 在取消上下文内读取原始或已按资源校验的ICC源空间
 // 入参: ctx 取消上下文, object ICCBased数组, effective 是否已按资源校验并替换
-// 返回: *iccColorSpace 源颜色变换, error 配置、备用定义、预算或取消错误
+// 返回: *iccColorSpace 源颜色变换, error 配置、备用定义、循环或取消错误
 func (r *Reader) readICCSourceSpaceContext(ctx context.Context, object Array, effective bool) (*iccColorSpace, error) {
 	if r == nil {
 		return nil, fmt.Errorf("invalid reader")
@@ -1312,15 +1223,18 @@ func (r *Reader) readICCSourceSpaceContext(ctx context.Context, object Array, ef
 	if err != nil {
 		return nil, err
 	}
-	if r.colorProfileDepth >= 64 {
-		return nil, fmt.Errorf("color space recursion limit exceeded")
-	}
-	r.colorProfileDepth++
-	defer func() { r.colorProfileDepth-- }()
 	stream, count, err := r.iccProfileStream(object)
 	if err != nil {
 		return nil, err
 	}
+	if state.activeStreams[stream] {
+		return nil, fmt.Errorf("cyclic ICCBased color space")
+	}
+	if state.activeStreams == nil {
+		state.activeStreams = make(map[*Stream]bool, 4)
+	}
+	state.activeStreams[stream] = true
+	defer delete(state.activeStreams, stream)
 	ranges, err := r.iccRanges(stream.Dictionary["Range"], int(count))
 	if err != nil {
 		return nil, err
@@ -1334,9 +1248,6 @@ func (r *Reader) readICCSourceSpaceContext(ctx context.Context, object Array, ef
 		return cached.withRanges(ranges), nil
 	}
 	cacheAlt := func(base *iccColorSpace) (*iccColorSpace, error) {
-		if err := state.reserveICC(r, base); err != nil {
-			return nil, err
-		}
 		if state.iccAltSpaces == nil {
 			state.iccAltSpaces = make(map[iccAltCacheKey]*iccColorSpace)
 		}
@@ -1363,9 +1274,6 @@ func (r *Reader) readICCSourceSpaceContext(ctx context.Context, object Array, ef
 			return loadAlt()
 		}
 		if refEntry.space != nil {
-			if err := state.reserveICC(r, refEntry.space); err != nil {
-				return nil, err
-			}
 			if state.iccSpaces == nil {
 				state.iccSpaces = make(map[iccStreamKey]*iccColorSpace)
 			}
@@ -1403,9 +1311,6 @@ func (r *Reader) readICCSourceSpaceContext(ctx context.Context, object Array, ef
 		return loadAlt()
 	}
 	r.storeICCRef(stream, int(count), space, false)
-	if err := state.reserveICC(r, space); err != nil {
-		return nil, err
-	}
 	if state.iccSpaces == nil {
 		state.iccSpaces = make(map[iccStreamKey]*iccColorSpace)
 	}
@@ -1413,9 +1318,9 @@ func (r *Reader) readICCSourceSpaceContext(ctx context.Context, object Array, ef
 	return space.withRanges(ranges), nil
 }
 
-// readICCProfileData 校验并缓存源配置，后续版本返回空值以选择标准备用空间
+// readICCProfileData 校验并按Clock策略缓存源配置，后续版本返回空值以选择标准备用空间
 // 入参: ctx 取消上下文, data 配置数据, count PDF声明的分量数
-// 返回: *iccColorSpace 配置变换，后续版本为空, error 配置、取消或预算错误
+// 返回: *iccColorSpace 配置变换，后续版本为空, error 配置或取消错误
 func (r *Reader) readICCProfileData(ctx context.Context, data []byte, count int) (*iccColorSpace, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -1430,23 +1335,33 @@ func (r *Reader) readICCProfileData(ctx context.Context, data []byte, count int)
 		return nil, err
 	}
 	key := sha256.Sum256(data)
+	maxEntries, maxBytes := r.colorProfileCacheLimits()
 	if r.shared != nil {
 		r.shared.iccMu.RLock()
-		cached := r.shared.colorProfiles[key]
-		r.shared.iccMu.RUnlock()
-		if cached != nil {
+		node := r.shared.colorProfiles[key]
+		if node != nil {
+			if node.refBit.Load() == 0 {
+				node.refBit.Store(1)
+			}
+			cached := node.space
+			r.shared.iccMu.RUnlock()
 			if cached.components() != count {
 				return nil, fmt.Errorf("invalid ICC component count")
 			}
 			return cached, nil
 		}
+		r.shared.iccMu.RUnlock()
 		space, err := r.shared.iccFlight.do(ctx, key, func() (*iccColorSpace, error) {
 			r.shared.iccMu.RLock()
-			hit := r.shared.colorProfiles[key]
-			r.shared.iccMu.RUnlock()
-			if hit != nil {
-				return hit, nil
+			if hit := r.shared.colorProfiles[key]; hit != nil {
+				if hit.refBit.Load() == 0 {
+					hit.refBit.Store(1)
+				}
+				cached := hit.space
+				r.shared.iccMu.RUnlock()
+				return cached, nil
 			}
+			r.shared.iccMu.RUnlock()
 			parsed, parseErr := parseICCColorSpace(data, count, key)
 			if parseErr != nil {
 				return nil, parseErr
@@ -1454,19 +1369,7 @@ func (r *Reader) readICCProfileData(ctx context.Context, data []byte, count int)
 			spaceBytes := iccProfileCacheBytes(parsed)
 			r.shared.iccMu.Lock()
 			if !r.isClosed() {
-				if r.shared.colorProfiles == nil {
-					r.shared.colorProfiles = make(map[[32]byte]*iccColorSpace)
-				} else if len(r.shared.colorProfiles) >= maxColorProfileCacheEntries || r.shared.iccCacheBytes+spaceBytes > maxICCLUTBytes*2 {
-					clear(r.shared.colorProfiles)
-					r.shared.iccCacheBytes = 0
-				}
-				if spaceBytes <= maxICCLUTBytes*2 {
-					r.shared.colorProfiles[key] = parsed
-					r.shared.iccCacheBytes += spaceBytes
-				}
-				if r.isUnsharedRoot() {
-					r.colorProfiles = r.shared.colorProfiles
-				}
+				clockPutICCProfile(&r.shared.colorProfiles, &r.shared.colorProfileHand, &r.shared.iccCacheBytes, key, parsed, spaceBytes, maxEntries, maxBytes)
 			}
 			r.shared.iccMu.Unlock()
 			return parsed, nil
@@ -1479,31 +1382,21 @@ func (r *Reader) readICCProfileData(ctx context.Context, data []byte, count int)
 		}
 		return space, nil
 	}
-	if cached := r.colorProfiles[key]; cached != nil {
-		if cached.components() != count {
+	if node := r.colorProfiles[key]; node != nil {
+		if node.refBit.Load() == 0 {
+			node.refBit.Store(1)
+		}
+		if node.space.components() != count {
 			return nil, fmt.Errorf("invalid ICC component count")
 		}
-		return cached, nil
+		return node.space, nil
 	}
 	space, err := parseICCColorSpace(data, count, key)
 	if err != nil {
 		return nil, err
 	}
 	spaceBytes := iccProfileCacheBytes(space)
-	if r.colorProfiles == nil {
-		r.colorProfiles = make(map[[32]byte]*iccColorSpace)
-	} else {
-		var cachedBytes int64
-		for _, cached := range r.colorProfiles {
-			cachedBytes += iccProfileCacheBytes(cached)
-		}
-		if len(r.colorProfiles) >= maxColorProfileCacheEntries || cachedBytes+spaceBytes > maxICCLUTBytes*2 {
-			clear(r.colorProfiles)
-		}
-	}
-	if spaceBytes <= maxICCLUTBytes*2 {
-		r.colorProfiles[key] = space
-	}
+	clockPutICCProfile(&r.colorProfiles, &r.colorProfileHand, &r.iccCacheBytes, key, space, spaceBytes, maxEntries, maxBytes)
 	return space, nil
 }
 
@@ -3440,8 +3333,6 @@ func (r *Reader) readICCAlternate(ctx context.Context, stream *Stream, count int
 // 入参: ctx 取消上下文, object 颜色空间定义对象
 // 返回: [32]byte 内容摘要, bool 是否生成有效摘要, error 上下文取消错误
 func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]byte, bool, error) {
-	nodes := 0
-	var totalBytes int64
 	memo := make(map[canonicalMemoKey][32]byte)
 	active := make(map[canonicalMemoKey]bool)
 	refMemo := make(map[Reference][32]byte)
@@ -3449,24 +3340,13 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 	var pinned []Object
 	h := canonicalDigestHashPool.Get().(hash.Hash)
 	defer canonicalDigestHashPool.Put(h)
-	reserveBytes := func(n int64) bool {
-		if n > maxCanonicalDigestBytes-totalBytes {
-			return false
-		}
-		totalBytes += n
-		return true
-	}
 	writeBytes := func(data []byte) (bool, error) {
-		if int64(len(data)) > maxCanonicalDigestBytes-totalBytes {
-			return false, nil
-		}
 		for offset := 0; offset < len(data); offset += 64 << 10 {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
 			end := min(offset+(64<<10), len(data))
 			h.Write(data[offset:end])
-			totalBytes += int64(end - offset)
 		}
 		return true, nil
 	}
@@ -3475,17 +3355,10 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 		binary.LittleEndian.PutUint64(buf[:], v)
 		return writeBytes(buf[:])
 	}
-	var digest func(Object, int) ([32]byte, bool, bool, error)
-	digest = func(value Object, depth int) ([32]byte, bool, bool, error) {
+	var digest func(Object) ([32]byte, bool, bool, error)
+	digest = func(value Object) ([32]byte, bool, bool, error) {
 		if err := ctx.Err(); err != nil {
 			return [32]byte{}, false, false, err
-		}
-		if depth > 64 {
-			return [32]byte{}, false, false, nil
-		}
-		nodes++
-		if nodes > maxCanonicalDigestNodes {
-			return [32]byte{}, false, false, nil
 		}
 		switch v := value.(type) {
 		case Reference:
@@ -3499,7 +3372,7 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 					delete(refActive, v)
 					return [32]byte{}, false, false, nil
 				}
-				sum, ok, cyclic, derr := digest(resolved, depth+1)
+				sum, ok, cyclic, derr := digest(resolved)
 				delete(refActive, v)
 				if ok && !cyclic {
 					refMemo[v] = sum
@@ -3530,9 +3403,6 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 				active[key] = true
 				defer delete(active, key)
 			}
-			if !reserveBytes(9) {
-				return [32]byte{}, false, false, nil
-			}
 			var stackChildren [8][32]byte
 			children := stackChildren[:0]
 			if len(v) > len(stackChildren) {
@@ -3540,14 +3410,11 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 			}
 			cyclic := false
 			for _, item := range v {
-				child, ok, childCyclic, err := digest(item, depth+1)
+				child, ok, childCyclic, err := digest(item)
 				if !ok || err != nil {
 					return [32]byte{}, false, false, err
 				}
 				cyclic = cyclic || childCyclic
-				if !reserveBytes(32) {
-					return [32]byte{}, false, false, nil
-				}
 				children = append(children, child)
 			}
 			h.Reset()
@@ -3578,24 +3445,15 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 				active[key] = true
 				defer delete(active, key)
 			}
-			if !reserveBytes(9) {
-				return [32]byte{}, false, false, nil
-			}
 			keys := slices.Sorted(maps.Keys(v))
 			childSums := make([][32]byte, len(keys))
 			cyclic := false
 			for i, name := range keys {
-				if !reserveBytes(8 + int64(len(name))) {
-					return [32]byte{}, false, false, nil
-				}
-				child, ok, childCyclic, err := digest(v[name], depth+1)
+				child, ok, childCyclic, err := digest(v[name])
 				if !ok || err != nil {
 					return [32]byte{}, false, false, err
 				}
 				cyclic = cyclic || childCyclic
-				if !reserveBytes(32) {
-					return [32]byte{}, false, false, nil
-				}
 				childSums[i] = child
 			}
 			h.Reset()
@@ -3636,15 +3494,9 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 			}
 			active[key] = true
 			defer delete(active, key)
-			if !reserveBytes(1) {
-				return [32]byte{}, false, false, nil
-			}
-			dictSum, ok, cyclic, err := digest(v.Dictionary, depth+1)
+			dictSum, ok, cyclic, err := digest(v.Dictionary)
 			if !ok || err != nil {
 				return [32]byte{}, false, false, err
-			}
-			if !reserveBytes(40) {
-				return [32]byte{}, false, false, nil
 			}
 			h.Reset()
 			var hdr [41]byte
@@ -3724,7 +3576,7 @@ func (r *Reader) canonicalObjectDigest(ctx context.Context, object Object) ([32]
 		h.Sum(sum[:0])
 		return sum, true, false, nil
 	}
-	sum, ok, _, err := digest(object, 0)
+	sum, ok, _, err := digest(object)
 	runtime.KeepAlive(pinned)
 	return sum, ok, err
 }

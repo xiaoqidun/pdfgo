@@ -714,13 +714,17 @@ func (f *Font) ensureReverseIndex(ctx context.Context, ec *fontEncodeCache) erro
 	if ready {
 		return nil
 	}
+	uni, err := f.effectiveUnicodeMap(ctx, nil)
+	if err != nil {
+		return err
+	}
 	var unicodeSingle map[rune][]string
 	var unicodeMulti map[string][]string
 	var unicodeMultiByFirst map[rune][]string
-	if len(f.Unicode) > 0 {
-		unicodeSingle = make(map[rune][]string, len(f.Unicode))
+	if len(uni) > 0 {
+		unicodeSingle = make(map[rune][]string, len(uni))
 		step := 0
-		for code, value := range f.Unicode {
+		for code, value := range uni {
 			if step&255 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -785,8 +789,8 @@ func (f *Font) ensureReverseIndex(ctx context.Context, ec *fontEncodeCache) erro
 
 // characterCodesIndexed 使用懒构建反向索引为目标字符集合收集有序候选字符码
 // 入参: ctx 取消上下文, ec 已就绪的反向缓存, wanted 所需字符集
-// 返回: []string 候选字符码, int 显式Unicode映射前缀长度, error 超限或取消错误
-func (f *Font) characterCodesIndexed(ctx context.Context, ec *fontEncodeCache, wanted map[rune]bool) ([]string, int, error) {
+// 返回: []string 候选字符码, int 显式Unicode映射前缀长度, error 取消错误
+func (f *Font) characterCodesIndexed(ctx context.Context, ec *fontEncodeCache, uni UnicodeMap, wanted map[rune]bool) ([]string, int, error) {
 	var codes []string
 	if ec.unicodeSingle != nil {
 		for ch := range wanted {
@@ -823,7 +827,7 @@ func (f *Font) characterCodesIndexed(ctx context.Context, ec *fontEncodeCache, w
 		if len(cids) > 0 {
 			if f.cidMap != nil {
 				var err error
-				extra, err = f.cidMap.characterCodes(ctx, cids, f.Unicode)
+				extra, err = f.cidMap.characterCodes(ctx, cids, uni)
 				if err != nil {
 					return nil, 0, err
 				}
@@ -850,7 +854,7 @@ func (f *Font) characterCodesIndexed(ctx context.Context, ec *fontEncodeCache, w
 			if !ok {
 				continue
 			}
-			if _, overridden := f.Unicode[code]; overridden {
+			if _, overridden := uni[code]; overridden {
 				continue
 			}
 			cid, mapped, err := f.cidMap.mappedCID(ctx, []byte(code))
@@ -872,10 +876,14 @@ func (f *Font) characterCodesIndexed(ctx context.Context, ec *fontEncodeCache, w
 
 // encodingCodes 收集符合条件的字符码，复合字体沿标准字符集反查CID
 // 入参: ctx 取消上下文, accept Unicode映射筛选, simple 是否包含简单字体字符码
-// 返回: []string 候选字符码, error 超限或取消错误
+// 返回: []string 候选字符码, error 取消错误
 func (f *Font) encodingCodes(ctx context.Context, accept func(string) bool, simple bool) ([]string, error) {
+	uni, err := f.effectiveUnicodeMap(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
 	var codes []string
-	for code, value := range f.Unicode {
+	for code, value := range uni {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -916,7 +924,7 @@ func (f *Font) encodingCodes(ctx context.Context, accept func(string) bool, simp
 		slices.Sort(cids)
 		if f.cidMap != nil {
 			var err error
-			extra, err = f.cidMap.characterCodes(ctx, cids, f.Unicode)
+			extra, err = f.cidMap.characterCodes(ctx, cids, uni)
 			if err != nil {
 				return nil, err
 			}
@@ -936,7 +944,7 @@ func (f *Font) encodingCodes(ctx context.Context, accept func(string) bool, simp
 
 // characterLookup 查找单字符的原始编码，保留字体字宽和书写方向度量并按需缓存验证结果
 // 入参: ctx 取消上下文, wanted 所需字符
-// 返回: map[rune]fontEncodedGlyph 编码与字形, error 解码、超限或取消错误
+// 返回: map[rune]fontEncodedGlyph 编码与字形, error 解码或取消错误
 func (f *Font) characterLookup(ctx context.Context, wanted map[rune]bool) (map[rune]fontEncodedGlyph, error) {
 	ec := f.getEncodeCache()
 	lookup := make(map[rune]fontEncodedGlyph, len(wanted))
@@ -962,10 +970,14 @@ func (f *Font) characterLookup(ctx context.Context, wanted map[rune]bool) (map[r
 	if len(missing) == 0 {
 		return lookup, ctx.Err()
 	}
+	uni, err := f.effectiveUnicodeMap(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
 	if err := f.ensureReverseIndex(ctx, ec); err != nil {
 		return nil, err
 	}
-	codes, explicitCount, err := f.characterCodesIndexed(ctx, ec, missing)
+	codes, explicitCount, err := f.characterCodesIndexed(ctx, ec, uni, missing)
 	if err != nil {
 		return nil, err
 	}
@@ -976,7 +988,7 @@ func (f *Font) characterLookup(ctx context.Context, wanted map[rune]bool) (map[r
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if f.isUnassignedWinAnsiFallback(code) {
+		if f.isUnassignedWinAnsiFallback(code, uni) {
 			continue
 		}
 		glyph, ok, err := f.encodingGlyph(ctx, code)
@@ -992,7 +1004,7 @@ func (f *Font) characterLookup(ctx context.Context, wanted map[rune]bool) (map[r
 		ch, _ := utf8.DecodeRuneInString(glyph.Text)
 		entry := fontEncodedGlyph{code: code, glyph: glyph}
 		nbspSpace := glyph.Name == "space" || glyph.Name == "" && f.Subtype == "TrueType" && (f.differences[0xa0] == "" || f.differences[0xa0] == "space")
-		if !f.composite && f.encoding == "WinAnsiEncoding" && code == "\xa0" && nbspSpace && glyph.Text == " " && f.Unicode[code] == "" {
+		if !f.composite && f.encoding == "WinAnsiEncoding" && code == "\xa0" && nbspSpace && glyph.Text == " " && uni[code] == "" {
 			if missing['\u00a0'] {
 				if _, ok := lookup['\u00a0']; !ok {
 					lookup['\u00a0'] = entry
@@ -1058,7 +1070,7 @@ func (f *Font) characterLookup(ctx context.Context, wanted map[rune]bool) (map[r
 
 // sequenceLookup 收集原文可能使用的多字符编码，借助反向索引避免全表扫描
 // 入参: ctx 取消上下文, text Unicode原文
-// 返回: map[string]fontEncodedGlyph 多字符编码, error 解码、超限或取消错误
+// 返回: map[string]fontEncodedGlyph 多字符编码, error 解码或取消错误
 func (f *Font) sequenceLookup(ctx context.Context, text string) (map[string]fontEncodedGlyph, error) {
 	wanted := make(map[rune]bool)
 	for _, ch := range text {
@@ -1072,6 +1084,10 @@ func (f *Font) sequenceLookup(ctx context.Context, text string) (map[string]font
 		return len(value) <= len(text) && n < len(value) && wanted[ch] && utf8.ValidString(value)
 	}
 	ec := f.getEncodeCache()
+	uni, err := f.effectiveUnicodeMap(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
 	if err := f.ensureReverseIndex(ctx, ec); err != nil {
 		return nil, err
 	}
@@ -1117,7 +1133,7 @@ func (f *Font) sequenceLookup(ctx context.Context, text string) (map[string]font
 		if len(cids) > 0 {
 			if f.cidMap != nil {
 				var err error
-				extra, err = f.cidMap.characterCodes(ctx, cids, f.Unicode)
+				extra, err = f.cidMap.characterCodes(ctx, cids, uni)
 				if err != nil {
 					return nil, err
 				}
@@ -1139,7 +1155,7 @@ func (f *Font) sequenceLookup(ctx context.Context, text string) (map[string]font
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if f.isUnassignedWinAnsiFallback(code) {
+		if f.isUnassignedWinAnsiFallback(code, uni) {
 			continue
 		}
 		glyph, ok, err := f.encodingGlyph(ctx, code)
@@ -1163,9 +1179,9 @@ func (f *Font) sequenceLookup(ctx context.Context, text string) (map[string]font
 }
 
 // isUnassignedWinAnsiFallback 判断单字节字符码是否为未显式声明的WinAnsi未分配回退槽位
-// 入参: code 候选字符码
+// 入参: code 候选字符码, uni 有效Unicode映射
 // 返回: bool 是否应在编码路径中跳过
-func (f *Font) isUnassignedWinAnsiFallback(code string) bool {
+func (f *Font) isUnassignedWinAnsiFallback(code string, uni UnicodeMap) bool {
 	if f.composite || f.simpleCmap != nil && f.symbolic || f.encoding != "WinAnsiEncoding" || len(code) != 1 {
 		return false
 	}
@@ -1176,7 +1192,7 @@ func (f *Font) isUnassignedWinAnsiFallback(code string) bool {
 	if _, overridden := f.differences[uint32(b)]; overridden {
 		return false
 	}
-	_, overridden := f.Unicode[code]
+	_, overridden := uni[code]
 	return !overridden
 }
 
@@ -1309,7 +1325,7 @@ func (f *Font) EncodeGlyphsContext(ctx context.Context, glyphs []uint16) ([]byte
 
 // glyphLookup 反查字形可用的源字符码及度量，优先选择较短且字节序较小的编码
 // 入参: ctx 取消上下文, wanted 字形计数
-// 返回: map[uint16]fontEncodedGlyph 编码与字形, error 超限或取消错误
+// 返回: map[uint16]fontEncodedGlyph 编码与字形, error 取消错误
 func (f *Font) glyphLookup(ctx context.Context, wanted map[uint16]int) (map[uint16]fontEncodedGlyph, error) {
 	var codes []string
 	if f.programMetrics != nil && f.programMetrics.type1 {
@@ -1336,11 +1352,15 @@ func (f *Font) glyphLookup(ctx context.Context, wanted map[uint16]int) (map[uint
 		}
 	}
 	lookup := make(map[uint16]fontEncodedGlyph, len(wanted))
+	uni, err := f.effectiveUnicodeMap(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
 	for _, code := range codes {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if f.isUnassignedWinAnsiFallback(code) {
+		if f.isUnassignedWinAnsiFallback(code, uni) {
 			continue
 		}
 		glyph, ok, err := f.encodingGlyph(ctx, code)
@@ -1686,13 +1706,17 @@ func (f *Font) GlyphMapContext(ctx context.Context) (map[rune]uint16, error) {
 // 入参: ctx 取消上下文, mapping 已收集的字符到字形编号映射
 // 返回: error 取消错误
 func (f *Font) fillPredefinedGlyphMap(ctx context.Context, mapping map[rune]uint16) error {
+	uni, err := f.effectiveUnicodeMap(ctx, nil)
+	if err != nil {
+		return err
+	}
 	validCIDs, maxCID, err := f.validCIDRange(ctx)
 	if err != nil {
 		return err
 	}
 	return f.cidMap.walkValidCIDs(ctx, validCIDs, maxCID, func(raw []byte, cid uint16) error {
-		if len(f.Unicode) != 0 {
-			if _, overridden := f.Unicode[string(raw)]; overridden {
+		if len(uni) != 0 {
+			if _, overridden := uni[string(raw)]; overridden {
 				return nil
 			}
 		}

@@ -28,9 +28,6 @@ const maxGradientLinearStops = 65536
 // maxGradientTotalStops 限制单次渐变函数解析跨全部子节点累计保留的最大线性断点数
 const maxGradientTotalStops = maxGradientLinearStops * 4
 
-// maxGradientFunctionNodes 限制单次渐变函数解析允许访问的最大节点数，防止共享DAG指数展开
-const maxGradientFunctionNodes = 4096
-
 // maxGradientVectorTotalStops 限制多分量渐变函数跨全部通道展开线性分段的总断点数
 const maxGradientVectorTotalStops = maxGradientLinearStops
 
@@ -102,11 +99,8 @@ type coordinateFunction struct {
 	parts   []*coordinateFunction
 }
 
-// coordinateFunctionState 保存单次二维函数着色解析的节点预算、解码字节预算及间接引用记忆表
+// coordinateFunctionState 保存单次二维函数着色解析的间接引用记忆表
 type coordinateFunctionState struct {
-	nodes  int
-	bytes  int64
-	limit  int64
 	cached map[Reference]*coordinateFunction
 }
 
@@ -134,16 +128,16 @@ type cachedCalculator struct {
 	program     *calculatorFunction
 }
 
-// gradientParseState 保存单次渐变函数解析的节点、停点与解码字节预算及间接引用记忆表
+// gradientParseState 保存单次渐变函数解析的线性展开停点、字节统计、环检测与间接引用记忆表
 type gradientParseState struct {
-	nodes       int
-	stops       int
-	bytes       int64
-	limit       int64
-	functions   map[gradientFunctionKey]*gradientFunction
-	vectors     map[gradientFunctionKey]*gradientVector
-	sampled     map[streamFunctionKey]*sampledFunction
-	calculators map[streamFunctionKey]*cachedCalculator
+	stops           int
+	bytes           int64
+	functions       map[gradientFunctionKey]*gradientFunction
+	vectors         map[gradientFunctionKey]*gradientVector
+	activeFunctions map[gradientFunctionKey]bool
+	activeVectors   map[gradientFunctionKey]bool
+	sampled         map[streamFunctionKey]*sampledFunction
+	calculators     map[streamFunctionKey]*cachedCalculator
 }
 
 // gradientFunction 保存已解析的一维颜色函数及可精确展开的线性分段
@@ -692,34 +686,32 @@ func coordinateFunctionBytes(f *coordinateFunction) int64 {
 	return walk(f)
 }
 
-// withGradientParseBudget 在上下文中附着单次颜色或着色解析共享的渐变函数预算与记忆表
+// withGradientParseBudget 在上下文中附着单次颜色或着色解析共享的渐变函数记忆表
 // 入参: ctx 取消上下文, r 文档阅读器
 // 返回: context.Context 携带共享解析状态的上下文
-func withGradientParseBudget(ctx context.Context, r *Reader) context.Context {
+func withGradientParseBudget(ctx context.Context, _ *Reader) context.Context {
 	if ctx == nil {
 		return nil
 	}
 	if state, _ := ctx.Value(gradientParseStateKey{}).(*gradientParseState); state != nil {
 		return ctx
 	}
-	limit, _ := effectiveStreamLimits(r, nil)
-	return context.WithValue(ctx, gradientParseStateKey{}, &gradientParseState{limit: limit})
+	return context.WithValue(ctx, gradientParseStateKey{}, &gradientParseState{})
 }
 
 // gradientStateFromContext 复用上下文中已附着的渐变解析状态，未附着时创建局部状态
 // 入参: ctx 取消上下文, r 文档阅读器
 // 返回: *gradientParseState 渐变函数解析状态
-func gradientStateFromContext(ctx context.Context, r *Reader) *gradientParseState {
+func gradientStateFromContext(ctx context.Context, _ *Reader) *gradientParseState {
 	if ctx != nil {
 		if state, _ := ctx.Value(gradientParseStateKey{}).(*gradientParseState); state != nil {
 			return state
 		}
 	}
-	limit, _ := effectiveStreamLimits(r, nil)
-	return &gradientParseState{limit: limit}
+	return &gradientParseState{}
 }
 
-// gradientParsedBytes 返回上下文共享解析状态已累计消耗的解码字节数
+// gradientParsedBytes 返回上下文共享解析状态已累计的解码字节数
 // 入参: ctx 取消上下文
 // 返回: int64 已累计解码字节数
 func gradientParsedBytes(ctx context.Context) int64 {
@@ -730,38 +722,6 @@ func gradientParsedBytes(ctx context.Context) int64 {
 		return state.bytes
 	}
 	return 0
-}
-
-// checkSampledSizesBudget 解码前按多维采样尺寸和位宽预检累计字节预算
-// 入参: sizes 各维度样本数, outputs 输出分量数, bits 每样本位数, state 解析状态
-// 返回: error 预算超限错误
-func checkSampledSizesBudget(sizes []float64, outputs, bits int, state *gradientParseState) error {
-	if state == nil || state.limit <= 0 {
-		return nil
-	}
-	remaining := uint64(max(int64(0), state.limit-state.bytes))
-	limitBits := remaining * 8
-	if remaining > math.MaxUint64/8 {
-		limitBits = math.MaxUint64
-	}
-	totalBits := uint64(outputs) * uint64(bits)
-	if totalBits == 0 {
-		return nil
-	}
-	for _, size := range sizes {
-		if size < 1 || size > float64(math.MaxInt64) || math.Trunc(size) != size {
-			return nil
-		}
-		s := uint64(size)
-		if s > limitBits/totalBits {
-			return fmt.Errorf("%w: gradient function memory limit exceeded", ErrStreamLimitExceeded)
-		}
-		totalBits *= s
-	}
-	if (totalBits-1)/8+1 > remaining {
-		return fmt.Errorf("%w: gradient function memory limit exceeded", ErrStreamLimitExceeded)
-	}
-	return nil
 }
 
 // constantGradientFunction 保存单点函数的确定结果及常量分段
@@ -1778,9 +1738,6 @@ func (p *pageInterpreter) shadingFillPaint(shading Dictionary, m Matrix, key sha
 	}
 	cost := int64(len(def.stops)) * 64
 	budget := int64(formCacheLimit)
-	if maxBytes, _ := effectiveStreamLimits(p.reader, nil); maxBytes > 0 && maxBytes < budget {
-		budget = maxBytes
-	}
 	if len(p.shadingPatterns.byFill) < 1024 && cost <= budget-p.shadingPatterns.bytes {
 		if p.shadingPatterns.byFill == nil {
 			p.shadingPatterns.byFill = make(map[shadingFillKey]*cachedShadingFill)
@@ -2370,22 +2327,17 @@ func (f *coordinateFunction) evaluate(point [2]float64, out []float64) error {
 
 // readCoordinateFunctionContext 在本次取消上下文内读取二维函数及独立分量
 // 入参: ctx 取消上下文, object 函数或函数数组, outputs 输出分量数, domain 着色定义域
-// 返回: *coordinateFunction 函数定义, error 格式、解码、预算或取消错误
+// 返回: *coordinateFunction 函数定义, error 格式、解码或取消错误
 func (r *Reader) readCoordinateFunctionContext(ctx context.Context, object Object, outputs int, domain Rectangle) (*coordinateFunction, error) {
-	limit, _ := effectiveStreamLimits(r, nil)
-	return r.readCoordinateFunctionState(ctx, object, outputs, domain, true, &coordinateFunctionState{limit: limit})
+	return r.readCoordinateFunctionState(ctx, object, outputs, domain, true, &coordinateFunctionState{})
 }
 
-// readCoordinateFunctionState 携带节点预算、解码预算与间接引用记忆表解析二维函数
+// readCoordinateFunctionState 携带间接引用记忆表解析二维函数
 // 入参: ctx 取消上下文, object 函数或函数数组, outputs 输出分量数, domain 着色定义域, allowArray 是否允许函数数组, state 解析状态
-// 返回: *coordinateFunction 函数定义, error 格式、解码、预算或取消错误
+// 返回: *coordinateFunction 函数定义, error 格式、解码或取消错误
 func (r *Reader) readCoordinateFunctionState(ctx context.Context, object Object, outputs int, domain Rectangle, allowArray bool, state *coordinateFunctionState) (*coordinateFunction, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	state.nodes++
-	if state.nodes > maxGradientFunctionNodes {
-		return nil, fmt.Errorf("%w: coordinate function node limit exceeded", ErrStreamLimitExceeded)
 	}
 	ref, isRef := object.(Reference)
 	if !allowArray && isRef {
@@ -2442,34 +2394,12 @@ func (r *Reader) readCoordinateFunctionState(ctx context.Context, object Object,
 	}
 	switch kind {
 	case Integer(0):
-		if state.limit > 0 {
-			if err := r.checkCoordinateSampledBudget(dict, outputs, state); err != nil {
-				return nil, err
-			}
-		}
 		f.sampled, err = r.readSampledFunctionContext(ctx, stream, 2, outputs)
-		if err == nil {
-			cost := int64(len(f.sampled.table.samples))
-			if state.limit > 0 && cost > state.limit-state.bytes {
-				return nil, fmt.Errorf("%w: coordinate function memory limit exceeded", ErrStreamLimitExceeded)
-			}
-			state.bytes += cost
-		}
 	case Integer(4):
 		var data []byte
 		data, err = r.DecodeStreamContext(ctx, stream)
 		if err == nil {
-			if state.limit > 0 && int64(len(data)) > state.limit-state.bytes {
-				return nil, fmt.Errorf("%w: coordinate function memory limit exceeded", ErrStreamLimitExceeded)
-			}
 			f.program, err = newCalculatorFunction(data, r.warning)
-			if err == nil {
-				cost := max(int64(len(data)), calculatorProgramBytes(f.program))
-				if state.limit > 0 && cost > state.limit-state.bytes {
-					return nil, fmt.Errorf("%w: coordinate function memory limit exceeded", ErrStreamLimitExceeded)
-				}
-				state.bytes += cost
-			}
 		}
 	default:
 		return nil, fmt.Errorf("invalid two-input function type")
@@ -2489,41 +2419,9 @@ func (r *Reader) readCoordinateFunctionState(ctx context.Context, object Object,
 	return f, nil
 }
 
-// checkCoordinateSampledBudget 解码前按采样维数和位宽预检累计采样字节预算
-// 入参: dict 采样函数字典, outputs 输出分量数, state 解析状态
-// 返回: error 预算超限错误
-func (r *Reader) checkCoordinateSampledBudget(dict Dictionary, outputs int, state *coordinateFunctionState) error {
-	sizes, err := r.numberArray(dict["Size"], 2)
-	if err != nil || !finiteFloats(sizes) {
-		return nil
-	}
-	bits, err := r.number(dict["BitsPerSample"])
-	if err != nil || bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 12 && bits != 16 && bits != 24 && bits != 32 {
-		return nil
-	}
-	remaining := uint64(state.limit - state.bytes)
-	if sizes[0] < 1 || sizes[1] < 1 || sizes[0] > float64(math.MaxInt64) || sizes[1] > float64(math.MaxInt64) || math.Trunc(sizes[0]) != sizes[0] || math.Trunc(sizes[1]) != sizes[1] {
-		return nil
-	}
-	s0, s1 := uint64(sizes[0]), uint64(sizes[1])
-	limitBits := remaining * 8
-	if remaining > math.MaxUint64/8 {
-		limitBits = math.MaxUint64
-	}
-	perSample := uint64(outputs) * uint64(bits)
-	if s0 > limitBits/perSample || s1 > limitBits/(s0*perSample) {
-		return fmt.Errorf("%w: coordinate function memory limit exceeded", ErrStreamLimitExceeded)
-	}
-	needed := (s0*s1*perSample-1)/8 + 1
-	if needed > remaining {
-		return fmt.Errorf("%w: coordinate function memory limit exceeded", ErrStreamLimitExceeded)
-	}
-	return nil
-}
-
 // functionShading 解析函数着色的定义域、颜色空间及双层坐标变换
 // 入参: shading 着色字典, matrix 着色坐标到页面的变换
-// 返回: Paint 函数画刷, error 格式、能力、超限或取消错误
+// 返回: Paint 函数画刷, error 格式、能力或取消错误
 func (p *pageInterpreter) functionShading(shading Dictionary, matrix Matrix) (Paint, error) {
 	g := &FunctionGradient{Domain: Rectangle{0, 0, 1, 1}, Matrix: matrix, PatternMatrix: matrix, Intent: p.state.readExtra().renderingIntent}
 	value, err := p.reader.Resolve(shading["Domain"])
@@ -2601,18 +2499,12 @@ func (s *gradientParseState) reserveStops(count int) bool {
 	return true
 }
 
-// reserveBytes 从单次解析总字节预算中扣减指定解码或编译堆占用
+// addBytes 累加单次解析的解码或编译堆占用统计
 // 入参: size 新增字节数
-// 返回: error 超出预算时返回包装ErrStreamLimitExceeded的错误
-func (s *gradientParseState) reserveBytes(size int64) error {
-	if size <= 0 {
-		return nil
+func (s *gradientParseState) addBytes(size int64) {
+	if size > 0 {
+		s.bytes += size
 	}
-	if s.limit > 0 && size > s.limit-s.bytes {
-		return fmt.Errorf("%w: gradient function memory limit exceeded", ErrStreamLimitExceeded)
-	}
-	s.bytes += size
-	return nil
 }
 
 // evaluate 计算颜色函数并传递运行时算术错误
@@ -2627,14 +2519,14 @@ func (f *gradientFunction) evaluate(x float64) ([4]float64, error) {
 
 // readGradientFunctionContext 在取消上下文内解析采样、指数、拼接及计算器函数
 // 入参: ctx 取消上下文, object 函数对象, channels 输出分量数, depth 嵌套深度
-// 返回: *gradientFunction 颜色函数, error 解析、预算或取消错误
+// 返回: *gradientFunction 颜色函数, error 解析或取消错误
 func (r *Reader) readGradientFunctionContext(ctx context.Context, object Object, channels, depth int) (*gradientFunction, error) {
 	return r.readGradientFunctionState(ctx, object, channels, depth, gradientStateFromContext(ctx, r))
 }
 
-// readGradientFunctionState 携带节点、停点与字节预算及间接引用记忆表解析渐变函数
+// readGradientFunctionState 携带环检测与间接引用记忆表解析渐变函数
 // 入参: ctx 取消上下文, object 函数对象, channels 输出分量数, depth 嵌套深度, state 解析状态
-// 返回: *gradientFunction 颜色函数, error 解析、预算或取消错误
+// 返回: *gradientFunction 颜色函数, error 解析、循环或取消错误
 func (r *Reader) readGradientFunctionState(ctx context.Context, object Object, channels, depth int, state *gradientParseState) (*gradientFunction, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -2642,22 +2534,25 @@ func (r *Reader) readGradientFunctionState(ctx context.Context, object Object, c
 	if channels < 1 || channels > 4 {
 		return nil, &UnsupportedError{Feature: "gradient function component count"}
 	}
-	if depth >= 32 {
-		return nil, fmt.Errorf("gradient function recursion limit exceeded")
-	}
 	if ctx.Value(gradientParseStateKey{}) != state {
 		ctx = context.WithValue(ctx, gradientParseStateKey{}, state)
 	}
-	state.nodes++
-	if state.nodes > maxGradientFunctionNodes {
-		return nil, fmt.Errorf("gradient function complexity limit exceeded")
-	}
 	ref, isRef := object.(Reference)
 	key := gradientFunctionKey{ref: ref, channels: channels}
-	if isRef && state.functions != nil {
-		if cached := state.functions[key]; cached != nil {
-			return cached, nil
+	if isRef {
+		if state.functions != nil {
+			if cached := state.functions[key]; cached != nil {
+				return cached, nil
+			}
 		}
+		if state.activeFunctions[key] {
+			return nil, fmt.Errorf("cyclic gradient function")
+		}
+		if state.activeFunctions == nil {
+			state.activeFunctions = make(map[gradientFunctionKey]bool)
+		}
+		state.activeFunctions[key] = true
+		defer delete(state.activeFunctions, key)
 	}
 	f, err := r.readGradientFunctionNode(ctx, object, channels, depth, state)
 	if err != nil {
@@ -2804,17 +2699,12 @@ func (r *Reader) readGradientFunctionNode(ctx context.Context, object Object, ch
 		if err != nil {
 			return nil, err
 		}
-		if state.limit > 0 && int64(len(data)) > state.limit-state.bytes {
-			return nil, fmt.Errorf("%w: gradient function memory limit exceeded", ErrStreamLimitExceeded)
-		}
 		program, err := newCalculatorFunction(data, r.warning)
 		if err != nil {
 			return nil, err
 		}
 		progBytes := calculatorProgramBytes(program)
-		if err := state.reserveBytes(max(int64(len(data)), progBytes)); err != nil {
-			return nil, err
-		}
+		state.addBytes(max(int64(len(data)), progBytes))
 		if domain[0] == domain[1] {
 			var values [4]float64
 			if err := program.evaluate(domain[:1], values[:channels]); err != nil {
@@ -3166,9 +3056,6 @@ func (p *pageInterpreter) shadingPattern(name Name) (Paint, error) {
 		return Paint{}, err
 	}
 	budget := int64(formCacheLimit)
-	if maxBytes, _ := effectiveStreamLimits(p.reader, nil); maxBytes > 0 && maxBytes < budget {
-		budget = maxBytes
-	}
 	var paint Paint
 	streamHit, streamBudgeted := false, false
 	var paintParsed int64
@@ -3425,8 +3312,8 @@ func (r *Reader) readGradientVectorState(ctx context.Context, object Object, cha
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if channels < 1 || depth >= 32 {
-		return nil, fmt.Errorf("invalid gradient vector dimensions or recursion")
+	if channels < 1 {
+		return nil, fmt.Errorf("invalid gradient vector dimensions")
 	}
 	if ctx.Value(gradientParseStateKey{}) != state {
 		ctx = context.WithValue(ctx, gradientParseStateKey{}, state)
@@ -3442,16 +3329,22 @@ func (r *Reader) readGradientVectorState(ctx context.Context, object Object, cha
 			return err
 		}}, nil
 	}
-	state.nodes++
-	if state.nodes > maxGradientFunctionNodes {
-		return nil, fmt.Errorf("gradient function complexity limit exceeded")
-	}
 	ref, isRef := object.(Reference)
 	key := gradientFunctionKey{ref: ref, channels: channels}
-	if isRef && state.vectors != nil {
-		if cached := state.vectors[key]; cached != nil {
-			return cached, nil
+	if isRef {
+		if state.vectors != nil {
+			if cached := state.vectors[key]; cached != nil {
+				return cached, nil
+			}
 		}
+		if state.activeVectors[key] {
+			return nil, fmt.Errorf("cyclic gradient function")
+		}
+		if state.activeVectors == nil {
+			state.activeVectors = make(map[gradientFunctionKey]bool)
+		}
+		state.activeVectors[key] = true
+		defer delete(state.activeVectors, key)
 	}
 	f, err := r.readGradientVectorNode(ctx, object, channels, depth, state)
 	if err != nil {
@@ -3569,17 +3462,12 @@ func (r *Reader) readGradientVectorNode(ctx context.Context, object Object, chan
 		if err != nil {
 			return nil, err
 		}
-		if state.limit > 0 && int64(len(data)) > state.limit-state.bytes {
-			return nil, fmt.Errorf("%w: gradient function memory limit exceeded", ErrStreamLimitExceeded)
-		}
 		program, err := newCalculatorFunction(data, r.warning)
 		if err != nil {
 			return nil, err
 		}
 		progBytes := calculatorProgramBytes(program)
-		if err := state.reserveBytes(max(int64(len(data)), progBytes)); err != nil {
-			return nil, err
-		}
+		state.addBytes(max(int64(len(data)), progBytes))
 		f.bytes = 256 + progBytes + int64(channels)*64
 		evaluate = func(x float64, out []float64) error {
 			in := [1]float64{x}

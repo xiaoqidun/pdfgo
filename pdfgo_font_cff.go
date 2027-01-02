@@ -22,9 +22,6 @@ import (
 	"strconv"
 )
 
-// maxCFFRealLength 限制单个CFF十进制浮点字面量的最大字符数，防止异常输入引发巨量分配
-const maxCFFRealLength = 128
-
 // cffExpertCharset 按CFF规范附录C保存Expert字符集的SID顺序
 var cffExpertCharset = [...]uint16{
 	0, 1, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 13, 14, 15, 99,
@@ -221,8 +218,8 @@ func cffDictionary(ctx context.Context, data []byte) (map[int][]float64, error) 
 			value = float64(int32(binary.BigEndian.Uint32(data[p:])))
 			p += 4
 		case b == 30:
-			var buf [maxCFFRealLength]byte
-			size := 0
+			var stackBuf [64]byte
+			buf := stackBuf[:0]
 			ended := false
 			for p < len(data) && !ended {
 				v := data[p]
@@ -230,35 +227,15 @@ func cffDictionary(ctx context.Context, data []byte) (map[int][]float64, error) 
 				for _, n := range [2]byte{v >> 4, v & 15} {
 					switch {
 					case n < 10:
-						if size >= len(buf) {
-							return nil, fmt.Errorf("invalid CFF real")
-						}
-						buf[size] = '0' + n
-						size++
+						buf = append(buf, '0'+n)
 					case n == 10:
-						if size >= len(buf) {
-							return nil, fmt.Errorf("invalid CFF real")
-						}
-						buf[size] = '.'
-						size++
+						buf = append(buf, '.')
 					case n == 11:
-						if size >= len(buf) {
-							return nil, fmt.Errorf("invalid CFF real")
-						}
-						buf[size] = 'E'
-						size++
+						buf = append(buf, 'E')
 					case n == 12:
-						if size+2 > len(buf) {
-							return nil, fmt.Errorf("invalid CFF real")
-						}
-						buf[size], buf[size+1] = 'E', '-'
-						size += 2
+						buf = append(buf, 'E', '-')
 					case n == 14:
-						if size >= len(buf) {
-							return nil, fmt.Errorf("invalid CFF real")
-						}
-						buf[size] = '-'
-						size++
+						buf = append(buf, '-')
 					case n == 15:
 						ended = true
 					default:
@@ -273,7 +250,7 @@ func cffDictionary(ctx context.Context, data []byte) (map[int][]float64, error) 
 				}
 			}
 			var err error
-			value, err = strconv.ParseFloat(string(buf[:size]), 64)
+			value, err = strconv.ParseFloat(string(buf), 64)
 			if !ended || err != nil || math.IsInf(value, 0) || math.IsNaN(value) {
 				return nil, fmt.Errorf("invalid CFF real")
 			}
@@ -291,9 +268,6 @@ func cffDictionary(ctx context.Context, data []byte) (map[int][]float64, error) 
 			p++
 		default:
 			return nil, fmt.Errorf("invalid CFF dictionary byte")
-		}
-		if len(values) == 48 {
-			return nil, fmt.Errorf("CFF dictionary operand limit exceeded")
 		}
 		values = append(values, value)
 	}

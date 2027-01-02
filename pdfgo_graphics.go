@@ -26,18 +26,6 @@ import (
 	"unsafe"
 )
 
-// maxClipPaths 限制单个图形状态允许累计的最大裁剪路径数量
-const maxClipPaths = 4096
-
-// maxMarkedContentDepth 限制单个内容流允许嵌套的最大标记内容深度
-const maxMarkedContentDepth = 1024
-
-// maxFormExpansions 限制单次遍历允许展开的表单XObject总次数
-const maxFormExpansions = 65536
-
-// maxDashElements 限制单个虚线样式允许包含的最大线段数
-const maxDashElements = 4096
-
 // formCacheLimit 限制单次内容访问保留的表单数据及操作估算字节数
 const formCacheLimit = 8 << 20
 
@@ -304,6 +292,7 @@ type MarkedContentMark struct {
 // ContentSequence 保存绘制图元所属的只读内容区段，Parent指向外层区段，不随图形状态保存或恢复且相邻同标签区段为独立实例
 // Reader用于解析Properties间接引用，来源对象沿用阅读器生命周期
 // Object标识带StructParent的XObject调用或注解外观，此类区段无Tag与Properties
+// MCID与HasMCID保存直接非负整数标记内容标识，HasMCID为真时MCID已直接存于结构体字段，Properties可能为nil
 type ContentSequence struct {
 	Reader     *Reader
 	Page       *Page
@@ -311,6 +300,8 @@ type ContentSequence struct {
 	Object     Reference
 	Tag        Name
 	Properties Dictionary
+	MCID       int64
+	HasMCID    bool
 	Parent     *ContentSequence
 }
 
@@ -327,23 +318,24 @@ type ReplacementText struct {
 // PostScript接收原始程序（缺省有Warning则诊断跳过，否则报错）；Warning非空时诊断无效指令、缺失资源、空Type3字形及可恢复外观，其他解析错误仍返回
 // BorrowPaths为真时Path回调中的Path.Ops与Path.Points仅在本次回调内有效，裁剪链表仍保持持久化不可变
 type Visitor struct {
-	Path              func(PathMark) error
-	Text              func(TextMark) error
-	Image             func(ImageMark) error
-	Form              func(FormMark, func(Visitor) error) error
-	Group             func(GroupMark, func(Visitor) error) error
-	MarkedContent     func(MarkedContentMark) error
-	OptionalContent   func(Object) (bool, error)
-	Reference         ReferenceResolver
-	PostScript        func(PostScriptMark) error
-	ColorantDevice    *ColorantDevice
-	Halftones         map[string]*Halftone
-	Warning           func(Diagnostic)
-	BorrowPaths       bool
-	renderOnly        bool
-	skipMarkedContent bool
-	skipMCIDProps     bool
-	pageResourcesUsed *bool
+	Path                func(PathMark) error
+	Text                func(TextMark) error
+	Image               func(ImageMark) error
+	Form                func(FormMark, func(Visitor) error) error
+	Group               func(GroupMark, func(Visitor) error) error
+	MarkedContent       func(MarkedContentMark) error
+	OptionalContent     func(Object) (bool, error)
+	Reference           ReferenceResolver
+	PostScript          func(PostScriptMark) error
+	ColorantDevice      *ColorantDevice
+	Halftones           map[string]*Halftone
+	Warning             func(Diagnostic)
+	BorrowPaths         bool
+	renderOnly          bool
+	skipMarkedContent   bool
+	skipMCIDProps       bool
+	ignoreUnpreservedMC bool
+	pageResourcesUsed   *bool
 }
 
 // graphicsPaintState 保存写时复制的填充与描边颜色空间及画刷状态
@@ -473,9 +465,8 @@ type softMaskCacheKey struct {
 	hasWarning       bool
 }
 
-// pageWalkState 维护单次遍历跨表单与Type3共享的展开计数、文本预算、颜色空间、软遮罩与可选内容求值缓存
+// pageWalkState 维护单次遍历跨表单与Type3共享的文本去重、颜色空间、软遮罩与可选内容求值缓存
 type pageWalkState struct {
-	formExpansions   int
 	textBudget       textStringBudget
 	textBudgetReader *Reader
 	textPtrCache     map[actualTextPointerKey]cachedActualText
@@ -575,6 +566,7 @@ type pageInterpreter struct {
 	content                *formContent
 	walk                   *pageWalkState
 	extStates              map[Name]*extStateSnapshot
+	fonts                  map[Name]*Font
 }
 
 // ForkOptions 配置工作视图的数据源、诊断回调与文字整形回调
@@ -1488,7 +1480,30 @@ func (p *pageInterpreter) allocContentSequence(tag Name, props Dictionary, paren
 	}
 	seq := &p.seqArena[0]
 	p.seqArena = p.seqArena[1:]
-	*seq = ContentSequence{Reader: p.reader, Page: p.page, Stream: p.stream, Tag: tag, Properties: props, Parent: parent}
+	var mcid int64
+	hasMCID := false
+	if props != nil {
+		if n, ok := props["MCID"].(Integer); ok && n >= 0 {
+			mcid, hasMCID = int64(n), true
+		}
+	}
+	*seq = ContentSequence{Reader: p.reader, Page: p.page, Stream: p.stream, Tag: tag, Properties: props, MCID: mcid, HasMCID: hasMCID, Parent: parent}
+	return seq
+}
+
+// allocContentSequenceMCID 从页级块切片零字典分配仅含MCID的ContentSequence节点
+// 入参: tag 标记名称, mcid 标记内容标识, hasMCID 是否为有效非负MCID, parent 外层区段
+// 返回: *ContentSequence 新区段指针
+func (p *pageInterpreter) allocContentSequenceMCID(tag Name, mcid int64, hasMCID bool, parent *ContentSequence) *ContentSequence {
+	if len(p.seqArena) == 0 {
+		p.seqArena = make([]ContentSequence, 32)
+	}
+	seq := &p.seqArena[0]
+	p.seqArena = p.seqArena[1:]
+	if !hasMCID {
+		mcid = 0
+	}
+	*seq = ContentSequence{Reader: p.reader, Page: p.page, Stream: p.stream, Tag: tag, MCID: mcid, HasMCID: hasMCID, Parent: parent}
 	return seq
 }
 
@@ -1563,16 +1578,11 @@ func (p *pageInterpreter) allocTextObject(knockout bool) *TextObject {
 	return obj
 }
 
-// appendClip 追加单条裁剪路径并限制单个图形状态的裁剪路径总数
+// appendClip 追加单条裁剪路径并失效当前样式快照
 // 入参: clip 待追加的裁剪路径
-// 返回: error 超出裁剪路径上限时返回包装ErrStreamLimitExceeded的错误
-func (p *pageInterpreter) appendClip(clip Path) error {
-	if p.state.clips.Len() >= maxClipPaths {
-		return fmt.Errorf("%w: clip path limit exceeded", ErrStreamLimitExceeded)
-	}
+func (p *pageInterpreter) appendClip(clip Path) {
 	p.invalidateStyle()
 	p.state.clips = p.state.clips.Append(clip)
-	return nil
 }
 
 // resetTransient 清理拷贝自外层解释器的瞬时解析状态，不改变图形状态与递归链路
@@ -1613,6 +1623,7 @@ func (p *pageInterpreter) resetTransient() {
 	p.forms, p.content = nil, nil
 	p.walk = nil
 	p.extStates = nil
+	p.fonts = nil
 }
 
 // run 解释单个页面或表单的完整内容
@@ -1756,28 +1767,27 @@ func (p *pageInterpreter) markedContentArgs(op string, operands []contentArg, of
 			return err
 		}
 		if op == "BMC" || op == "BDC" {
-			if len(p.marked) >= maxMarkedContentDepth {
-				return fmt.Errorf("%w: marked content depth limit exceeded", ErrStreamLimitExceeded)
-			}
 			p.marked = append(p.marked, markedContentState{hidden: p.hidden, previous: p.replacement, sequence: p.sequence})
 		}
 		return p.ctx.Err()
 	}
 	if count == 1 && p.visitor.skipMarkedContent {
 		if op == "BMC" {
-			if len(p.marked) >= maxMarkedContentDepth {
-				return fmt.Errorf("%w: marked content depth limit exceeded", ErrStreamLimitExceeded)
-			}
 			p.marked = append(p.marked, markedContentState{tag: tag, hidden: hidden, previous: p.replacement, sequence: p.sequence})
 		}
 		return nil
 	}
-	if count == 2 && operands[1].kind == contentArgMCID && (p.visitor.skipMarkedContent || p.visitor.skipMCIDProps) {
+	if count == 2 && operands[1].kind == contentArgMCID && (p.visitor.skipMarkedContent || (p.visitor.skipMCIDProps && p.visitor.MarkedContent == nil && op == "BDC")) {
 		if op == "BDC" {
-			if len(p.marked) >= maxMarkedContentDepth {
-				return fmt.Errorf("%w: marked content depth limit exceeded", ErrStreamLimitExceeded)
-			}
 			p.marked = append(p.marked, markedContentState{tag: tag, hidden: hidden, previous: p.replacement, sequence: p.sequence})
+			if !p.visitor.skipMarkedContent {
+				mcid := int64(operands[1].val)
+				hasMCID := mcid >= 0
+				if !hasMCID {
+					mcid = 0
+				}
+				p.sequence = p.allocContentSequenceMCID(tag, mcid, hasMCID, p.sequence)
+			}
 		}
 		if p.visitor.skipMarkedContent {
 			return nil
@@ -1785,8 +1795,8 @@ func (p *pageInterpreter) markedContentArgs(op string, operands []contentArg, of
 		if tag == "" {
 			return p.ctx.Err()
 		}
-		if p.visitor.MarkedContent != nil {
-			return p.visitor.MarkedContent(MarkedContentMark{Reader: p.reader, Page: p.page, Stream: p.stream, Tag: tag, Operator: op, Offset: offset, Hidden: p.hidden})
+		if p.visitor.ignoreUnpreservedMC {
+			return nil
 		}
 		if p.visitor.Warning == nil {
 			return &UnsupportedError{Feature: "marked content requiring semantic preservation"}
@@ -1839,9 +1849,6 @@ func (p *pageInterpreter) markedContentArgs(op string, operands []contentArg, of
 		}
 	}
 	if op == "BMC" || op == "BDC" {
-		if len(p.marked) >= maxMarkedContentDepth {
-			return fmt.Errorf("%w: marked content depth limit exceeded", ErrStreamLimitExceeded)
-		}
 		if op == "BDC" && mark.Tag == "Span" && !p.visitor.skipMarkedContent {
 			var err error
 			mark.Replacement, err = p.replacementText(mark.Properties)
@@ -1871,7 +1878,7 @@ func (p *pageInterpreter) markedContentArgs(op string, operands []contentArg, of
 	if p.visitor.MarkedContent != nil {
 		return p.visitor.MarkedContent(mark)
 	}
-	if !optional {
+	if !optional && !p.visitor.ignoreUnpreservedMC {
 		if p.visitor.Warning == nil {
 			return &UnsupportedError{Feature: "marked content requiring semantic preservation"}
 		}
@@ -2473,9 +2480,6 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		if ok, err := p.checkNoArgs(opName, a, offset); !ok {
 			return err
 		}
-		if len(p.stack) >= 256 {
-			return fmt.Errorf("graphics stack limit exceeded")
-		}
 		p.stack = append(p.stack, p.state.detach())
 	case "Q":
 		if ok, err := p.checkNoArgs(opName, a, offset); !ok {
@@ -2622,9 +2626,7 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 			clips := slices.Clone(p.textClips)
 			clear(p.textClips)
 			p.textClips = p.textClips[:0]
-			if err := p.appendClip(Path{Text: clips}); err != nil {
-				return err
-			}
+			p.appendClip(Path{Text: clips})
 		}
 	case "Tf":
 		if len(a) != 2 {
@@ -2638,18 +2640,24 @@ func (p *pageInterpreter) operationArgs(opName string, a []contentArg, offset in
 		if err != nil {
 			return err
 		}
-		object, err := p.resource("Font", name)
-		if err != nil {
-			return err
-		}
-		var font *Font
-		if p.visitor.renderOnly {
-			font, err = p.reader.readFontForRender(p.ctx, object)
-		} else {
-			font, err = p.reader.ReadFontContext(p.ctx, object)
-		}
-		if err != nil {
-			return err
+		font := p.fonts[name]
+		if font == nil {
+			object, err := p.resource("Font", name)
+			if err != nil {
+				return err
+			}
+			if p.visitor.renderOnly {
+				font, err = p.reader.readFontForRender(p.ctx, object)
+			} else {
+				font, err = p.reader.ReadFontContext(p.ctx, object)
+			}
+			if err != nil {
+				return err
+			}
+			if p.fonts == nil {
+				p.fonts = make(map[Name]*Font, 8)
+			}
+			p.fonts[name] = font
 		}
 		p.state.font = font
 		p.state.fontSize = size
@@ -2884,9 +2892,6 @@ func (p *pageInterpreter) opDash(a []contentArg, offset int64) error {
 	switch a[0].kind {
 	case contentArgTJ:
 		items := a[0].asTJ(p.argArena)
-		if len(items) > maxDashElements {
-			return fmt.Errorf("%w: dash array length limit exceeded", ErrStreamLimitExceeded)
-		}
 		if len(items) > 0 {
 			dash = make([]float64, len(items))
 			for i, item := range items {
@@ -2918,9 +2923,6 @@ func (p *pageInterpreter) opDash(a []contentArg, offset int64) error {
 				return fmt.Errorf("invalid dash pattern")
 			}
 			return resetSolid("invalid dash pattern; solid line default used")
-		}
-		if len(values) > maxDashElements {
-			return fmt.Errorf("%w: dash array length limit exceeded", ErrStreamLimitExceeded)
 		}
 		var err error
 		dash, err = numbers(values, len(values))
@@ -3103,9 +3105,7 @@ func (p *pageInterpreter) opPaintPath(opName string, offset int64) error {
 		} else {
 			clip = p.buildDeliveredPath(p.clipEvenOdd, false)
 		}
-		if err := p.appendClip(clip); err != nil {
-			return err
-		}
+		p.appendClip(clip)
 	}
 	p.pathBuildOps = p.pathBuildOps[:0]
 	p.pathBuildPts = p.pathBuildPts[:0]
@@ -4117,6 +4117,7 @@ func (p *pageInterpreter) initFormDefaultColors(stream *Stream) error {
 		p.resources = dict
 	}
 	p.extStates = nil
+	p.fonts = nil
 	var zeroArg [1]contentArg
 	zeroArg[0] = makeIntArg(0)
 	if err := p.operationArgs("g", zeroArg[:], 0); err != nil {
@@ -4158,14 +4159,7 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 			return p.operationWarning(Operation{Operator: "Do"}, "form recursion detected")
 		}
 	}
-	if p.depth >= 1024 {
-		return fmt.Errorf("form recursion limit exceeded")
-	}
 	walkState := p.ensureWalkState()
-	walkState.formExpansions++
-	if walkState.formExpansions > maxFormExpansions {
-		return fmt.Errorf("%w: form expansion limit exceeded", ErrStreamLimitExceeded)
-	}
 	visible, err := p.optionalVisible(stream.Dictionary["OC"])
 	if err != nil || !visible {
 		return err
@@ -4367,9 +4361,7 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 		}
 	}
 	outerClips := child.state.clips.Len()
-	if err := child.appendClip(rectPath(box, m)); err != nil {
-		return err
-	}
+	child.appendClip(rectPath(box, m))
 	child.patternMatrix = child.state.matrix
 	child.patternState = nil
 	var data []byte
@@ -4419,6 +4411,7 @@ func (p *pageInterpreter) formContentRef(stream, source *Stream, formRef Referen
 			visitor.MarkedContent = child.visitor.MarkedContent
 			visitor.skipMarkedContent = visitor.skipMarkedContent || child.visitor.skipMarkedContent
 			visitor.skipMCIDProps = visitor.skipMCIDProps || child.visitor.skipMCIDProps
+			visitor.ignoreUnpreservedMC = visitor.ignoreUnpreservedMC || child.visitor.ignoreUnpreservedMC
 		}
 		if visitor.OptionalContent == nil {
 			visitor.OptionalContent = child.visitor.OptionalContent
@@ -4741,9 +4734,6 @@ func (p *pageInterpreter) applyExtStateCapture(dict Dictionary, snap *extStateSn
 				}
 			}
 			if arr, ok := values[0].(Array); ok {
-				if len(arr) > maxDashElements {
-					return false, fmt.Errorf("%w: dash array length limit exceeded", ErrStreamLimitExceeded)
-				}
 				resolved := make(Array, len(arr))
 				for i := range arr {
 					if i&255 == 0 && p.ctx != nil {
@@ -5296,9 +5286,9 @@ func (p *pageInterpreter) postscript(stream *Stream) error {
 	return p.ctx.Err()
 }
 
-// replacementText 读取Span的替换文本，区分空字符串与未声明属性，按间接引用与指针去重并受字节预算约束
+// replacementText 读取Span的替换文本，区分空字符串与未声明属性，按间接引用与指针去重缓存
 // 入参: properties 区段属性
-// 返回: *ReplacementText 替换区段，未声明时为空, error 类型、编码、超限或取消错误
+// 返回: *ReplacementText 替换区段，未声明时为空, error 类型、编码或取消错误
 func (p *pageInterpreter) replacementText(properties Dictionary) (*ReplacementText, error) {
 	if err := p.ctx.Err(); err != nil {
 		return nil, err
@@ -5316,22 +5306,19 @@ func (p *pageInterpreter) replacementText(properties Dictionary) (*ReplacementTe
 	}
 	walk := p.ensureWalkState()
 	if walk.textBudgetReader == nil {
-		walk.textBudget = newTextStringBudget(p.reader)
+		walk.textBudget = newTextStringBudget()
 		walk.textBudgetReader = p.reader
 	}
 	var text string
 	if ref != (Reference{}) && walk.textBudgetReader == p.reader {
 		if cached, ok := walk.textBudget.cache[ref]; ok {
-			if err := walk.textBudget.consume(int64(len(cached)), "ActualText"); err != nil {
-				return nil, err
-			}
 			text = cached
 		} else {
 			cacheRef := ref
 			if len(walk.textBudget.cache) >= maxActualTextCacheEntries {
 				cacheRef = Reference{}
 			}
-			text, err = walk.textBudget.decodeString(cacheRef, value, "ActualText")
+			text, err = walk.textBudget.decodeString(cacheRef, value)
 			if err != nil {
 				return nil, err
 			}
@@ -5341,14 +5328,11 @@ func (p *pageInterpreter) replacementText(properties Dictionary) (*ReplacementTe
 		key := actualTextPointerKey{ptr: bytesPointer(value), length: len(value)}
 		if key.ptr != 0 {
 			if cached, ok := walk.textPtrCache[key]; ok {
-				if err := walk.textBudget.consume(int64(len(cached.decoded)), "ActualText"); err != nil {
-					return nil, err
-				}
 				text, hit = cached.decoded, true
 			}
 		}
 		if !hit {
-			text, err = walk.textBudget.decodeString(Reference{}, value, "ActualText")
+			text, err = walk.textBudget.decodeString(Reference{}, value)
 			if err != nil {
 				return nil, err
 			}
@@ -5492,8 +5476,7 @@ func (r *Reader) Fork(options ForkOptions) *Reader {
 		warning:         options.Warning,
 		textShaper:      options.ShapeText,
 		decodeWorkers:   1,
-		maxStreamBytes:  r.maxStreamBytes,
-		maxFilterChain:  r.maxFilterChain,
+		cachePolicy:     r.cachePolicy,
 		jbig2Globals:    r.jbig2Globals,
 		owner:           owner,
 		ownerHasWarning: r.rootHasWarning(),
@@ -5680,6 +5663,7 @@ func (r *Reader) WalkPage(ctx context.Context, page *Page, visitor Visitor) erro
 				v.MarkedContent = visitor.MarkedContent
 				v.skipMarkedContent = v.skipMarkedContent || visitor.skipMarkedContent
 				v.skipMCIDProps = v.skipMCIDProps || visitor.skipMCIDProps
+				v.ignoreUnpreservedMC = v.ignoreUnpreservedMC || visitor.ignoreUnpreservedMC
 			}
 			if v.OptionalContent == nil {
 				v.OptionalContent = visitor.OptionalContent
@@ -5770,9 +5754,6 @@ func (r *Reader) WalkType3Glyph(ctx context.Context, mark TextMark, index int, v
 			visitor.Warning(Diagnostic{Message: message})
 			return ctx.Err()
 		}
-	}
-	if len(mark.glyphStreams) >= 64 || mark.depth >= 1024 {
-		return fmt.Errorf("Type3 character procedure depth exceeded")
 	}
 	if len(stream.Data) == 0 {
 		message := fmt.Sprintf("empty Type3 character procedure %q", mark.Glyphs[index].Name)

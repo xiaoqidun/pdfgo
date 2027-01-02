@@ -138,10 +138,10 @@ type annotationGraphicsStateCache struct {
 	rewritten map[Name]annotationRewrittenGS
 }
 
-// writeAnnotationCloudFrameContext 在取消上下文与字节上限内生成矩形或椭圆云线轮廓，不改变笔画和颜色
-// 入参: ctx 取消上下文, content 外观内容, frame 内框, intensity 云线强度, ellipse 是否为椭圆, limit 内容流字节上限
-// 返回: error 非有限边界、超限或取消错误
-func writeAnnotationCloudFrameContext(ctx context.Context, content *strings.Builder, frame Rectangle, intensity float64, ellipse bool, limit int) error {
+// writeAnnotationCloudFrameContext 在取消上下文内生成矩形或椭圆云线轮廓，不改变笔画和颜色
+// 入参: ctx 取消上下文, content 外观内容, frame 内框, intensity 云线强度, ellipse 是否为椭圆
+// 返回: error 非有限边界或取消错误
+func writeAnnotationCloudFrameContext(ctx context.Context, content *strings.Builder, frame Rectangle, intensity float64, ellipse bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -153,22 +153,16 @@ func writeAnnotationCloudFrameContext(ctx context.Context, content *strings.Buil
 	}
 	if w <= 0 || h <= 0 {
 		writeAnnotationOperation(content, "re", frame.XMin, frame.YMin, w, h)
-		if content.Len() > limit {
-			return fmt.Errorf("%w: cloud appearance content limit exceeded", ErrStreamLimitExceeded)
-		}
 		return nil
 	}
 	radius := math.Min(3*intensity, math.Min(w, h)/4)
 	if radius == 0 {
 		writeAnnotationOperation(content, "re", frame.XMin, frame.YMin, w, h)
-		if content.Len() > limit {
-			return fmt.Errorf("%w: cloud appearance content limit exceeded", ErrStreamLimitExceeded)
-		}
 		return nil
 	}
 	x0, y0, x1, y1 := frame.XMin+radius, frame.YMin+radius, frame.XMax-radius, frame.YMax-radius
 	if !ellipse {
-		return writeAnnotationCloud(ctx, content, []float64{x0, y0, x1, y0, x1, y1, x0, y1}, radius, limit)
+		return writeAnnotationCloud(ctx, content, []float64{x0, y0, x1, y0, x1, y1, x0, y1}, radius)
 	}
 	cx, cy := frame.XMin+w/2, frame.YMin+h/2
 	rx, ry := w/2-radius, h/2-radius
@@ -183,13 +177,13 @@ func writeAnnotationCloudFrameContext(ctx context.Context, content *strings.Buil
 		angle := 2 * math.Pi * float64(i) / float64(count)
 		points[2*i], points[2*i+1] = cx+rx*math.Cos(angle), cy+ry*math.Sin(angle)
 	}
-	return writeAnnotationCloud(ctx, content, points, radius, limit)
+	return writeAnnotationCloud(ctx, content, points, radius)
 }
 
 // writeAnnotationCloud 沿闭合顶点轮廓生成外凸云瓣，按环绕方向确定外侧
-// 入参: ctx 取消上下文, content 外观内容, points 顶点坐标, radius 云瓣幅度, limit 内容流字节上限
-// 返回: error 非有限坐标、周长、超限或取消错误
-func writeAnnotationCloud(ctx context.Context, content *strings.Builder, points []float64, radius float64, limit int) error {
+// 入参: ctx 取消上下文, content 外观内容, points 顶点坐标, radius 云瓣幅度
+// 返回: error 非有限坐标、周长或取消错误
+func writeAnnotationCloud(ctx context.Context, content *strings.Builder, points []float64, radius float64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -231,9 +225,6 @@ func writeAnnotationCloud(ctx context.Context, content *strings.Builder, points 
 	spacing := math.Max(2*radius, perimeter/2048)
 	k := 4 * (math.Sqrt2 - 1) / 3
 	writeAnnotationOperation(content, "m", points[0], points[1])
-	if content.Len() > limit {
-		return fmt.Errorf("%w: cloud appearance content limit exceeded", ErrStreamLimitExceeded)
-	}
 	for i := 0; i < len(points); i += 2 {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -245,10 +236,6 @@ func writeAnnotationCloud(ctx context.Context, content *strings.Builder, points 
 			continue
 		}
 		count := max(1, int(math.Ceil(length/spacing)))
-		remaining := limit - content.Len()
-		if remaining < 24 || count > remaining/24 {
-			return fmt.Errorf("%w: cloud appearance content limit exceeded", ErrStreamLimitExceeded)
-		}
 		half, height := length/float64(count)/2, math.Min(radius, length/float64(count)/2)
 		ux, uy := dx/length, dy/length
 		nx, ny := side*uy, -side*ux
@@ -262,16 +249,10 @@ func writeAnnotationCloud(ctx context.Context, content *strings.Builder, points 
 			mx, my := x+(endX-x)/2, y+(endY-y)/2
 			writeAnnotationOperation(content, "c", x+nx*k*height, y+ny*k*height, mx-ux*k*half+nx*height, my-uy*k*half+ny*height, mx+nx*height, my+ny*height)
 			writeAnnotationOperation(content, "c", mx+ux*k*half+nx*height, my+uy*k*half+ny*height, endX+nx*k*height, endY+ny*k*height, endX, endY)
-			if content.Len() > limit {
-				return fmt.Errorf("%w: cloud appearance content limit exceeded", ErrStreamLimitExceeded)
-			}
 			x, y = endX, endY
 		}
 	}
 	content.WriteString("h\n")
-	if content.Len() > limit {
-		return fmt.Errorf("%w: cloud appearance content limit exceeded", ErrStreamLimitExceeded)
-	}
 	return ctx.Err()
 }
 
@@ -1500,7 +1481,7 @@ func (r *Reader) ReadRedactionRegions(ctx context.Context, annotation Annotation
 
 // redactionAppearance 生成待删改区域的笔画预览，不使用应用删改后的覆盖属性
 // 入参: ctx 取消上下文, annotation 删改注解
-// 返回: *Stream 待删改外观, error 取消、超限、区域或笔画错误
+// 返回: *Stream 待删改外观, error 取消、区域或笔画错误
 func (r *Reader) redactionAppearance(ctx context.Context, annotation Annotation) (*Stream, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1514,8 +1495,7 @@ func (r *Reader) redactionAppearance(ctx context.Context, annotation Annotation)
 		return nil, err
 	}
 	var content strings.Builder
-	contentLimit := annotationRichContentLimit(r)
-	stroke, err := r.writeAnnotationStroke(ctx, &content, border, contentLimit)
+	stroke, err := r.writeAnnotationStroke(ctx, &content, border)
 	if err != nil {
 		return nil, err
 	}
@@ -1534,9 +1514,6 @@ func (r *Reader) redactionAppearance(ctx context.Context, annotation Annotation)
 				writeAnnotationOperation(&content, "l", point.X, point.Y)
 			}
 			content.WriteString("h S\n")
-			if content.Len() > contentLimit {
-				return nil, fmt.Errorf("%w: redaction appearance content limit exceeded", ErrStreamLimitExceeded)
-			}
 		}
 		if minX <= maxX && minY <= maxY {
 			annotation.Rect = annotationExpandedBounds(minX, minY, maxX, maxY, border.width/2, annotation.Rect)

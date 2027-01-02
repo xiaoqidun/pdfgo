@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"sort"
 	"sync"
@@ -1311,11 +1312,9 @@ func collectUnencryptedRefs(trailer Dictionary, fetch func(Reference) (Object, e
 	}
 	unencrypted := make(map[Reference]bool)
 	visited := make(map[Reference]bool)
-	var walk func(Object, int) error
-	walk = func(value Object, depth int) error {
-		if depth > 256 {
-			return fmt.Errorf("excessive PDF object nesting")
-		}
+	var active map[objectHashNode]struct{}
+	var walk func(Object) error
+	walk = func(value Object) error {
 		if value == nil {
 			return nil
 		}
@@ -1333,16 +1332,38 @@ func collectUnencryptedRefs(trailer Dictionary, fetch func(Reference) (Object, e
 				return nil
 			}
 			unencrypted[v] = true
-			return walk(obj, depth+1)
+			return walk(obj)
 		case Array:
+			if len(v) > 0 {
+				key := objectHashNode{ptr: reflect.ValueOf(v).Pointer(), kind: 1, n: len(v)}
+				if _, seen := active[key]; seen {
+					return nil
+				}
+				if active == nil {
+					active = make(map[objectHashNode]struct{}, 8)
+				}
+				active[key] = struct{}{}
+				defer delete(active, key)
+			}
 			for _, item := range v {
-				if err := walk(item, depth+1); err != nil {
+				if err := walk(item); err != nil {
 					return err
 				}
 			}
 		case Dictionary:
+			if len(v) > 0 {
+				key := objectHashNode{ptr: dictPointer(v), kind: 2}
+				if _, seen := active[key]; seen {
+					return nil
+				}
+				if active == nil {
+					active = make(map[objectHashNode]struct{}, 8)
+				}
+				active[key] = struct{}{}
+				defer delete(active, key)
+			}
 			for _, item := range v {
-				if err := walk(item, depth+1); err != nil {
+				if err := walk(item); err != nil {
 					return err
 				}
 			}
@@ -1350,12 +1371,12 @@ func collectUnencryptedRefs(trailer Dictionary, fetch func(Reference) (Object, e
 		return nil
 	}
 	if trailer["Encrypt"] != nil {
-		if err := walk(trailer["Encrypt"], 0); err != nil {
+		if err := walk(trailer["Encrypt"]); err != nil {
 			return nil, err
 		}
 	}
 	if trailer["ID"] != nil {
-		if err := walk(trailer["ID"], 0); err != nil {
+		if err := walk(trailer["ID"]); err != nil {
 			return nil, err
 		}
 	}
@@ -2202,17 +2223,14 @@ func (s *standardSecurity) encryptObjectStrings(value Object, ref Reference) (Ob
 	}
 	var dk derivedObjectKey
 	defer clear(dk.keyBuf[:dk.keyLen])
-	enc, _, err := s.encryptObjectStringsDepth(value, ref, &dk, 0)
+	enc, _, err := s.encryptObjectStringsRec(value, ref, &dk, nil)
 	return enc, err
 }
 
-// encryptObjectStringsDepth 带深度限制递归加密PDF对象树中的全部直接字符串并复用按ref派生一次的密钥块
-// 入参: value PDF对象, ref 所属间接对象引用, dk 懒派生对象密钥槽, depth 当前嵌套深度
-// 返回: Object 加密后的对象, bool 对象或其子树是否发生变更, error 嵌套或加密错误
-func (s *standardSecurity) encryptObjectStringsDepth(value Object, ref Reference, dk *derivedObjectKey, depth int) (Object, bool, error) {
-	if depth > 256 {
-		return nil, false, fmt.Errorf("excessive PDF object nesting")
-	}
+// encryptObjectStringsRec 递归加密PDF对象树中的全部直接字符串并复用按ref派生一次的密钥块，通过活动指针集防循环引用
+// 入参: value PDF对象, ref 所属间接对象引用, dk 懒派生对象密钥槽, active 活动容器集合
+// 返回: Object 加密后的对象, bool 对象或其子树是否发生变更, error 加密或循环引用错误
+func (s *standardSecurity) encryptObjectStringsRec(value Object, ref Reference, dk *derivedObjectKey, active map[objectHashNode]struct{}) (Object, bool, error) {
 	switch v := value.(type) {
 	case String:
 		if !dk.ready {
@@ -2226,9 +2244,20 @@ func (s *standardSecurity) encryptObjectStringsDepth(value Object, ref Reference
 		}
 		return String(enc), true, nil
 	case Array:
+		if len(v) > 0 {
+			key := objectHashNode{ptr: reflect.ValueOf(v).Pointer(), kind: 1, n: len(v)}
+			if _, seen := active[key]; seen {
+				return nil, false, fmt.Errorf("cyclic PDF object reference")
+			}
+			if active == nil {
+				active = make(map[objectHashNode]struct{}, 8)
+			}
+			active[key] = struct{}{}
+			defer delete(active, key)
+		}
 		var cloned Array
 		for i, item := range v {
-			enc, changed, err := s.encryptObjectStringsDepth(item, ref, dk, depth+1)
+			enc, changed, err := s.encryptObjectStringsRec(item, ref, dk, active)
 			if err != nil {
 				return nil, false, err
 			}
@@ -2244,6 +2273,17 @@ func (s *standardSecurity) encryptObjectStringsDepth(value Object, ref Reference
 		}
 		return v, false, nil
 	case Dictionary:
+		if len(v) > 0 {
+			key := objectHashNode{ptr: dictPointer(v), kind: 2}
+			if _, seen := active[key]; seen {
+				return nil, false, fmt.Errorf("cyclic PDF object reference")
+			}
+			if active == nil {
+				active = make(map[objectHashNode]struct{}, 8)
+			}
+			active[key] = struct{}{}
+			defer delete(active, key)
+		}
 		skipContents := false
 		if v["Contents"] != nil {
 			if (v["ByteRange"] != nil && v["Filter"] != nil) || v["Type"] == Name("Sig") || v["Type"] == Name("DocTimeStamp") {
@@ -2255,7 +2295,7 @@ func (s *standardSecurity) encryptObjectStringsDepth(value Object, ref Reference
 			if key == "Contents" && skipContents {
 				continue
 			}
-			enc, changed, err := s.encryptObjectStringsDepth(item, ref, dk, depth+1)
+			enc, changed, err := s.encryptObjectStringsRec(item, ref, dk, active)
 			if err != nil {
 				return nil, false, err
 			}
@@ -2379,16 +2419,13 @@ func (s *standardSecurity) decryptBytes(data []byte, ref Reference, name Name) (
 func (s *standardSecurity) decryptObject(r *Reader, value Object, ref Reference, embedded bool) (Object, error) {
 	var dk derivedObjectKey
 	defer clear(dk.keyBuf[:dk.keyLen])
-	return s.decryptObjectDepth(r, value, ref, embedded, &dk, 0)
+	return s.decryptObjectRec(r, value, ref, embedded, &dk, nil)
 }
 
-// decryptObjectDepth 按最大嵌套深度递归解密直接字符串与流并复用按ref派生一次的密钥块，保留签名值和交叉引用流
-// 入参: r 阅读器, value 对象, ref 所属间接引用, embedded 是否按内嵌文件流过滤器解密, dk 懒派生对象密钥槽, depth 当前嵌套深度
-// 返回: Object 解密对象, error 解密或嵌套超限错误
-func (s *standardSecurity) decryptObjectDepth(r *Reader, value Object, ref Reference, embedded bool, dk *derivedObjectKey, depth int) (Object, error) {
-	if depth > 256 {
-		return nil, fmt.Errorf("decrypt object %d %d: nesting depth limit exceeded", ref.Number, ref.Generation)
-	}
+// decryptObjectRec 递归解密直接字符串与流并复用按ref派生一次的密钥块，保留签名值和交叉引用流并通过活动指针集防循环引用
+// 入参: r 阅读器, value 对象, ref 所属间接引用, embedded 是否按内嵌文件流过滤器解密, dk 懒派生对象密钥槽, active 活动容器集合
+// 返回: Object 解密对象, error 解密错误
+func (s *standardSecurity) decryptObjectRec(r *Reader, value Object, ref Reference, embedded bool, dk *derivedObjectKey, active map[objectHashNode]struct{}) (Object, error) {
 	switch v := value.(type) {
 	case String:
 		if !dk.ready {
@@ -2399,14 +2436,36 @@ func (s *standardSecurity) decryptObjectDepth(r *Reader, value Object, ref Refer
 		data, err := s.decryptWithDerived(v, dk)
 		return String(data), err
 	case Array:
+		if len(v) > 0 {
+			key := objectHashNode{ptr: reflect.ValueOf(v).Pointer(), kind: 1, n: len(v)}
+			if _, seen := active[key]; seen {
+				return nil, fmt.Errorf("decrypt object %d %d: cyclic object reference", ref.Number, ref.Generation)
+			}
+			if active == nil {
+				active = make(map[objectHashNode]struct{}, 8)
+			}
+			active[key] = struct{}{}
+			defer delete(active, key)
+		}
 		for i, item := range v {
-			decoded, err := s.decryptObjectDepth(r, item, ref, false, dk, depth+1)
+			decoded, err := s.decryptObjectRec(r, item, ref, false, dk, active)
 			if err != nil {
 				return nil, err
 			}
 			v[i] = decoded
 		}
 	case Dictionary:
+		if len(v) > 0 {
+			key := objectHashNode{ptr: dictPointer(v), kind: 2}
+			if _, seen := active[key]; seen {
+				return nil, fmt.Errorf("decrypt object %d %d: cyclic object reference", ref.Number, ref.Generation)
+			}
+			if active == nil {
+				active = make(map[objectHashNode]struct{}, 8)
+			}
+			active[key] = struct{}{}
+			defer delete(active, key)
+		}
 		skipContents := false
 		if v["Contents"] != nil {
 			if v["ByteRange"] != nil && v["Filter"] != nil {
@@ -2423,7 +2482,7 @@ func (s *standardSecurity) decryptObjectDepth(r *Reader, value Object, ref Refer
 			if name == "Contents" && skipContents {
 				continue
 			}
-			decoded, err := s.decryptObjectDepth(r, item, ref, false, dk, depth+1)
+			decoded, err := s.decryptObjectRec(r, item, ref, false, dk, active)
 			if err != nil {
 				return nil, fmt.Errorf("decrypt object %d %d /%s: %w", ref.Number, ref.Generation, name, err)
 			}
@@ -2437,7 +2496,7 @@ func (s *standardSecurity) decryptObjectDepth(r *Reader, value Object, ref Refer
 		if streamType == Name("XRef") {
 			return v, nil
 		}
-		if _, err := s.decryptObjectDepth(r, v.Dictionary, ref, false, dk, depth+1); err != nil {
+		if _, err := s.decryptObjectRec(r, v.Dictionary, ref, false, dk, active); err != nil {
 			return nil, err
 		}
 		name := s.streamFilter

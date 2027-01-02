@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"path"
 	"slices"
 	"sort"
@@ -32,29 +33,16 @@ import (
 	"unicode/utf8"
 )
 
-// maxCMapEntries 限制展开为字符映射表时的最大总条目数，防止大范围区间展开耗尽内存
-const maxCMapEntries uint64 = 262144
-
-// maxCMapTargetBytes 限制单个Unicode映射目标编码的最大字节数
-const maxCMapTargetBytes = 4096
-
-// maxCMapTotalBytes 限制Unicode映射表累计展开与保存的最大总字节数
-const maxCMapTotalBytes uint64 = 8 << 20
-
-// maxCMapStreamDepth 限制CMap流级UseCMap的最大继承深度
-const maxCMapStreamDepth = 64
-
-// maxCMapCodespaceRanges 限制单条CID CMap继承链去重后的最大编码范围条数
-const maxCMapCodespaceRanges = 4096
-
-// maxCIDReverseSteps 限制CID到字符码反查允许检验的最大候选步数，防止重复覆盖区间耗尽CPU
-const maxCIDReverseSteps = 1 << 20
-
-// maxSpaceSecondBucketEntries 限制编码范围二级分桶索引允许分配的最大槽位总数
+// maxSpaceSecondBucketEntries 控制编码范围二级分桶索引加速槽位规模，超出则退回一级桶扫描
 const maxSpaceSecondBucketEntries = 65536
 
 // maxPredefinedCMapCache 限制全局预定义CMap与反向索引缓存的最大驻留条目数
 const maxPredefinedCMapCache = 16
+
+// asciiBytePool 为全部128个ASCII单字节提供零分配不可变字符串切片源
+const asciiBytePool = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f" +
+	"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f" +
+	" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7f"
 
 // errInvalidUnicodeSurrogate 表示Unicode映射中的代理项配对无效
 var errInvalidUnicodeSurrogate = errors.New("invalid Unicode surrogate")
@@ -122,14 +110,6 @@ type cidNotdefRange struct {
 	order int
 }
 
-// cidCMapBudget 跟踪单条CID CMap继承链的累计条目预算
-type cidCMapBudget struct {
-	spaces       uint64
-	uniqueSpaces map[cidCodeRange]struct{}
-	notdef       uint64
-	ranges       uint64
-}
-
 // cidMappedRange 保留连续CID区间及定义顺序，避免展开大量逐字符映射
 type cidMappedRange struct {
 	first   uint64
@@ -156,6 +136,7 @@ type cidCMap struct {
 	minSpace        uint8
 	notdef          []cidNotdefRange
 	notdefFlat      bool
+	identity2       bool
 	registry        string
 	ordering        string
 	vertical        bool
@@ -188,11 +169,13 @@ type boundedCache[K comparable, V any] struct {
 	tail     *boundedCacheNode[K, V]
 }
 
-// compactUnicodeRange 保存连续单码点CID到Unicode区间，无指针以规避GC扫描
+// compactUnicodeRange 保存等UTF-8字节宽度的连续单码点CID到Unicode区间，无指针以规避GC扫描
 type compactUnicodeRange struct {
 	start     uint16
 	end       uint16
 	startRune rune
+	textOff   uint32
+	stride    uint8
 }
 
 // compactUnicodeSpecial 保存零指针特例字符码映射索引，指向聚合specialText切片范围
@@ -202,10 +185,11 @@ type compactUnicodeSpecial struct {
 	length uint32
 }
 
-// compactUnicodeMap 以排序区间与零指针特例表紧凑保存1或2字节字符码到Unicode映射
+// compactUnicodeMap 以排序区间、单块不可变UTF-8字节池与零指针特例表紧凑保存1或2字节字符码到Unicode映射
 type compactUnicodeMap struct {
 	ranges      []compactUnicodeRange
 	special     []compactUnicodeSpecial
+	rangeText   string
 	specialText string
 	count       int
 }
@@ -324,28 +308,6 @@ func loadUnicodeCIDReverseCompact(name Name, mapping *compactUnicodeMap) *unicod
 	return predefinedUnicodeReverse.getOrPut(name, rev)
 }
 
-// unicodeMapBytes 统计Unicode映射表已占用的键与文本总字节数，超限时返回错误
-// 入参: ctx 取消上下文, mapping 字符映射
-// 返回: uint64 总字节数, error 超限或取消错误
-func unicodeMapBytes(ctx context.Context, mapping UnicodeMap) (uint64, error) {
-	var total uint64
-	index := 0
-	for code, text := range mapping {
-		if index&255 == 0 {
-			if err := ctx.Err(); err != nil {
-				return 0, err
-			}
-		}
-		index++
-		added := uint64(len(code) + len(text))
-		if added > maxCMapTotalBytes-total {
-			return 0, fmt.Errorf("%w: unicode cmap byte limit exceeded", ErrStreamLimitExceeded)
-		}
-		total += added
-	}
-	return total, ctx.Err()
-}
-
 // parseUnicodeMapContext 读取映射及命名继承，取消时不返回部分结果
 // 入参: ctx 取消上下文, data 映射数据, active 当前命名继承链
 // 返回: UnicodeMap 独立映射, error 解析或取消错误
@@ -421,7 +383,7 @@ func appendCMapString(ctx context.Context, p *objectParser, dst []byte) ([]byte,
 
 // parseUnicodeMapIntoContext 读取映射并增量写入目标表，跳过已由流字典UseCMap加载的同名父流继承
 // 入参: ctx 取消上下文, target 目标映射, data 映射数据, active 当前命名继承链, baseStreamName 已由流字典UseCMap加载的父流CMapName
-// 返回: error 解析、超限或取消错误
+// 返回: error 解析或取消错误
 func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []byte, active map[Name]bool, baseStreamName Name) error {
 	p := objectParser{data: data}
 	var inherited UnicodeMap
@@ -429,11 +391,6 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 	trackLocal := len(target) > 0
 	hasUseCMap := false
 	wroteLocal := false
-	var expanded uint64
-	totalBytes, err := unicodeMapBytes(ctx, target)
-	if err != nil {
-		return err
-	}
 	var prevBytes []byte
 	var name Name
 	var fromBuf [8]byte
@@ -462,34 +419,10 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 					if localWritten[code] {
 						continue
 					}
-					old, exists := target[code]
-					if !exists && uint64(len(target)) >= maxCMapEntries {
-						return fmt.Errorf("%w: unicode cmap entry limit exceeded", ErrStreamLimitExceeded)
-					}
-					add := uint64(len(code) + len(text))
-					if exists {
-						if len(text) > len(old) {
-							add = uint64(len(text) - len(old))
-						} else {
-							add = 0
-						}
-					}
-					if add > maxCMapTotalBytes-totalBytes {
-						return fmt.Errorf("%w: unicode cmap byte limit exceeded", ErrStreamLimitExceeded)
-					}
-					totalBytes += add
 					target[code] = text
 					continue
 				}
 				if _, exists := target[code]; !exists {
-					if uint64(len(target)) >= maxCMapEntries {
-						return fmt.Errorf("%w: unicode cmap entry limit exceeded", ErrStreamLimitExceeded)
-					}
-					add := uint64(len(code) + len(text))
-					if add > maxCMapTotalBytes-totalBytes {
-						return fmt.Errorf("%w: unicode cmap byte limit exceeded", ErrStreamLimitExceeded)
-					}
-					totalBytes += add
 					target[code] = text
 				}
 			}
@@ -524,8 +457,7 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 				return err
 			}
 			if !wroteLocal {
-				totalBytes, err = copyUnicodeMapContext(ctx, target, loaded)
-				if err != nil {
+				if err := copyUnicodeMapContext(ctx, target, loaded); err != nil {
 					return err
 				}
 			} else {
@@ -543,7 +475,7 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 			continue
 		}
 		count64, ok := parseNonNegIntBytes(prevBytes)
-		if !ok || count64 > 65536 {
+		if !ok || count64 > int64(math.MaxInt) {
 			return p.fail("invalid CMap mapping count")
 		}
 		count := int(count64)
@@ -572,37 +504,15 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 					return err
 				}
 				toBuf = str
-				if len(str) > maxCMapTargetBytes {
-					return fmt.Errorf("%w: unicode cmap value limit exceeded", ErrStreamLimitExceeded)
-				}
-				if expanded >= maxCMapEntries {
-					return fmt.Errorf("%w: unicode cmap entry limit exceeded", ErrStreamLimitExceeded)
-				}
-				expanded++
-				rawBytes := uint64(len(first) + len(str))
-				if rawBytes > maxCMapTotalBytes-totalBytes {
-					return fmt.Errorf("%w: unicode cmap byte limit exceeded", ErrStreamLimitExceeded)
-				}
-				totalBytes += rawBytes
 				value, err := unicodeBytes(str)
 				if err != nil {
 					return err
-				}
-				if len(value) > len(str) {
-					extra := uint64(len(value) - len(str))
-					if extra > maxCMapTotalBytes-totalBytes {
-						return fmt.Errorf("%w: unicode cmap byte limit exceeded", ErrStreamLimitExceeded)
-					}
-					totalBytes += extra
 				}
 				var key string
 				if len(first) == 1 {
 					key = singleByteCodeStrings[first[0]]
 				} else {
 					key = string(first)
-				}
-				if _, exists := target[key]; !exists && uint64(len(target)) >= maxCMapEntries {
-					return fmt.Errorf("%w: unicode cmap entry limit exceeded", ErrStreamLimitExceeded)
 				}
 				target[key] = value
 				if trackLocal {
@@ -628,10 +538,6 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 					return p.fail("excessive CMap source range")
 				}
 				span := b - a + 1
-				if span > maxCMapEntries-expanded {
-					return fmt.Errorf("%w: unicode cmap entry limit exceeded", ErrStreamLimitExceeded)
-				}
-				expanded += span
 				p.skipSpace()
 				if p.pos >= len(p.data) {
 					return p.fail("unexpected end of object")
@@ -660,16 +566,12 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 							p.pos++
 							break
 						}
-						elemStart := len(arrBytes)
 						arrBytes, err = appendCMapString(ctx, &p, arrBytes)
 						if err != nil {
 							if errors.Is(err, errNotCMapString) {
 								return p.fail("invalid CMap destination")
 							}
 							return err
-						}
-						if len(arrBytes)-elemStart > maxCMapTargetBytes {
-							return fmt.Errorf("%w: unicode cmap value limit exceeded", ErrStreamLimitExceeded)
 						}
 						arrEnds = append(arrEnds, len(arrBytes))
 					}
@@ -685,9 +587,6 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 						return err
 					}
 					toBuf = baseTarget
-					if len(baseTarget) > maxCMapTargetBytes {
-						return fmt.Errorf("%w: unicode cmap value limit exceeded", ErrStreamLimitExceeded)
-					}
 					if cap(scratchBuf) < len(baseTarget) {
 						scratchBuf = make([]byte, len(baseTarget))
 					}
@@ -737,24 +636,12 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 						targetCode = arrBytes[arrPrev:endPos]
 						arrPrev = endPos
 					}
-					rawBytes := uint64(len(first) + len(targetCode))
-					if rawBytes > maxCMapTotalBytes-totalBytes {
-						return fmt.Errorf("%w: unicode cmap byte limit exceeded", ErrStreamLimitExceeded)
-					}
-					totalBytes += rawBytes
 					value, err := unicodeBytes(targetCode)
 					if err != nil {
 						if errors.Is(err, errInvalidUnicodeSurrogate) {
 							continue
 						}
 						return err
-					}
-					if len(value) > len(targetCode) {
-						extra := uint64(len(value) - len(targetCode))
-						if extra > maxCMapTotalBytes-totalBytes {
-							return fmt.Errorf("%w: unicode cmap byte limit exceeded", ErrStreamLimitExceeded)
-						}
-						totalBytes += extra
 					}
 					var key string
 					if len(first) == 1 {
@@ -768,9 +655,6 @@ func parseUnicodeMapIntoContext(ctx context.Context, target UnicodeMap, data []b
 							v >>= 8
 						}
 						key = string(keyBytes)
-					}
-					if _, exists := target[key]; !exists && uint64(len(target)) >= maxCMapEntries {
-						return fmt.Errorf("%w: unicode cmap entry limit exceeded", ErrStreamLimitExceeded)
 					}
 					target[key] = value
 					if trackLocal {
@@ -882,17 +766,11 @@ func ParseCIDMapContext(ctx context.Context, data []byte) (CIDMap, error) {
 		}
 	}
 	result := CIDMap{}
-	var expanded uint64
 	for current := mapping; current != nil; current = current.base {
 		for _, entry := range current.ranges {
 			if entry.last < entry.first {
 				continue
 			}
-			span := entry.last - entry.first + 1
-			if span > maxCMapEntries-expanded {
-				return nil, fmt.Errorf("CMap mapping entries exceed limit")
-			}
-			expanded += span
 			for code := entry.first; code <= entry.last; code++ {
 				if (code-entry.first)&255 == 0 {
 					if err := ctx.Err(); err != nil {
@@ -918,21 +796,15 @@ func ParseCIDMapContext(ctx context.Context, data []byte) (CIDMap, error) {
 
 // parseCIDCMapContext 解析CID元数据和范围，取消时不保留部分映射
 // 入参: ctx 取消上下文, data CMap数据
-// 返回: *cidCMap 本层映射, error 格式、超限或取消错误
+// 返回: *cidCMap 本层映射, error 格式或取消错误
 func parseCIDCMapContext(ctx context.Context, data []byte) (*cidCMap, error) {
-	return parseCIDCMapBudgetIndexContext(ctx, data, nil, nil, true)
+	return parseCIDCMapIndexContext(ctx, data, nil, true)
 }
 
-// parseCIDCMapBudgetIndexContext 在共享条目预算内解析单层CID映射，按需延迟首字节索引构建，使用readCompactHex消除临时切片与字符串分配
-// 入参: ctx 取消上下文, data CMap数据, warning 恢复诊断，空值严格校验, budget 跨继承链条目预算, buildIndex 是否立即构建首字节分桶索引
-// 返回: *cidCMap 本层映射, error 格式、超限或取消错误
-func parseCIDCMapBudgetIndexContext(ctx context.Context, data []byte, warning func(Diagnostic), budget *cidCMapBudget, buildIndex bool) (*cidCMap, error) {
-	if budget == nil {
-		budget = &cidCMapBudget{}
-	}
-	if budget.uniqueSpaces == nil {
-		budget.uniqueSpaces = make(map[cidCodeRange]struct{})
-	}
+// parseCIDCMapIndexContext 解析单层CID映射，按需延迟首字节索引构建，使用readCompactHex消除临时切片与字符串分配
+// 入参: ctx 取消上下文, data CMap数据, warning 恢复诊断，空值严格校验, buildIndex 是否立即构建首字节分桶索引
+// 返回: *cidCMap 本层映射, error 格式或取消错误
+func parseCIDCMapIndexContext(ctx context.Context, data []byte, warning func(Diagnostic), buildIndex bool) (*cidCMap, error) {
 	p := objectParser{data: data}
 	result := &cidCMap{}
 	seenSpaces := make(map[cidCodeRange]struct{})
@@ -961,6 +833,7 @@ func parseCIDCMapBudgetIndexContext(ctx context.Context, data []byte, warning fu
 				if err := result.buildSpaceIndex(ctx); err != nil {
 					return nil, err
 				}
+				result.identity2 = result.detectIdentity2()
 			}
 			return result, nil
 		}
@@ -1129,17 +1002,7 @@ func parseCIDCMapBudgetIndexContext(ctx context.Context, data []byte, warning fu
 						return nil, p.fail("invalid CMap codespace range")
 					}
 				}
-				if budget.spaces >= maxCMapEntries {
-					return nil, fmt.Errorf("%w: CID CMap codespace limit exceeded", ErrStreamLimitExceeded)
-				}
-				budget.spaces++
 				entry := makeCIDCodeRange(first, last)
-				if _, exists := budget.uniqueSpaces[entry]; !exists {
-					if len(budget.uniqueSpaces) >= maxCMapCodespaceRanges {
-						return nil, fmt.Errorf("%w: CID CMap codespace limit exceeded", ErrStreamLimitExceeded)
-					}
-					budget.uniqueSpaces[entry] = struct{}{}
-				}
 				if _, exists := seenSpaces[entry]; !exists {
 					seenSpaces[entry] = struct{}{}
 					result.spaces = append(result.spaces, entry)
@@ -1191,10 +1054,6 @@ func parseCIDCMapBudgetIndexContext(ctx context.Context, data []byte, warning fu
 				if invalid {
 					return nil, p.fail("invalid CMap CID")
 				}
-				if budget.notdef >= maxCMapEntries {
-					return nil, fmt.Errorf("%w: CID CMap notdef limit exceeded", ErrStreamLimitExceeded)
-				}
-				budget.notdef++
 				size := uint64(len(first)) << 32
 				result.notdef = append(result.notdef, cidNotdefRange{first: size | start, last: size | end, cid: uint16(cid), order: len(result.notdef)})
 				continue
@@ -1207,10 +1066,6 @@ func parseCIDCMapBudgetIndexContext(ctx context.Context, data []byte, warning fu
 				result.recovered = true
 				warning(Diagnostic{Offset: int64(p.pos), Message: "out-of-range CMap CID destination retained as invalid; use is rejected"})
 			}
-			if budget.ranges >= maxCMapEntries {
-				return nil, fmt.Errorf("%w: CID CMap range limit exceeded", ErrStreamLimitExceeded)
-			}
-			budget.ranges++
 			size := uint64(len(first)) << 32
 			result.ranges = append(result.ranges, cidMappedRange{first: size | start, last: size | end, cid: uint16(cid), order: len(result.ranges), invalid: invalid})
 		}
@@ -1397,81 +1252,26 @@ func normalizeCIDMappedRanges(ctx context.Context, ranges []cidMappedRange) ([]c
 	return out, ctx.Err()
 }
 
-// copyUnicodeMapContext 合并独立映射，在复制期间检查取消、总条目数及总字节上限
+// copyUnicodeMapContext 合并独立映射，在复制期间检查取消
 // 入参: ctx 取消上下文, target 目标映射, source 源映射
-// 返回: uint64 合并后总字节数, error 取消或超限错误
-func copyUnicodeMapContext(ctx context.Context, target, source UnicodeMap) (uint64, error) {
-	totalBytes, err := unicodeMapBytes(ctx, target)
-	if err != nil {
-		return 0, err
-	}
+// 返回: error 取消错误
+func copyUnicodeMapContext(ctx context.Context, target, source UnicodeMap) error {
 	index := 0
 	for code, text := range source {
 		if index&255 == 0 {
 			if err := ctx.Err(); err != nil {
-				return 0, err
+				return err
 			}
 		}
 		index++
-		old, exists := target[code]
-		if !exists && uint64(len(target)) >= maxCMapEntries {
-			return 0, fmt.Errorf("%w: unicode cmap entry limit exceeded", ErrStreamLimitExceeded)
-		}
-		add := uint64(len(code) + len(text))
-		if exists {
-			if len(text) > len(old) {
-				add = uint64(len(text) - len(old))
-			} else {
-				add = 0
-			}
-		}
-		if add > maxCMapTotalBytes-totalBytes {
-			return 0, fmt.Errorf("%w: unicode cmap byte limit exceeded", ErrStreamLimitExceeded)
-		}
-		totalBytes += add
 		target[code] = text
 	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	return totalBytes, nil
-}
-
-// addCIDCMapBudget 将预定义基础映射的编码范围、未定义区间与映射区间计入继承链总预算
-// 入参: mapping 预定义映射, budget 继承链条目预算
-// 返回: error 超限错误
-func addCIDCMapBudget(mapping *cidCMap, budget *cidCMapBudget) error {
-	if uint64(len(mapping.spaces)) > maxCMapEntries-budget.spaces {
-		return fmt.Errorf("%w: CID CMap codespace limit exceeded", ErrStreamLimitExceeded)
-	}
-	budget.spaces += uint64(len(mapping.spaces))
-	if budget.uniqueSpaces == nil {
-		budget.uniqueSpaces = make(map[cidCodeRange]struct{}, len(mapping.spaces))
-	}
-	for _, space := range mapping.spaces {
-		if _, exists := budget.uniqueSpaces[space]; !exists {
-			if len(budget.uniqueSpaces) >= maxCMapCodespaceRanges {
-				return fmt.Errorf("%w: CID CMap codespace limit exceeded", ErrStreamLimitExceeded)
-			}
-			budget.uniqueSpaces[space] = struct{}{}
-		}
-	}
-	for current := mapping; current != nil; current = current.base {
-		if uint64(len(current.notdef)) > maxCMapEntries-budget.notdef {
-			return fmt.Errorf("%w: CID CMap notdef limit exceeded", ErrStreamLimitExceeded)
-		}
-		budget.notdef += uint64(len(current.notdef))
-		if uint64(len(current.ranges)) > maxCMapEntries-budget.ranges {
-			return fmt.Errorf("%w: CID CMap range limit exceeded", ErrStreamLimitExceeded)
-		}
-		budget.ranges += uint64(len(current.ranges))
-	}
-	return nil
+	return ctx.Err()
 }
 
 // finalizeCIDCMapChain 一次性按派生优先去重合并继承链的编码范围并规范化未定义区间，释放中间层冗余拷贝
 // 入参: ctx 取消上下文, mapping 顶层映射, owned 本次流解析新建的节点列表
-// 返回: error 超限或取消错误
+// 返回: error 取消错误
 func finalizeCIDCMapChain(ctx context.Context, mapping *cidCMap, owned []*cidCMap) error {
 	ownedSet := make(map[*cidCMap]bool, len(owned))
 	for _, node := range owned {
@@ -1491,9 +1291,6 @@ func finalizeCIDCMapChain(ctx context.Context, mapping *cidCMap, owned []*cidCMa
 				}
 			}
 			if _, exists := seenSpaces[space]; !exists {
-				if len(mergedSpaces) >= maxCMapCodespaceRanges {
-					return fmt.Errorf("%w: CID CMap codespace limit exceeded", ErrStreamLimitExceeded)
-				}
 				seenSpaces[space] = struct{}{}
 				mergedSpaces = append(mergedSpaces, space)
 			}
@@ -1505,9 +1302,6 @@ func finalizeCIDCMapChain(ctx context.Context, mapping *cidCMap, owned []*cidCMa
 	var totalNotdef uint64
 	notdefLimit := len(chain)
 	for i, node := range chain {
-		if uint64(len(node.notdef)) > maxCMapEntries-totalNotdef {
-			return fmt.Errorf("%w: CID CMap notdef limit exceeded", ErrStreamLimitExceeded)
-		}
 		totalNotdef += uint64(len(node.notdef))
 		if node.notdefFlat {
 			notdefLimit = i + 1
@@ -1538,6 +1332,7 @@ func finalizeCIDCMapChain(ctx context.Context, mapping *cidCMap, owned []*cidCMa
 	if err := mapping.buildSpaceIndex(ctx); err != nil {
 		return err
 	}
+	mapping.identity2 = mapping.detectIdentity2()
 	for _, node := range owned {
 		if node != mapping {
 			node.spaces = nil
@@ -1604,6 +1399,7 @@ func loadCIDCMapContext(ctx context.Context, name Name, active map[Name]bool) (*
 		}
 	}
 	mapping.inherit()
+	mapping.identity2 = mapping.detectIdentity2()
 	if len(mapping.spaces) == 0 {
 		return nil, fmt.Errorf("missing CMap codespace")
 	}
@@ -1727,9 +1523,6 @@ func skipCMapObject(ctx context.Context, p *objectParser) error {
 	if p.pos >= len(p.data) {
 		return p.fail("unexpected end of object")
 	}
-	if p.depth >= 256 {
-		return p.fail("object nesting limit exceeded")
-	}
 	switch p.data[p.pos] {
 	case '/':
 		p.pos++
@@ -1760,26 +1553,21 @@ func skipCMapObject(ctx context.Context, p *objectParser) error {
 	case '<':
 		if p.pos+1 < len(p.data) && p.data[p.pos+1] == '<' {
 			p.pos += 2
-			p.depth++
 			for steps := 0; ; steps++ {
 				if ctx != nil && steps&255 == 255 {
 					if err := ctx.Err(); err != nil {
-						p.depth--
 						return err
 					}
 				}
 				p.skipSpace()
 				if p.pos+1 < len(p.data) && p.data[p.pos] == '>' && p.data[p.pos+1] == '>' {
 					p.pos += 2
-					p.depth--
 					return nil
 				}
 				if p.pos >= len(p.data) {
-					p.depth--
 					return p.fail("unterminated dictionary")
 				}
 				if err := skipCMapObject(ctx, p); err != nil {
-					p.depth--
 					return err
 				}
 			}
@@ -1795,26 +1583,21 @@ func skipCMapObject(ctx context.Context, p *objectParser) error {
 		return nil
 	case '[':
 		p.pos++
-		p.depth++
 		for steps := 0; ; steps++ {
 			if ctx != nil && steps&255 == 255 {
 				if err := ctx.Err(); err != nil {
-					p.depth--
 					return err
 				}
 			}
 			p.skipSpace()
 			if p.pos < len(p.data) && p.data[p.pos] == ']' {
 				p.pos++
-				p.depth--
 				return nil
 			}
 			if p.pos >= len(p.data) {
-				p.depth--
 				return p.fail("unterminated array")
 			}
 			if err := skipCMapObject(ctx, p); err != nil {
-				p.depth--
 				return err
 			}
 		}
@@ -1852,7 +1635,7 @@ func readCompactHexBuf(p *objectParser, dst *[16]byte) (int, bool) {
 	}
 	if pos+5 < n && data[pos+5] == '>' {
 		h0, h1, h2, h3 := hexNibbleTable[data[pos+1]], hexNibbleTable[data[pos+2]], hexNibbleTable[data[pos+3]], hexNibbleTable[data[pos+4]]
-		if (h0|h1|h2|h3) >= 0 {
+		if (h0 | h1 | h2 | h3) >= 0 {
 			dst[0] = byte(h0<<4 | h1)
 			dst[1] = byte(h2<<4 | h3)
 			p.pos = pos + 6
@@ -1861,7 +1644,7 @@ func readCompactHexBuf(p *objectParser, dst *[16]byte) (int, bool) {
 	}
 	if pos+3 < n && data[pos+3] == '>' {
 		h0, h1 := hexNibbleTable[data[pos+1]], hexNibbleTable[data[pos+2]]
-		if (h0|h1) >= 0 {
+		if (h0 | h1) >= 0 {
 			dst[0] = byte(h0<<4 | h1)
 			p.pos = pos + 4
 			return 1, true
@@ -1915,9 +1698,9 @@ func readCompactHexBuf(p *objectParser, dst *[16]byte) (int, bool) {
 	return 0, false
 }
 
-// parseCompactToUnicodeFast 将1至2字节内嵌ToUnicode CMap直接编译入零指针compactUnicodeMap，零map分配并严格执行条目与字节上限
+// parseCompactToUnicodeFast 将1至2字节内嵌ToUnicode CMap直接编译入零指针compactUnicodeMap，零map分配
 // 入参: ctx 取消上下文, data 原始ToUnicode CMap字节
-// 返回: *compactUnicodeMap 1字节紧凑表, *compactUnicodeMap 2字节紧凑表, bool 是否命中快路径, error 超限、格式或取消错误
+// 返回: *compactUnicodeMap 1字节紧凑表, *compactUnicodeMap 2字节紧凑表, bool 是否命中快路径, error 格式或取消错误
 func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicodeMap, *compactUnicodeMap, bool, error) {
 	p := objectParser{data: data}
 	b1 := compactUnicodeBuilder{ordered: true}
@@ -1926,8 +1709,6 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 	var hexBuf2 [16]byte
 	var hexBuf3 [16]byte
 	var prevBytes []byte
-	var expanded uint64
-	var totalBytes uint64
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, false, err
@@ -1967,7 +1748,7 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 			continue
 		}
 		count64, okCount := parseNonNegIntBytes(prevBytes)
-		if !okCount || count64 > 65536 {
+		if !okCount || count64 > int64(math.MaxInt) {
 			return nil, nil, false, nil
 		}
 		count := int(count64)
@@ -2019,20 +1800,7 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 					}
 					rawTo = str
 				}
-				if len(rawTo) > maxCMapTargetBytes {
-					return nil, nil, false, fmt.Errorf("%w: unicode cmap value limit exceeded", ErrStreamLimitExceeded)
-				}
-				if expanded >= maxCMapEntries {
-					return nil, nil, false, fmt.Errorf("%w: unicode cmap entry limit exceeded", ErrStreamLimitExceeded)
-				}
-				expanded++
 				if r, single := decodeCompactSingleRune(rawTo); single {
-					uLen := utf8.RuneLen(r)
-					entryBytes := uint64(codeLen) + uint64(max(len(rawTo), uLen))
-					if entryBytes > maxCMapTotalBytes-totalBytes {
-						return nil, nil, false, fmt.Errorf("%w: unicode cmap byte limit exceeded", ErrStreamLimitExceeded)
-					}
-					totalBytes += entryBytes
 					targetBuilder.addRange(a, a, r)
 					continue
 				}
@@ -2043,11 +1811,6 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 					}
 					return nil, nil, false, err
 				}
-				entryBytes := uint64(codeLen) + uint64(max(len(rawTo), len(val)))
-				if entryBytes > maxCMapTotalBytes-totalBytes {
-					return nil, nil, false, fmt.Errorf("%w: unicode cmap byte limit exceeded", ErrStreamLimitExceeded)
-				}
-				totalBytes += entryBytes
 				ch, n := utf8.DecodeRuneInString(val)
 				if n == len(val) && n > 0 && utf8.ValidString(val) {
 					targetBuilder.addRange(a, a, ch)
@@ -2083,10 +1846,6 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 				return nil, nil, false, nil
 			}
 			span := uint64(end-a) + 1
-			if span > maxCMapEntries-expanded {
-				return nil, nil, false, fmt.Errorf("%w: unicode cmap entry limit exceeded", ErrStreamLimitExceeded)
-			}
-			expanded += span
 			p.skipSpace()
 			if p.pos >= len(p.data) {
 				return nil, nil, false, nil
@@ -2125,18 +1884,9 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 						}
 						elem = str
 					}
-					if len(elem) > maxCMapTargetBytes {
-						return nil, nil, false, fmt.Errorf("%w: unicode cmap value limit exceeded", ErrStreamLimitExceeded)
-					}
 					cid := uint16(uint32(a) + uint32(offset))
 					offset++
 					if r, single := decodeCompactSingleRune(elem); single {
-						uLen := utf8.RuneLen(r)
-						entryBytes := uint64(codeLen) + uint64(max(len(elem), uLen))
-						if entryBytes > maxCMapTotalBytes-totalBytes {
-							return nil, nil, false, fmt.Errorf("%w: unicode cmap byte limit exceeded", ErrStreamLimitExceeded)
-						}
-						totalBytes += entryBytes
 						targetBuilder.addRange(cid, cid, r)
 						continue
 					}
@@ -2147,11 +1897,6 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 						}
 						return nil, nil, false, err
 					}
-					entryBytes := uint64(codeLen) + uint64(max(len(elem), len(val)))
-					if entryBytes > maxCMapTotalBytes-totalBytes {
-						return nil, nil, false, fmt.Errorf("%w: unicode cmap byte limit exceeded", ErrStreamLimitExceeded)
-					}
-					totalBytes += entryBytes
 					ch, n := utf8.DecodeRuneInString(val)
 					if n == len(val) && n > 0 && utf8.ValidString(val) {
 						targetBuilder.addRange(cid, cid, ch)
@@ -2178,17 +1923,9 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 				}
 				rawTo = str
 			}
-			if len(rawTo) > maxCMapTargetBytes {
-				return nil, nil, false, fmt.Errorf("%w: unicode cmap value limit exceeded", ErrStreamLimitExceeded)
-			}
 			if len(rawTo) == 1 {
 				base := uint32(rawTo[0])
 				if base+uint32(span)-1 <= 0xFF {
-					perEntry := uint64(codeLen) + 2
-					if span > (maxCMapTotalBytes-totalBytes)/perEntry {
-						return nil, nil, false, nil
-					}
-					totalBytes += span * perEntry
 					targetBuilder.addRange(a, end, rune(base))
 					continue
 				}
@@ -2196,11 +1933,6 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 				base := uint32(rawTo[0])<<8 | uint32(rawTo[1])
 				lastCode := base + uint32(span) - 1
 				if lastCode <= 0xFFFF && (lastCode < 0xD800 || base > 0xDFFF) {
-					perEntry := uint64(codeLen) + 3
-					if span > (maxCMapTotalBytes-totalBytes)/perEntry {
-						return nil, nil, false, nil
-					}
-					totalBytes += span * perEntry
 					targetBuilder.addRange(a, end, rune(base))
 					continue
 				}
@@ -2210,11 +1942,6 @@ func parseCompactToUnicodeFast(ctx context.Context, data []byte) (*compactUnicod
 				if hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF {
 					baseRune := utf16.DecodeRune(rune(hi), rune(lo))
 					if uint32(baseRune)+uint32(span)-1 <= uint32(utf8.MaxRune) {
-						perEntry := uint64(codeLen) + 4
-						if span > (maxCMapTotalBytes-totalBytes)/perEntry {
-							return nil, nil, false, fmt.Errorf("%w: unicode cmap byte limit exceeded", ErrStreamLimitExceeded)
-						}
-						totalBytes += span * perEntry
 						targetBuilder.addRange(a, end, baseRune)
 						continue
 					}
@@ -2375,7 +2102,7 @@ func parseCompactUnicodeCMapFast(ctx context.Context, data []byte) (*compactUnic
 			continue
 		}
 		count, err := strconv.Atoi(previous)
-		if err != nil || count < 0 || count > 65536 {
+		if err != nil || count < 0 {
 			return nil, false, nil
 		}
 		for index := range count {
@@ -2675,7 +2402,7 @@ func (m *compactUnicodeMap) len() int {
 	return m.count
 }
 
-// lookup 按二分查找返回指定CID对应的Unicode字符串
+// lookup 按二分查找返回指定CID对应的Unicode字符串，直接切片不可变字节池实现零堆分配
 // 入参: cid 16位字符编号
 // 返回: string Unicode文本, bool 是否命中
 func (m *compactUnicodeMap) lookup(cid uint16) (string, bool) {
@@ -2708,22 +2435,39 @@ func (m *compactUnicodeMap) lookup(cid uint16) (string, bool) {
 	}
 	if lo < len(m.ranges) && cid >= m.ranges[lo].start {
 		r := m.ranges[lo]
-		return string(r.startRune + rune(cid-r.start)), true
+		if r.stride == 1 {
+			ch := r.startRune + rune(cid-r.start)
+			return asciiBytePool[ch : ch+1], true
+		}
+		off := r.textOff + uint32(cid-r.start)*uint32(r.stride)
+		return m.rangeText[off : off+uint32(r.stride)], true
 	}
 	return "", false
 }
 
-// forEach 按CID顺序遍历全部映射，回调返回false提前终止
+// forEach 按CID顺序遍历全部映射，直接切片不可变字节池，回调返回false提前终止
 // 入参: fn 遍历回调函数
 func (m *compactUnicodeMap) forEach(fn func(cid uint16, text string) bool) {
 	if m == nil {
 		return
 	}
 	for _, r := range m.ranges {
+		if r.stride == 1 {
+			for cid := uint32(r.start); cid <= uint32(r.end); cid++ {
+				ch := r.startRune + rune(cid-uint32(r.start))
+				if !fn(uint16(cid), asciiBytePool[ch:ch+1]) {
+					return
+				}
+			}
+			continue
+		}
+		off := r.textOff
+		stride := uint32(r.stride)
 		for cid := uint32(r.start); cid <= uint32(r.end); cid++ {
-			if !fn(uint16(cid), string(r.startRune+rune(cid-uint32(r.start)))) {
+			if !fn(uint16(cid), m.rangeText[off:off+stride]) {
 				return
 			}
+			off += stride
 		}
 	}
 	for _, e := range m.special {
@@ -2763,7 +2507,27 @@ func (b *compactUnicodeBuilder) addSpecial(cid uint16, text string) {
 	b.lastWasRange = false
 }
 
-// build 生成无重叠、按CID升序排列的只读零指针紧凑映射表
+// utf8StrideAndBound 返回合法Unicode码点的UTF-8字节长度及同宽度区间最大码点
+// 入参: r 起始码点
+// 返回: uint8 UTF-8字节长度, rune 同宽度最大码点
+func utf8StrideAndBound(r rune) (uint8, rune) {
+	switch {
+	case r >= 0 && r <= 0x7F:
+		return 1, 0x7F
+	case r >= 0x80 && r <= 0x7FF:
+		return 2, 0x7FF
+	case r >= 0x800 && r <= 0xD7FF:
+		return 3, 0xD7FF
+	case r >= 0xE000 && r <= 0xFFFF:
+		return 3, 0xFFFF
+	case r >= 0x10000 && r <= utf8.MaxRune:
+		return 4, utf8.MaxRune
+	default:
+		return 3, r
+	}
+}
+
+// build 生成无重叠、按CID升序排列并带单块不可变UTF-8字节池的只读零指针紧凑映射表
 // 返回: *compactUnicodeMap 紧凑映射表
 func (b *compactUnicodeBuilder) build() *compactUnicodeMap {
 	if !b.ordered && len(b.ranges) > 1 {
@@ -2776,21 +2540,78 @@ func (b *compactUnicodeBuilder) build() *compactUnicodeMap {
 	}
 	merged := make([]compactUnicodeRange, 0, len(b.ranges))
 	total := len(special)
+	poolBytes := 0
+	appendSeg := func(start, end uint16, startRune rune) {
+		curStart := uint32(start)
+		curEnd := uint32(end)
+		curRune := startRune
+		for curStart <= curEnd {
+			stride, bound := utf8StrideAndBound(curRune)
+			segEnd := curEnd
+			if bound >= curRune {
+				maxSpan := uint32(bound - curRune)
+				if curEnd-curStart > maxSpan {
+					segEnd = curStart + maxSpan
+				}
+			} else {
+				segEnd = curStart
+			}
+			if n := len(merged); n > 0 {
+				last := &merged[n-1]
+				if last.stride == stride && uint32(last.end)+1 == curStart && last.startRune+rune(last.end-last.start)+1 == curRune {
+					last.end = uint16(segEnd)
+					segCount := int(segEnd-curStart) + 1
+					total += segCount
+					if stride > 1 {
+						poolBytes += segCount * int(stride)
+					}
+					curRune += rune(segCount)
+					curStart = segEnd + 1
+					continue
+				}
+			}
+			segCount := int(segEnd-curStart) + 1
+			merged = append(merged, compactUnicodeRange{
+				start:     uint16(curStart),
+				end:       uint16(segEnd),
+				startRune: curRune,
+				stride:    stride,
+			})
+			total += segCount
+			if stride > 1 {
+				poolBytes += segCount * int(stride)
+			}
+			curRune += rune(segCount)
+			curStart = segEnd + 1
+		}
+	}
 	for _, r := range b.ranges {
-		if n := len(merged); n > 0 {
-			last := &merged[n-1]
-			if uint32(last.end)+1 == uint32(r.start) && last.startRune+rune(last.end-last.start)+1 == r.startRune {
-				last.end = r.end
-				total += int(r.end-r.start) + 1
+		appendSeg(r.start, r.end, r.startRune)
+	}
+	var rangeText string
+	if poolBytes > 0 {
+		var buf strings.Builder
+		buf.Grow(poolBytes)
+		var enc [utf8.UTFMax]byte
+		for i := range merged {
+			if merged[i].stride <= 1 {
 				continue
 			}
+			merged[i].textOff = uint32(buf.Len())
+			n := int(merged[i].end-merged[i].start) + 1
+			ch := merged[i].startRune
+			for range n {
+				w := utf8.EncodeRune(enc[:], ch)
+				buf.Write(enc[:w])
+				ch++
+			}
 		}
-		merged = append(merged, compactUnicodeRange{start: r.start, end: r.end, startRune: r.startRune})
-		total += int(r.end-r.start) + 1
+		rangeText = buf.String()
 	}
 	return &compactUnicodeMap{
 		ranges:      slices.Clip(merged),
 		special:     slices.Clip(special),
+		rangeText:   rangeText,
 		specialText: specialText,
 		count:       total,
 	}
@@ -3126,6 +2947,27 @@ func (c *cidCMap) inherit() {
 	}
 }
 
+// detectIdentity2 判断当前CID CMap是否严格等价于全范围2字节恒等映射（如Identity-H/Identity-V）
+// 返回: bool 是否为2字节恒等映射
+func (c *cidCMap) detectIdentity2() bool {
+	if c == nil || c.base != nil || len(c.notdef) != 0 || len(c.spaces) != 1 || len(c.ranges) == 0 {
+		return false
+	}
+	sp := c.spaces[0]
+	if sp.size != 2 || sp.first[0] != 0 || sp.first[1] != 0 || sp.last[0] != 0xFF || sp.last[1] != 0xFF {
+		return false
+	}
+	const prefix2 = uint64(2) << 32
+	expected := prefix2
+	for _, r := range c.ranges {
+		if r.invalid || r.first != expected || uint64(r.cid) != r.first-prefix2 {
+			return false
+		}
+		expected = r.last + 1
+	}
+	return expected == prefix2+0x10000
+}
+
 // nextContext 按编码范围取出字符并检查取消，防止大编码表长时间阻塞
 // 入参: ctx 取消上下文, data 剩余字符串
 // 返回: int 字节数, bool 是否有效字符码, error 取消错误
@@ -3133,15 +2975,21 @@ func (c *cidCMap) nextContext(ctx context.Context, data []byte) (int, bool, erro
 	if err := ctx.Err(); err != nil {
 		return 0, false, err
 	}
-	return c.nextWithSteps(ctx, data, nil, 0)
+	return c.nextWithSteps(ctx, data)
 }
 
-// nextWithSteps 按一二级分桶与位图剪枝匹配字符码，长桶扫描周期性检查取消并可选累计步数上限
-// 入参: ctx 取消上下文, data 剩余字符串, steps 累计步数计数器，可为空, limit 最大步数上限
-// 返回: int 字节数, bool 是否有效字符码, error 超限或取消错误
-func (c *cidCMap) nextWithSteps(ctx context.Context, data []byte, steps *int, limit int) (int, bool, error) {
+// nextWithSteps 按一二级分桶与位图剪枝匹配字符码，恒等2字节映射走O(1)快路径，长桶扫描周期性检查取消
+// 入参: ctx 取消上下文, data 剩余字符串
+// 返回: int 字节数, bool 是否有效字符码, error 取消错误
+func (c *cidCMap) nextWithSteps(ctx context.Context, data []byte) (int, bool, error) {
 	if len(data) == 0 {
 		return 0, false, ctx.Err()
+	}
+	if c.identity2 {
+		if len(data) >= 2 {
+			return 2, true, nil
+		}
+		return 1, false, nil
 	}
 	b0 := data[0]
 	bucket := c.spaceByFirst[b0]
@@ -3178,12 +3026,6 @@ func (c *cidCMap) nextWithSteps(ctx context.Context, data []byte, steps *int, li
 				if singleIdx >= 0 && int(idx) > singleIdx {
 					return 1, true, nil
 				}
-				if i > 0 && steps != nil {
-					*steps++
-					if *steps > limit {
-						return 0, false, fmt.Errorf("%w: CID CMap reverse lookup limit exceeded", ErrStreamLimitExceeded)
-					}
-				}
 				space := c.spaces[idx]
 				size := int(space.size)
 				matched := 2
@@ -3210,12 +3052,6 @@ func (c *cidCMap) nextWithSteps(ctx context.Context, data []byte, steps *int, li
 				return 0, false, err
 			}
 		}
-		if i > 0 && steps != nil {
-			*steps++
-			if *steps > limit {
-				return 0, false, fmt.Errorf("%w: CID CMap reverse lookup limit exceeded", ErrStreamLimitExceeded)
-			}
-		}
 		space := c.spaces[idx]
 		size := int(space.size)
 		matched := 1
@@ -3232,11 +3068,14 @@ func (c *cidCMap) nextWithSteps(ctx context.Context, data []byte, steps *int, li
 	return min(length, len(data)), false, nil
 }
 
-// lookupValidated 单次二分完成CID范围有效性校验与查找，未定义字符回退notdef或CID零
+// lookupValidated 单次二分完成CID范围有效性校验与查找，2字节恒等映射走O(1)移位，未定义字符回退notdef或CID零
 // 入参: raw 字符码, valid 是否匹配编码范围
 // 返回: uint16 字符标识, error 无效目标错误
 func (c *cidCMap) lookupValidated(raw []byte, valid bool) (uint16, error) {
 	if valid {
+		if c.identity2 && len(raw) == 2 {
+			return uint16(raw[0])<<8 | uint16(raw[1]), nil
+		}
 		code := uint64(len(raw))<<32 | codeNumber(raw)
 		for current := c; current != nil; current = current.base {
 			if entry := current.mappedRangeCode(code); entry != nil {
@@ -3330,7 +3169,7 @@ func (c *cidCMap) validateCode(raw []byte, valid bool) error {
 
 // characterCodes 反查指定CID的最优有效字符码并跳过已显式覆写的字符码
 // 入参: ctx 取消上下文, cids 升序排列的字符标识, skip 需跳过的显式Unicode映射，可为空
-// 返回: []string 确定顺序的最优字符码, error 超限或取消错误
+// 返回: []string 确定顺序的最优字符码, error 取消错误
 func (c *cidCMap) characterCodes(ctx context.Context, cids []uint16, skip UnicodeMap) ([]string, error) {
 	if len(cids) == 0 {
 		return nil, ctx.Err()
@@ -3435,9 +3274,6 @@ func (c *cidCMap) characterCodes(ctx context.Context, cids []uint16, skip Unicod
 					}
 				}
 				steps++
-				if steps > maxCIDReverseSteps {
-					return nil, fmt.Errorf("%w: CID CMap reverse lookup limit exceeded", ErrStreamLimitExceeded)
-				}
 				if !validFirst[size][byte(code>>shift)] {
 					continue
 				}
@@ -3451,7 +3287,7 @@ func (c *cidCMap) characterCodes(ctx context.Context, cids []uint16, skip Unicod
 						continue
 					}
 				}
-				n, valid, err := c.nextWithSteps(ctx, data, &steps, maxCIDReverseSteps)
+				n, valid, err := c.nextWithSteps(ctx, data)
 				if err != nil {
 					return nil, err
 				}
@@ -3535,10 +3371,10 @@ func (c *cidCMap) undefined(raw []byte) uint16 {
 
 // readCIDCMapContext 读取文档编码并沿用本次上下文解析继承流
 // 入参: ctx 取消上下文, object 编码对象
-// 返回: *cidCMap 完整映射, error 解析、环路、超限或取消错误
+// 返回: *cidCMap 完整映射, error 解析、环路或取消错误
 func (r *Reader) readCIDCMapContext(ctx context.Context, object Object) (*cidCMap, error) {
 	var owned []*cidCMap
-	mapping, _, err := r.readCIDCMapChainContext(ctx, object, nil, nil, 0, &cidCMapBudget{}, &owned)
+	mapping, _, err := r.readCIDCMapChainContext(ctx, object, nil, nil, &owned)
 	if err != nil {
 		return nil, err
 	}
@@ -3553,10 +3389,10 @@ func (r *Reader) readCIDCMapContext(ctx context.Context, object Object) (*cidCMa
 	return mapping, nil
 }
 
-// readCIDCMapChainContext 在共享预算内递归解析CID CMap流继承链，不在中间层重复拼接编码范围
-// 入参: ctx 取消上下文, object 编码对象, activeRefs 当前流引用继承链, activeStreams 当前流指针继承链, depth 当前流继承深度, budget 跨继承链条目预算, owned 本次新建流节点列表
-// 返回: *cidCMap 当前层映射, bool 当前层或基底是否含编码范围, error 解析、环路、超限或取消错误
-func (r *Reader) readCIDCMapChainContext(ctx context.Context, object Object, activeRefs map[Reference]bool, activeStreams map[*Stream]bool, depth int, budget *cidCMapBudget, owned *[]*cidCMap) (*cidCMap, bool, error) {
+// readCIDCMapChainContext 递归解析CID CMap流继承链，不在中间层重复拼接编码范围
+// 入参: ctx 取消上下文, object 编码对象, activeRefs 当前流引用继承链, activeStreams 当前流指针继承链, owned 本次新建流节点列表
+// 返回: *cidCMap 当前层映射, bool 当前层或基底是否含编码范围, error 解析、环路或取消错误
+func (r *Reader) readCIDCMapChainContext(ctx context.Context, object Object, activeRefs map[Reference]bool, activeStreams map[*Stream]bool, owned *[]*cidCMap) (*cidCMap, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
@@ -3576,9 +3412,6 @@ func (r *Reader) readCIDCMapChainContext(ctx context.Context, object Object, act
 		if err != nil {
 			return nil, false, err
 		}
-		if err := addCIDCMapBudget(loaded, budget); err != nil {
-			return nil, false, err
-		}
 		return loaded, len(loaded.spaces) > 0, nil
 	}
 	stream, ok := value.(*Stream)
@@ -3587,9 +3420,6 @@ func (r *Reader) readCIDCMapChainContext(ctx context.Context, object Object, act
 	}
 	if activeStreams[stream] {
 		return nil, false, fmt.Errorf("cyclic CMap stream inheritance")
-	}
-	if depth >= maxCMapStreamDepth {
-		return nil, false, fmt.Errorf("%w: CMap stream inheritance depth limit exceeded", ErrStreamLimitExceeded)
 	}
 	if activeRefs == nil {
 		activeRefs = map[Reference]bool{}
@@ -3607,7 +3437,7 @@ func (r *Reader) readCIDCMapChainContext(ctx context.Context, object Object, act
 	if err != nil {
 		return nil, false, err
 	}
-	mapping, err := parseCIDCMapBudgetIndexContext(ctx, data, r.warning, budget, false)
+	mapping, err := parseCIDCMapIndexContext(ctx, data, r.warning, false)
 	releaseStreamBuffer(pooled)
 	if err != nil {
 		return nil, false, err
@@ -3625,7 +3455,7 @@ func (r *Reader) readCIDCMapChainContext(ctx context.Context, object Object, act
 	}
 	baseHasSpace := false
 	if next != nil {
-		mapping.base, baseHasSpace, err = r.readCIDCMapChainContext(ctx, next, activeRefs, activeStreams, depth+1, budget, owned)
+		mapping.base, baseHasSpace, err = r.readCIDCMapChainContext(ctx, next, activeRefs, activeStreams, owned)
 		if err != nil {
 			return nil, false, err
 		}
@@ -3661,10 +3491,10 @@ func (r *Reader) readCIDCMapChainContext(ctx context.Context, object Object, act
 	return mapping, true, nil
 }
 
-// readUnicodeCMapContext 读取独立Unicode映射，流继承及合并均检查取消与安全上限
-// 入参: ctx 取消上下文, object 映射对象, activeRefs 当前流引用继承链, activeStreams 当前流指针继承链, depth 当前流继承深度
-// 返回: UnicodeMap 完整映射, error 解析、环路、超限或取消错误
-func (r *Reader) readUnicodeCMapContext(ctx context.Context, object Object, activeRefs map[Reference]bool, activeStreams map[*Stream]bool, depth int) (UnicodeMap, error) {
+// readUnicodeCMapContext 读取独立Unicode映射，流继承及合并均检查取消与环路
+// 入参: ctx 取消上下文, object 映射对象, activeRefs 当前流引用继承链, activeStreams 当前流指针继承链
+// 返回: UnicodeMap 完整映射, error 解析、环路或取消错误
+func (r *Reader) readUnicodeCMapContext(ctx context.Context, object Object, activeRefs map[Reference]bool, activeStreams map[*Stream]bool) (UnicodeMap, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -3685,7 +3515,7 @@ func (r *Reader) readUnicodeCMapContext(ctx context.Context, object Object, acti
 			return nil, err
 		}
 		result := make(UnicodeMap, len(mapping))
-		if _, err := copyUnicodeMapContext(ctx, result, mapping); err != nil {
+		if err := copyUnicodeMapContext(ctx, result, mapping); err != nil {
 			return nil, err
 		}
 		return result, nil
@@ -3696,9 +3526,6 @@ func (r *Reader) readUnicodeCMapContext(ctx context.Context, object Object, acti
 	}
 	if activeStreams[stream] {
 		return nil, fmt.Errorf("cyclic ToUnicode stream inheritance")
-	}
-	if depth >= maxCMapStreamDepth {
-		return nil, fmt.Errorf("%w: ToUnicode stream inheritance depth limit exceeded", ErrStreamLimitExceeded)
 	}
 	if activeRefs == nil {
 		activeRefs = map[Reference]bool{}
@@ -3729,7 +3556,7 @@ func (r *Reader) readUnicodeCMapContext(ctx context.Context, object Object, acti
 				baseStreamName = name
 			}
 		}
-		mapping, err = r.readUnicodeCMapContext(ctx, useRaw, activeRefs, activeStreams, depth+1)
+		mapping, err = r.readUnicodeCMapContext(ctx, useRaw, activeRefs, activeStreams)
 		if err != nil {
 			return nil, err
 		}

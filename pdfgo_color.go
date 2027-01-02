@@ -29,9 +29,6 @@ import (
 	"sync/atomic"
 )
 
-// maxColorSpaceRemapNodes 限制单次颜色空间重映射允许访问的最大节点数，防止共享DAG指数展开
-const maxColorSpaceRemapNodes = 4096
-
 // IEEE-754双精度位索引sRGB编码查找表参数，覆盖[2^-13,1)共13个指数区间每区间128桶
 const (
 	srgbBitExpMin  = 1010
@@ -207,10 +204,10 @@ type iccAlternateKey struct {
 	remap  bool
 }
 
-// colorRemapState 保存单次颜色空间重映射的节点预算与中间缓存
+// colorRemapState 保存单次颜色空间重映射的环检测与中间缓存
 type colorRemapState struct {
-	nodes         int
 	cache         map[colorRemapKey]Object
+	active        map[colorRemapKey]bool
 	defaults      map[Name]Object
 	iccValid      map[iccStreamKey]bool
 	iccV5         map[iccStreamKey]bool
@@ -501,10 +498,10 @@ func sameICCTag(first, second []byte) bool {
 	return len(first) > 0 && len(first) == len(second) && &first[0] == &second[0]
 }
 
-// parseICCPipeline 解析ICC.1第10.12、10.13节的多阶段查找表并约束展开内存
-// 入参: data 标签数据, budget 剩余字节预算指针
-// 返回: *iccLUT 颜色变换, error 格式或预算错误
-func parseICCPipeline(data []byte, budget *int64) (*iccLUT, error) {
+// parseICCPipeline 解析ICC.1第10.12、10.13节的多阶段查找表
+// 入参: data 标签数据
+// 返回: *iccLUT 颜色变换, error 格式错误
+func parseICCPipeline(data []byte) (*iccLUT, error) {
 	if len(data) < 32 || string(data[:4]) != "mAB " && string(data[:4]) != "mBA " {
 		return nil, fmt.Errorf("invalid ICC pipeline header")
 	}
@@ -540,7 +537,7 @@ func parseICCPipeline(data []byte, budget *int64) (*iccLUT, error) {
 				end = boundary
 			}
 		}
-		curves, err := iccEmbeddedCurves(data, offset, end, count, budget, curveCache)
+		curves, err := iccEmbeddedCurves(data, offset, end, count, curveCache)
 		if err != nil {
 			return nil, err
 		}
@@ -592,9 +589,6 @@ func parseICCPipeline(data []byte, budget *int64) (*iccLUT, error) {
 				return nil, fmt.Errorf("overlapping ICC pipeline CLUT")
 			}
 		}
-		if err := iccReserveLUTBytes(budget, int64(count)); err != nil {
-			return nil, err
-		}
 		s.values = make([]float64, count)
 		for n := range s.values {
 			if width == 1 {
@@ -607,10 +601,10 @@ func parseICCPipeline(data []byte, budget *int64) (*iccLUT, error) {
 	return &iccLUT{input: make([][]float64, s.input), output: make([][]float64, s.output), precision: 16, pipeline: s}, nil
 }
 
-// iccEmbeddedCurves 按曲线自身长度读取四字节对齐的连续曲线，按偏移去重并纳入字节预算
-// 入参: data 标签数据, offset 起始偏移, end 边界终点, count 曲线数, budget 剩余字节预算指针, seen 已解析曲线偏移缓存
-// 返回: []iccToneCurve 色调曲线, error 格式或预算错误
-func iccEmbeddedCurves(data []byte, offset, end, count int, budget *int64, seen map[int]iccToneCurve) ([]iccToneCurve, error) {
+// iccEmbeddedCurves 按曲线自身长度读取四字节对齐的连续曲线并按偏移去重
+// 入参: data 标签数据, offset 起始偏移, end 边界终点, count 曲线数, seen 已解析曲线偏移缓存
+// 返回: []iccToneCurve 色调曲线, error 格式错误
+func iccEmbeddedCurves(data []byte, offset, end, count int, seen map[int]iccToneCurve) ([]iccToneCurve, error) {
 	curves := make([]iccToneCurve, count)
 	pos := offset
 	for n := range curves {
@@ -643,7 +637,7 @@ func iccEmbeddedCurves(data []byte, offset, end, count int, budget *int64, seen 
 		curve, cached := seen[pos]
 		if !cached {
 			var err error
-			curve, err = iccCurve(cur[:length], budget)
+			curve, err = iccCurve(cur[:length])
 			if err != nil {
 				return nil, err
 			}
@@ -2167,7 +2161,6 @@ func (s *iccInverseSpace) initialize() {
 		s.initBytes = size
 		s.ready.Store(true)
 	}()
-	budget := maxICCLUTBytes
 	for i := range s.lut.fromPCS {
 		name := fmt.Sprintf("B2A%d", i)
 		if data := s.tags[name]; data != nil {
@@ -2180,7 +2173,7 @@ func (s *iccInverseSpace) initialize() {
 			if s.lut.fromPCS[i] != nil {
 				continue
 			}
-			s.lut.fromPCS[i], s.err = iccLookupTransform(data, 3, s.lut.components, s.lut.pcs, true, &budget)
+			s.lut.fromPCS[i], s.err = iccLookupTransform(data, 3, s.lut.components, s.lut.pcs, true)
 			if s.err != nil {
 				s.err = fmt.Errorf("ICC %s: %w", name, s.err)
 				return
@@ -2199,11 +2192,6 @@ func (s *iccInverseSpace) initialize() {
 			if s.process[i] != nil {
 				continue
 			}
-			elements, sized := iccProcessElementsFloatCount(data)
-			if sized && (elements > math.MaxInt64/8 || elements*8 > budget) {
-				s.err = fmt.Errorf("ICC %s: %w: ICC lookup table memory limit exceeded", name, ErrStreamLimitExceeded)
-				return
-			}
 			transform, err := parseICCProcessElements(data)
 			var unsupported *UnsupportedError
 			if errors.As(err, &unsupported) {
@@ -2216,12 +2204,6 @@ func (s *iccInverseSpace) initialize() {
 			if transform.input != 3 || transform.output != s.lut.components {
 				s.err = fmt.Errorf("invalid ICC %s channels", name)
 				return
-			}
-			if sized {
-				if err := iccReserveLUTBytes(&budget, elements); err != nil {
-					s.err = fmt.Errorf("ICC %s: %w", name, err)
-					return
-				}
 			}
 			s.process[i] = transform
 		}
@@ -2317,26 +2299,29 @@ func (r *Reader) remapColorSpaceContext(ctx context.Context, value Object, resou
 	return r.remapColorSpaceState(ctx, value, resources, remap, 0, &colorRemapState{})
 }
 
-// remapColorSpaceState 携带节点预算与间接引用记忆表执行颜色空间重映射
+// remapColorSpaceState 携带环检测与间接引用记忆表执行颜色空间重映射
 // 入参: ctx 取消上下文, value 颜色空间, resources 当前资源, remap 是否替换设备色, depth 嵌套深度, state 重映射状态
-// 返回: Object 有效定义, error 引用、定义、预算或取消错误
+// 返回: Object 有效定义, error 引用、定义、循环或取消错误
 func (r *Reader) remapColorSpaceState(ctx context.Context, value Object, resources Dictionary, remap bool, depth int, state *colorRemapState) (Object, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if depth >= 64 {
-		return nil, fmt.Errorf("color space recursion limit exceeded")
-	}
-	state.nodes++
-	if state.nodes > maxColorSpaceRemapNodes {
-		return nil, fmt.Errorf("%w: color space remap limit exceeded", ErrStreamLimitExceeded)
-	}
 	ref, isRef := value.(Reference)
 	key := colorRemapKey{ref: ref, remap: remap}
-	if isRef && state.cache != nil {
-		if cached, ok := state.cache[key]; ok {
-			return cached, nil
+	if isRef {
+		if state.cache != nil {
+			if cached, ok := state.cache[key]; ok {
+				return cached, nil
+			}
 		}
+		if state.active[key] {
+			return nil, fmt.Errorf("cyclic color space reference")
+		}
+		if state.active == nil {
+			state.active = make(map[colorRemapKey]bool)
+		}
+		state.active[key] = true
+		defer delete(state.active, key)
 	}
 	result, err := r.remapColorSpaceNode(ctx, value, resources, remap, depth, state)
 	if err != nil {
@@ -2351,21 +2336,15 @@ func (r *Reader) remapColorSpaceState(ctx context.Context, value Object, resourc
 	return result, nil
 }
 
-// resolveColorSpaceAlias 仅展开颜色空间资源名称别名，不递归子树并保留末端间接引用
+// resolveColorSpaceAlias 仅展开颜色空间资源名称别名，检测别名环路并保留末端间接引用
 // 入参: ctx 取消上下文, value 颜色空间对象, resources 当前资源, depth 当前嵌套深度, state 重映射状态
-// 返回: Object 保留末端引用的目标对象, Object 已解析的顶层定义, int 展开后的嵌套深度, error 引用、别名、预算或取消错误
+// 返回: Object 保留末端引用的目标对象, Object 已解析的顶层定义, int 展开后的嵌套深度, error 引用、别名、循环或取消错误
 func (r *Reader) resolveColorSpaceAlias(ctx context.Context, value Object, resources Dictionary, depth int, state *colorRemapState) (Object, Object, int, error) {
 	current := value
+	var seenNames map[Name]bool
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, 0, err
-		}
-		if depth >= 64 {
-			return nil, nil, 0, fmt.Errorf("color space recursion limit exceeded")
-		}
-		state.nodes++
-		if state.nodes > maxColorSpaceRemapNodes {
-			return nil, nil, 0, fmt.Errorf("%w: color space remap limit exceeded", ErrStreamLimitExceeded)
 		}
 		resolved, err := r.resolveColorSpace(current)
 		if err != nil {
@@ -2378,6 +2357,13 @@ func (r *Reader) resolveColorSpaceAlias(ctx context.Context, value Object, resou
 		if !named || name == "DeviceGray" || name == "DeviceRGB" || name == "DeviceCMYK" || name == "Pattern" {
 			return current, resolved, depth, nil
 		}
+		if seenNames[name] {
+			return nil, nil, 0, fmt.Errorf("cyclic color space alias %q", name)
+		}
+		if seenNames == nil {
+			seenNames = make(map[Name]bool, 4)
+		}
+		seenNames[name] = true
 		object, err := r.Resolve(resources["ColorSpace"])
 		if err != nil {
 			return nil, nil, 0, err

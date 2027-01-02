@@ -66,24 +66,24 @@ type t1Scanner struct {
 
 // type1VM 执行Type1字形字节码（含Flex与seac）
 type type1VM struct {
-	prog       *type1Program
-	mat        [6]float64
-	pb         gfxgo.PathBuilder
-	stack      [64]float64
-	n          int
-	psStack    []float64
-	flexMode   bool
-	flexStartX float64
-	flexStartY float64
-	flexPoints [][2]float64
-	x, y       float64
-	sbx, sby   float64
-	width      float64
-	hasWidth   bool
-	widthOnly  bool
-	open       bool
-	steps      int
-	seacDepth  int
+	prog        *type1Program
+	mat         [6]float64
+	pb          gfxgo.PathBuilder
+	stack       [64]float64
+	n           int
+	psStack     []float64
+	flexMode    bool
+	flexStartX  float64
+	flexStartY  float64
+	flexPoints  [][2]float64
+	x, y        float64
+	sbx, sby    float64
+	width       float64
+	hasWidth    bool
+	widthOnly   bool
+	open        bool
+	seacDepth   int
+	activeSubrs []int
 }
 
 // parseType1Face 解析PFA/PFB格式Type1字体并构造Face
@@ -538,7 +538,7 @@ func (p *type1Program) advance(gid uint16) (float64, bool) {
 		return 0, false
 	}
 	vm := type1VM{prog: p, mat: p.fontMatrix, widthOnly: true}
-	_, _ = vm.exec(p.glyphCode(gid), 0)
+	_, _ = vm.exec(p.glyphCode(gid))
 	return vm.width, vm.hasWidth
 }
 
@@ -564,7 +564,7 @@ func (p *type1Program) outline(gid uint16, mat [6]float64) (gfxgo.Path, error) {
 		return gfxgo.Path{}, nil
 	}
 	vm := type1VM{prog: p, mat: mat}
-	if _, err := vm.exec(p.glyphCode(gid), 0); err != nil {
+	if _, err := vm.exec(p.glyphCode(gid)); err != nil {
 		return gfxgo.Path{}, err
 	}
 	if vm.open {
@@ -628,18 +628,23 @@ func (vm *type1VM) curveTo(dx1, dy1, dx2, dy2, dx3, dy3 float64) {
 	)
 }
 
-// exec 解释执行Type1字节码
-// 入参: code 字节码切片, depth 子程序深度
-// 返回: bool 是否遇到endchar, error 执行错误
-func (vm *type1VM) exec(code []byte, depth int) (bool, error) {
-	if depth > 32 {
-		return false, fmt.Errorf("Type1 subroutine recursion")
-	}
-	for pc := 0; pc < len(code); {
-		vm.steps++
-		if vm.steps > 1<<18 {
-			return false, fmt.Errorf("Type1 execution budget exceeded")
+// hasActiveSubr 检查子程序编号是否已在当前调用栈中
+// 入参: idx 子程序编号
+// 返回: bool 是否存在循环调用
+func (vm *type1VM) hasActiveSubr(idx int) bool {
+	for _, k := range vm.activeSubrs {
+		if k == idx {
+			return true
 		}
+	}
+	return false
+}
+
+// exec 解释执行Type1字节码
+// 入参: code 字节码切片
+// 返回: bool 是否遇到endchar, error 执行错误
+func (vm *type1VM) exec(code []byte) (bool, error) {
+	for pc := 0; pc < len(code); {
 		b := code[pc]
 		pc++
 		if b >= 32 {
@@ -708,7 +713,12 @@ func (vm *type1VM) exec(code []byte, depth int) (bool, error) {
 				vm.n--
 				idx := int(vm.stack[vm.n])
 				if subr := vm.prog.subrCode(idx); subr != nil {
-					done, err := vm.exec(subr, depth+1)
+					if vm.hasActiveSubr(idx) {
+						return false, fmt.Errorf("cyclic Type1 subroutine")
+					}
+					vm.activeSubrs = append(vm.activeSubrs, idx)
+					done, err := vm.exec(subr)
+					vm.activeSubrs = vm.activeSubrs[:len(vm.activeSubrs)-1]
 					if err != nil || done {
 						return done, err
 					}
@@ -884,7 +894,7 @@ func (vm *type1VM) runSeac(asb, adx, ady float64, bchar, achar int) {
 	aName := type1StandardEncoding[achar]
 	if gid, ok := vm.prog.nameToGID[bName]; ok {
 		sub := type1VM{prog: vm.prog, mat: vm.mat, seacDepth: vm.seacDepth}
-		if _, err := sub.exec(vm.prog.glyphCode(gid), 0); err == nil {
+		if _, err := sub.exec(vm.prog.glyphCode(gid)); err == nil {
 			if sub.open {
 				sub.pb.Close()
 			}
@@ -895,7 +905,7 @@ func (vm *type1VM) runSeac(asb, adx, ady float64, bchar, achar int) {
 		dx := adx - asb + vm.sbx
 		shiftMat := mulAffine(vm.mat, [6]float64{1, 0, 0, 1, dx, ady + vm.sby})
 		sub := type1VM{prog: vm.prog, mat: shiftMat, seacDepth: vm.seacDepth}
-		if _, err := sub.exec(vm.prog.glyphCode(gid), 0); err == nil {
+		if _, err := sub.exec(vm.prog.glyphCode(gid)); err == nil {
 			if sub.open {
 				sub.pb.Close()
 			}

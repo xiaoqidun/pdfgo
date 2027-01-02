@@ -24,15 +24,6 @@ import (
 	"sync"
 )
 
-// calculatorStackSize 采用PDF要求至少支持的百项操作数栈容量
-const calculatorStackSize = 100
-
-// maxCalculatorInstructions 限制单个计算器函数允许编译的最大指令条数
-const maxCalculatorInstructions = 65536
-
-// maxCalculatorSteps 限制单次计算器函数求值允许执行的最大步数
-const maxCalculatorSteps = 65536
-
 // 计算器操作数类型
 const (
 	_ uint8 = iota
@@ -85,9 +76,6 @@ const (
 	calcOpPop
 	calcOpRoll
 )
-
-// maxSampledEvalPoints 限制单次多维采样插值展开的最大角点或控制点数，防止高维组合爆炸
-const maxSampledEvalPoints = 4096
 
 // calcOpNames 映射计算器字节码操作码到错误诊断使用的PostScript名称
 var calcOpNames = [...]string{
@@ -199,9 +187,6 @@ func calcOpName(op uint8) string {
 // 入参: data 函数内容, inputs 输入分量数, outputs 输出分量数
 // 返回: []affineValue 输出表达式, error 格式或非仿射运算错误
 func affineCalculator(data []byte, inputs, outputs int) ([]affineValue, error) {
-	if inputs > calculatorStackSize {
-		return nil, fmt.Errorf("calculator stack overflow")
-	}
 	p := objectParser{data: data}
 	p.skipSpace()
 	if p.pos == len(data) || data[p.pos] != '{' {
@@ -225,9 +210,6 @@ func affineCalculator(data []byte, inputs, outputs int) ([]affineValue, error) {
 		token := p.token()
 		if token != "" && strings.IndexFunc(token, func(c rune) bool { return c != '+' && c != '-' && c != '.' && (c < '0' || c > '9') }) < 0 {
 			if value, err := strconv.ParseFloat(token, 64); err == nil {
-				if len(stack) == calculatorStackSize {
-					return nil, fmt.Errorf("calculator stack overflow")
-				}
 				v := make(affineValue, inputs+1)
 				v[0] = value
 				integer := !strings.Contains(token, ".") && value >= math.MinInt32 && value <= math.MaxInt32
@@ -245,9 +227,6 @@ func affineCalculator(data []byte, inputs, outputs int) ([]affineValue, error) {
 		}
 		switch token {
 		case "dup":
-			if n == calculatorStackSize {
-				return nil, fmt.Errorf("calculator stack overflow")
-			}
 			stack = append(stack, stack[n-1])
 		case "pop":
 			stack = stack[:n-1]
@@ -273,9 +252,6 @@ func affineCalculator(data []byte, inputs, outputs int) ([]affineValue, error) {
 			if token == "index" {
 				stack = append(stack, stack[len(stack)-1-count])
 			} else {
-				if count > calculatorStackSize-len(stack) {
-					return nil, fmt.Errorf("calculator stack overflow")
-				}
 				stack = append(stack, stack[len(stack)-count:]...)
 			}
 		case "roll":
@@ -362,7 +338,6 @@ func compileCalculator(data []byte) ([]calculatorInstruction, error) {
 	}
 	p.pos++
 	frames := [][]calcCompileItem{nil}
-	instructions := 0
 	for len(frames) != 0 {
 		p.skipSpace()
 		if p.pos == len(data) {
@@ -371,10 +346,6 @@ func compileCalculator(data []byte) ([]calculatorInstruction, error) {
 		index := len(frames) - 1
 		switch data[p.pos] {
 		case '{':
-			instructions++
-			if instructions > maxCalculatorInstructions {
-				return nil, fmt.Errorf("%w: calculator instruction limit exceeded", ErrStreamLimitExceeded)
-			}
 			p.pos++
 			frames = append(frames, nil)
 			continue
@@ -410,10 +381,6 @@ func compileCalculator(data []byte) ([]calculatorInstruction, error) {
 			}
 			frames[index-1] = append(frames[index-1], calcCompileItem{seq: body, kind: 1})
 			continue
-		}
-		instructions++
-		if instructions > maxCalculatorInstructions {
-			return nil, fmt.Errorf("%w: calculator instruction limit exceeded", ErrStreamLimitExceeded)
 		}
 		token := p.token()
 		switch token {
@@ -567,41 +534,24 @@ func evaluateCalculator(program []calculatorInstruction, input, output []float64
 // 入参: program 指令, input 输入, output 输出, compatible 是否兼容, recovered 恢复诊断
 // 返回: error 类型、算术、栈或步数上限错误
 func evaluateCalculatorRecovery(program []calculatorInstruction, input, output []float64, compatible bool, recovered func()) error {
-	if len(input) > calculatorStackSize {
-		return fmt.Errorf("calculator stack overflow")
-	}
-	var stack [calculatorStackSize]calculatorValue
-	sp := 0
+	var stackBuf [64]calculatorValue
+	stack := stackBuf[:0]
 	for _, value := range input {
 		if math.IsNaN(value) || math.IsInf(value, 0) {
 			return fmt.Errorf("invalid calculator input")
 		}
-		stack[sp] = calculatorValue{number: value}
-		sp++
+		stack = append(stack, calculatorValue{number: value})
 	}
-	steps := 0
+	sp := len(stack)
 	for pc := 0; pc >= 0 && pc < len(program); {
 		ins := program[pc]
 		pc++
 		if ins.op == calcOpJmp {
-			if ins.target <= 0 {
-				steps++
-				if steps > maxCalculatorSteps {
-					return fmt.Errorf("%w: calculator step limit exceeded", ErrStreamLimitExceeded)
-				}
-			}
 			pc += int(ins.target)
 			continue
 		}
-		steps++
-		if steps > maxCalculatorSteps {
-			return fmt.Errorf("%w: calculator step limit exceeded", ErrStreamLimitExceeded)
-		}
 		if ins.op == calcOpPush {
-			if sp == calculatorStackSize {
-				return fmt.Errorf("calculator stack overflow")
-			}
-			stack[sp] = ins.value
+			stack = append(stack[:sp], ins.value)
 			sp++
 			continue
 		}
@@ -622,10 +572,7 @@ func evaluateCalculatorRecovery(program []calculatorInstruction, input, output [
 			if sp < 1 {
 				return fmt.Errorf("calculator stack underflow: dup")
 			}
-			if sp == calculatorStackSize {
-				return fmt.Errorf("calculator stack overflow")
-			}
-			stack[sp] = stack[sp-1]
+			stack = append(stack[:sp], stack[sp-1])
 			sp++
 		case calcOpPop:
 			if sp < 1 {
@@ -647,10 +594,7 @@ func evaluateCalculatorRecovery(program []calculatorInstruction, input, output [
 			}
 			sp--
 			c := int(count)
-			if c > calculatorStackSize-sp {
-				return fmt.Errorf("calculator stack overflow")
-			}
-			copy(stack[sp:sp+c], stack[sp-c:sp])
+			stack = append(stack[:sp], stack[sp-c:sp]...)
 			sp += c
 		case calcOpIndex:
 			if sp < 1 {
@@ -1158,7 +1102,7 @@ func (f *calculatorFunction) evaluate(input, output []float64) error {
 
 // readSampledFunctionContext 在本次取消上下文内解码和验证采样函数
 // 入参: ctx 取消上下文, stream 函数数据流, inputs 输入数量, outputs 输出数量
-// 返回: *sampledFunction 函数, error 格式、解码、超限或取消错误
+// 返回: *sampledFunction 函数, error 格式、解码或取消错误
 func (r *Reader) readSampledFunctionContext(ctx context.Context, stream *Stream, inputs, outputs int) (*sampledFunction, error) {
 	if ctx == nil || stream == nil || inputs <= 0 || outputs <= 0 {
 		return nil, fmt.Errorf("invalid sampled function evaluation")
@@ -1215,25 +1159,17 @@ func (r *Reader) readSampledFunctionContext(ctx context.Context, stream *Stream,
 	if order == Integer(3) {
 		f.order = 3
 	}
-	if state != nil {
-		if err := checkSampledSizesBudget(sizes, outputs, int(bits), state); err != nil {
-			return nil, err
-		}
-	}
 	data, err := r.DecodeStreamContext(ctx, stream)
 	if err != nil {
 		return nil, err
 	}
 	if state != nil {
-		if err := state.reserveBytes(int64(len(data))); err != nil {
-			return nil, err
-		}
+		state.addBytes(int64(len(data)))
 	}
 	f.table = tintFunction{samples: data, bits: int(bits), channels: outputs}
 	f.sizes, f.strides = make([]int, inputs), make([]int, inputs)
 	f.encode = make([]float64, 2*inputs)
 	count := outputs
-	evalPoints := 1
 	for i, size := range sizes {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1245,14 +1181,6 @@ func (r *Reader) readSampledFunctionContext(ctx context.Context, stream *Stream,
 		count *= int(size)
 		f.encode[2*i+1] = size - 1
 		if int(size) > 1 {
-			branch := 2
-			if f.order == 3 && int(size) >= 4 {
-				branch = 4
-			}
-			if evalPoints > maxSampledEvalPoints/branch {
-				return nil, fmt.Errorf("sampled function interpolation complexity exceeds limit")
-			}
-			evalPoints *= branch
 			f.activeDims = append(f.activeDims, i)
 		}
 	}
@@ -1320,7 +1248,13 @@ func (f *sampledFunction) evaluate(inputs, outputs []float64) {
 	nActive := len(active)
 	var lowerBuffer, upperBuffer [12]int
 	var weightBuffer [12]float64
-	lower, upper, weights := lowerBuffer[:nActive], upperBuffer[:nActive], weightBuffer[:nActive]
+	var lower, upper []int
+	var weights []float64
+	if nActive <= len(lowerBuffer) {
+		lower, upper, weights = lowerBuffer[:nActive], upperBuffer[:nActive], weightBuffer[:nActive]
+	} else {
+		lower, upper, weights = make([]int, nActive), make([]int, nActive), make([]float64, nActive)
+	}
 	for k, i := range active {
 		value := math.Max(f.domain[2*i], math.Min(f.domain[2*i+1], inputs[i]))
 		value = functionValue(functionPosition(value, f.domain[2*i], f.domain[2*i+1]), f.encode[2*i], f.encode[2*i+1])
@@ -1466,15 +1400,13 @@ func (f *sampledFunction) evaluate(inputs, outputs []float64) {
 		}
 	}
 	clear(outputs)
-	var iterStack [26]sampledIterFrame
-	iterStack[0] = sampledIterFrame{dim: 0, index: 0, weight: 1}
-	sp := 1
-	steps := 0
-	for sp > 0 && steps < maxSampledEvalPoints {
-		sp--
-		fr := iterStack[sp]
+	var iterBuf [26]sampledIterFrame
+	iterStack := append(iterBuf[:0], sampledIterFrame{dim: 0, index: 0, weight: 1})
+	for len(iterStack) > 0 {
+		last := len(iterStack) - 1
+		fr := iterStack[last]
+		iterStack = iterStack[:last]
 		if fr.dim == nActive {
-			steps++
 			for c := range outputs {
 				outputs[c] += fr.weight * f.table.sample(fr.index+c)
 			}
@@ -1482,17 +1414,14 @@ func (f *sampledFunction) evaluate(inputs, outputs []float64) {
 		}
 		stride := f.strides[active[fr.dim]]
 		if lower[fr.dim] == upper[fr.dim] {
-			iterStack[sp] = sampledIterFrame{dim: fr.dim + 1, index: fr.index + lower[fr.dim]*stride, weight: fr.weight}
-			sp++
+			iterStack = append(iterStack, sampledIterFrame{dim: fr.dim + 1, index: fr.index + lower[fr.dim]*stride, weight: fr.weight})
 			continue
 		}
 		if weights[fr.dim] != 0 {
-			iterStack[sp] = sampledIterFrame{dim: fr.dim + 1, index: fr.index + upper[fr.dim]*stride, weight: fr.weight * weights[fr.dim]}
-			sp++
+			iterStack = append(iterStack, sampledIterFrame{dim: fr.dim + 1, index: fr.index + upper[fr.dim]*stride, weight: fr.weight * weights[fr.dim]})
 		}
 		if weights[fr.dim] != 1 {
-			iterStack[sp] = sampledIterFrame{dim: fr.dim + 1, index: fr.index + lower[fr.dim]*stride, weight: fr.weight * (1 - weights[fr.dim])}
-			sp++
+			iterStack = append(iterStack, sampledIterFrame{dim: fr.dim + 1, index: fr.index + lower[fr.dim]*stride, weight: fr.weight * (1 - weights[fr.dim])})
 		}
 	}
 	maxSample := float64(uint64(1)<<uint(bits) - 1)
@@ -1516,7 +1445,13 @@ func (f *sampledFunction) evaluateCubic(inputs, outputs []float64) {
 	active := f.activeDims
 	var indexBuffer [12][4]int
 	var weightBuffer [12][4]float64
-	indices, weights := indexBuffer[:len(active)], weightBuffer[:len(active)]
+	var indices [][4]int
+	var weights [][4]float64
+	if len(active) <= len(indexBuffer) {
+		indices, weights = indexBuffer[:len(active)], weightBuffer[:len(active)]
+	} else {
+		indices, weights = make([][4]int, len(active)), make([][4]float64, len(active))
+	}
 	for k, i := range active {
 		value := math.Max(f.domain[2*i], math.Min(f.domain[2*i+1], inputs[i]))
 		value = functionValue(functionPosition(value, f.domain[2*i], f.domain[2*i+1]), f.encode[2*i], f.encode[2*i+1])
@@ -1529,14 +1464,9 @@ func (f *sampledFunction) evaluateCubic(inputs, outputs []float64) {
 		indices[k], weights[k] = sampledSplineSpan(value, f.sizes[i])
 	}
 	clear(outputs)
-	steps := 0
 	var accumulate func(int, int, float64)
 	accumulate = func(dimension, index int, weight float64) {
-		if steps >= maxSampledEvalPoints {
-			return
-		}
 		if dimension == len(active) {
-			steps++
 			for c := range outputs {
 				outputs[c] += weight * f.table.sample(index+c)
 			}

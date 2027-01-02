@@ -160,11 +160,19 @@ type SceneShading struct {
 	Bounds Rectangle
 }
 
-// pageSceneCollector 维护单页图元树提取过程中的全局顺序编号与裁剪链切片缓存
+// sceneSeqMeta 保存单页内容序列的继承MCID与Artifact解析缓存
+type sceneSeqMeta struct {
+	mcid     int64
+	hasMCID  bool
+	artifact *ArtifactInfo
+}
+
+// pageSceneCollector 维护单页图元树提取过程中的全局顺序编号、裁剪链切片缓存与内容序列元数据缓存
 type pageSceneCollector struct {
 	order         int
 	includeHidden bool
 	clipCache     map[*ClipNode][]SceneClip
+	seqCache      map[*ContentSequence]sceneSeqMeta
 }
 
 // classifyScenePath 计算扁平路径外接边界并识别轴对齐矩形、水平线段与垂直线段
@@ -225,29 +233,6 @@ func classifyScenePath(path Path) (PathGeometryKind, Rectangle, bool) {
 	return PathGeometryGeneral, bounds, true
 }
 
-// sceneSequenceMCID 沿内容区段链向上查找首个有效整数MCID
-// 入参: seq 当前内容区段
-// 返回: int64 标记内容标识, bool 是否命中MCID
-func sceneSequenceMCID(seq *ContentSequence) (int64, bool) {
-	for cur := seq; cur != nil; cur = cur.Parent {
-		if cur.Properties == nil || cur.Properties["MCID"] == nil {
-			continue
-		}
-		val := cur.Properties["MCID"]
-		if cur.Reader != nil {
-			resolved, err := cur.Reader.Resolve(val)
-			if err != nil {
-				continue
-			}
-			val = resolved
-		}
-		if n, ok := val.(Integer); ok && n >= 0 {
-			return int64(n), true
-		}
-	}
-	return 0, false
-}
-
 // sceneUnitSquareBounds 将图像单位方形[0,1]x[0,1]变换为页面用户空间外接矩形
 // 入参: m 单位方形到页面坐标的仿射矩阵
 // 返回: Rectangle 页面空间外接矩形
@@ -279,24 +264,28 @@ func isSceneShadingPaint(paint Paint) bool {
 // 入参: mark 原始文字绘制标记
 // 返回: *SceneText 文字场景载荷
 func buildSceneText(mark TextMark) *SceneText {
-	var textBuf strings.Builder
-	var bounds Rectangle
-	hasBounds := false
-	for idx, g := range mark.Glyphs {
-		if g.Text != "" {
-			textBuf.WriteString(g.Text)
+	var text string
+	switch len(mark.Glyphs) {
+	case 0:
+	case 1:
+		text = mark.Glyphs[0].Text
+	default:
+		total := 0
+		for _, g := range mark.Glyphs {
+			total += len(g.Text)
 		}
-		if rect, ok := mark.GlyphBounds(idx); ok {
-			if !hasBounds {
-				bounds, hasBounds = rect, true
-			} else {
-				bounds.XMin = min(bounds.XMin, rect.XMin)
-				bounds.YMin = min(bounds.YMin, rect.YMin)
-				bounds.XMax = max(bounds.XMax, rect.XMax)
-				bounds.YMax = max(bounds.YMax, rect.YMax)
+		if total > 0 {
+			var textBuf strings.Builder
+			textBuf.Grow(total)
+			for _, g := range mark.Glyphs {
+				if g.Text != "" {
+					textBuf.WriteString(g.Text)
+				}
 			}
+			text = textBuf.String()
 		}
 	}
+	bounds, hasBounds := sceneTextBounds(mark)
 	var desc *FontDescriptor
 	fontName := ""
 	if mark.Font != nil {
@@ -318,12 +307,156 @@ func buildSceneText(mark TextMark) *SceneText {
 		Leading:    mark.Leading,
 		CharSpace:  mark.CharSpacing,
 		WordSpace:  mark.WordSpacing,
-		Text:       textBuf.String(),
+		Text:       text,
 		ActualText: actualText,
 		Bounds:     bounds,
 		HasBounds:  hasBounds,
 		Hidden:     mark.RawMode == 3 || mark.Mode == 3,
 	}
+}
+
+// sceneTextBounds 批量计算文字标记的外接边界，常规同基线或轴对齐场景合并文本空间包围盒后仅做1次4角点变换
+// 入参: mark 原始文字绘制标记
+// 返回: Rectangle 页面用户空间外接矩形, bool 是否存在有效边界
+func sceneTextBounds(mark TextMark) (Rectangle, bool) {
+	n := min(len(mark.Glyphs), len(mark.Positions))
+	if n == 0 {
+		return Rectangle{}, false
+	}
+	ascent, descent := 800.0, -200.0
+	vertical := false
+	if mark.Font != nil {
+		vertical = mark.Font.Vertical
+		if mark.Font.Descriptor != nil && (mark.Font.Descriptor.Ascent != 0 || mark.Font.Descriptor.Descent != 0) && mark.Font.Descriptor.Ascent > mark.Font.Descriptor.Descent {
+			ascent, descent = mark.Font.Descriptor.Ascent, mark.Font.Descriptor.Descent
+		} else if mark.Font.BoundingBox != nil && mark.Font.BoundingBox.YMax > mark.Font.BoundingBox.YMin {
+			ascent, descent = mark.Font.BoundingBox.YMax, mark.Font.BoundingBox.YMin
+		} else if mark.Font.FallbackBoundingBox != nil && mark.Font.FallbackBoundingBox.YMax > mark.Font.FallbackBoundingBox.YMin {
+			ascent, descent = mark.Font.FallbackBoundingBox.YMax, mark.Font.FallbackBoundingBox.YMin
+		} else if mark.Font.type3Bounds != nil && mark.Font.type3Bounds.YMax > mark.Font.type3Bounds.YMin {
+			b := mark.Font.type3Bounds
+			p0 := mark.Font.type3Matrix.Apply(Point{b.XMin, b.YMin})
+			p1 := mark.Font.type3Matrix.Apply(Point{b.XMax, b.YMin})
+			p2 := mark.Font.type3Matrix.Apply(Point{b.XMin, b.YMax})
+			p3 := mark.Font.type3Matrix.Apply(Point{b.XMax, b.YMax})
+			lo := min(min(p0.Y, p1.Y), min(p2.Y, p3.Y)) * 1000
+			hi := max(max(p0.Y, p1.Y), max(p2.Y, p3.Y)) * 1000
+			if hi > lo {
+				ascent, descent = hi, lo
+			}
+		}
+	}
+	hscale := mark.HorizontalScale
+	if hscale == 0 {
+		hscale = 1
+	}
+	scale := mark.Size / 1000
+	widthScale := scale * hscale
+	descOff := descent * scale
+	ascOff := ascent * scale
+	m := mark.Matrix
+	axisAligned := (m[1] == 0 && m[2] == 0) || (m[0] == 0 && m[3] == 0)
+	firstY := mark.Positions[0].Y
+	canBatch := true
+	var txMin, txMax, tyMin, tyMax float64
+	for idx := range n {
+		pos := mark.Positions[idx]
+		if !axisAligned && pos.Y != firstY {
+			canBatch = false
+			break
+		}
+		w := mark.Glyphs[idx].Width * widthScale
+		if vertical && w == 0 {
+			w = mark.Size * hscale
+		}
+		x0, x1 := pos.X, pos.X+w
+		if x0 > x1 {
+			x0, x1 = x1, x0
+		}
+		y0, y1 := pos.Y+descOff, pos.Y+ascOff
+		if y0 > y1 {
+			y0, y1 = y1, y0
+		}
+		if math.IsNaN(x0) || math.IsInf(x0, 0) || math.IsNaN(x1) || math.IsInf(x1, 0) || math.IsNaN(y0) || math.IsInf(y0, 0) || math.IsNaN(y1) || math.IsInf(y1, 0) {
+			canBatch = false
+			break
+		}
+		if idx == 0 {
+			txMin, txMax, tyMin, tyMax = x0, x1, y0, y1
+		} else {
+			txMin = min(txMin, x0)
+			txMax = max(txMax, x1)
+			tyMin = min(tyMin, y0)
+			tyMax = max(tyMax, y1)
+		}
+	}
+	if canBatch {
+		corners := [4]Point{
+			m.Apply(Point{txMin, tyMin}),
+			m.Apply(Point{txMax, tyMin}),
+			m.Apply(Point{txMin, tyMax}),
+			m.Apply(Point{txMax, tyMax}),
+		}
+		rect := Rectangle{XMin: corners[0].X, YMin: corners[0].Y, XMax: corners[0].X, YMax: corners[0].Y}
+		valid := pointFinite(corners[0])
+		for _, pt := range corners[1:] {
+			if !pointFinite(pt) {
+				valid = false
+				break
+			}
+			rect.XMin = min(rect.XMin, pt.X)
+			rect.YMin = min(rect.YMin, pt.Y)
+			rect.XMax = max(rect.XMax, pt.X)
+			rect.YMax = max(rect.YMax, pt.Y)
+		}
+		if valid && rectFinite(rect) {
+			return rect, true
+		}
+	}
+	var bounds Rectangle
+	hasBounds := false
+	for idx := range n {
+		pos := mark.Positions[idx]
+		w := mark.Glyphs[idx].Width * widthScale
+		if vertical && w == 0 {
+			w = mark.Size * hscale
+		}
+		x0, x1 := pos.X, pos.X+w
+		if x0 > x1 {
+			x0, x1 = x1, x0
+		}
+		y0, y1 := pos.Y+descOff, pos.Y+ascOff
+		if y0 > y1 {
+			y0, y1 = y1, y0
+		}
+		corners := [4]Point{
+			m.Apply(Point{x0, y0}),
+			m.Apply(Point{x1, y0}),
+			m.Apply(Point{x0, y1}),
+			m.Apply(Point{x1, y1}),
+		}
+		if !pointFinite(corners[0]) || !pointFinite(corners[1]) || !pointFinite(corners[2]) || !pointFinite(corners[3]) {
+			continue
+		}
+		rect := Rectangle{
+			XMin: min(min(corners[0].X, corners[1].X), min(corners[2].X, corners[3].X)),
+			YMin: min(min(corners[0].Y, corners[1].Y), min(corners[2].Y, corners[3].Y)),
+			XMax: max(max(corners[0].X, corners[1].X), max(corners[2].X, corners[3].X)),
+			YMax: max(max(corners[0].Y, corners[1].Y), max(corners[2].Y, corners[3].Y)),
+		}
+		if !rectFinite(rect) {
+			continue
+		}
+		if !hasBounds {
+			bounds, hasBounds = rect, true
+		} else {
+			bounds.XMin = min(bounds.XMin, rect.XMin)
+			bounds.YMin = min(bounds.YMin, rect.YMin)
+			bounds.XMax = max(bounds.XMax, rect.XMax)
+			bounds.YMax = max(bounds.YMax, rect.YMax)
+		}
+	}
+	return bounds, hasBounds
 }
 
 // ExtractPageScene 按精确绘制顺序提取单页只读图元树，保留完整裁剪链、变换矩阵、路径几何、字体排版信号、透明组与原生Image句柄
@@ -402,6 +535,54 @@ func (c *pageSceneCollector) clipsFromNode(head *ClipNode) []SceneClip {
 	return base
 }
 
+// seqMeta 沿祖先链迭代回填内容序列的MCID与Artifact信息，避免深嵌套区段递归栈溢出与重复遍历
+// 入参: seq 当前内容序列
+// 返回: sceneSeqMeta 解析后的元数据快照
+func (c *pageSceneCollector) seqMeta(seq *ContentSequence) sceneSeqMeta {
+	if seq == nil {
+		return sceneSeqMeta{}
+	}
+	if cached, ok := c.seqCache[seq]; ok {
+		return cached
+	}
+	var missing []*ContentSequence
+	var meta sceneSeqMeta
+	for cur := seq; cur != nil; cur = cur.Parent {
+		if cached, ok := c.seqCache[cur]; ok {
+			meta = cached
+			break
+		}
+		missing = append(missing, cur)
+	}
+	if c.seqCache == nil {
+		c.seqCache = make(map[*ContentSequence]sceneSeqMeta, len(missing))
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		cur := missing[i]
+		if cur.HasMCID {
+			meta.mcid, meta.hasMCID = cur.MCID, true
+		} else if cur.Properties != nil && cur.Properties["MCID"] != nil {
+			val := cur.Properties["MCID"]
+			if cur.Reader != nil {
+				if resolved, err := cur.Reader.Resolve(val); err == nil {
+					val = resolved
+				} else {
+					val = nil
+				}
+			}
+			if n, ok := val.(Integer); ok && n >= 0 {
+				meta.mcid, meta.hasMCID = int64(n), true
+			}
+		}
+		if cur.Tag == "Artifact" {
+			art := parseArtifactNode(cur)
+			meta.artifact = &art
+		}
+		c.seqCache[cur] = meta
+	}
+	return meta
+}
+
 // newNode 构造附带全局顺序号、裁剪链、MCID与Artifact信息的场景节点框架
 // 入参: kind 节点类型, seq 内容序列, clips 裁剪链表
 // 返回: *SceneNode 节点基础结构
@@ -413,11 +594,12 @@ func (c *pageSceneCollector) newNode(kind SceneNodeKind, seq *ContentSequence, c
 		Sequence: seq,
 	}
 	c.order++
-	if mcid, ok := sceneSequenceMCID(seq); ok {
-		node.MCID, node.HasMCID = mcid, true
-	}
-	if art, ok := ParseArtifact(seq); ok {
-		node.Artifact = &art
+	if seq != nil {
+		meta := c.seqMeta(seq)
+		if meta.hasMCID {
+			node.MCID, node.HasMCID = meta.mcid, true
+		}
+		node.Artifact = meta.artifact
 	}
 	return node
 }
@@ -428,12 +610,13 @@ func (c *pageSceneCollector) newNode(kind SceneNodeKind, seq *ContentSequence, c
 func (c *pageSceneCollector) visitorFor(target *[]*SceneNode, opts PageSceneOptions) Visitor {
 	var v Visitor
 	v = Visitor{
-		MarkedContent:   func(MarkedContentMark) error { return nil },
-		OptionalContent: opts.OptionalContent,
-		Reference:       opts.Reference,
-		ColorantDevice:  opts.ColorantDevice,
-		Halftones:       opts.Halftones,
-		Warning:         opts.Warning,
+		OptionalContent:     opts.OptionalContent,
+		Reference:           opts.Reference,
+		ColorantDevice:      opts.ColorantDevice,
+		Halftones:           opts.Halftones,
+		Warning:             opts.Warning,
+		skipMCIDProps:       true,
+		ignoreUnpreservedMC: true,
 		Path: func(mark PathMark) error {
 			geom, bounds, hasBounds := classifyScenePath(mark.Path)
 			if mark.Fill && !mark.Stroke && isSceneShadingPaint(mark.Style.Fill) {

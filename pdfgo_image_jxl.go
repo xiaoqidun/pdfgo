@@ -18,10 +18,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"image"
-	"math"
 	"os"
 	"sync"
 
@@ -33,48 +31,12 @@ type jxlDecoderSlot struct {
 	mu            sync.Mutex
 	decoder       *jxlgo.Decoder
 	stream        []byte
-	maxBytes      int64
 	workers       int
 	infoKnown     bool
 	info          jxlgo.Info
 	losslessKnown bool
 	lossless      bool
 	maxBits       int
-}
-
-// wrapJXLError 将jxlgo资源上限错误统一映射为包装ErrStreamLimitExceeded的错误
-// 入参: err 原始错误
-// 返回: error 映射后的错误
-func wrapJXLError(err error) error {
-	if errors.Is(err, jxlgo.ErrLimit) {
-		return fmt.Errorf("JXL %w: %w", ErrStreamLimitExceeded, err)
-	}
-	return err
-}
-
-// jxlLimits 按生效流解压预算构造jxlgo资源上限，非正值显式放开，正值严格遵循配置预算
-// 入参: maxBytes 生效流解压字节上限（非正值表示不限制）
-// 返回: jxlgo.Limits 资源上限配置
-func jxlLimits(maxBytes int64) jxlgo.Limits {
-	if maxBytes <= 0 {
-		return jxlgo.Limits{
-			MaxInputBytes:  jxlgo.LimitsUnlimited,
-			MaxPixels:      jxlgo.LimitsUnlimited,
-			MaxMemoryBytes: jxlgo.LimitsUnlimited,
-		}
-	}
-	platformLimit := uint64(imageBufferLimit())
-	limit := min(platformLimit, uint64(imageCompositeBudget(maxBytes)))
-	maxPixels := min(limit, max(uint64(maxBytes), uint64(64<<20)))
-	maxMemory := limit
-	if uint64(maxBytes) <= math.MaxUint64/2 {
-		maxMemory = min(limit, max(uint64(maxBytes)*2, uint64(64<<20)))
-	}
-	return jxlgo.Limits{
-		MaxInputBytes:  limit,
-		MaxPixels:      maxPixels,
-		MaxMemoryBytes: maxMemory,
-	}
 }
 
 // jxlBitDepth 将JXL位深映射为PDF兼容的分量位深
@@ -154,41 +116,40 @@ func jxlIsHDRTransfer(ce jxlgo.ColorEncoding) bool {
 }
 
 // jxlEncodedDimensions 仅读取单层JXL图像头返回显示宽高，不解码像素
-// 入参: ctx 取消上下文, data JXL编码字节, maxBytes 流解压字节上限
-// 返回: int 显示宽度, int 显示高度, error 解析、预算或取消错误
-func jxlEncodedDimensions(ctx context.Context, data []byte, maxBytes int64) (int, int, error) {
+// 入参: ctx 取消上下文, data JXL编码字节
+// 返回: int 显示宽度, int 显示高度, error 解析或取消错误
+func jxlEncodedDimensions(ctx context.Context, data []byte) (int, int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
-	info, err := jxlgo.DecodeInfoBytes(ctx, data, &jxlgo.DecodeOptions{Limits: jxlLimits(maxBytes), SkipPreview: true})
+	info, err := jxlgo.DecodeInfoBytes(ctx, data, &jxlgo.DecodeOptions{SkipPreview: true})
 	if err != nil {
-		return 0, 0, wrapJXLError(err)
+		return 0, 0, err
 	}
-	pixelLimit := imageRecoveryPixelLimit(maxBytes)
-	if info.Width <= 0 || info.Height <= 0 || int64(info.Width) > pixelLimit/int64(info.Height) {
-		return 0, 0, fmt.Errorf("JXL dimension recovery exceeds sample budget")
+	if info.Width <= 0 || info.Height <= 0 || int64(info.Width) > int64(imageBufferLimit())/int64(info.Height) {
+		return 0, 0, fmt.Errorf("JXL dimensions exceed platform buffer range")
 	}
 	return info.Width, info.Height, ctx.Err()
 }
 
 // jxlReduction 计算满足期望像素尺寸的JXL最大降采样倍率，仅解析头部不解码像素
-// 入参: ctx 取消上下文, data JXL编码数据, size 目标像素尺寸, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, data JXL编码数据, size 目标像素尺寸
 // 返回: int 推荐降采样倍率（1表示原尺寸）, error 解析或取消错误
-func jxlReduction(ctx context.Context, data []byte, size image.Point, maxBytes int64) (int, error) {
+func jxlReduction(ctx context.Context, data []byte, size image.Point) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 1, err
 	}
 	if size.X <= 0 || size.Y <= 0 {
 		return 1, nil
 	}
-	decoder, err := jxlgo.NewDecoderBytes(ctx, data, &jxlgo.DecodeOptions{Limits: jxlLimits(maxBytes), SkipPreview: true})
+	decoder, err := jxlgo.NewDecoderBytes(ctx, data, &jxlgo.DecodeOptions{SkipPreview: true})
 	if err != nil {
-		return 1, wrapJXLError(err)
+		return 1, err
 	}
 	defer func() { _ = decoder.Close() }()
 	ds, err := decoder.Reduction(size)
 	if err != nil {
-		return 1, wrapJXLError(err)
+		return 1, err
 	}
 	return ds, nil
 }
@@ -236,9 +197,9 @@ func jxlIntToUint8(v, maxVal int32) uint8 {
 }
 
 // jxlRasterIntFast 对无损整型JXL光栅直出标准8位Gray/NRGBA图像，避免构建float32平面
-// 入参: ctx 取消上下文, r JXL光栅, count PDF期望颜色通道数, useAlpha 是否保留内嵌Alpha通道, maxBytes 流解压字节上限
-// 返回: image.Image 紧凑8位图像（不适用返回nil）, error 预算或取消错误
-func jxlRasterIntFast(ctx context.Context, r *jxlgo.Raster, count int, useAlpha bool, maxBytes int64) (image.Image, error) {
+// 入参: ctx 取消上下文, r JXL光栅, count PDF期望颜色通道数, useAlpha 是否保留内嵌Alpha通道
+// 返回: image.Image 紧凑8位图像（不适用返回nil）, error 溢出或取消错误
+func jxlRasterIntFast(ctx context.Context, r *jxlgo.Raster, count int, useAlpha bool) (image.Image, error) {
 	if r == nil || r.ColorChannels <= 0 || r.Width <= 0 || r.Height <= 0 || len(r.Planes) > 0 || len(r.IntPlanes) < r.ColorChannels || r.BitDepth.FloatSample || r.BitDepth.BitsPerSample == 0 || r.BitDepth.BitsPerSample > 8 {
 		return nil, nil
 	}
@@ -268,7 +229,7 @@ func jxlRasterIntFast(ctx context.Context, r *jxlgo.Raster, count int, useAlpha 
 	cMax := int32((uint32(1) << r.BitDepth.BitsPerSample) - 1)
 	rect := image.Rect(0, 0, w, h)
 	if count == 1 && aPlane == nil {
-		if _, _, err := imageCompositeBufferSize(w, h, 1, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(w, h, 1); err != nil {
 			return nil, err
 		}
 		img := image.NewGray(rect)
@@ -299,7 +260,7 @@ func jxlRasterIntFast(ctx context.Context, r *jxlgo.Raster, count int, useAlpha 
 		}
 		return img, nil
 	}
-	if _, _, err := imageCompositeBufferSize(w, h, 4, maxBytes); err != nil {
+	if _, _, err := imageBufferSize(w, h, 4); err != nil {
 		return nil, err
 	}
 	img := image.NewNRGBA(rect)
@@ -348,9 +309,9 @@ func jxlRasterIntFast(ctx context.Context, r *jxlgo.Raster, count int, useAlpha 
 }
 
 // jxlRasterToImage 将JXL高精度光栅转换为PDF标准紧凑样本图像，支持8/16位、灰度、RGB、CMYK、DeviceN及内嵌Alpha
-// 入参: ctx 取消上下文, r JXL光栅, count PDF期望颜色通道数, useAlpha 是否保留内嵌Alpha通道, wantCMYK 是否目标为CMYK空间, maxBytes 流解压字节上限
-// 返回: image.Image 紧凑样本图像, error 通道、预算或取消错误
-func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha, wantCMYK bool, maxBytes int64) (image.Image, error) {
+// 入参: ctx 取消上下文, r JXL光栅, count PDF期望颜色通道数, useAlpha 是否保留内嵌Alpha通道, wantCMYK 是否目标为CMYK空间
+// 返回: image.Image 紧凑样本图像, error 通道、溢出或取消错误
+func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha, wantCMYK bool) (image.Image, error) {
 	if r == nil || r.Width <= 0 || r.Height <= 0 || (r.ColorChannels != 1 && r.ColorChannels != 3) {
 		return nil, fmt.Errorf("invalid JXL raster")
 	}
@@ -358,7 +319,7 @@ func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha,
 	if uint64(w) > uint64(^uint(0)>>1)/uint64(h) {
 		return nil, fmt.Errorf("JXL image dimensions overflow")
 	}
-	if fastImg, err := jxlRasterIntFast(ctx, r, count, useAlpha, maxBytes); err != nil || fastImg != nil {
+	if fastImg, err := jxlRasterIntFast(ctx, r, count, useAlpha); err != nil || fastImg != nil {
 		return fastImg, err
 	}
 	nPix := w * h
@@ -393,7 +354,7 @@ func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha,
 		yPlane := planes[0]
 		if aPlane == nil {
 			if !highDepth {
-				if _, _, err := imageCompositeBufferSize(w, h, 1, maxBytes); err != nil {
+				if _, _, err := imageBufferSize(w, h, 1); err != nil {
 					return nil, err
 				}
 				img := image.NewGray(rect)
@@ -411,7 +372,7 @@ func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha,
 				}
 				return img, nil
 			}
-			if _, _, err := imageCompositeBufferSize(w, h, 2, maxBytes); err != nil {
+			if _, _, err := imageBufferSize(w, h, 2); err != nil {
 				return nil, err
 			}
 			img := image.NewGray16(rect)
@@ -430,7 +391,7 @@ func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha,
 			return img, nil
 		}
 		if !highDepth {
-			if _, _, err := imageCompositeBufferSize(w, h, 4, maxBytes); err != nil {
+			if _, _, err := imageBufferSize(w, h, 4); err != nil {
 				return nil, err
 			}
 			img := image.NewNRGBA(rect)
@@ -451,7 +412,7 @@ func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha,
 			}
 			return img, nil
 		}
-		if _, _, err := imageCompositeBufferSize(w, h, 8, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(w, h, 8); err != nil {
 			return nil, err
 		}
 		img := image.NewNRGBA64(rect)
@@ -482,7 +443,7 @@ func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha,
 			gPlane, bPlane = planes[1], planes[2]
 		}
 		if !highDepth {
-			if _, _, err := imageCompositeBufferSize(w, h, 4, maxBytes); err != nil {
+			if _, _, err := imageBufferSize(w, h, 4); err != nil {
 				return nil, err
 			}
 			img := image.NewNRGBA(rect)
@@ -517,7 +478,7 @@ func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha,
 			}
 			return img, nil
 		}
-		if _, _, err := imageCompositeBufferSize(w, h, 8, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(w, h, 8); err != nil {
 			return nil, err
 		}
 		img := image.NewNRGBA64(rect)
@@ -566,7 +527,7 @@ func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha,
 			invertInk = wantCMYK && blackIdx >= 0
 		}
 		if aPlane != nil {
-			stride, total, err := imageCompositeBufferSize(w, h, 10, maxBytes)
+			stride, total, err := imageBufferSize(w, h, 10)
 			if err != nil {
 				return nil, err
 			}
@@ -595,7 +556,7 @@ func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha,
 			return out, nil
 		}
 		if !highDepth {
-			if _, _, err := imageCompositeBufferSize(w, h, 4, maxBytes); err != nil {
+			if _, _, err := imageBufferSize(w, h, 4); err != nil {
 				return nil, err
 			}
 			img := image.NewCMYK(rect)
@@ -618,7 +579,7 @@ func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha,
 			}
 			return img, nil
 		}
-		stride, total, err := imageCompositeBufferSize(w, h, 8, maxBytes)
+		stride, total, err := imageBufferSize(w, h, 8)
 		if err != nil {
 			return nil, err
 		}
@@ -650,7 +611,7 @@ func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha,
 			return nil, fmt.Errorf("JXL channel count mismatch")
 		}
 		if aPlane != nil {
-			stride, total, err := imageCompositeBufferSize(w, h, (count+1)*2, maxBytes)
+			stride, total, err := imageBufferSize(w, h, (count+1)*2)
 			if err != nil {
 				return nil, err
 			}
@@ -673,7 +634,7 @@ func jxlRasterToImage(ctx context.Context, r *jxlgo.Raster, count int, useAlpha,
 			}
 			return out, nil
 		}
-		stride, total, err := imageCompositeBufferSize(w, h, count*2, maxBytes)
+		stride, total, err := imageBufferSize(w, h, count*2)
 		if err != nil {
 			return nil, err
 		}
@@ -730,7 +691,7 @@ func (r *Reader) jxlDefaults(ctx context.Context, stream *Stream, explicitSpace 
 	}
 	data := stream.Data
 	if len(filters) > 1 {
-		data, err = r.DecodeStreamContext(ctx, &Stream{Dictionary: Dictionary{"Filter": filters[:len(filters)-1], "DecodeParms": parameters[:len(parameters)-1]}, Data: data, maxStreamBytes: stream.maxStreamBytes, maxFilterChain: stream.maxFilterChain})
+		data, err = r.DecodeStreamContext(ctx, &Stream{Dictionary: Dictionary{"Filter": filters[:len(filters)-1], "DecodeParms": parameters[:len(parameters)-1]}, Data: data})
 		if err != nil {
 			return 0, nil, nil, err
 		}
@@ -738,23 +699,21 @@ func (r *Reader) jxlDefaults(ctx context.Context, stream *Stream, explicitSpace 
 	if err := ctx.Err(); err != nil {
 		return 0, nil, nil, err
 	}
-	maxBytes, _ := effectiveStreamLimits(r, stream)
 	workers := 0
 	if r != nil {
 		workers = r.decodeWorkers
 	}
 	options := &jxlgo.DecodeOptions{
 		Workers:     workers,
-		Limits:      jxlLimits(maxBytes),
 		SkipPreview: true,
 	}
 	decoder, err := jxlgo.NewDecoderBytes(ctx, data, options)
 	if err != nil {
-		return 0, nil, nil, wrapJXLError(err)
+		return 0, nil, nil, err
 	}
 	info := decoder.Info()
 	slot := &jxlDecoderSlot{}
-	slot.storeDecoder(data, maxBytes, workers, decoder, info)
+	slot.storeDecoder(data, workers, decoder, info)
 	var space Object
 	if explicitSpace == nil {
 		space, err = r.jxlColorSpace(ctx, info)
@@ -844,13 +803,12 @@ func (r *Reader) jxlStreamHasAlpha(ctx context.Context, stream *Stream) (bool, e
 	}
 	data := stream.Data
 	if len(filters) > 1 {
-		data, err = r.DecodeStreamContext(ctx, &Stream{Dictionary: Dictionary{"Filter": filters[:len(filters)-1], "DecodeParms": params[:len(params)-1]}, Data: data, maxStreamBytes: stream.maxStreamBytes, maxFilterChain: stream.maxFilterChain})
+		data, err = r.DecodeStreamContext(ctx, &Stream{Dictionary: Dictionary{"Filter": filters[:len(filters)-1], "DecodeParms": params[:len(params)-1]}, Data: data})
 		if err != nil {
 			return false, ctx.Err()
 		}
 	}
-	maxBytes, _ := effectiveStreamLimits(r, stream)
-	info, err := jxlgo.DecodeInfoBytes(ctx, data, &jxlgo.DecodeOptions{Limits: jxlLimits(maxBytes), SkipPreview: true})
+	info, err := jxlgo.DecodeInfoBytes(ctx, data, &jxlgo.DecodeOptions{SkipPreview: true})
 	if err != nil {
 		return false, ctx.Err()
 	}
@@ -888,14 +846,13 @@ func (i *Image) JXLLosslessContext(ctx context.Context) (bool, int, error) {
 	if cachedLossless, cachedBits, ok := i.jxlSlot.cachedLossless(data); ok {
 		return cachedLossless, cachedBits, ctx.Err()
 	}
-	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
-	options := i.jxlDecodeOptions(false, maxBytes)
-	decoder := i.jxlSlot.cachedDecoder(data, maxBytes, options.Workers)
+	options := i.jxlDecodeOptions(false)
+	decoder := i.jxlSlot.cachedDecoder(data, options.Workers)
 	owned := false
 	if decoder == nil {
 		decoder, err = jxlgo.NewDecoderBytes(ctx, data, options)
 		if err != nil {
-			return false, 0, wrapJXLError(err)
+			return false, 0, err
 		}
 		owned = true
 	}
@@ -909,15 +866,15 @@ func (i *Image) JXLLosslessContext(ctx context.Context) (bool, int, error) {
 	maxBitDepth := jxlInfoMaxBitDepth(info)
 	lossless, err := decoder.Lossless(ctx)
 	if err != nil {
-		return false, 0, wrapJXLError(err)
+		return false, 0, err
 	}
 	if err := ctx.Err(); err != nil {
 		return false, 0, err
 	}
 	if owned {
-		retained = i.jxlSlot.storeLossless(data, maxBytes, options.Workers, decoder, info, lossless, maxBitDepth)
+		retained = i.jxlSlot.storeLossless(data, options.Workers, decoder, info, lossless, maxBitDepth)
 	} else {
-		i.jxlSlot.storeLossless(data, maxBytes, options.Workers, decoder, info, lossless, maxBitDepth)
+		i.jxlSlot.storeLossless(data, options.Workers, decoder, info, lossless, maxBitDepth)
 	}
 	return lossless, maxBitDepth, nil
 }
@@ -952,8 +909,7 @@ func (i *Image) JXLFileContext(ctx context.Context) ([]byte, error) {
 	if err != nil || data == nil {
 		return nil, err
 	}
-	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
-	info, err := i.jxlInfoContext(ctx, data, maxBytes)
+	info, err := i.jxlInfoContext(ctx, data)
 	if err != nil {
 		return nil, err
 	}
@@ -961,9 +917,8 @@ func (i *Image) JXLFileContext(ctx context.Context) ([]byte, error) {
 		if i.Warning == nil {
 			return nil, fmt.Errorf("JXL dimensions differ from image dictionary")
 		}
-		pixelLimit := imageRecoveryPixelLimit(maxBytes)
-		if info.Width <= 0 || info.Height <= 0 || int64(info.Width) > pixelLimit/int64(info.Height) {
-			return nil, fmt.Errorf("JXL dimension recovery exceeds sample budget")
+		if info.Width <= 0 || info.Height <= 0 || int64(info.Width) > int64(imageBufferLimit())/int64(info.Height) {
+			return nil, fmt.Errorf("JXL dimensions exceed platform buffer range")
 		}
 		i.Warning(Diagnostic{Message: fmt.Sprintf("JXL dimensions differ from image dictionary; using image data dimensions %dx%d", info.Width, info.Height)})
 	}
@@ -1006,17 +961,16 @@ func (i *Image) JXLFileContext(ctx context.Context) ([]byte, error) {
 	return bytes.Clone(data), ctx.Err()
 }
 
-// jxlDecodeOptions 构造JXL解码选项并透传并发、预览跳过、告警及流内存预算上限
-// 入参: withWarning 是否附带诊断回调, maxBytes 流解压字节上限
+// jxlDecodeOptions 构造JXL解码选项并透传并发、预览跳过及告警回调
+// 入参: withWarning 是否附带诊断回调
 // 返回: *jxlgo.DecodeOptions 解码选项
-func (i *Image) jxlDecodeOptions(withWarning bool, maxBytes int64) *jxlgo.DecodeOptions {
+func (i *Image) jxlDecodeOptions(withWarning bool) *jxlgo.DecodeOptions {
 	workers := i.Workers
 	if workers <= 0 && i.reader != nil {
 		workers = i.reader.decodeWorkers
 	}
 	options := &jxlgo.DecodeOptions{
 		Workers:     workers,
-		Limits:      jxlLimits(maxBytes),
 		SkipPreview: true,
 	}
 	if withWarning && i.Warning != nil {
@@ -1026,19 +980,19 @@ func (i *Image) jxlDecodeOptions(withWarning bool, maxBytes int64) *jxlgo.Decode
 }
 
 // jxlInfoContext 读取并缓存JXL图像流元信息，不解码像素
-// 入参: ctx 取消上下文, data JXL编码字节, maxBytes 流解压字节上限
+// 入参: ctx 取消上下文, data JXL编码字节
 // 返回: jxlgo.Info 元信息, error 解析或取消错误
-func (i *Image) jxlInfoContext(ctx context.Context, data []byte, maxBytes int64) (jxlgo.Info, error) {
+func (i *Image) jxlInfoContext(ctx context.Context, data []byte) (jxlgo.Info, error) {
 	if info, ok := i.jxlSlot.cachedInfo(data); ok {
 		return info, ctx.Err()
 	}
-	options := i.jxlDecodeOptions(false, maxBytes)
+	options := i.jxlDecodeOptions(false)
 	decoder, err := jxlgo.NewDecoderBytes(ctx, data, options)
 	if err != nil {
-		return jxlgo.Info{}, wrapJXLError(err)
+		return jxlgo.Info{}, err
 	}
 	info := decoder.Info()
-	if !i.jxlSlot.storeDecoder(data, maxBytes, options.Workers, decoder, info) {
+	if !i.jxlSlot.storeDecoder(data, options.Workers, decoder, info) {
 		_ = decoder.Close()
 	}
 	return info, ctx.Err()
@@ -1097,8 +1051,7 @@ func (i *Image) jxlMaskMode(ctx context.Context) (int, error) {
 	if err != nil || data == nil {
 		return 0, err
 	}
-	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
-	info, err := i.jxlInfoContext(ctx, data, maxBytes)
+	info, err := i.jxlInfoContext(ctx, data)
 	if err != nil {
 		return 0, err
 	}
@@ -1131,15 +1084,11 @@ func (i *Image) jxlSameICCProfile(ctx context.Context, icc []byte) bool {
 }
 
 // jxlSamplesContext 解码JXL原始分量并按PDF颜色通道与透明度语义生成标准紧凑样本图像
-// 入参: ctx 取消上下文, data JXL编码数据, size 可选目标像素尺寸, maxBytes 流解压字节上限
-// 返回: image.Image 原始样本图像, error 解码、超限或取消错误
-func (i *Image) jxlSamplesContext(ctx context.Context, data []byte, size image.Point, maxBytes int64) (image.Image, error) {
+// 入参: ctx 取消上下文, data JXL编码数据, size 可选目标像素尺寸
+// 返回: image.Image 原始样本图像, error 解码或取消错误
+func (i *Image) jxlSamplesContext(ctx context.Context, data []byte, size image.Point) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	streamMax, _ := effectiveStreamLimits(i.reader, i.Stream)
-	if maxBytes <= 0 || streamMax > 0 && streamMax < maxBytes {
-		maxBytes = streamMax
 	}
 	colorSpace := normalizeDeviceColorSpace(i.ColorSpace)
 	count := 3
@@ -1176,7 +1125,7 @@ func (i *Image) jxlSamplesContext(ctx context.Context, data []byte, size image.P
 	if err != nil {
 		return nil, err
 	}
-	info, err := i.jxlInfoContext(ctx, data, maxBytes)
+	info, err := i.jxlInfoContext(ctx, data)
 	if err != nil {
 		return nil, err
 	}
@@ -1188,9 +1137,8 @@ func (i *Image) jxlSamplesContext(ctx context.Context, data []byte, size image.P
 		if i.Warning == nil {
 			return nil, fmt.Errorf("JXL dimensions differ from image dictionary")
 		}
-		pixelLimit := imageRecoveryPixelLimit(maxBytes)
-		if int64(width) > pixelLimit/int64(height) {
-			return nil, fmt.Errorf("JXL dimension recovery exceeds sample budget")
+		if int64(width) > int64(imageBufferLimit())/int64(height) {
+			return nil, fmt.Errorf("JXL dimensions exceed platform buffer range")
 		}
 		i.Warning(Diagnostic{Message: fmt.Sprintf("JXL dimensions differ from image dictionary; using image data dimensions %dx%d", width, height)})
 	}
@@ -1199,7 +1147,7 @@ func (i *Image) jxlSamplesContext(ctx context.Context, data []byte, size image.P
 			return nil, fmt.Errorf("JXL stencil requires one one-bit channel")
 		}
 	}
-	options := i.jxlDecodeOptions(true, maxBytes)
+	options := i.jxlDecodeOptions(true)
 	alphaIdx := jxlInfoAlphaIndex(info)
 	if mode == 1 && alphaIdx >= 0 && info.ExtraChannels[alphaIdx].AlphaAssociated {
 		options.UnpremultiplyAlpha = true
@@ -1254,12 +1202,12 @@ func (i *Image) jxlSamplesContext(ctx context.Context, data []byte, size image.P
 	var decoder *jxlgo.Decoder
 	owned := false
 	if defaultOpts {
-		decoder = i.jxlSlot.cachedDecoder(data, maxBytes, options.Workers)
+		decoder = i.jxlSlot.cachedDecoder(data, options.Workers)
 	}
 	if decoder == nil {
 		decoder, err = jxlgo.NewDecoderBytes(ctx, data, options)
 		if err != nil {
-			return nil, wrapJXLError(err)
+			return nil, err
 		}
 		owned = true
 	}
@@ -1272,26 +1220,19 @@ func (i *Image) jxlSamplesContext(ctx context.Context, data []byte, size image.P
 	if size.X > 0 && size.Y > 0 {
 		ds, rerr := decoder.Reduction(size)
 		if rerr != nil {
-			return nil, wrapJXLError(rerr)
+			return nil, rerr
 		}
 		raster, err = decoder.DecodeReduced(ctx, ds)
-		for err != nil && errors.Is(err, jxlgo.ErrLimit) && ds < 4096 {
-			ds = max(2, ds*2)
-			raster, err = decoder.DecodeReduced(ctx, ds)
-			if err == nil && i.Warning != nil {
-				i.Warning(Diagnostic{Message: fmt.Sprintf("JXL target size reduced to %dx%d to stay within memory budget", raster.Width, raster.Height)})
-			}
-		}
 	} else {
 		raster, err = decoder.Decode(ctx)
 	}
 	if err != nil {
-		return nil, wrapJXLError(err)
+		return nil, err
 	}
 	if indexed && raster.ColorChannels != 1 {
 		return nil, fmt.Errorf("JXL Indexed image requires one color channel")
 	}
-	return jxlRasterToImage(ctx, raster, count, mode != 0, wantCMYK, maxBytes)
+	return jxlRasterToImage(ctx, raster, count, mode != 0, wantCMYK)
 }
 
 // matchStream 判断缓存槽是否对应同一段底层JXL码流字节切片
@@ -1319,31 +1260,31 @@ func (s *jxlDecoderSlot) cachedInfo(stream []byte) (jxlgo.Info, bool) {
 	return s.info, true
 }
 
-// cachedDecoder 返回匹配当前码流与预算配置的可复用并发安全JXL解码器
-// 入参: stream 码流切片, maxBytes 预算上限, workers 解码并发度
+// cachedDecoder 返回匹配当前码流与并发配置的可复用并发安全JXL解码器
+// 入参: stream 码流切片, workers 解码并发度
 // 返回: *jxlgo.Decoder 解码器，未命中时返回nil
-func (s *jxlDecoderSlot) cachedDecoder(stream []byte, maxBytes int64, workers int) *jxlgo.Decoder {
+func (s *jxlDecoderSlot) cachedDecoder(stream []byte, workers int) *jxlgo.Decoder {
 	if s == nil || len(stream) == 0 {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.decoder == nil || !s.matchStream(stream) || s.maxBytes != maxBytes || s.workers != workers {
+	if s.decoder == nil || !s.matchStream(stream) || s.workers != workers {
 		return nil
 	}
 	return s.decoder
 }
 
 // storeDecoder 缓存已解析头部的JXL解码器及元信息，同配置时保留旧实例避免并发关闭竞态
-// 入参: stream 码流切片, maxBytes 预算上限, workers 解码并发度, decoder 已打开解码器, info 元信息
+// 入参: stream 码流切片, workers 解码并发度, decoder 已打开解码器, info 元信息
 // 返回: bool 是否已接管解码器所有权
-func (s *jxlDecoderSlot) storeDecoder(stream []byte, maxBytes int64, workers int, decoder *jxlgo.Decoder, info jxlgo.Info) bool {
+func (s *jxlDecoderSlot) storeDecoder(stream []byte, workers int, decoder *jxlgo.Decoder, info jxlgo.Info) bool {
 	if s == nil || len(stream) == 0 {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.decoder != nil && s.matchStream(stream) && s.maxBytes == maxBytes && s.workers == workers {
+	if s.decoder != nil && s.matchStream(stream) && s.workers == workers {
 		if !s.infoKnown {
 			s.infoKnown = true
 			s.info = info
@@ -1356,7 +1297,6 @@ func (s *jxlDecoderSlot) storeDecoder(stream []byte, maxBytes int64, workers int
 		s.maxBits = 0
 	}
 	s.stream = stream
-	s.maxBytes = maxBytes
 	s.workers = workers
 	s.infoKnown = true
 	s.info = info
@@ -1380,15 +1320,15 @@ func (s *jxlDecoderSlot) cachedLossless(stream []byte) (bool, int, bool) {
 }
 
 // storeLossless 缓存无损检测结果并保留已解析解码器供复用，同配置时保留旧实例避免并发关闭竞态
-// 入参: stream 码流切片, maxBytes 预算上限, workers 解码并发度, decoder 已打开解码器, info 元信息, lossless 是否无损, maxBits 最大位深
+// 入参: stream 码流切片, workers 解码并发度, decoder 已打开解码器, info 元信息, lossless 是否无损, maxBits 最大位深
 // 返回: bool 是否已接管解码器所有权
-func (s *jxlDecoderSlot) storeLossless(stream []byte, maxBytes int64, workers int, decoder *jxlgo.Decoder, info jxlgo.Info, lossless bool, maxBits int) bool {
+func (s *jxlDecoderSlot) storeLossless(stream []byte, workers int, decoder *jxlgo.Decoder, info jxlgo.Info, lossless bool, maxBits int) bool {
 	if s == nil || len(stream) == 0 {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.decoder != nil && s.matchStream(stream) && s.maxBytes == maxBytes && s.workers == workers {
+	if s.decoder != nil && s.matchStream(stream) && s.workers == workers {
 		if !s.infoKnown {
 			s.infoKnown = true
 			s.info = info
@@ -1399,7 +1339,6 @@ func (s *jxlDecoderSlot) storeLossless(stream []byte, maxBytes int64, workers in
 		return s.decoder == decoder
 	}
 	s.stream = stream
-	s.maxBytes = maxBytes
 	s.workers = workers
 	s.infoKnown = true
 	s.info = info

@@ -23,9 +23,6 @@ import (
 	"math"
 )
 
-// maxMeshLinearPolygons 限制单个网格三角形按仿射截断边界拆分后的最大多边形及三角形数
-const maxMeshLinearPolygons = 4096
-
 // MeshPatch 保存双三次曲面控制点及四角分量，Points按u、v索引
 // Colors依次对应(0,0)、(0,1)、(1,1)、(1,0)，有着色函数时仅首分量为函数输入
 type MeshPatch struct {
@@ -164,7 +161,7 @@ func meshTriangleValue(point Point, a, b, c float64) float64 {
 
 // splitMeshTint 按分量等值线拆分凸多边形，未跨边界的区域直接复用
 // 入参: ctx 取消上下文, polygons 原区域, boundary 截断边界, value 当前区域内的仿射分量
-// 返回: [][]Point 拆分后的区域, error 非有限分量、超限或取消错误
+// 返回: [][]Point 拆分后的区域, error 非有限分量或取消错误
 func splitMeshTint(ctx context.Context, polygons [][]Point, boundary float64, value func(Point) float64) ([][]Point, error) {
 	var result [][]Point
 	var source []meshLinearVertex
@@ -183,16 +180,10 @@ func splitMeshTint(ctx context.Context, polygons [][]Point, boundary float64, va
 			source = append(source, meshLinearVertex{point: point, value: v})
 		}
 		if low >= boundary || high <= boundary {
-			if len(result) >= maxMeshLinearPolygons {
-				return nil, &UnsupportedError{Feature: "piecewise mesh tint complexity"}
-			}
 			result = append(result, polygon)
 			continue
 		}
 		for _, lower := range [2]bool{false, true} {
-			if len(result) >= maxMeshLinearPolygons {
-				return nil, &UnsupportedError{Feature: "piecewise mesh tint complexity"}
-			}
 			clipped := clipMeshLinear(make([]meshLinearVertex, 0, len(polygon)+1), source, boundary, lower)
 			points := make([]Point, len(clipped))
 			for i, vertex := range clipped {
@@ -490,21 +481,8 @@ func (p *pageInterpreter) meshPaint(stream *Stream, matrix Matrix) (Paint, error
 	if err != nil {
 		return Paint{}, err
 	}
-	maxBytes, _ := effectiveStreamLimits(p.reader, stream)
-	var maxTriangles, maxPatches int64
-	if maxBytes > 0 {
-		maxMeshBudget := int64(math.MaxInt64)
-		if maxBytes <= math.MaxInt64/4 {
-			maxMeshBudget = maxBytes * 4
-		}
-		maxTriangles = maxMeshBudget / (144 + int64(components)*24)
-		maxPatches = maxMeshBudget / (400 + int64(components)*32)
-		if (kind == 4 || kind == 5) && maxTriangles == 0 || (kind == 6 || kind == 7) && maxPatches == 0 {
-			return Paint{}, fmt.Errorf("%w: mesh shading element limit exceeded", ErrStreamLimitExceeded)
-		}
-	}
 	if kind == 4 || kind == 5 {
-		g.Triangles, err = p.meshTriangleData(d, data, depths, ranges, colorBounds, components, kind == 5, maxTriangles)
+		g.Triangles, err = p.meshTriangleData(d, data, depths, ranges, colorBounds, components, kind == 5)
 		if err != nil {
 			return Paint{}, err
 		}
@@ -544,9 +522,6 @@ func (p *pageInterpreter) meshPaint(stream *Stream, matrix Matrix) (Paint, error
 	for bits.pos < int64(len(data))*8 {
 		if err := p.ctx.Err(); err != nil {
 			return Paint{}, err
-		}
-		if maxPatches > 0 && int64(len(g.Patches)) >= maxPatches {
-			return Paint{}, fmt.Errorf("%w: mesh shading element limit exceeded", ErrStreamLimitExceeded)
 		}
 		flag, err := bits.read(depths[2])
 		if err != nil {
@@ -625,9 +600,9 @@ func (p *pageInterpreter) meshPaint(stream *Stream, matrix Matrix) (Paint, error
 }
 
 // meshTriangleData 按边标志或格点行顺序解码三角网格，保留绘制顺序
-// 入参: dict 着色字典, data 解码数据, depths 数值位宽, ranges 解码区间, colorBounds 顶点颜色范围，函数参数不设此范围, components 分量数, lattice 是否为格点网格, maxTriangles 三角形数量预算，零值不限制
-// 返回: []MeshTriangle 三角形, error 结构、预算或取消错误
-func (p *pageInterpreter) meshTriangleData(dict Dictionary, data []byte, depths [3]int, ranges, colorBounds []float64, components int, lattice bool, maxTriangles int64) ([]MeshTriangle, error) {
+// 入参: dict 着色字典, data 解码数据, depths 数值位宽, ranges 解码区间, colorBounds 顶点颜色范围，函数参数不设此范围, components 分量数, lattice 是否为格点网格
+// 返回: []MeshTriangle 三角形, error 结构或取消错误
+func (p *pageInterpreter) meshTriangleData(dict Dictionary, data []byte, depths [3]int, ranges, colorBounds []float64, components int, lattice bool) ([]MeshTriangle, error) {
 	type vertex struct {
 		point Point
 		color []float64
@@ -705,11 +680,8 @@ func (p *pageInterpreter) meshTriangleData(dict Dictionary, data []byte, depths 
 		}
 		rows := int64(count) / int64(columns)
 		cols := int64(columns)
-		if maxTriangles > 0 && (rows-1 > maxTriangles/2/(cols-1) || (rows-1)*(cols-1)*2 > maxTriangles) {
-			return nil, fmt.Errorf("%w: mesh shading element limit exceeded", ErrStreamLimitExceeded)
-		}
 		if rows-1 > int64(math.MaxInt)/2/(cols-1) {
-			return nil, fmt.Errorf("%w: mesh shading element limit exceeded", ErrStreamLimitExceeded)
+			return nil, fmt.Errorf("mesh shading size overflow")
 		}
 		result = make([]MeshTriangle, 0, int((rows-1)*(cols-1)*2))
 		row := make([]vertex, int(columns))
@@ -735,9 +707,6 @@ func (p *pageInterpreter) meshTriangleData(dict Dictionary, data []byte, depths 
 		for bits.pos < int64(len(data))*8 {
 			if err := p.ctx.Err(); err != nil {
 				return nil, err
-			}
-			if maxTriangles > 0 && int64(len(result)) >= maxTriangles {
-				return nil, fmt.Errorf("%w: mesh shading element limit exceeded", ErrStreamLimitExceeded)
 			}
 			v, flag, err := read()
 			if err != nil {
@@ -1172,9 +1141,6 @@ func (g *MeshGradient) linearTintTriangles(ctx context.Context, triangle MeshTri
 			a, b, c := points[0], points[i-1], points[i]
 			if (b.X-a.X)*(c.Y-a.Y)-(c.X-a.X)*(b.Y-a.Y) == 0 {
 				continue
-			}
-			if len(result) >= maxMeshLinearPolygons {
-				return nil, &UnsupportedError{Feature: "piecewise mesh tint complexity"}
 			}
 			result = append(result, MeshTriangle{
 				Points: [3]Point{a, b, c},

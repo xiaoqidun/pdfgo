@@ -495,13 +495,11 @@ func (r *Reader) optimizationFontUpdates(ctx context.Context, glyphs map[Referen
 			}
 		}
 	}
-	total := 0
 	for idx, ref := range fontRefs {
 		res := results[idx]
-		if res.out == nil || res.out == res.orig || len(res.out.Data) > optimizationBufferLimit-total {
+		if res.out == nil || res.out == res.orig {
 			continue
 		}
-		total += len(res.out.Data)
 		updates[ref] = res.out
 		hash := sha256.Sum256(res.out.Data)
 		var tag [6]byte
@@ -514,28 +512,36 @@ func (r *Reader) optimizationFontUpdates(ctx context.Context, glyphs map[Referen
 }
 
 // optimizedFontNames 按写时复制同步字体和描述符中的子集名称，不改资源键、字符映射及文本内容
-// 入参: value 输出对象, tags 子集标识, aliases 合并引用, depth 嵌套深度
+// 入参: value 输出对象, tags 子集标识, aliases 合并引用
 // 返回: Object 输出对象
-func (r *Reader) optimizedFontNames(value Object, tags map[Reference]string, aliases map[Reference]Reference, depth int) Object {
-	if len(tags) == 0 || depth > 256 {
+func (r *Reader) optimizedFontNames(value Object, tags map[Reference]string, aliases map[Reference]Reference) Object {
+	if len(tags) == 0 {
 		return value
 	}
-	result, _ := r.optimizedFontNamesCOW(value, tags, aliases, depth)
+	result, _ := r.optimizedFontNamesCOW(value, tags, aliases, nil)
 	return result
 }
 
-// optimizedFontNamesCOW 递归改写子集字体名称，仅当当前节点或子树实际变更时才克隆容器
-// 入参: value 输出对象, tags 子集标识, aliases 合并引用, depth 嵌套深度
+// optimizedFontNamesCOW 递归改写子集字体名称，仅当当前节点或子树实际变更时才克隆容器并通过活动指针集防循环引用
+// 入参: value 输出对象, tags 子集标识, aliases 合并引用, active 活动容器集合
 // 返回: Object 输出对象, bool 是否发生变更
-func (r *Reader) optimizedFontNamesCOW(value Object, tags map[Reference]string, aliases map[Reference]Reference, depth int) (Object, bool) {
-	if depth > 256 {
-		return value, false
-	}
+func (r *Reader) optimizedFontNamesCOW(value Object, tags map[Reference]string, aliases map[Reference]Reference, active map[objectHashNode]struct{}) (Object, bool) {
 	switch v := value.(type) {
 	case Array:
+		if len(v) > 0 {
+			key := objectHashNode{ptr: reflect.ValueOf(v).Pointer(), kind: 1, n: len(v)}
+			if _, seen := active[key]; seen {
+				return value, false
+			}
+			if active == nil {
+				active = make(map[objectHashNode]struct{}, 8)
+			}
+			active[key] = struct{}{}
+			defer delete(active, key)
+		}
 		var out Array
 		for i, item := range v {
-			updated, changed := r.optimizedFontNamesCOW(item, tags, aliases, depth+1)
+			updated, changed := r.optimizedFontNamesCOW(item, tags, aliases, active)
 			if changed {
 				if out == nil {
 					out = slices.Clone(v)
@@ -548,7 +554,7 @@ func (r *Reader) optimizedFontNamesCOW(value Object, tags map[Reference]string, 
 		}
 		return value, false
 	case *Stream:
-		updated, changed := r.optimizedFontNamesCOW(v.Dictionary, tags, aliases, depth+1)
+		updated, changed := r.optimizedFontNamesCOW(v.Dictionary, tags, aliases, active)
 		if !changed {
 			return value, false
 		}
@@ -556,9 +562,20 @@ func (r *Reader) optimizedFontNamesCOW(value Object, tags map[Reference]string, 
 		out.Dictionary = updated.(Dictionary)
 		return &out, true
 	case Dictionary:
+		if len(v) > 0 {
+			key := objectHashNode{ptr: dictPointer(v), kind: 2}
+			if _, seen := active[key]; seen {
+				return value, false
+			}
+			if active == nil {
+				active = make(map[objectHashNode]struct{}, 8)
+			}
+			active[key] = struct{}{}
+			defer delete(active, key)
+		}
 		var out Dictionary
 		for key, item := range v {
-			updated, changed := r.optimizedFontNamesCOW(item, tags, aliases, depth+1)
+			updated, changed := r.optimizedFontNamesCOW(item, tags, aliases, active)
 			if changed {
 				if out == nil {
 					out = maps.Clone(v)
@@ -811,7 +828,7 @@ func (r *Reader) type1CCodeToGID(ctx context.Context, dict Dictionary, fontRef R
 	if !ok {
 		return codeGID, valid, false
 	}
-	raw, err := r.optimizationFontData(ctx, stream, optimizationBufferLimit)
+	raw, err := r.optimizationFontData(ctx, stream)
 	if err != nil {
 		return codeGID, valid, false
 	}
@@ -851,19 +868,39 @@ func (r *Reader) optimizationFontGlyphs(ctx context.Context, metadata map[Refere
 		ref, _, _, ok := r.fontDescriptorProgramRef(dict, metadata, cached)
 		return ref, ok
 	}
-	var scanType0 func(Object, int)
-	scanType0 = func(value Object, depth int) {
-		if depth > 256 {
-			return
-		}
+	var scanType0Active map[objectHashNode]struct{}
+	var scanType0 func(Object)
+	scanType0 = func(value Object) {
 		switch v := value.(type) {
 		case Array:
+			if len(v) > 0 {
+				key := objectHashNode{ptr: reflect.ValueOf(v).Pointer(), kind: 1, n: len(v)}
+				if _, seen := scanType0Active[key]; seen {
+					return
+				}
+				if scanType0Active == nil {
+					scanType0Active = make(map[objectHashNode]struct{}, 8)
+				}
+				scanType0Active[key] = struct{}{}
+				defer delete(scanType0Active, key)
+			}
 			for _, item := range v {
-				scanType0(item, depth+1)
+				scanType0(item)
 			}
 		case *Stream:
-			scanType0(v.Dictionary, depth+1)
+			scanType0(v.Dictionary)
 		case Dictionary:
+			if len(v) > 0 {
+				key := objectHashNode{ptr: dictPointer(v), kind: 2}
+				if _, seen := scanType0Active[key]; seen {
+					return
+				}
+				if scanType0Active == nil {
+					scanType0Active = make(map[objectHashNode]struct{}, 8)
+				}
+				scanType0Active[key] = struct{}{}
+				defer delete(scanType0Active, key)
+			}
 			if v["NeedAppearances"] != nil {
 				if na, err := resolve(v["NeedAppearances"], false); err != nil || na == Boolean(true) {
 					needAppearances = true
@@ -917,7 +954,7 @@ func (r *Reader) optimizationFontGlyphs(ctx context.Context, metadata map[Refere
 				}
 			}
 			for _, item := range v {
-				scanType0(item, depth+1)
+				scanType0(item)
 			}
 		}
 	}
@@ -925,28 +962,48 @@ func (r *Reader) optimizationFontGlyphs(ctx context.Context, metadata map[Refere
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		scanType0(value, 0)
+		scanType0(value)
 	}
 	for ref := range type1CFonts {
 		if identityFonts[ref] {
 			unsafe[ref] = true
 		}
 	}
-	var walk func(Object, int, bool)
-	walk = func(value Object, depth int, skipClaimed bool) {
-		if depth > 256 {
-			return
-		}
+	var walkActive map[objectHashNode]struct{}
+	var walk func(Object, bool)
+	walk = func(value Object, skipClaimed bool) {
 		switch v := value.(type) {
 		case Reference:
 			other[v] = true
 		case Array:
+			if len(v) > 0 {
+				key := objectHashNode{ptr: reflect.ValueOf(v).Pointer(), kind: 1, n: len(v)}
+				if _, seen := walkActive[key]; seen {
+					return
+				}
+				if walkActive == nil {
+					walkActive = make(map[objectHashNode]struct{}, 8)
+				}
+				walkActive[key] = struct{}{}
+				defer delete(walkActive, key)
+			}
 			for _, item := range v {
-				walk(item, depth+1, false)
+				walk(item, false)
 			}
 		case *Stream:
-			walk(v.Dictionary, depth+1, false)
+			walk(v.Dictionary, false)
 		case Dictionary:
+			if len(v) > 0 {
+				key := objectHashNode{ptr: dictPointer(v), kind: 2}
+				if _, seen := walkActive[key]; seen {
+					return
+				}
+				if walkActive == nil {
+					walkActive = make(map[objectHashNode]struct{}, 8)
+				}
+				walkActive[key] = struct{}{}
+				defer delete(walkActive, key)
+			}
 			if !skipClaimed {
 				if ref, keyName, fileSub, ok := r.fontDescriptorProgramRef(v, metadata, cached); ok {
 					if used[ref] == nil {
@@ -960,7 +1017,7 @@ func (r *Reader) optimizationFontGlyphs(ctx context.Context, metadata map[Refere
 						if subErr != nil || subtype != Name("CIDFontType2") || keyName != "FontFile2" || err != nil || !ok {
 							unsafe[ref] = true
 						} else {
-							data, err := r.optimizationFontData(ctx, stream, 131072)
+							data, err := r.optimizationFontData(ctx, stream)
 							if err != nil || len(data)%2 != 0 {
 								unsafe[ref] = true
 							} else {
@@ -984,7 +1041,7 @@ func (r *Reader) optimizationFontGlyphs(ctx context.Context, metadata map[Refere
 							if descDict, ok := arr[0].(Dictionary); ok {
 								if fontRef, ok := fontFileRef(descDict); ok && identityFonts[fontRef] && !unsafe[fontRef] {
 									if isIdentity, _, valid := r.classifyType0Font(v, descDict, metadata, cached); valid && isIdentity {
-										walk(descDict, depth+1, true)
+										walk(descDict, true)
 										continue
 									}
 								}
@@ -992,7 +1049,7 @@ func (r *Reader) optimizationFontGlyphs(ctx context.Context, metadata map[Refere
 						}
 					}
 				}
-				walk(item, depth+1, false)
+				walk(item, false)
 			}
 		}
 	}
@@ -1000,7 +1057,7 @@ func (r *Reader) optimizationFontGlyphs(ctx context.Context, metadata map[Refere
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		walk(value, 0, claimedCID[ref])
+		walk(value, claimedCID[ref])
 	}
 	if needAppearances {
 		for ref := range identityFonts {
@@ -1453,20 +1510,22 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 	visitedContextType3 := make(map[Reference]bool)
 	visitedContextProcs := make(map[Reference]bool)
 	activeProcs := make(map[Reference]bool)
-	budget := 100000
-	var scan func([]byte, Dictionary, int, fontState) error
-	var scanResourcesType3 func(Dictionary, int) error
-	var scanType3Dict func(Dictionary, Reference, Dictionary, int) error
-	scanType3Dict = func(dict Dictionary, fontRef Reference, fallbackRes Dictionary, depth int) error {
-		budget--
-		if budget < 0 {
-			return fmt.Errorf("type3 operation limit exceeded")
-		}
-		if depth > 32 {
-			return fmt.Errorf("type3 recursion limit exceeded")
-		}
+	activeType3Dicts := make(map[uintptr]bool)
+	activeForms := make(map[*Stream]bool)
+	var scan func([]byte, Dictionary, fontState) error
+	var scanResourcesType3 func(Dictionary) error
+	var scanType3Dict func(Dictionary, Reference, Dictionary) error
+	scanType3Dict = func(dict Dictionary, fontRef Reference, fallbackRes Dictionary) error {
 		if fontRef.Number != 0 && visitedOwnType3[fontRef] {
 			return nil
+		}
+		dictPtr := reflect.ValueOf(dict).Pointer()
+		if dictPtr != 0 {
+			if activeType3Dicts[dictPtr] {
+				return nil
+			}
+			activeType3Dicts[dictPtr] = true
+			defer delete(activeType3Dicts, dictPtr)
 		}
 		procsVal, err := resolveMeta(dict["CharProcs"])
 		if err != nil {
@@ -1499,13 +1558,11 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 		if hasOwnRes {
 			if fontRef.Number != 0 {
 				visitedOwnType3[fontRef] = true
-			} else if ptr := reflect.ValueOf(dict).Pointer(); ptr != 0 {
-				if _, seen := visitedOwnType3Ptr[ptr]; seen {
+			} else if dictPtr != 0 {
+				if _, seen := visitedOwnType3Ptr[dictPtr]; seen {
 					return nil
 				}
-				if len(visitedOwnType3Ptr) < 65536 {
-					visitedOwnType3Ptr[ptr] = dict
-				}
+				visitedOwnType3Ptr[dictPtr] = dict
 			}
 		} else {
 			if fallbackRes == nil && fontRef.Number != 0 && visitedContextType3[fontRef] {
@@ -1519,10 +1576,6 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 		for _, procObj := range procs {
 			if err := ctx.Err(); err != nil {
 				return err
-			}
-			budget--
-			if budget < 0 {
-				return fmt.Errorf("type3 operation limit exceeded")
 			}
 			objVal, procRef, err := r.resolveOptimizationObject(procObj, nil, cached)
 			if err != nil {
@@ -1555,17 +1608,22 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 			if !ok {
 				continue
 			}
-			content, err := r.optimizationContentData(ctx, stream, optimizationBufferLimit)
+			if activeForms[stream] {
+				continue
+			}
+			content, err := r.optimizationContentData(ctx, stream)
 			if err != nil {
 				return err
 			}
+			activeForms[stream] = true
 			if !hasOwnRes && procRef.Number != 0 {
 				activeProcs[procRef] = true
 				if fallbackRes != nil {
 					visitedContextProcs[procRef] = true
 				}
 			}
-			scanErr := scan(content, resDict, depth+1, fontState{unknown: true})
+			scanErr := scan(content, resDict, fontState{unknown: true})
+			delete(activeForms, stream)
 			if !hasOwnRes && procRef.Number != 0 {
 				delete(activeProcs, procRef)
 			}
@@ -1574,28 +1632,19 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 			}
 		}
 		if hasOwnRes {
-			return scanResourcesType3(resDict, depth+1)
+			return scanResourcesType3(resDict)
 		}
 		return nil
 	}
-	scanResourcesType3 = func(res Dictionary, depth int) error {
+	scanResourcesType3 = func(res Dictionary) error {
 		if res == nil || res["Font"] == nil {
 			return nil
-		}
-		budget--
-		if budget < 0 {
-			return fmt.Errorf("type3 operation limit exceeded")
-		}
-		if depth > 32 {
-			return fmt.Errorf("type3 recursion limit exceeded")
 		}
 		if ptr := reflect.ValueOf(res).Pointer(); ptr != 0 {
 			if _, seen := visitedType3Res[ptr]; seen {
 				return nil
 			}
-			if len(visitedType3Res) < 65536 {
-				visitedType3Res[ptr] = res
-			}
+			visitedType3Res[ptr] = res
 		}
 		fontsVal, err := resolveMeta(res["Font"])
 		if err != nil {
@@ -1608,10 +1657,6 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 		for _, fontObj := range fontsDict {
 			if err := ctx.Err(); err != nil {
 				return err
-			}
-			budget--
-			if budget < 0 {
-				return fmt.Errorf("type3 operation limit exceeded")
 			}
 			objVal, fontRef, err := r.resolveOptimizationObject(fontObj, metadata, cached)
 			if err != nil {
@@ -1626,17 +1671,14 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 				return err
 			}
 			if subtype == Name("Type3") && fontDict["CharProcs"] != nil {
-				if err := scanType3Dict(fontDict, fontRef, res, depth); err != nil {
+				if err := scanType3Dict(fontDict, fontRef, res); err != nil {
 					return err
 				}
 			}
 		}
 		return nil
 	}
-	scan = func(data []byte, resources Dictionary, depth int, initial fontState) error {
-		if depth > 32 {
-			return fmt.Errorf("form recursion limit exceeded")
-		}
+	scan = func(data []byte, resources Dictionary, initial fontState) error {
 		state := initial
 		var stack []fontState
 		recordBytes := func(raw String) error {
@@ -1667,9 +1709,6 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 		return walkOperationsBorrowed(ctx, data, func(op Operation) error {
 			switch op.Operator {
 			case "q":
-				if len(stack) >= 100000 {
-					return fmt.Errorf("graphics state limit exceeded")
-				}
 				stack = append(stack, state)
 			case "Q":
 				if len(stack) > 0 {
@@ -1787,10 +1826,6 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 					}
 				}
 			case "Do":
-				budget--
-				if budget < 0 {
-					return fmt.Errorf("form operation limit exceeded")
-				}
 				if resources == nil {
 					return fmt.Errorf("missing resources for form operation")
 				}
@@ -1825,6 +1860,9 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 				if err != nil || subtype != Name("Form") {
 					return err
 				}
+				if activeForms[stream] {
+					return nil
+				}
 				childRes := resources
 				hasOwnRes := false
 				if stream.Dictionary["Resources"] != nil {
@@ -1851,15 +1889,18 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 				if formRef.Number != 0 {
 					visitedForms[formRef] = true
 				}
-				content, err := r.optimizationContentData(ctx, stream, optimizationBufferLimit)
+				content, err := r.optimizationContentData(ctx, stream)
 				if err != nil {
 					return err
 				}
-				if err := scan(content, childRes, depth+1, state); err != nil {
-					return err
+				activeForms[stream] = true
+				scanErr := scan(content, childRes, state)
+				delete(activeForms, stream)
+				if scanErr != nil {
+					return scanErr
 				}
 				if hasOwnRes {
-					return scanResourcesType3(childRes, depth+1)
+					return scanResourcesType3(childRes)
 				}
 				return nil
 			}
@@ -1867,6 +1908,9 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 		})
 	}
 	scanAPStream := func(pageRes Dictionary, stream *Stream, apRef Reference) error {
+		if activeForms[stream] {
+			return nil
+		}
 		if apRef.Number != 0 {
 			visitedForms[apRef] = true
 		}
@@ -1893,47 +1937,70 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 			}
 			visitedOwnForms[visitKey] = true
 		}
-		content, err := r.optimizationContentData(ctx, stream, optimizationBufferLimit)
+		content, err := r.optimizationContentData(ctx, stream)
 		if err != nil {
 			return err
 		}
-		if err := scan(content, apRes, 0, fontState{unknown: true}); err != nil {
-			return err
+		activeForms[stream] = true
+		scanErr := scan(content, apRes, fontState{unknown: true})
+		delete(activeForms, stream)
+		if scanErr != nil {
+			return scanErr
 		}
 		if hasOwnRes {
-			return scanResourcesType3(apRes, 0)
+			return scanResourcesType3(apRes)
 		}
 		return nil
 	}
-	var scanType3 func(Object, Reference, int) error
-	scanType3 = func(value Object, objRef Reference, depth int) error {
-		if depth > 256 {
-			return fmt.Errorf("font metadata recursion limit exceeded")
-		}
+	var scanType3Active map[objectHashNode]struct{}
+	var scanType3 func(Object, Reference) error
+	scanType3 = func(value Object, objRef Reference) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		switch v := value.(type) {
 		case Array:
+			if len(v) > 0 {
+				key := objectHashNode{ptr: reflect.ValueOf(v).Pointer(), kind: 1, n: len(v)}
+				if _, seen := scanType3Active[key]; seen {
+					return nil
+				}
+				if scanType3Active == nil {
+					scanType3Active = make(map[objectHashNode]struct{}, 8)
+				}
+				scanType3Active[key] = struct{}{}
+				defer delete(scanType3Active, key)
+			}
 			for _, item := range v {
-				if err := scanType3(item, Reference{}, depth+1); err != nil {
+				if err := scanType3(item, Reference{}); err != nil {
 					return err
 				}
 			}
 		case *Stream:
-			return scanType3(v.Dictionary, Reference{}, depth+1)
+			return scanType3(v.Dictionary, Reference{})
 		case Dictionary:
+			if len(v) > 0 {
+				key := objectHashNode{ptr: dictPointer(v), kind: 2}
+				if _, seen := scanType3Active[key]; seen {
+					return nil
+				}
+				if scanType3Active == nil {
+					scanType3Active = make(map[objectHashNode]struct{}, 8)
+				}
+				scanType3Active[key] = struct{}{}
+				defer delete(scanType3Active, key)
+			}
 			subtype, err := resolveMeta(v["Subtype"])
 			if err != nil {
 				return err
 			}
 			if subtype == Name("Type3") && v["CharProcs"] != nil {
-				if err := scanType3Dict(v, objRef, nil, 0); err != nil {
+				if err := scanType3Dict(v, objRef, nil); err != nil {
 					return err
 				}
 			}
 			for _, item := range v {
-				if err := scanType3(item, Reference{}, depth+1); err != nil {
+				if err := scanType3(item, Reference{}); err != nil {
 					return err
 				}
 			}
@@ -1945,13 +2012,13 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 		if err := r.WalkPages(ctx, func(_ int, page *Page) error {
 			defer cleanup()
 			var content bytes.Buffer
-			if _, err := page.WriteContent(ctx, &optimizationBuffer{buffer: &content, limit: optimizationBufferLimit}); err != nil {
+			if _, err := page.WriteContent(ctx, &content); err != nil {
 				return err
 			}
-			if err := scan(content.Bytes(), page.Resources, 0, fontState{unknown: true}); err != nil {
+			if err := scan(content.Bytes(), page.Resources, fontState{unknown: true}); err != nil {
 				return err
 			}
-			if err := scanResourcesType3(page.Resources, 0); err != nil {
+			if err := scanResourcesType3(page.Resources); err != nil {
 				return err
 			}
 			if page.Dictionary["Annots"] != nil {
@@ -2074,20 +2141,20 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 								}
 							}
 						}
-						content, err := r.optimizationContentData(ctx, stream, optimizationBufferLimit)
+						content, err := r.optimizationContentData(ctx, stream)
 						if err != nil {
 							return err
 						}
-						if err := scan(content, resDict, 0, fontState{unknown: true}); err != nil {
+						if err := scan(content, resDict, fontState{unknown: true}); err != nil {
 							return err
 						}
-						if err := scanResourcesType3(resDict, 0); err != nil {
+						if err := scanResourcesType3(resDict); err != nil {
 							return err
 						}
 					}
 				}
 			}
-			if err := scanType3(value, ref, 0); err != nil {
+			if err := scanType3(value, ref); err != nil {
 				return err
 			}
 		}
@@ -2110,17 +2177,14 @@ func (r *Reader) collectIdentityFontGlyphs(ctx context.Context, metadata map[Ref
 	return ctx.Err()
 }
 
-// optimizationContentData 有界解码内容流并检查取消，拒绝外部流或超限膨胀
-// 入参: ctx 取消上下文, stream 内容流, limit 解码上限
-// 返回: []byte 解码数据, error 解码、超限或取消错误
-func (r *Reader) optimizationContentData(ctx context.Context, stream *Stream, limit int) ([]byte, error) {
+// optimizationContentData 解码内容流并检查取消，拒绝外部流
+// 入参: ctx 取消上下文, stream 内容流
+// 返回: []byte 解码数据, error 解码或取消错误
+func (r *Reader) optimizationContentData(ctx context.Context, stream *Stream) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if maxBytes, _ := effectiveStreamLimits(r, stream); maxBytes > 0 && int64(limit) > maxBytes {
-		limit = int(maxBytes)
-	}
-	if stream.Dictionary["F"] != nil || len(stream.Data) > limit {
+	if stream.Dictionary["F"] != nil {
 		return nil, io.ErrShortBuffer
 	}
 	filters, params, err := stream.filterChain(r)
@@ -2146,13 +2210,10 @@ func (r *Reader) optimizationContentData(ctx context.Context, stream *Stream, li
 				releaseBytesReader(br)
 				return nil, err
 			}
-			data, err = readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1), estimateFlateCapacity(len(data), int64(limit)))
+			data, err = readAllEstimated(&contextInput{ctx: ctx, reader: input}, estimateFlateCapacity(len(data)))
 			closeErr := input.Close()
 			releaseZlibReader(input)
 			releaseBytesReader(br)
-			if len(data) > limit {
-				return nil, io.ErrShortBuffer
-			}
 			if err == nil {
 				err = closeErr
 			}
@@ -2168,7 +2229,7 @@ func (r *Reader) optimizationContentData(ctx context.Context, stream *Stream, li
 			if err != nil {
 				return nil, err
 			}
-			data, _, err = decodeLZWBytesLimitContext(ctx, data, early, int64(limit))
+			data, _, err = decodeLZWBytesContext(ctx, data, early)
 			if err != nil {
 				return nil, err
 			}
@@ -2177,46 +2238,31 @@ func (r *Reader) optimizationContentData(ctx context.Context, stream *Stream, li
 				return nil, err
 			}
 		case "ASCIIHexDecode":
-			data, err = decodeASCIIHexLimitContext(ctx, data, nil, int64(limit))
+			data, err = decodeASCIIHexContext(ctx, data, nil)
 			if err != nil {
-				if errors.Is(err, ErrStreamLimitExceeded) {
-					return nil, io.ErrShortBuffer
-				}
 				return nil, err
 			}
 		case "ASCII85Decode":
-			data, err = decodeASCII85LimitContext(ctx, data, nil, int64(limit))
+			data, err = decodeASCII85Context(ctx, data, nil)
 			if err != nil {
-				if errors.Is(err, ErrStreamLimitExceeded) {
-					return nil, io.ErrShortBuffer
-				}
 				return nil, err
 			}
 		case "RunLengthDecode":
-			data, err = decodeRunLengthLimit(ctx, data, nil, int64(limit))
+			data, err = decodeRunLength(ctx, data, nil)
 			if err != nil {
-				if errors.Is(err, ErrStreamLimitExceeded) {
-					return nil, io.ErrShortBuffer
-				}
 				return nil, err
 			}
 		default:
 			return nil, &UnsupportedError{Feature: "stream filter " + string(name)}
 		}
-		if len(data) > limit {
-			return nil, io.ErrShortBuffer
-		}
 	}
 	return data, ctx.Err()
 }
 
-// optimizationFontData 有界解码字体相关流，不展开未知或多重过滤器
-// 入参: ctx 取消上下文, stream 字体或映射流, limit 解码上限
-// 返回: []byte 解码数据, error 解码或容量错误
-func (r *Reader) optimizationFontData(ctx context.Context, stream *Stream, limit int) ([]byte, error) {
-	if maxBytes, _ := effectiveStreamLimits(r, stream); maxBytes > 0 && int64(limit) > maxBytes {
-		limit = int(maxBytes)
-	}
+// optimizationFontData 解码字体相关流，不展开未知或多重过滤器
+// 入参: ctx 取消上下文, stream 字体或映射流
+// 返回: []byte 解码数据, error 解码错误
+func (r *Reader) optimizationFontData(ctx context.Context, stream *Stream) ([]byte, error) {
 	filters, params, err := stream.filterChain(r)
 	if err != nil {
 		return nil, err
@@ -2232,24 +2278,18 @@ func (r *Reader) optimizationFontData(ctx context.Context, stream *Stream, limit
 			releaseBytesReader(br)
 			return nil, err
 		}
-		data, err = readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: input}, int64(limit)+1), estimateFlateCapacity(len(data), int64(limit)))
+		data, err = readAllEstimated(&contextInput{ctx: ctx, reader: input}, estimateFlateCapacity(len(data)))
 		input.Close()
 		releaseZlibReader(input)
 		releaseBytesReader(br)
 		if err != nil {
 			return nil, err
 		}
-		if len(data) > limit {
-			return nil, io.ErrShortBuffer
-		}
 		parameters, _ := params[0].(Dictionary)
 		data, err = restorePredictorContext(ctx, data, parameters)
 		if err != nil {
 			return nil, err
 		}
-	}
-	if len(data) > limit {
-		return nil, io.ErrShortBuffer
 	}
 	return data, ctx.Err()
 }
@@ -2258,7 +2298,7 @@ func (r *Reader) optimizationFontData(ctx context.Context, stream *Stream, limit
 // 入参: ctx 取消上下文, stream 字体流, glyphs 可寻址字形
 // 返回: *Stream 更小的字体流, error 取消错误
 func (r *Reader) optimizeFontStream(ctx context.Context, stream *Stream, glyphs []uint16) (*Stream, error) {
-	data, err := r.optimizationFontData(ctx, stream, optimizationBufferLimit)
+	data, err := r.optimizationFontData(ctx, stream)
 	if err != nil {
 		return stream, ctx.Err()
 	}

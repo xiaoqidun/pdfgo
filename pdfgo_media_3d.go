@@ -202,22 +202,6 @@ func threeDArtworkMD5(ctx context.Context, data []byte) ([16]byte, error) {
 	return result, ctx.Err()
 }
 
-// threeDMeasurementTextBytes 计算三维测量对象中全部已解码文本字段的总字节数
-// 入参: m 三维测量参数
-// 返回: int64 文本总字节数
-func threeDMeasurementTextBytes(m ThreeDMeasurement) int64 {
-	total := int64(len(m.Name)) + int64(len(m.UserText))
-	for _, part := range m.Parts {
-		if part != nil {
-			total += int64(len(*part))
-		}
-	}
-	if m.Units != nil {
-		total += int64(len(*m.Units))
-	}
-	return total
-}
-
 // cloneThreeDMeasurement 复制三维测量对象中的指针字段并共享不可变字符串和源字典
 // 入参: m 源三维测量参数
 // 返回: ThreeDMeasurement 克隆后的三维测量参数
@@ -293,14 +277,14 @@ func threeDBinding(binding Name, box Rectangle) (float64, error) {
 
 // ReadThreeDPresentation 按PDF标准表304及表308读取生效的视图内容，不执行脚本
 // 入参: object 视图字典或引用
-// 返回: ThreeDPresentation 呈现参数, error 类型、引用或超限错误
+// 返回: ThreeDPresentation 呈现参数, error 类型或引用错误
 func (r *Reader) ReadThreeDPresentation(object Object) (ThreeDPresentation, error) {
 	return r.readThreeDPresentation(context.Background(), object)
 }
 
 // readThreeDPresentation 按取消上下文与PDF标准表304及表308读取生效的视图内容，不执行脚本
 // 入参: ctx 取消上下文, object 视图字典或引用
-// 返回: ThreeDPresentation 呈现参数, error 类型、引用、超限或取消错误
+// 返回: ThreeDPresentation 呈现参数, error 类型、引用或取消错误
 func (r *Reader) readThreeDPresentation(ctx context.Context, object Object) (ThreeDPresentation, error) {
 	result := ThreeDPresentation{}
 	if err := ctx.Err(); err != nil {
@@ -346,7 +330,7 @@ func (r *Reader) readThreeDPresentation(ctx context.Context, object Object) (Thr
 		return result, err
 	}
 	if len(nodes) != 0 {
-		budget := newTextStringBudget(r)
+		budget := newTextStringBudget()
 		var nodeCache map[Reference]ThreeDNode
 		result.Nodes = make([]ThreeDNode, len(nodes))
 		for i, node := range nodes {
@@ -355,9 +339,6 @@ func (r *Reader) readThreeDPresentation(ctx context.Context, object Object) (Thr
 			}
 			if nodeRefs[i] != (Reference{}) {
 				if cached, ok := nodeCache[nodeRefs[i]]; ok {
-					if err := budget.consume(int64(len(cached.Name)), "3D node"); err != nil {
-						return result, err
-					}
 					result.Nodes[i] = cloneThreeDNode(cached)
 					continue
 				}
@@ -468,14 +449,14 @@ func (r *Reader) ReadThreeDLighting(object Object) (ThreeDLighting, error) {
 
 // ReadThreeDCamera 按PDF标准表304解析相机来源，仅读取该来源生效的参数
 // 入参: object 视图字典或引用
-// 返回: ThreeDCamera 相机参数, error 类型、数值、路径、超限或引用错误
+// 返回: ThreeDCamera 相机参数, error 类型、数值、路径或引用错误
 func (r *Reader) ReadThreeDCamera(object Object) (ThreeDCamera, error) {
 	return r.readThreeDCamera(context.Background(), object)
 }
 
 // readThreeDCamera 按取消上下文与PDF标准表304解析相机来源，仅读取该来源生效的参数
 // 入参: ctx 取消上下文, object 视图字典或引用
-// 返回: ThreeDCamera 相机参数, error 类型、数值、路径、超限、引用或取消错误
+// 返回: ThreeDCamera 相机参数, error 类型、数值、路径、引用或取消错误
 func (r *Reader) readThreeDCamera(ctx context.Context, object Object) (ThreeDCamera, error) {
 	result := ThreeDCamera{}
 	if err := ctx.Err(); err != nil {
@@ -516,7 +497,7 @@ func (r *Reader) readThreeDCamera(ctx context.Context, object Object) (ThreeDCam
 		if !ok || len(path) == 0 {
 			return result, fmt.Errorf("invalid 3D camera path")
 		}
-		budget := newTextStringBudget(r)
+		budget := newTextStringBudget()
 		result.Path = make([]string, len(path))
 		for i, item := range path {
 			if err := ctx.Err(); err != nil {
@@ -530,7 +511,7 @@ func (r *Reader) readThreeDCamera(ctx context.Context, object Object) (ThreeDCam
 			if !ok {
 				return result, fmt.Errorf("invalid 3D camera path component")
 			}
-			result.Path[i], err = budget.decodeString(ref, text, "3D camera path")
+			result.Path[i], err = budget.decodeString(ref, text)
 			if err != nil {
 				return result, err
 			}
@@ -927,7 +908,7 @@ func (m ThreeDMarkup) MatchesViewReference(ref Reference) bool {
 // ReadThreeDMarkups 批量解析同页批注关联，按输入顺序返回，未关联项为空
 // 没有三维批注时返回空列表；名称引用仅在传入的同页注解中查找
 // 入参: ctx 取消上下文, annotations 同页注解
-// 返回: []*ThreeDMarkup 批注关联, error 类型、引用、超限或取消错误
+// 返回: []*ThreeDMarkup 批注关联, error 类型、引用或取消错误
 func (r *Reader) ReadThreeDMarkups(ctx context.Context, annotations []Annotation) ([]*ThreeDMarkup, error) {
 	if ctx == nil || r == nil {
 		return nil, fmt.Errorf("invalid 3D markup reader or context")
@@ -940,7 +921,7 @@ func (r *Reader) ReadThreeDMarkups(ctx context.Context, annotations []Annotation
 	}
 	var result []*ThreeDMarkup
 	var names map[string][]Annotation
-	budget := newTextStringBudget(r)
+	budget := newTextStringBudget()
 	for index, annotation := range annotations {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -991,7 +972,7 @@ func (r *Reader) ReadThreeDMarkups(ctx context.Context, annotations []Annotation
 		var host Annotation
 		switch value := value.(type) {
 		case String:
-			name, err := budget.decodeString(hostRef, value, "3D markup")
+			name, err := budget.decodeString(hostRef, value)
 			if err != nil {
 				return nil, err
 			}
@@ -1044,8 +1025,8 @@ func (r *Reader) ReadThreeDMarkups(ctx context.Context, annotations []Annotation
 }
 
 // threeDAnnotationNames 为同页三维注解建立名称索引，保留重名供调用方检查
-// 入参: ctx 取消上下文, annotations 同页注解, budget 文本解码预算
-// 返回: map[string][]Annotation 名称索引, error 文字、引用、超限或取消错误
+// 入参: ctx 取消上下文, annotations 同页注解, budget 文本解码去重缓存
+// 返回: map[string][]Annotation 名称索引, error 文字、引用或取消错误
 func (r *Reader) threeDAnnotationNames(ctx context.Context, annotations []Annotation, budget *textStringBudget) (map[string][]Annotation, error) {
 	names := make(map[string][]Annotation)
 	for _, annotation := range annotations {
@@ -1066,7 +1047,7 @@ func (r *Reader) threeDAnnotationNames(ctx context.Context, annotations []Annota
 		if !ok {
 			return nil, fmt.Errorf("invalid 3D annotation name")
 		}
-		name, err := budget.decodeString(ref, text, "3D markup")
+		name, err := budget.decodeString(ref, text)
 		if err != nil {
 			return nil, err
 		}
@@ -1077,7 +1058,7 @@ func (r *Reader) threeDAnnotationNames(ctx context.Context, annotations []Annota
 
 // ReadThreeDMeasurements 读取视图的MA数组，取消或解析失败时不返回部分结果
 // 入参: ctx 取消上下文, object 测量数组或引用，可为空
-// 返回: []ThreeDMeasurement 测量数据, error 类型、参数、超限、关闭或取消错误
+// 返回: []ThreeDMeasurement 测量数据, error 类型、参数、关闭或取消错误
 func (r *Reader) ReadThreeDMeasurements(ctx context.Context, object Object) ([]ThreeDMeasurement, error) {
 	if ctx == nil || r == nil {
 		return nil, fmt.Errorf("invalid 3D measurement reader or context")
@@ -1096,7 +1077,7 @@ func (r *Reader) ReadThreeDMeasurements(ctx context.Context, object Object) ([]T
 	if !ok {
 		return nil, fmt.Errorf("invalid 3D measurement array")
 	}
-	budget := newTextStringBudget(r)
+	budget := newTextStringBudget()
 	var cache map[Reference]ThreeDMeasurement
 	var result []ThreeDMeasurement
 	for _, item := range array {
@@ -1109,9 +1090,6 @@ func (r *Reader) ReadThreeDMeasurements(ctx context.Context, object Object) ([]T
 		}
 		if ref != (Reference{}) {
 			if cached, ok := cache[ref]; ok {
-				if err := budget.consume(threeDMeasurementTextBytes(cached), "3D measurement"); err != nil {
-					return nil, err
-				}
 				result = append(result, cloneThreeDMeasurement(cached))
 				continue
 			}
@@ -1136,7 +1114,7 @@ func (r *Reader) ReadThreeDMeasurements(ctx context.Context, object Object) ([]T
 
 // ReadThreeDMeasurement 按PDF标准表326至331解析五类三维测量和批注
 // 入参: object 测量字典或引用
-// 返回: ThreeDMeasurement 测量参数, error 类型、参数、超限或引用错误
+// 返回: ThreeDMeasurement 测量参数, error 类型、参数或引用错误
 func (r *Reader) ReadThreeDMeasurement(object Object) (ThreeDMeasurement, error) {
 	result := ThreeDMeasurement{TextSize: 12, Color: [3]float64{1, 1, 1}, Precision: 3, Degrees: true, ExtensionLength: 60, Radius: true}
 	if r == nil {
@@ -1145,13 +1123,13 @@ func (r *Reader) ReadThreeDMeasurement(object Object) (ThreeDMeasurement, error)
 	if r.isClosed() {
 		return result, os.ErrClosed
 	}
-	budget := newTextStringBudget(r)
+	budget := newTextStringBudget()
 	return r.readThreeDMeasurement(context.Background(), object, &budget)
 }
 
-// readThreeDMeasurement 在取消上下文和文本预算内按PDF标准表326至331解析五类三维测量和批注
-// 入参: ctx 取消上下文, object 测量字典或引用, budget 文本解码预算
-// 返回: ThreeDMeasurement 测量参数, error 类型、参数、超限、引用或取消错误
+// readThreeDMeasurement 在取消上下文内按PDF标准表326至331解析五类三维测量和批注，按间接引用去重文本
+// 入参: ctx 取消上下文, object 测量字典或引用, budget 文本解码去重缓存
+// 返回: ThreeDMeasurement 测量参数, error 类型、参数、引用或取消错误
 func (r *Reader) readThreeDMeasurement(ctx context.Context, object Object, budget *textStringBudget) (ThreeDMeasurement, error) {
 	result := ThreeDMeasurement{TextSize: 12, Color: [3]float64{1, 1, 1}, Precision: 3, Degrees: true, ExtensionLength: 60, Radius: true}
 	if err := ctx.Err(); err != nil {
@@ -1387,9 +1365,9 @@ func (r *Reader) threeDMeasureVector(object Object, required bool) (*[3]float64,
 	return result, nil
 }
 
-// threeDMeasureText 在文本预算内读取测量文本字符串并复用共享引用，保留缺省与显式空字符串的区别
-// 入参: ctx 取消上下文, object 文本或引用, required 是否必须提供, budget 文本解码预算
-// 返回: *string 文本, error 类型、编码、超限、引用或取消错误
+// threeDMeasureText 读取测量文本字符串并按间接引用去重，保留缺省与显式空字符串的区别
+// 入参: ctx 取消上下文, object 文本或引用, required 是否必须提供, budget 文本解码去重缓存
+// 返回: *string 文本, error 类型、编码、引用或取消错误
 func (r *Reader) threeDMeasureText(ctx context.Context, object Object, required bool, budget *textStringBudget) (*string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1402,7 +1380,7 @@ func (r *Reader) threeDMeasureText(ctx context.Context, object Object, required 
 	if !ok {
 		return nil, fmt.Errorf("invalid 3D measurement text")
 	}
-	text, err := budget.decodeString(ref, data, "3D measurement")
+	text, err := budget.decodeString(ref, data)
 	if err != nil {
 		return nil, err
 	}
@@ -1499,15 +1477,15 @@ func (r *Reader) ReadThreeDRenderMode(object Object) (*ThreeDRenderMode, error) 
 
 // ReadThreeDNode 按PDF标准表312读取三维节点，不修改原始字典
 // 入参: object 节点字典或引用
-// 返回: ThreeDNode 节点参数, error 类型、数值、超限或引用错误
+// 返回: ThreeDNode 节点参数, error 类型、数值或引用错误
 func (r *Reader) ReadThreeDNode(object Object) (ThreeDNode, error) {
-	budget := newTextStringBudget(r)
+	budget := newTextStringBudget()
 	return r.readThreeDNode(context.Background(), object, &budget)
 }
 
-// readThreeDNode 在取消上下文和文本预算内按PDF标准表312读取三维节点，不修改原始字典
-// 入参: ctx 取消上下文, object 节点字典或引用, budget 文本解码预算
-// 返回: ThreeDNode 节点参数, error 类型、数值、超限、引用或取消错误
+// readThreeDNode 在取消上下文内按PDF标准表312读取三维节点，不修改原始字典
+// 入参: ctx 取消上下文, object 节点字典或引用, budget 文本解码去重缓存
+// 返回: ThreeDNode 节点参数, error 类型、数值、引用或取消错误
 func (r *Reader) readThreeDNode(ctx context.Context, object Object, budget *textStringBudget) (ThreeDNode, error) {
 	result := ThreeDNode{}
 	if err := ctx.Err(); err != nil {
@@ -1530,7 +1508,7 @@ func (r *Reader) readThreeDNode(ctx context.Context, object Object, budget *text
 	if !ok {
 		return result, fmt.Errorf("invalid 3D node name")
 	}
-	result.Name, err = budget.decodeString(nameRef, name, "3D node")
+	result.Name, err = budget.decodeString(nameRef, name)
 	if err != nil {
 		return result, err
 	}

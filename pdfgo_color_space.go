@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"sync/atomic"
 )
@@ -1044,13 +1045,11 @@ func (r *Reader) readColorantSpaceContext(ctx context.Context, object Object, ef
 // 入参: ctx 取消上下文, object 颜色空间, effective 是否已按资源校验并替换, depth 索引嵌套深度
 // 返回: *ColorantSpace 色料定义，非色料空间为nil, error 定义或取消错误
 func (r *Reader) readColorantDefinition(ctx context.Context, object Object, effective bool, depth int) (*ColorantSpace, error) {
-	if err := ctx.Err(); err != nil {
+	ctx, state, err := consumeColorParseNode(ctx)
+	if err != nil {
 		return nil, err
 	}
-	if depth >= 64 {
-		return nil, fmt.Errorf("color space recursion limit exceeded")
-	}
-	object, err := r.resolveColorSpace(object)
+	object, err = r.resolveColorSpace(object)
 	if err != nil {
 		return nil, err
 	}
@@ -1059,6 +1058,15 @@ func (r *Reader) readColorantDefinition(ctx context.Context, object Object, effe
 		return nil, nil
 	}
 	if array[0] == Name("Indexed") && len(array) == 4 {
+		ptr := reflect.ValueOf(array).Pointer()
+		if state.activeArrays[ptr] {
+			return nil, fmt.Errorf("cyclic color space")
+		}
+		if state.activeArrays == nil {
+			state.activeArrays = make(map[uintptr]bool, 4)
+		}
+		state.activeArrays[ptr] = true
+		defer delete(state.activeArrays, ptr)
 		return r.readColorantDefinition(ctx, array[1], effective, depth+1)
 	}
 	if array[0] == Name("Separation") {
@@ -1512,15 +1520,22 @@ func (r *Reader) readDeviceNSpace(space Array, effective bool, depth int) (*devi
 // 入参: ctx 取消上下文, space 多色数组, effective 是否已按资源校验并替换, depth 嵌套深度
 // 返回: *deviceNSpace 专色变换, error 定义、函数、预算或取消错误
 func (r *Reader) readDeviceNSpaceContext(ctx context.Context, space Array, effective bool, depth int) (*deviceNSpace, error) {
-	if err := ctx.Err(); err != nil {
+	ctx, state, err := consumeColorParseNode(ctx)
+	if err != nil {
 		return nil, err
-	}
-	if depth >= 64 {
-		return nil, fmt.Errorf("color space recursion limit exceeded")
 	}
 	if len(space) != 4 && len(space) != 5 || space[0] != Name("DeviceN") {
 		return nil, fmt.Errorf("invalid DeviceN color space")
 	}
+	ptr := reflect.ValueOf(space).Pointer()
+	if state.activeArrays[ptr] {
+		return nil, fmt.Errorf("cyclic DeviceN color space")
+	}
+	if state.activeArrays == nil {
+		state.activeArrays = make(map[uintptr]bool, 4)
+	}
+	state.activeArrays[ptr] = true
+	defer delete(state.activeArrays, ptr)
 	ctx = withGradientParseBudget(ctx, r)
 	object, err := r.Resolve(space[1])
 	if err != nil {
@@ -1623,16 +1638,11 @@ func (r *Reader) readMultiDeviceN(ctx context.Context, space Array, effective bo
 		if err != nil {
 			return nil, err
 		}
-		if state.limit > 0 && int64(len(data)) > state.limit-state.bytes {
-			return nil, fmt.Errorf("%w: gradient function memory limit exceeded", ErrStreamLimitExceeded)
-		}
 		program, err := newCalculatorFunction(data, r.warning)
 		if err != nil {
 			return nil, err
 		}
-		if err := state.reserveBytes(max(int64(len(data)), calculatorProgramBytes(program))); err != nil {
-			return nil, err
-		}
+		state.addBytes(max(int64(len(data)), calculatorProgramBytes(program)))
 		cached = &cachedCalculator{input: input, output: output}
 		expressions, err := affineCalculator(data, len(names), alternate.components)
 		if err == nil && affineExpressionsFinite(expressions, input) {
@@ -2026,13 +2036,11 @@ func (r *Reader) colorSpaceNoneContext(ctx context.Context, object Object, effec
 // 入参: ctx 取消上下文, object 颜色空间, effective 是否已按资源校验并替换, depth 嵌套深度
 // 返回: bool 是否不产生输出, error 色料、变换、递归或取消错误
 func (r *Reader) colorSpaceNoneDepth(ctx context.Context, object Object, effective bool, depth int) (bool, error) {
-	if err := ctx.Err(); err != nil {
+	ctx, state, err := consumeColorParseNode(ctx)
+	if err != nil {
 		return false, err
 	}
-	if depth >= 64 {
-		return false, fmt.Errorf("color space recursion limit exceeded")
-	}
-	object, err := r.resolveColorSpace(object)
+	object, err = r.resolveColorSpace(object)
 	if err != nil {
 		return false, err
 	}
@@ -2041,6 +2049,15 @@ func (r *Reader) colorSpaceNoneDepth(ctx context.Context, object Object, effecti
 		return false, nil
 	}
 	if array[0] == Name("Indexed") && len(array) == 4 {
+		ptr := reflect.ValueOf(array).Pointer()
+		if state.activeArrays[ptr] {
+			return false, fmt.Errorf("cyclic color space")
+		}
+		if state.activeArrays == nil {
+			state.activeArrays = make(map[uintptr]bool, 4)
+		}
+		state.activeArrays[ptr] = true
+		defer delete(state.activeArrays, ptr)
 		object, err = r.resolveColorSpace(array[1])
 		if err != nil {
 			return false, err
@@ -2210,16 +2227,22 @@ func (r *Reader) readSeparationSpaceContext(ctx context.Context, space Array, ef
 // 入参: ctx 取消上下文, space 分色数组, effective 是否已按资源校验并替换, depth 嵌套深度
 // 返回: *separationSpace 分色变换, error 定义、函数、预算或取消错误
 func (r *Reader) compileSeparationSpace(ctx context.Context, space Array, effective bool, depth int) (*separationSpace, error) {
-	ctx, _, err := consumeColorParseNode(ctx)
+	ctx, state, err := consumeColorParseNode(ctx)
 	if err != nil {
 		return nil, err
-	}
-	if depth >= 64 {
-		return nil, fmt.Errorf("color space recursion limit exceeded")
 	}
 	if len(space) != 4 || space[0] != Name("Separation") {
 		return nil, fmt.Errorf("invalid Separation color space")
 	}
+	ptr := reflect.ValueOf(space).Pointer()
+	if state.activeArrays[ptr] {
+		return nil, fmt.Errorf("cyclic Separation color space")
+	}
+	if state.activeArrays == nil {
+		state.activeArrays = make(map[uintptr]bool, 4)
+	}
+	state.activeArrays[ptr] = true
+	defer delete(state.activeArrays, ptr)
 	colorant, err := r.Resolve(space[1])
 	if err != nil {
 		return nil, err
@@ -2577,9 +2600,6 @@ func (s *separationSpace) values(tint float64) ([4]float64, error) {
 func (r *Reader) readTintAlternateContext(ctx context.Context, object Object, effective bool, depth int) (*tintAlternate, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	if depth >= 64 {
-		return nil, fmt.Errorf("color space recursion limit exceeded")
 	}
 	object, err := r.resolveColorSpace(object)
 	if err != nil {

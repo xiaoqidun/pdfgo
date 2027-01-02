@@ -24,6 +24,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -80,22 +81,34 @@ type PageLabelRange struct {
 	First  int64
 }
 
+// objectCyclePair 标识成对比较中正在访问的复合对象指针，用于检测循环结构
+type objectCyclePair struct {
+	a, b uintptr
+	kind uint8
+	alen int
+	blen int
+}
+
+// objectHashNode 标识摘要遍历中正在访问的复合对象指针，用于检测循环结构
+type objectHashNode struct {
+	ptr  uintptr
+	kind uint8
+	n    int
+}
+
 // EqualObject 按PDF值语义深度比较两个对象，流对象仅比较引用、字典与字节内容而不访问内部阅读器状态
 // 入参: a 左侧对象, b 右侧对象
 // 返回: bool 是否值等价
 func EqualObject(a, b Object) bool {
-	return equalObject(a, b, 0)
+	return equalObject(a, b, nil)
 }
 
-// equalObject 递归比较PDF对象值，限制嵌套深度以防循环结构栈溢出
-// 入参: a 左侧对象, b 右侧对象, depth 当前递归深度
+// equalObject 递归比较PDF对象值，通过活动集合检测内存环防止栈溢出
+// 入参: a 左侧对象, b 右侧对象, active 活动对比集合
 // 返回: bool 是否值等价
-func equalObject(a, b Object, depth int) bool {
+func equalObject(a, b Object, active map[objectCyclePair]struct{}) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
-	}
-	if depth > 64 {
-		return false
 	}
 	switch x := a.(type) {
 	case Boolean:
@@ -121,8 +134,19 @@ func equalObject(a, b Object, depth int) bool {
 		if !ok || len(x) != len(y) {
 			return false
 		}
+		if len(x) > 0 {
+			key := objectCyclePair{a: reflect.ValueOf(x).Pointer(), b: reflect.ValueOf(y).Pointer(), kind: 1, alen: len(x), blen: len(y)}
+			if _, seen := active[key]; seen {
+				return false
+			}
+			if active == nil {
+				active = make(map[objectCyclePair]struct{}, 8)
+			}
+			active[key] = struct{}{}
+			defer delete(active, key)
+		}
 		for i := range x {
-			if !equalObject(x[i], y[i], depth+1) {
+			if !equalObject(x[i], y[i], active) {
 				return false
 			}
 		}
@@ -132,9 +156,20 @@ func equalObject(a, b Object, depth int) bool {
 		if !ok || len(x) != len(y) {
 			return false
 		}
+		if len(x) > 0 {
+			key := objectCyclePair{a: dictPointer(x), b: dictPointer(y), kind: 2}
+			if _, seen := active[key]; seen {
+				return false
+			}
+			if active == nil {
+				active = make(map[objectCyclePair]struct{}, 8)
+			}
+			active[key] = struct{}{}
+			defer delete(active, key)
+		}
 		for k, xv := range x {
 			yv, exists := y[k]
-			if !exists || !equalObject(xv, yv, depth+1) {
+			if !exists || !equalObject(xv, yv, active) {
 				return false
 			}
 		}
@@ -150,29 +185,26 @@ func equalObject(a, b Object, depth int) bool {
 		if x == nil || y == nil {
 			return false
 		}
-		return x.Reference == y.Reference && bytes.Equal(x.Data, y.Data) && equalObject(x.Dictionary, y.Dictionary, depth+1)
+		return x.Reference == y.Reference && bytes.Equal(x.Data, y.Data) && equalObject(x.Dictionary, y.Dictionary, active)
 	default:
 		return false
 	}
 }
 
-// HashObject 按PDF值语义将对象写入哈希器，最大递归深度64，流仅写引用、字典与字节内容，返回false时可能已写入部分字节
+// HashObject 按PDF值语义将对象写入哈希器，流仅写引用、字典与字节内容，遇到循环结构返回false
 // 入参: h 目标哈希器, value 待摘要对象
 // 返回: bool 是否完成确定性摘要
 func HashObject(h hash.Hash, value Object) bool {
 	if h == nil {
 		return false
 	}
-	return hashObject(h, value, 0)
+	return hashObject(h, value, nil)
 }
 
-// hashObject 递归按规范顺序写入对象内容，限制嵌套深度防止循环结构溢出
-// 入参: h 目标哈希器, value 待摘要对象, depth 当前递归深度
+// hashObject 递归按规范顺序写入对象内容，通过活动集合检测循环结构防止溢出
+// 入参: h 目标哈希器, value 待摘要对象, active 活动对象集合
 // 返回: bool 是否完成确定性摘要
-func hashObject(h hash.Hash, value Object, depth int) bool {
-	if depth > 64 {
-		return false
-	}
+func hashObject(h hash.Hash, value Object, active map[objectHashNode]struct{}) bool {
 	var buf [8]byte
 	writeU64 := func(v uint64) {
 		binary.LittleEndian.PutUint64(buf[:], v)
@@ -222,21 +254,43 @@ func hashObject(h hash.Hash, value Object, depth int) bool {
 		writeU64(uint64(v.Generation))
 		return true
 	case Array:
+		if len(v) > 0 {
+			key := objectHashNode{ptr: reflect.ValueOf(v).Pointer(), kind: 1, n: len(v)}
+			if _, seen := active[key]; seen {
+				return false
+			}
+			if active == nil {
+				active = make(map[objectHashNode]struct{}, 8)
+			}
+			active[key] = struct{}{}
+			defer delete(active, key)
+		}
 		h.Write([]byte{'A'})
 		writeU64(uint64(len(v)))
 		for _, item := range v {
-			if !hashObject(h, item, depth+1) {
+			if !hashObject(h, item, active) {
 				return false
 			}
 		}
 		return true
 	case Dictionary:
+		if len(v) > 0 {
+			key := objectHashNode{ptr: dictPointer(v), kind: 2}
+			if _, seen := active[key]; seen {
+				return false
+			}
+			if active == nil {
+				active = make(map[objectHashNode]struct{}, 8)
+			}
+			active[key] = struct{}{}
+			defer delete(active, key)
+		}
 		h.Write([]byte{'D'})
 		writeU64(uint64(len(v)))
 		for _, key := range slices.Sorted(maps.Keys(v)) {
 			writeU64(uint64(len(key)))
 			h.Write([]byte(key))
-			if !hashObject(h, v[key], depth+1) {
+			if !hashObject(h, v[key], active) {
 				return false
 			}
 		}
@@ -251,7 +305,7 @@ func hashObject(h hash.Hash, value Object, depth int) bool {
 		writeU64(uint64(v.Reference.Generation))
 		writeU64(uint64(len(v.Data)))
 		h.Write(v.Data)
-		return hashObject(h, v.Dictionary, depth+1)
+		return hashObject(h, v.Dictionary, active)
 	default:
 		return false
 	}
@@ -357,7 +411,7 @@ func (r *Reader) ReadReferenceXObject(object Object) (ReferenceXObject, error) {
 
 // WalkPageLabelRanges 按起始页面索引访问页标签定义，不生成整本标签
 // 入参: ctx 取消上下文, visit 区间访问函数
-// 返回: error 数字树、标签定义、超限或访问错误
+// 返回: error 数字树、标签定义或访问错误
 func (r *Reader) WalkPageLabelRanges(ctx context.Context, visit func(PageLabelRange) error) error {
 	if r == nil || ctx == nil {
 		return fmt.Errorf("invalid page label context")
@@ -380,7 +434,7 @@ func (r *Reader) WalkPageLabelRanges(ctx context.Context, visit func(PageLabelRa
 		return err
 	}
 	first := true
-	budget := newTextStringBudget(r)
+	budget := newTextStringBudget()
 	err = r.WalkNumberTree(ctx, root, func(index int64, object Object) error {
 		if index < 0 || first && index != 0 {
 			return fmt.Errorf("invalid page label range start")
@@ -421,7 +475,7 @@ func (r *Reader) WalkPageLabelRanges(ctx context.Context, visit func(PageLabelRa
 			if !ok {
 				return fmt.Errorf("invalid page label prefix")
 			}
-			result.Prefix, err = budget.decodeString(prefixRef, prefix, "page label")
+			result.Prefix, err = budget.decodeString(prefixRef, prefix)
 			if err != nil {
 				return err
 			}

@@ -73,11 +73,13 @@ type RenditionAction struct {
 
 // renditionOutput 保存呈现、片段及文件的写出状态，复用共享资源
 type renditionOutput struct {
-	reader     *Reader
-	copy       rewriteObjectCopy
-	renditions map[*Rendition]Reference
-	clips      map[*MediaClip]Reference
-	files      map[*FileSpecification]Reference
+	reader           *Reader
+	copy             rewriteObjectCopy
+	renditions       map[*Rendition]Reference
+	clips            map[*MediaClip]Reference
+	files            map[*FileSpecification]Reference
+	activeRenditions map[*Rendition]bool
+	activeClips      map[*MediaClip]bool
 }
 
 // ScreenAnnotation 描述媒体播放区域及点击动作，Rect使用默认用户空间，Title使用UTF-8文字
@@ -255,7 +257,7 @@ func rewriteSound(ctx context.Context, r *Reader, sound Sound, result map[Refere
 	}
 	copier := rewriteObjectCopy{ctx: ctx, source: source, objects: result, number: number, copied: make(map[rewriteObjectIdentity]Reference)}
 	copier.copied[rewriteObjectIdentity{kind: 's', pointer: reflect.ValueOf(sound.Stream).Pointer()}] = ref
-	return copier.copyStream(&stream, 0)
+	return copier.copyStream(&stream)
 }
 
 // rewriteExternalGoTo 生成跨文件跳转动作，不读取或执行目标文件
@@ -287,7 +289,7 @@ func (r *Reader) rewriteExternalGoTo(ctx context.Context, action ExternalGoToAct
 		dict["NewWindow"] = Boolean(*action.NewWindow)
 	}
 	parent := dict
-	budget := newTextStringBudget(r)
+	budget := newTextStringBudget()
 	for _, target := range action.Target {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -598,7 +600,7 @@ func (r *Reader) movieActions(ctx context.Context, options RewriteOptions, added
 	}
 	var err error
 	if len(refs) != 0 || len(titles) != 0 {
-		budget := newTextStringBudget(r)
+		budget := newTextStringBudget()
 		seenTitles := make(map[Reference]bool)
 		err = r.WalkPages(ctx, func(_ int, page *Page) error {
 			value, err := r.Resolve(page.Dictionary["Annots"])
@@ -650,7 +652,7 @@ func (r *Reader) movieActions(ctx context.Context, options RewriteOptions, added
 					return err
 				}
 				if text, ok := value.(String); ok {
-					title, err := budget.decodeString(titleRef, text, "movie")
+					title, err := budget.decodeString(titleRef, text)
 					if err != nil {
 						return err
 					}
@@ -880,7 +882,7 @@ func (r *Reader) rewriteMovie(ctx context.Context, movie Movie, result map[Refer
 			return Reference{}, err
 		}
 		copier := rewriteObjectCopy{ctx: ctx, source: source, objects: result, number: number, copied: make(map[rewriteObjectIdentity]Reference)}
-		value, err := copier.copy(poster, 0)
+		value, err := copier.copy(poster)
 		if err != nil {
 			return Reference{}, err
 		}
@@ -1292,9 +1294,13 @@ func (r *Reader) renditionActions(ctx context.Context, options RewriteOptions, a
 		return nil, err
 	}
 	output := renditionOutput{
-		reader:     r,
-		copy:       rewriteObjectCopy{ctx: ctx, source: r, objects: result, number: &number, copied: make(map[rewriteObjectIdentity]Reference)},
-		renditions: make(map[*Rendition]Reference), clips: make(map[*MediaClip]Reference), files: make(map[*FileSpecification]Reference),
+		reader:           r,
+		copy:             rewriteObjectCopy{ctx: ctx, source: r, objects: result, number: &number, copied: make(map[rewriteObjectIdentity]Reference)},
+		renditions:       make(map[*Rendition]Reference),
+		clips:            make(map[*MediaClip]Reference),
+		files:            make(map[*FileSpecification]Reference),
+		activeRenditions: make(map[*Rendition]bool),
+		activeClips:      make(map[*MediaClip]bool),
 	}
 	for actions := range options.actionSequences() {
 		for _, action := range actions {
@@ -1308,7 +1314,7 @@ func (r *Reader) renditionActions(ctx context.Context, options RewriteOptions, a
 			}
 			dict := Dictionary{"S": Name("Rendition"), "OP": Integer(value.Operation), "AN": target}
 			if value.Rendition != nil {
-				ref, err := output.rendition(value.Rendition, 0)
+				ref, err := output.rendition(value.Rendition)
 				if err != nil {
 					return nil, err
 				}
@@ -1322,7 +1328,7 @@ func (r *Reader) renditionActions(ctx context.Context, options RewriteOptions, a
 	renditionRefs := slices.Collect(maps.Values(output.renditions))
 	slices.SortFunc(renditionRefs, compareReference)
 	for _, ref := range renditionRefs {
-		if _, err := validation.readRendition(ctx, ref, 0); err != nil {
+		if _, err := validation.readRendition(ctx, ref); err != nil {
 			return nil, err
 		}
 	}
@@ -1330,18 +1336,20 @@ func (r *Reader) renditionActions(ctx context.Context, options RewriteOptions, a
 }
 
 // rendition 写出媒体呈现或有序选择器，保持候选顺序和约束
-// 入参: media 呈现数据, depth 嵌套深度
+// 入参: media 呈现数据
 // 返回: Reference 呈现引用, error 类型、循环或资源错误
-func (w *renditionOutput) rendition(media *Rendition, depth int) (Reference, error) {
+func (w *renditionOutput) rendition(media *Rendition) (Reference, error) {
 	if err := w.copy.ctx.Err(); err != nil {
 		return Reference{}, err
 	}
-	if media == nil || depth >= 32 {
+	if media == nil || w.activeRenditions[media] {
 		return Reference{}, fmt.Errorf("missing or recursively nested rendition")
 	}
 	if ref, ok := w.renditions[media]; ok {
 		return ref, nil
 	}
+	w.activeRenditions[media] = true
+	defer delete(w.activeRenditions, media)
 	dict, err := w.header("Rendition", media.Subtype, media.Name, map[Name]Dictionary{"MH": media.MustHonor, "BE": media.BestEffort})
 	if err != nil {
 		return Reference{}, err
@@ -1352,7 +1360,7 @@ func (w *renditionOutput) rendition(media *Rendition, depth int) (Reference, err
 			return Reference{}, fmt.Errorf("media rendition has selector alternatives")
 		}
 		if media.Clip != nil {
-			dict["C"], err = w.clip(media.Clip, 0)
+			dict["C"], err = w.clip(media.Clip)
 			if err != nil {
 				return Reference{}, err
 			}
@@ -1362,7 +1370,7 @@ func (w *renditionOutput) rendition(media *Rendition, depth int) (Reference, err
 			value Dictionary
 		}{{"P", media.Play}, {"SP", media.Screen}} {
 			if item.value != nil {
-				dict[item.key], err = w.copy.copy(item.value, 0)
+				dict[item.key], err = w.copy.copy(item.value)
 				if err != nil {
 					return Reference{}, err
 				}
@@ -1374,7 +1382,7 @@ func (w *renditionOutput) rendition(media *Rendition, depth int) (Reference, err
 		}
 		array := make(Array, 0, len(media.Alternatives))
 		for _, child := range media.Alternatives {
-			ref, err := w.rendition(child, depth+1)
+			ref, err := w.rendition(child)
 			if err != nil {
 				return Reference{}, err
 			}
@@ -1392,18 +1400,20 @@ func (w *renditionOutput) rendition(media *Rendition, depth int) (Reference, err
 }
 
 // clip 写出文件、表单或嵌套片段，不展开共享媒体数据
-// 入参: clip 片段数据, depth 嵌套深度
+// 入参: clip 片段数据
 // 返回: Reference 片段引用, error 类型、循环或资源错误
-func (w *renditionOutput) clip(clip *MediaClip, depth int) (Reference, error) {
+func (w *renditionOutput) clip(clip *MediaClip) (Reference, error) {
 	if err := w.copy.ctx.Err(); err != nil {
 		return Reference{}, err
 	}
-	if clip == nil || depth >= 32 {
+	if clip == nil || w.activeClips[clip] {
 		return Reference{}, fmt.Errorf("missing or recursively nested media clip")
 	}
 	if ref, ok := w.clips[clip]; ok {
 		return ref, nil
 	}
+	w.activeClips[clip] = true
+	defer delete(w.activeClips, clip)
 	dict, err := w.header("MediaClip", clip.Subtype, clip.Name, map[Name]Dictionary{"MH": clip.MustHonor, "BE": clip.BestEffort})
 	if err != nil {
 		return Reference{}, err
@@ -1413,7 +1423,7 @@ func (w *renditionOutput) clip(clip *MediaClip, depth int) (Reference, error) {
 		if clip.File != nil || clip.Form != nil || clip.ContentType != "" || clip.Permissions != nil || clip.Players != nil {
 			return Reference{}, fmt.Errorf("media clip section has data parameters")
 		}
-		dict["D"], err = w.clip(clip.Section, depth+1)
+		dict["D"], err = w.clip(clip.Section)
 		if err != nil {
 			return Reference{}, err
 		}
@@ -1441,7 +1451,7 @@ func (w *renditionOutput) clip(clip *MediaClip, depth int) (Reference, error) {
 			if err := w.reader.validateMediaForm(clip.Form); err != nil {
 				return Reference{}, err
 			}
-			dict["D"], err = w.copy.copy(clip.Form, 0)
+			dict["D"], err = w.copy.copy(clip.Form)
 			if err != nil {
 				return Reference{}, err
 			}
@@ -1451,7 +1461,7 @@ func (w *renditionOutput) clip(clip *MediaClip, depth int) (Reference, error) {
 			value Dictionary
 		}{{"P", clip.Permissions}, {"PL", clip.Players}} {
 			if item.value != nil {
-				dict[item.key], err = w.copy.copy(item.value, 0)
+				dict[item.key], err = w.copy.copy(item.value)
 				if err != nil {
 					return Reference{}, err
 				}
@@ -1481,7 +1491,7 @@ func (w *renditionOutput) header(kind, subtype Name, name string, parameters map
 	}
 	for _, key := range slices.Sorted(maps.Keys(parameters)) {
 		if value := parameters[key]; value != nil {
-			copy, err := w.copy.copy(value, 0)
+			copy, err := w.copy.copy(value)
 			if err != nil {
 				return nil, err
 			}
@@ -1559,7 +1569,7 @@ func (r *Reader) screenAnnotationReplacements(ctx context.Context, additions map
 			if err := r.validateMediaForm(appearance); err != nil {
 				return err
 			}
-			form, err := copier.copy(appearance, 0)
+			form, err := copier.copy(appearance)
 			if err != nil {
 				return err
 			}

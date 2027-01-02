@@ -70,13 +70,12 @@ var pdfCharTable = func() [256]uint8 {
 	return t
 }()
 
-// objectParser 维护解析位置、嵌套深度及试探读取或流式增量补给状态
+// objectParser 维护解析位置及试探读取或流式增量补给状态
 type objectParser struct {
 	data      []byte
 	pos       int
 	base      int64
 	discarded int64
-	depth     int
 	exhausted bool
 	final     bool
 	content   bool
@@ -86,6 +85,7 @@ type objectParser struct {
 	srcOff    int64
 	srcRem    int64
 	srcChunk  int
+	scratch   *[]byte
 	readErr   error
 	readOff   int64
 }
@@ -798,7 +798,17 @@ func (p *objectParser) refill() bool {
 	oldLen := len(p.data)
 	if cap(p.data)-oldLen < want {
 		nextCap := max(cap(p.data)*2, oldLen+want)
-		buf := make([]byte, oldLen, nextCap)
+		var buf []byte
+		if nextCap <= parseAtPoolMaxBytes && p.scratch != nil {
+			if cap(*p.scratch) >= nextCap {
+				buf = (*p.scratch)[:oldLen]
+			} else {
+				buf = make([]byte, oldLen, nextCap)
+				*p.scratch = buf
+			}
+		} else {
+			buf = make([]byte, oldLen, nextCap)
+		}
 		copy(buf, p.data)
 		p.data = buf
 	}
@@ -946,9 +956,6 @@ func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 	if p.atEOF() {
 		return nil, p.fail("unexpected end of object")
 	}
-	if p.depth >= 256 {
-		return nil, p.fail("object nesting limit exceeded")
-	}
 	switch p.data[p.pos] {
 	case '/':
 		return p.name(ctx)
@@ -956,14 +963,10 @@ func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 		return p.literalString(ctx)
 	case '<':
 		if p.ensure(2) && p.data[p.pos+1] == '<' {
-			p.depth++
-			dict, err := p.dictionary(ctx)
-			p.depth--
-			return dict, err
+			return p.dictionary(ctx)
 		}
 		return p.hexString(ctx)
 	case '[':
-		p.depth++
 		p.pos++
 		var stack [8]Object
 		n := 0
@@ -971,14 +974,12 @@ func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 		for steps := 0; ; steps++ {
 			if ctx != nil && steps&255 == 255 {
 				if err := ctx.Err(); err != nil {
-					p.depth--
 					return nil, err
 				}
 			}
 			p.skipSpace()
 			if p.atEOF() && p.final && p.warning != nil {
 				p.warning(Diagnostic{Offset: p.baseOffset(p.pos), Message: "array closed at source EOF; parsed elements retained"})
-				p.depth--
 				if values != nil {
 					return values, nil
 				}
@@ -991,7 +992,6 @@ func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 			}
 			if !p.atEOF() && p.data[p.pos] == ']' {
 				p.pos++
-				p.depth--
 				if values != nil {
 					return values, nil
 				}
@@ -1004,7 +1004,6 @@ func (p *objectParser) objectContext(ctx context.Context) (Object, error) {
 			}
 			value, err := p.objectContext(ctx)
 			if err != nil {
-				p.depth--
 				return nil, err
 			}
 			if values != nil {

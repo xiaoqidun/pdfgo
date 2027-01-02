@@ -160,7 +160,7 @@ func subsetCFFTable(data []byte, gids []uint16) ([]byte, []uint64, int, error) {
 			usedLocal:   usedLocal,
 			onSeacGID:   addGID,
 		}
-		if _, err := vm.exec(prog.charStrings[g], 0); err != nil || vm.usedRandom {
+		if _, err := vm.exec(prog.charStrings[g]); err != nil || vm.usedRandom {
 			markAll(usedGlobal)
 			markAll(usedLocal)
 		}

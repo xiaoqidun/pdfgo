@@ -22,12 +22,6 @@ import (
 	"reflect"
 )
 
-// maxStructureAttributes 限制单个结构元素属性展开的最大数量与迭代步数
-const maxStructureAttributes = 65536
-
-// maxOptionalContentSteps 限制单次可选内容可见性求值的最大步数
-const maxOptionalContentSteps = 65536
-
 // standardStructureRoles 保存PDF 1.7与PDF 2.0标准逻辑结构角色名称集合
 var standardStructureRoles = map[Name]bool{
 	"Document": true, "DocumentFragment": true, "Part": true, "Art": true, "Sect": true,
@@ -188,12 +182,11 @@ type optionalContentDictState struct {
 	on   bool
 }
 
-// optionalContentEvaluator 维护可选内容求值的缓存、环路与步数状态
+// optionalContentEvaluator 维护可选内容求值的缓存与环路状态
 type optionalContentEvaluator struct {
 	reader          *Reader
 	ctx             context.Context
 	config          Dictionary
-	steps           int
 	refMemo         map[Reference]bool
 	directMemo      map[optionalContentKey]optionalContentDirectEntry
 	active          map[optionalContentKey]bool
@@ -207,6 +200,60 @@ type optionalContentEvaluator struct {
 	dictStates      map[uintptr]optionalContentDictState
 }
 
+// parseArtifactNode 解析单个Artifact内容序列节点的属性字段
+// 入参: cur Artifact内容序列节点
+// 返回: ArtifactInfo 解析后的Artifact属性
+func parseArtifactNode(cur *ContentSequence) ArtifactInfo {
+	var info ArtifactInfo
+	props := cur.Properties
+	if props == nil {
+		return info
+	}
+	resolve := func(obj Object) Object {
+		if cur.Reader == nil || obj == nil {
+			return obj
+		}
+		v, err := cur.Reader.Resolve(obj)
+		if err != nil {
+			return nil
+		}
+		return v
+	}
+	if v, ok := resolve(props["Type"]).(Name); ok {
+		info.Type = v
+	}
+	if v, ok := resolve(props["Subtype"]).(Name); ok {
+		info.Subtype = v
+	}
+	if arr, ok := resolve(props["BBox"]).(Array); ok && len(arr) == 4 {
+		var nums [4]float64
+		valid := true
+		for idx, item := range arr {
+			n, ok := numberValue(resolve(item))
+			if !ok || math.IsNaN(n) || math.IsInf(n, 0) {
+				valid = false
+				break
+			}
+			nums[idx] = n
+		}
+		if valid {
+			rect := Rectangle{min(nums[0], nums[2]), min(nums[1], nums[3]), max(nums[0], nums[2]), max(nums[1], nums[3])}
+			info.BBox = &rect
+		}
+	}
+	switch att := resolve(props["Attached"]).(type) {
+	case Name:
+		info.Attached = []Name{att}
+	case Array:
+		for _, item := range att {
+			if name, ok := resolve(item).(Name); ok {
+				info.Attached = append(info.Attached, name)
+			}
+		}
+	}
+	return info
+}
+
 // ParseArtifact 从内容序列及外层祖先链解析Artifact标记及其Type、Subtype、BBox与Attached属性
 // 入参: seq 绘制图元所属的内容序列
 // 返回: ArtifactInfo 解析后的Artifact属性, bool 是否位于Artifact序列内
@@ -215,54 +262,7 @@ func ParseArtifact(seq *ContentSequence) (ArtifactInfo, bool) {
 		if cur.Tag != "Artifact" {
 			continue
 		}
-		var info ArtifactInfo
-		props := cur.Properties
-		if props == nil {
-			return info, true
-		}
-		resolve := func(obj Object) Object {
-			if cur.Reader == nil || obj == nil {
-				return obj
-			}
-			v, err := cur.Reader.Resolve(obj)
-			if err != nil {
-				return nil
-			}
-			return v
-		}
-		if v, ok := resolve(props["Type"]).(Name); ok {
-			info.Type = v
-		}
-		if v, ok := resolve(props["Subtype"]).(Name); ok {
-			info.Subtype = v
-		}
-		if arr, ok := resolve(props["BBox"]).(Array); ok && len(arr) == 4 {
-			var nums [4]float64
-			valid := true
-			for idx, item := range arr {
-				n, ok := numberValue(resolve(item))
-				if !ok || math.IsNaN(n) || math.IsInf(n, 0) {
-					valid = false
-					break
-				}
-				nums[idx] = n
-			}
-			if valid {
-				rect := Rectangle{min(nums[0], nums[2]), min(nums[1], nums[3]), max(nums[0], nums[2]), max(nums[1], nums[3])}
-				info.BBox = &rect
-			}
-		}
-		switch att := resolve(props["Attached"]).(type) {
-		case Name:
-			info.Attached = []Name{att}
-		case Array:
-			for _, item := range att {
-				if name, ok := resolve(item).(Name); ok {
-					info.Attached = append(info.Attached, name)
-				}
-			}
-		}
-		return info, true
+		return parseArtifactNode(cur), true
 	}
 	return ArtifactInfo{}, false
 }
@@ -582,14 +582,9 @@ func (r *Reader) StructureAttributes(ctx context.Context, item StructureItem) ([
 		return nil, fmt.Errorf("structure attributes require an element")
 	}
 	var result []StructureAttribute
-	steps := 0
 	appendAttribute := func(object Object, class *Name, revision int64) error {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		steps++
-		if steps > maxStructureAttributes {
-			return fmt.Errorf("%w: structure attribute limit exceeded", ErrStreamLimitExceeded)
 		}
 		value, err := r.Resolve(object)
 		if err != nil {
@@ -647,10 +642,6 @@ func (r *Reader) StructureAttributes(ctx context.Context, item StructureItem) ([
 			}
 			if objects, ok := value.(Array); ok {
 				if len(objects) == 0 {
-					steps++
-					if steps > maxStructureAttributes {
-						return fmt.Errorf("%w: structure attribute limit exceeded", ErrStreamLimitExceeded)
-					}
 					return nil
 				}
 				for _, object := range objects {
@@ -961,7 +952,7 @@ func (r *Reader) structureItem(object, value Object, parent, page Reference) (St
 // OptionalContentVisible 按文档默认配置判断可选内容的可见性，供固定版式输出使用
 // 不应用交互阅读器的Usage自动状态；交互状态可通过Visitor.OptionalContent提供
 // 入参: object OCG引用或OCMD字典
-// 返回: bool 是否可见, error 配置、表达式或超限错误
+// 返回: bool 是否可见, error 配置或表达式错误
 func (r *Reader) OptionalContentVisible(object Object) (bool, error) {
 	return r.optionalContentVisibleContext(context.Background(), object)
 }
@@ -1009,7 +1000,7 @@ func (r *Reader) newOptionalContentEvaluator(ctx context.Context) (*optionalCont
 
 // optionalContentVisibleContext 按文档默认配置及取消上下文判断可选内容可见性
 // 入参: ctx 取消上下文, object OCG引用或OCMD字典
-// 返回: bool 是否可见, error 配置、表达式、超限或取消错误
+// 返回: bool 是否可见, error 配置、表达式或取消错误
 func (r *Reader) optionalContentVisibleContext(ctx context.Context, object Object) (bool, error) {
 	evaluator, hasOC, err := r.newOptionalContentEvaluator(ctx)
 	if err != nil || !hasOC {
@@ -1392,22 +1383,15 @@ func (t *SemanticTree) Lookup(page Reference, mcid int64) *SemanticNode {
 	return byMCID[mcid]
 }
 
-// eval 递归求解成员策略、组状态及可见性表达式，带记忆化、步数上限与环路检测
+// eval 递归求解成员策略、组状态及可见性表达式，带记忆化与环路检测
 // 入参: object 组或表达式, depth 嵌套深度
-// 返回: bool 是否可见, error 解析、环路、超限或取消错误
+// 返回: bool 是否可见, error 解析、环路或取消错误
 func (e *optionalContentEvaluator) eval(object Object, depth int) (bool, error) {
 	if depth == 0 {
 		defer clear(e.directMemo)
 	}
 	if err := e.ctx.Err(); err != nil {
 		return false, err
-	}
-	e.steps++
-	if e.steps > maxOptionalContentSteps {
-		return false, fmt.Errorf("%w: optional content evaluation step limit exceeded", ErrStreamLimitExceeded)
-	}
-	if depth >= 64 {
-		return false, fmt.Errorf("optional content recursion limit exceeded")
 	}
 	ref, value, err := e.reader.resolveIndirect(object)
 	if err != nil {
@@ -1452,9 +1436,6 @@ func (e *optionalContentEvaluator) eval(object Object, depth int) (bool, error) 
 	}
 	if hasKey {
 		if isRef {
-			if len(e.refMemo) >= maxOptionalContentSteps {
-				clear(e.refMemo)
-			}
 			e.refMemo[ref] = result
 		} else {
 			e.directMemo[key] = optionalContentDirectEntry{keep: value, visible: result}
@@ -1563,10 +1544,6 @@ func (e *optionalContentEvaluator) evalValue(ref Reference, value Object, depth 
 				return false, err
 			}
 			if resolved == nil {
-				e.steps++
-				if e.steps > maxOptionalContentSteps {
-					return false, fmt.Errorf("%w: optional content evaluation step limit exceeded", ErrStreamLimitExceeded)
-				}
 				continue
 			}
 			count++
@@ -1598,7 +1575,7 @@ func (e *optionalContentEvaluator) evalValue(ref Reference, value Object, depth 
 
 // intents 解析可选内容意图名称列表，缺省视为View
 // 入参: object 意图名称或数组
-// 返回: []Name 意图名称列表, error 解析、超限或取消错误
+// 返回: []Name 意图名称列表, error 解析或取消错误
 func (e *optionalContentEvaluator) intents(object Object) ([]Name, error) {
 	if err := e.ctx.Err(); err != nil {
 		return nil, err
@@ -1617,9 +1594,6 @@ func (e *optionalContentEvaluator) intents(object Object) ([]Name, error) {
 	if !ok {
 		return nil, fmt.Errorf("invalid optional content intent")
 	}
-	if len(array) > maxOptionalContentSteps-e.steps {
-		return nil, fmt.Errorf("%w: optional content evaluation step limit exceeded", ErrStreamLimitExceeded)
-	}
 	resolved := make([]Name, len(array))
 	for i, item := range array {
 		if i&255 == 0 {
@@ -1627,7 +1601,6 @@ func (e *optionalContentEvaluator) intents(object Object) ([]Name, error) {
 				return nil, err
 			}
 		}
-		e.steps++
 		item, err := e.reader.Resolve(item)
 		if err != nil {
 			return nil, err
@@ -1642,7 +1615,7 @@ func (e *optionalContentEvaluator) intents(object Object) ([]Name, error) {
 }
 
 // loadGroupStates 懒加载默认配置的基础状态与显式开关列表，规范化间接引用链
-// 返回: error 配置、超限或取消错误
+// 返回: error 配置或取消错误
 func (e *optionalContentEvaluator) loadGroupStates() error {
 	if e.stateReady {
 		return nil
@@ -1675,9 +1648,6 @@ func (e *optionalContentEvaluator) loadGroupStates() error {
 		if err := e.ctx.Err(); err != nil {
 			return err
 		}
-		if len(list) > maxOptionalContentSteps-e.steps {
-			return fmt.Errorf("%w: optional content evaluation step limit exceeded", ErrStreamLimitExceeded)
-		}
 		on := key == "ON"
 		for i, item := range list {
 			if i&255 == 0 {
@@ -1685,7 +1655,6 @@ func (e *optionalContentEvaluator) loadGroupStates() error {
 					return err
 				}
 			}
-			e.steps++
 			if _, ok := item.(Reference); !ok {
 				return fmt.Errorf("invalid optional content group reference")
 			}
@@ -1701,16 +1670,13 @@ func (e *optionalContentEvaluator) loadGroupStates() error {
 }
 
 // loadDictStates 为直接传入的OCG字典按指针建立开关索引
-// 返回: error 引用解析、超限或取消错误
+// 返回: error 引用解析或取消错误
 func (e *optionalContentEvaluator) loadDictStates() error {
 	if e.dictReady {
 		return nil
 	}
 	if err := e.ctx.Err(); err != nil {
 		return err
-	}
-	if len(e.groupStates) > maxOptionalContentSteps-e.steps {
-		return fmt.Errorf("%w: optional content evaluation step limit exceeded", ErrStreamLimitExceeded)
 	}
 	dictStates := map[uintptr]optionalContentDictState{}
 	index := 0
@@ -1721,7 +1687,6 @@ func (e *optionalContentEvaluator) loadDictStates() error {
 			}
 		}
 		index++
-		e.steps++
 		resolved, err := e.reader.Resolve(ref)
 		if err != nil {
 			return err
@@ -1738,7 +1703,7 @@ func (e *optionalContentEvaluator) loadDictStates() error {
 
 // groupState 按配置意图、基础状态和显式开关确定组状态
 // 入参: currentRef 规范化后的组引用，直接字典时为零值, group 组字典
-// 返回: bool 是否可见, error 配置、超限或取消错误
+// 返回: bool 是否可见, error 配置或取消错误
 func (e *optionalContentEvaluator) groupState(currentRef Reference, group Dictionary) (bool, error) {
 	a, err := e.intents(group["Intent"])
 	if err != nil {
@@ -1772,10 +1737,6 @@ func (e *optionalContentEvaluator) groupState(currentRef Reference, group Dictio
 					return false, err
 				}
 			}
-			e.steps++
-			if e.steps > maxOptionalContentSteps {
-				return false, fmt.Errorf("%w: optional content evaluation step limit exceeded", ErrStreamLimitExceeded)
-			}
 			if e.configIntentSet[x] || x == Name("All") && len(e.configIntentSet) > 0 {
 				match = true
 				break
@@ -1807,7 +1768,7 @@ func (e *optionalContentEvaluator) groupState(currentRef Reference, group Dictio
 
 // optionalVisible 使用调用方状态或页面级缓存的默认配置求值器判断可选内容是否绘制
 // 入参: object 可选内容属性
-// 返回: bool 是否可见, error 配置、超限或取消错误
+// 返回: bool 是否可见, error 配置或取消错误
 func (p *pageInterpreter) optionalVisible(object Object) (bool, error) {
 	if err := p.ctx.Err(); err != nil {
 		return false, err
@@ -1837,7 +1798,6 @@ func (p *pageInterpreter) optionalVisible(object Object) (bool, error) {
 	}
 	evaluator := walk.ocEvaluator
 	evaluator.ctx = p.ctx
-	evaluator.steps = 0
 	clear(evaluator.active)
 	return evaluator.eval(object, 0)
 }

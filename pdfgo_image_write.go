@@ -1006,7 +1006,7 @@ func (r *Reader) prepareImageReplacements(ctx context.Context, images map[Refere
 	if err != nil {
 		return nil, err
 	}
-	if maximum > math.MaxInt32-int64(len(images))-1024 {
+	if maximum > math.MaxInt64-int64(len(images))-1024 {
 		return nil, fmt.Errorf("PDF object number exceeds output limit")
 	}
 	refs := slices.Collect(maps.Keys(images))

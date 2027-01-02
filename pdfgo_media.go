@@ -23,9 +23,6 @@ import (
 	"reflect"
 )
 
-// maxRichMediaInstances 限制单次读取富媒体注解允许展开的最大实例总数
-const maxRichMediaInstances = 4096
-
 // Movie 保存视频文件说明、显示参数和海报，不解码媒体或执行播放
 type Movie struct {
 	File          FileSpecification
@@ -158,7 +155,7 @@ type mediaReadEntry[T any] struct {
 	height int
 }
 
-// mediaReader 在一次解析中复用共享呈现、片段、文件说明与文本字符串，同时控制循环、嵌套深度与文本预算
+// mediaReader 在一次解析中复用共享呈现、片段、文件说明与文本字符串，同时控制循环与嵌套深度
 type mediaReader struct {
 	*Reader
 	renditions   map[uintptr]mediaReadEntry[Rendition]
@@ -359,13 +356,13 @@ func (r *Reader) ReadSound(object Object) (Sound, error) {
 // 入参: object 文件说明字典、字符串或间接引用
 // 返回: FileSpecification 文件说明, error 结构或文本编码错误
 func (r *Reader) ReadFileSpecification(object Object) (FileSpecification, error) {
-	return r.readFileSpecificationContext(context.Background(), object, nil, "")
+	return r.readFileSpecificationContext(context.Background(), object, nil)
 }
 
-// readFileSpecificationContext 在取消上下文和可选文本预算内解析文件说明，复用共享间接文本字符串
-// 入参: ctx 取消上下文, object 文件说明字典、字符串或间接引用, budget 可选文本预算，空值直接解码, label 超限错误标签
-// 返回: FileSpecification 文件说明, error 结构、编码、超限或取消错误
-func (r *Reader) readFileSpecificationContext(ctx context.Context, object Object, budget *textStringBudget, label string) (FileSpecification, error) {
+// readFileSpecificationContext 在取消上下文内解析文件说明，按需复用共享间接文本字符串去重缓存
+// 入参: ctx 取消上下文, object 文件说明字典、字符串或间接引用, budget 可选文本去重缓存，空值直接解码
+// 返回: FileSpecification 文件说明, error 结构、编码或取消错误
+func (r *Reader) readFileSpecificationContext(ctx context.Context, object Object, budget *textStringBudget) (FileSpecification, error) {
 	if err := ctx.Err(); err != nil {
 		return FileSpecification{}, err
 	}
@@ -376,7 +373,7 @@ func (r *Reader) readFileSpecificationContext(ctx context.Context, object Object
 	if name, ok := value.(String); ok {
 		var decoded string
 		if budget != nil {
-			decoded, err = budget.decodeString(ref, name, label)
+			decoded, err = budget.decodeString(ref, name)
 		} else {
 			decoded, err = DecodeTextString(name)
 		}
@@ -386,13 +383,13 @@ func (r *Reader) readFileSpecificationContext(ctx context.Context, object Object
 	if !ok {
 		return FileSpecification{}, fmt.Errorf("invalid file specification")
 	}
-	return r.readFileSpecificationDict(dict, budget, label)
+	return r.readFileSpecificationDict(dict, budget)
 }
 
-// readFileSpecificationDict 解析文件说明字典字段并在配置预算时复用间接文本字符串
-// 入参: dict 文件说明字典, budget 可选文本预算，空值直接解码, label 超限错误标签
-// 返回: FileSpecification 文件说明, error 字段、编码或超限错误
-func (r *Reader) readFileSpecificationDict(dict Dictionary, budget *textStringBudget, label string) (FileSpecification, error) {
+// readFileSpecificationDict 解析文件说明字典字段并在配置缓存时复用间接文本字符串
+// 入参: dict 文件说明字典, budget 可选文本去重缓存，空值直接解码
+// 返回: FileSpecification 文件说明, error 字段或编码错误
+func (r *Reader) readFileSpecificationDict(dict Dictionary, budget *textStringBudget) (FileSpecification, error) {
 	result := FileSpecification{Dictionary: dict}
 	if value, err := r.Resolve(dict["FS"]); err != nil {
 		return result, err
@@ -427,7 +424,7 @@ func (r *Reader) readFileSpecificationDict(dict Dictionary, budget *textStringBu
 		}
 		var err error
 		if budget != nil {
-			*target, err = budget.decodeString(ref, encoded, label)
+			*target, err = budget.decodeString(ref, encoded)
 		} else {
 			*target, err = DecodeTextString(encoded)
 		}
@@ -614,14 +611,14 @@ func (r *Reader) mediaDictionariesWithRefs(ctx context.Context, object Object) (
 
 // ReadThreeD 解析3D注解及共享数据引用，保留模型原始编码和视图选择
 // 入参: annotation 3D注解
-// 返回: ThreeD 模型信息, error 类型、引用、视图或超限错误
+// 返回: ThreeD 模型信息, error 类型、引用或视图错误
 func (r *Reader) ReadThreeD(annotation Annotation) (ThreeD, error) {
 	return r.ReadThreeDContext(context.Background(), annotation)
 }
 
 // ReadThreeDContext 解析三维注解及默认视图，支持批量测量读取取消
 // 入参: ctx 取消上下文, annotation 三维注解
-// 返回: ThreeD 模型信息, error 类型、引用、视图、超限、关闭或取消错误
+// 返回: ThreeD 模型信息, error 类型、引用、视图、关闭或取消错误
 func (r *Reader) ReadThreeDContext(ctx context.Context, annotation Annotation) (ThreeD, error) {
 	result := ThreeD{Interactive: true, Dictionary: annotation.Dictionary}
 	if ctx == nil || r == nil {
@@ -714,12 +711,12 @@ func (r *Reader) ReadThreeDContext(ctx context.Context, annotation Annotation) (
 			return result, err
 		}
 	case String:
-		budget := newTextStringBudget(r)
+		budget := newTextStringBudget()
 		selectorRef, err := r.resolveIndirectReference(selectorRaw)
 		if err != nil {
 			return result, err
 		}
-		name, err := budget.decodeString(selectorRef, v, "3D view")
+		name, err := budget.decodeString(selectorRef, v)
 		if err != nil {
 			return result, err
 		}
@@ -732,7 +729,7 @@ func (r *Reader) ReadThreeDContext(ctx context.Context, annotation Annotation) (
 				return result, err
 			}
 			if value, ok := value.(String); ok {
-				internal, err := budget.decodeString(ref, value, "3D view")
+				internal, err := budget.decodeString(ref, value)
 				if err != nil {
 					return result, err
 				}
@@ -850,7 +847,7 @@ func (r *Reader) ReadThreeDContext(ctx context.Context, annotation Annotation) (
 
 // ReadRichMedia 解析资源名称树和实例配置，允许实例资源不出现在名称树中
 // 入参: ctx 取消上下文, annotation 富媒体注解
-// 返回: RichMedia 媒体信息, error 资源、配置、引用、超限、关闭或取消错误
+// 返回: RichMedia 媒体信息, error 资源、配置、引用、关闭或取消错误
 func (r *Reader) ReadRichMedia(ctx context.Context, annotation Annotation) (RichMedia, error) {
 	result := RichMedia{}
 	if ctx == nil || r == nil {
@@ -870,7 +867,7 @@ func (r *Reader) ReadRichMedia(ctx context.Context, annotation Annotation) (Rich
 		return result, err
 	}
 	result.Dictionary = dict
-	budget := newTextStringBudget(r)
+	budget := newTextStringBudget()
 	assets := map[Reference]FileSpecification{}
 	readAsset := func(object Object) (FileSpecification, error) {
 		if err := ctx.Err(); err != nil {
@@ -882,13 +879,10 @@ func (r *Reader) ReadRichMedia(ctx context.Context, annotation Annotation) (Rich
 		}
 		if ref != (Reference{}) {
 			if cached, ok := assets[ref]; ok {
-				if err := budget.consume(int64(len(cached.Name))+int64(len(cached.Description)), "rich media"); err != nil {
-					return FileSpecification{}, err
-				}
 				return cached, nil
 			}
 		}
-		file, err := r.readFileSpecificationContext(ctx, object, &budget, "rich media")
+		file, err := r.readFileSpecificationContext(ctx, object, &budget)
 		if err != nil {
 			return FileSpecification{}, err
 		}
@@ -905,7 +899,7 @@ func (r *Reader) ReadRichMedia(ctx context.Context, annotation Annotation) (Rich
 		if err != nil {
 			return err
 		}
-		decoded, err := budget.decodeString(Reference{}, String(name), "rich media")
+		decoded, err := budget.decodeString(Reference{}, String(name))
 		if err != nil {
 			return err
 		}
@@ -922,7 +916,6 @@ func (r *Reader) ReadRichMedia(ctx context.Context, annotation Annotation) (Rich
 	if len(configs) == 0 {
 		return result, fmt.Errorf("missing rich media configurations")
 	}
-	totalInstances := 0
 	for index, config := range configs {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -945,9 +938,6 @@ func (r *Reader) ReadRichMedia(ctx context.Context, annotation Annotation) (Rich
 			if !ok {
 				return result, fmt.Errorf("invalid media dictionary array")
 			}
-			if len(instanceArray) > maxRichMediaInstances-totalInstances {
-				return result, fmt.Errorf("%w: rich media instance limit exceeded", ErrStreamLimitExceeded)
-			}
 			converted.Instances = make([]MediaInstance, 0, len(instanceArray))
 			for _, item := range instanceArray {
 				if err := ctx.Err(); err != nil {
@@ -957,7 +947,6 @@ func (r *Reader) ReadRichMedia(ctx context.Context, annotation Annotation) (Rich
 				if err != nil {
 					return result, err
 				}
-				totalInstances++
 				value, err := r.Resolve(instance["Subtype"])
 				if err != nil {
 					return result, err
@@ -1030,24 +1019,21 @@ func (r *Reader) ReadRichMedia(ctx context.Context, annotation Annotation) (Rich
 
 // ReadRendition 读取媒体呈现及选择器候选树，保留必须遵守与尽力处理的约束
 // 入参: ctx 取消上下文, object 呈现字典或间接引用
-// 返回: *Rendition 媒体呈现, error 定义、循环引用、超限或取消错误
+// 返回: *Rendition 媒体呈现, error 定义、循环引用或取消错误
 func (r *Reader) ReadRendition(ctx context.Context, object Object) (*Rendition, error) {
 	if r == nil || ctx == nil {
 		return nil, fmt.Errorf("invalid rendition context")
 	}
-	state := mediaReader{Reader: r, renditions: make(map[uintptr]mediaReadEntry[Rendition]), clips: make(map[uintptr]mediaReadEntry[MediaClip]), budget: newTextStringBudget(r)}
-	return state.readRendition(ctx, object, 0)
+	state := mediaReader{Reader: r, renditions: make(map[uintptr]mediaReadEntry[Rendition]), clips: make(map[uintptr]mediaReadEntry[MediaClip]), budget: newTextStringBudget()}
+	return state.readRendition(ctx, object)
 }
 
 // readRendition 递归读取呈现树，不将未知子类型误判为可播放媒体
-// 入参: ctx 取消上下文, object 呈现对象, depth 嵌套深度
-// 返回: *Rendition 呈现对象, error 引用、定义、超限或取消错误
-func (r *mediaReader) readRendition(ctx context.Context, object Object, depth int) (*Rendition, error) {
+// 入参: ctx 取消上下文, object 呈现对象
+// 返回: *Rendition 呈现对象, error 引用、定义、循环或取消错误
+func (r *mediaReader) readRendition(ctx context.Context, object Object) (*Rendition, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	if depth >= 32 {
-		return nil, fmt.Errorf("rendition recursion limit exceeded")
 	}
 	dict, err := r.mediaDictionary(object, false)
 	if err != nil {
@@ -1055,13 +1041,12 @@ func (r *mediaReader) readRendition(ctx context.Context, object Object, depth in
 	}
 	id := reflect.ValueOf(dict).Pointer()
 	if cached, exists := r.renditions[id]; exists {
-		if cached.value == nil || depth+cached.height > 32 {
-			return nil, fmt.Errorf("cyclic or excessively nested rendition")
+		if cached.value == nil {
+			return nil, fmt.Errorf("cyclic rendition")
 		}
 		return cached.value, nil
 	}
 	r.renditions[id] = mediaReadEntry[Rendition]{}
-	height := 1
 	result := &Rendition{Dictionary: dict}
 	result.Subtype, result.Name, err = r.mediaHeader(dict, "Rendition")
 	if err != nil {
@@ -1085,18 +1070,17 @@ func (r *mediaReader) readRendition(ctx context.Context, object Object, depth in
 			return nil, fmt.Errorf("invalid selector rendition array")
 		}
 		for _, child := range array {
-			candidate, err := r.readRendition(ctx, child, depth+1)
+			candidate, err := r.readRendition(ctx, child)
 			if err != nil {
 				return nil, err
 			}
 			result.Alternatives = append(result.Alternatives, candidate)
-			height = max(height, 1+r.renditions[reflect.ValueOf(candidate.Dictionary).Pointer()].height)
 		}
-		r.renditions[id] = mediaReadEntry[Rendition]{value: result, height: height}
+		r.renditions[id] = mediaReadEntry[Rendition]{value: result}
 		return result, nil
 	}
 	if result.Subtype != "MR" {
-		r.renditions[id] = mediaReadEntry[Rendition]{value: result, height: height}
+		r.renditions[id] = mediaReadEntry[Rendition]{value: result}
 		return result, nil
 	}
 	clip, err := r.Resolve(dict["C"])
@@ -1104,7 +1088,7 @@ func (r *mediaReader) readRendition(ctx context.Context, object Object, depth in
 		return nil, err
 	}
 	if clip != nil {
-		result.Clip, err = r.readMediaClip(ctx, clip, 0)
+		result.Clip, err = r.readMediaClip(ctx, clip)
 		if err != nil {
 			return nil, err
 		}
@@ -1140,30 +1124,27 @@ func (r *mediaReader) readRendition(ctx context.Context, object Object, depth in
 			return nil, fmt.Errorf("media rendition has no input or player")
 		}
 	}
-	r.renditions[id] = mediaReadEntry[Rendition]{value: result, height: height}
+	r.renditions[id] = mediaReadEntry[Rendition]{value: result}
 	return result, ctx.Err()
 }
 
 // ReadMediaClip 读取媒体数据或连续片段，不访问外部文件或网络
 // 入参: ctx 取消上下文, object 媒体片段字典或间接引用
-// 返回: *MediaClip 媒体片段, error 定义、循环引用、超限或取消错误
+// 返回: *MediaClip 媒体片段, error 定义、循环引用或取消错误
 func (r *Reader) ReadMediaClip(ctx context.Context, object Object) (*MediaClip, error) {
 	if r == nil || ctx == nil {
 		return nil, fmt.Errorf("invalid media clip context")
 	}
-	state := mediaReader{Reader: r, clips: make(map[uintptr]mediaReadEntry[MediaClip]), budget: newTextStringBudget(r)}
-	return state.readMediaClip(ctx, object, 0)
+	state := mediaReader{Reader: r, clips: make(map[uintptr]mediaReadEntry[MediaClip]), budget: newTextStringBudget()}
+	return state.readMediaClip(ctx, object)
 }
 
 // readMediaClip 读取片段链，保留时间、帧和标记偏移的原始字典
-// 入参: ctx 取消上下文, object 片段对象, depth 嵌套深度
-// 返回: *MediaClip 片段信息, error 引用、定义、超限或取消错误
-func (r *mediaReader) readMediaClip(ctx context.Context, object Object, depth int) (*MediaClip, error) {
+// 入参: ctx 取消上下文, object 片段对象
+// 返回: *MediaClip 片段信息, error 引用、定义、循环或取消错误
+func (r *mediaReader) readMediaClip(ctx context.Context, object Object) (*MediaClip, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	if depth >= 32 {
-		return nil, fmt.Errorf("media clip recursion limit exceeded")
 	}
 	dict, err := r.mediaDictionary(object, false)
 	if err != nil {
@@ -1171,8 +1152,8 @@ func (r *mediaReader) readMediaClip(ctx context.Context, object Object, depth in
 	}
 	id := reflect.ValueOf(dict).Pointer()
 	if cached, exists := r.clips[id]; exists {
-		if cached.value == nil || depth+cached.height > 32 {
-			return nil, fmt.Errorf("cyclic or excessively nested media clip")
+		if cached.value == nil {
+			return nil, fmt.Errorf("cyclic media clip")
 		}
 		return cached.value, nil
 	}
@@ -1191,15 +1172,15 @@ func (r *mediaReader) readMediaClip(ctx context.Context, object Object, depth in
 		return nil, err
 	}
 	if result.Subtype == "MCS" {
-		result.Section, err = r.readMediaClip(ctx, dict["D"], depth+1)
+		result.Section, err = r.readMediaClip(ctx, dict["D"])
 		if err != nil {
 			return nil, err
 		}
-		r.clips[id] = mediaReadEntry[MediaClip]{value: result, height: 1 + r.clips[reflect.ValueOf(result.Section.Dictionary).Pointer()].height}
+		r.clips[id] = mediaReadEntry[MediaClip]{value: result}
 		return result, nil
 	}
 	if result.Subtype != "MCD" {
-		r.clips[id] = mediaReadEntry[MediaClip]{value: result, height: 1}
+		r.clips[id] = mediaReadEntry[MediaClip]{value: result}
 		return result, nil
 	}
 	fileRef, value, err := r.resolveIndirect(dict["D"])
@@ -1246,14 +1227,8 @@ func (r *mediaReader) readMediaClip(ctx context.Context, object Object, depth in
 				return nil, fmt.Errorf("invalid media content type")
 			}
 			if cached, exists := r.contentTypes[ctRef]; ctRef != (Reference{}) && exists {
-				if err := r.budget.consume(int64(len(cached)), "media content type"); err != nil {
-					return nil, err
-				}
 				result.ContentType = cached
 			} else {
-				if err := r.budget.consume(int64(len(text)), "media content type"); err != nil {
-					return nil, err
-				}
 				for _, b := range text {
 					if b > 127 {
 						return nil, fmt.Errorf("non-ASCII media content type")
@@ -1281,7 +1256,7 @@ func (r *mediaReader) readMediaClip(ctx context.Context, object Object, depth in
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	r.clips[id] = mediaReadEntry[MediaClip]{value: result, height: 1}
+	r.clips[id] = mediaReadEntry[MediaClip]{value: result}
 	return result, nil
 }
 
@@ -1308,15 +1283,12 @@ func (r *Reader) mediaParameters(object Object, kind Name) (Dictionary, error) {
 	return dict, nil
 }
 
-// readMediaFile 在文本预算内解析媒体片段文件说明，复用共享文件说明与间接文本字符串
+// readMediaFile 解析媒体片段文件说明，复用共享文件说明与间接文本字符串去重缓存
 // 入参: ref 文件说明最终间接引用, dict 文件说明字典
-// 返回: FileSpecification 文件说明, error 类型、编码或超限错误
+// 返回: FileSpecification 文件说明, error 类型或编码错误
 func (r *mediaReader) readMediaFile(ref Reference, dict Dictionary) (FileSpecification, error) {
 	if ref != (Reference{}) {
 		if cached, exists := r.files[ref]; exists {
-			if err := r.budget.consume(int64(len(cached.Name))+int64(len(cached.Description)), "media clip"); err != nil {
-				return FileSpecification{}, err
-			}
 			return cached, nil
 		}
 	}
@@ -1327,7 +1299,7 @@ func (r *mediaReader) readMediaFile(ref Reference, dict Dictionary) (FileSpecifi
 	if kind != nil && kind != Name("Filespec") {
 		return FileSpecification{}, fmt.Errorf("invalid media clip file type")
 	}
-	result, err := r.readFileSpecificationDict(dict, &r.budget, "media clip")
+	result, err := r.readFileSpecificationDict(dict, &r.budget)
 	if err != nil {
 		return result, err
 	}
@@ -1340,9 +1312,9 @@ func (r *mediaReader) readMediaFile(ref Reference, dict Dictionary) (FileSpecifi
 	return result, nil
 }
 
-// mediaHeader 读取媒体对象类型、子类型及可选文本名称，复用共享间接字符串并控制文本预算
+// mediaHeader 读取媒体对象类型、子类型及可选文本名称，按间接引用复用已解码字符串
 // 入参: dict 媒体字典, kind 对象类型
-// 返回: Name 子类型, string 名称, error 字段、编码或超限错误
+// 返回: Name 子类型, string 名称, error 字段或编码错误
 func (r *mediaReader) mediaHeader(dict Dictionary, kind Name) (Name, string, error) {
 	value, err := r.Resolve(dict["Type"])
 	if err != nil {
@@ -1367,7 +1339,7 @@ func (r *mediaReader) mediaHeader(dict Dictionary, kind Name) (Name, string, err
 	if !ok {
 		return "", "", fmt.Errorf("invalid media name")
 	}
-	text, err := r.budget.decodeString(ref, name, "media")
+	text, err := r.budget.decodeString(ref, name)
 	return subtype, text, err
 }
 
@@ -1382,18 +1354,15 @@ func (m *Rendition) Select(ctx context.Context, viable func(*Rendition) (bool, e
 	if viable == nil {
 		return nil, fmt.Errorf("missing rendition viability check")
 	}
-	return m.selectRendition(ctx, viable, 0, make(map[*Rendition]bool))
+	return m.selectRendition(ctx, viable, make(map[*Rendition]bool))
 }
 
 // selectRendition 遍历候选树，跳过不可用选择器的整个分支
-// 入参: ctx 取消上下文, viable 可用性检查, depth 嵌套深度, seen 已访问节点，值为true表示检查结束
+// 入参: ctx 取消上下文, viable 可用性检查, seen 已访问节点，值为true表示检查结束
 // 返回: *Rendition 可用媒体呈现, error 循环、取消或检查错误
-func (m *Rendition) selectRendition(ctx context.Context, viable func(*Rendition) (bool, error), depth int, seen map[*Rendition]bool) (*Rendition, error) {
+func (m *Rendition) selectRendition(ctx context.Context, viable func(*Rendition) (bool, error), seen map[*Rendition]bool) (*Rendition, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-	if depth >= 32 {
-		return nil, fmt.Errorf("rendition selection recursion limit exceeded")
 	}
 	if m == nil || m.Subtype != "MR" && m.Subtype != "SR" {
 		return nil, nil
@@ -1417,7 +1386,7 @@ func (m *Rendition) selectRendition(ctx context.Context, viable func(*Rendition)
 		return m, nil
 	}
 	for _, child := range m.Alternatives {
-		selected, err := child.selectRendition(ctx, viable, depth+1, seen)
+		selected, err := child.selectRendition(ctx, viable, seen)
 		if err != nil || selected != nil {
 			return selected, err
 		}
@@ -1429,7 +1398,7 @@ func (m *Rendition) selectRendition(ctx context.Context, viable func(*Rendition)
 // ReadMoviePlayback 在指定页面内解析视频动作目标，以显式动作参数覆盖注解播放参数
 // page应为执行动作时的页面；库不执行前序跳转，也不在其他页面猜测同名目标
 // 入参: ctx 取消上下文, page 当前页面, object 视频动作字典或引用
-// 返回: MoviePlayback 视频播放信息, error 目标、参数、引用、超限或取消错误
+// 返回: MoviePlayback 视频播放信息, error 目标、参数、引用或取消错误
 func (r *Reader) ReadMoviePlayback(ctx context.Context, page *Page, object Object) (MoviePlayback, error) {
 	var result MoviePlayback
 	if r == nil || ctx == nil {
@@ -1479,7 +1448,7 @@ func (r *Reader) ReadMoviePlayback(ctx context.Context, page *Page, object Objec
 
 // movieTarget 按引用或标题查找当前页视频注解，不解析无关注解的外观和内容
 // 入参: ctx 取消上下文, page 当前页面, action 已解析的视频动作
-// 返回: Annotation 唯一目标, error 页面注解、目标歧义、超限或取消错误
+// 返回: Annotation 唯一目标, error 页面注解、目标歧义或取消错误
 func (r *Reader) movieTarget(ctx context.Context, page *Page, action MovieAction) (Annotation, error) {
 	var result Annotation
 	value, err := r.Resolve(page.Dictionary["Annots"])
@@ -1490,7 +1459,7 @@ func (r *Reader) movieTarget(ctx context.Context, page *Page, action MovieAction
 	if value != nil && !ok {
 		return result, fmt.Errorf("invalid page annotations")
 	}
-	budget := newTextStringBudget(r)
+	budget := newTextStringBudget()
 	var seen map[Reference]bool
 	found := false
 	for _, object := range array {
@@ -1533,7 +1502,7 @@ func (r *Reader) movieTarget(ctx context.Context, page *Page, action MovieAction
 			if !ok {
 				continue
 			}
-			title, err := budget.decodeString(titleRef, text, "movie target")
+			title, err := budget.decodeString(titleRef, text)
 			if err != nil {
 				return Annotation{}, err
 			}

@@ -20,9 +20,8 @@ import (
 	"fmt"
 )
 
+// 文档写入与解密通用错误定义
 var (
-	// ErrStreamLimitExceeded 表示流解码、滤镜链或结构展开超出安全上限
-	ErrStreamLimitExceeded = errors.New("stream decode limit exceeded")
 	// ErrSignedDocument 表示已签名PDF不支持修改对象
 	ErrSignedDocument = errors.New("cannot rewrite objects in a signed PDF")
 	// ErrDecrypt 表示加密对象解密或安全校验失败

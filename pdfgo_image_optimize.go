@@ -37,9 +37,6 @@ import (
 	baseimage "github.com/xiaoqidun/pdfgo/internal/base/image"
 )
 
-// optimizationBufferLimit 限制图片压缩候选的缓冲大小，单位为字节
-const optimizationBufferLimit = 64 << 20
-
 // pngBufferPoolMaxWidth 限制跨调用池化保留的PNG编码缓冲对应的最大图像宽度
 const pngBufferPoolMaxWidth = 8192
 
@@ -167,14 +164,14 @@ func OptimizeImageResource(ctx context.Context, data []byte, options Compression
 	return OptimizeImage(ctx, data, options, size)
 }
 
-// OptimizeImageFromPixels 从内存像素单次编码最优PNG（不修改输入、不降采样、不附加元数据），候选超64MiB返回io.ErrShortBuffer
+// OptimizeImageFromPixels 从内存像素单次编码最优PNG（不修改输入、不降采样、不附加元数据）
 // 入参: ctx 取消上下文, source 已解码图像, options 压缩配置
 // 返回: []byte 最优PNG数据, error 参数、编码或取消错误
 func OptimizeImageFromPixels(ctx context.Context, source image.Image, options CompressionOptions) ([]byte, error) {
 	return encodeImage(ctx, source, options, false)
 }
 
-// EncodePNGWithOptions 基于内存像素单次编码优化PNG（不修改输入、不降采样、不附加元数据），候选超64MiB返回io.ErrShortBuffer，失败时输出可能不完整
+// EncodePNGWithOptions 基于内存像素单次编码优化PNG（不修改输入、不降采样、不附加元数据），失败时输出可能不完整
 // 入参: ctx 取消上下文, writer 输出流, source 已解码图像, options 压缩配置
 // 返回: error 参数、编码、取消或写入错误
 func EncodePNGWithOptions(ctx context.Context, writer io.Writer, source image.Image, options CompressionOptions) error {
@@ -189,7 +186,7 @@ func EncodePNGWithOptions(ctx context.Context, writer io.Writer, source image.Im
 	return err
 }
 
-// EncodeImageResource 基于内存像素编码优化资源图片，有损模式不透明照片可用JPEG其余保留PNG（须按返回数据设格式，不降采样不附元数据），超64MiB返回io.ErrShortBuffer
+// EncodeImageResource 基于内存像素编码优化资源图片，有损模式不透明照片可用JPEG其余保留PNG（须按返回数据设格式，不降采样不附元数据）
 // 入参: ctx 取消上下文, source 已解码图像, options 压缩配置
 // 返回: []byte 图片编码, error 参数、编码或取消错误
 func EncodeImageResource(ctx context.Context, source image.Image, options CompressionOptions) ([]byte, error) {
@@ -255,8 +252,7 @@ func encodeImage(ctx context.Context, source image.Image, options CompressionOpt
 	}
 	if options.Mode == CompressionUnchanged {
 		var output bytes.Buffer
-		limit := &optimizationBuffer{buffer: &output, limit: optimizationBufferLimit}
-		if err := EncodePNG(ctx, limit, source); err != nil {
+		if err := EncodePNG(ctx, &output, source); err != nil {
 			return nil, err
 		}
 		if err := ctx.Err(); err != nil {
@@ -274,7 +270,7 @@ func encodeImage(ctx context.Context, source image.Image, options CompressionOpt
 			return nil, err
 		}
 		if tryJPEG {
-			encoded, err := encodePhotoJPEGWithGray(ctx, source, options.ImageQuality(), optimizationBufferLimit, allGray, grayKnown)
+			encoded, err := encodePhotoJPEGWithGray(ctx, source, options.ImageQuality(), 0, allGray, grayKnown)
 			if err != nil {
 				return nil, err
 			}
@@ -332,13 +328,9 @@ func encodeOptimalPNGFromPixels(ctx context.Context, source image.Image, best []
 	buffers := pngOptimizationBuffers{width: bounds.Dx()}
 	defer buffers.release()
 	img := source
-	if _, _, err := imageBufferSize(bounds.Dx(), bounds.Dy(), 4); err != nil || !pixelsWithinBudget(int64(bounds.Dx()), int64(bounds.Dy()), optimizationBufferLimit/4) {
+	if _, _, err := imageBufferSize(bounds.Dx(), bounds.Dy(), 4); err != nil {
 		var out bytes.Buffer
-		maxLen := optimizationBufferLimit
-		if len(best) > 0 {
-			maxLen = min(len(best), optimizationBufferLimit)
-		}
-		limit := &optimizationBuffer{buffer: &out, limit: maxLen}
+		limit := &optimizationBuffer{buffer: &out, limit: len(best)}
 		if err := EncodePNG(ctx, limit, img); err != nil {
 			if limit.exceeded && len(best) > 0 {
 				return best, ctx.Err()
@@ -715,11 +707,7 @@ func sourceNeeds16BitPNG(ctx context.Context, img image.Image) bool {
 // 返回: []byte 更小编码, error 编码或取消错误
 func encodeBestPNG16(ctx context.Context, img image.Image, best []byte) ([]byte, error) {
 	var out bytes.Buffer
-	maxLen := optimizationBufferLimit
-	if len(best) > 0 {
-		maxLen = min(len(best), optimizationBufferLimit)
-	}
-	limit := &optimizationBuffer{buffer: &out, limit: maxLen}
+	limit := &optimizationBuffer{buffer: &out, limit: len(best)}
 	depth, channels, kind, err := pngSampleFormat(ctx, img)
 	if err != nil {
 		return nil, err
@@ -800,7 +788,7 @@ func encodePhotoJPEGWithGray(ctx context.Context, img image.Image, quality, maxB
 	if bounds.Empty() || w <= 0 || h <= 0 || w > 65535 || h > 65535 {
 		return nil, nil
 	}
-	if _, total, err := imageBufferSize(w, h, 1); err != nil || total > optimizationBufferLimit {
+	if _, _, err := imageBufferSize(w, h, 1); err != nil {
 		return nil, nil
 	}
 	gray := knownGray
@@ -1265,11 +1253,11 @@ func compactPNGSourceMode(ctx context.Context, data, best []byte, options Compre
 	buffers := pngOptimizationBuffers{width: config.Width}
 	defer buffers.release()
 	depth16 := data[24] == 16
-	pixelSize := int64(4)
+	pixelSize := 4
 	if depth16 {
 		pixelSize = 8
 	}
-	if int64(config.Width)*int64(config.Height) > optimizationBufferLimit/pixelSize {
+	if _, _, err := imageBufferSize(config.Width, config.Height, pixelSize); err != nil {
 		return best, ctx.Err()
 	}
 	img := source
@@ -1867,7 +1855,7 @@ func compactPNGPrecision(ctx context.Context, img image.Image) (image.Image, boo
 	if _, ok := img.(*image.Gray16); ok {
 		return img, false, ctx.Err()
 	}
-	if _, total, err := imageBufferSize(bounds.Dx(), bounds.Dy(), 2); err != nil || total > optimizationBufferLimit {
+	if _, _, err := imageBufferSize(bounds.Dx(), bounds.Dy(), 2); err != nil {
 		return img, false, ctx.Err()
 	}
 	result := image.NewGray16(bounds)
@@ -1891,11 +1879,7 @@ func compactPNGImageRGB(ctx context.Context, img image.Image, best []byte, known
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	var out bytes.Buffer
-	maxLen := optimizationBufferLimit
-	if len(best) > 0 {
-		maxLen = min(len(best), optimizationBufferLimit)
-	}
-	limit := &optimizationBuffer{buffer: &out, limit: maxLen}
+	limit := &optimizationBuffer{buffer: &out, limit: len(best)}
 	enc, err := gfxgo.NewPNGStreamEncoder(limit, gfxgo.PNGStreamOptions{
 		Width:            w,
 		Height:           h,
@@ -1956,11 +1940,7 @@ func compactPNGImageRGB(ctx context.Context, img image.Image, best []byte, known
 // 返回: []byte 更小的编码, error 编码或取消错误
 func compactPNGImage(ctx context.Context, img image.Image, best []byte, buffers *pngOptimizationBuffers, knownOpaque bool) ([]byte, error) {
 	var out bytes.Buffer
-	maxLen := optimizationBufferLimit
-	if len(best) > 0 {
-		maxLen = min(len(best), optimizationBufferLimit)
-	}
-	limit := &optimizationBuffer{buffer: &out, limit: maxLen}
+	limit := &optimizationBuffer{buffer: &out, limit: len(best)}
 	var err error
 	useFastPNG := false
 	switch src := img.(type) {
@@ -2004,7 +1984,7 @@ func compactPNGImage(ctx context.Context, img image.Image, best []byte, buffers 
 // 入参: ctx 取消上下文, img 图像, best 已有候选, quality 有损质量, knownGray 是否全灰, grayKnown 是否已判定
 // 返回: []byte 更小的编码, error 编码或取消错误
 func compactJPEGWithGray(ctx context.Context, img image.Image, best []byte, quality int, knownGray, grayKnown bool) ([]byte, error) {
-	encoded, err := encodePhotoJPEGWithGray(ctx, img, quality, optimizationBufferLimit, knownGray, grayKnown)
+	encoded, err := encodePhotoJPEGWithGray(ctx, img, quality, len(best), knownGray, grayKnown)
 	if err != nil {
 		return nil, err
 	}
@@ -2092,9 +2072,9 @@ func readSampleRow(reader io.Reader, line []byte, lastRow bool) error {
 }
 
 // checkStreamTrailingSamples 检查原始图像流读满声明行后的尾部多余字节
-// 入参: ctx 取消上下文, reader 剩余数据源, warning 可恢复诊断, width 图像宽, height 图像高, limited 可选流字节限流器
-// 返回: int64 多余字节总数, error 多余非零数据、超限、读取或取消错误
-func checkStreamTrailingSamples(ctx context.Context, reader io.Reader, warning func(Diagnostic), width, height int, limited *io.LimitedReader) (int64, error) {
+// 入参: ctx 取消上下文, reader 剩余数据源, warning 可恢复诊断, width 图像宽, height 图像高
+// 返回: int64 多余字节总数, error 多余非零数据、读取或取消错误
+func checkStreamTrailingSamples(ctx context.Context, reader io.Reader, warning func(Diagnostic), width, height int) (int64, error) {
 	var buf [4096]byte
 	var excess int64
 	nonZero := false
@@ -2105,9 +2085,6 @@ func checkStreamTrailingSamples(ctx context.Context, reader io.Reader, warning f
 		n, err := reader.Read(buf[:])
 		if n > 0 {
 			excess += int64(n)
-			if limited != nil && limited.N == 0 {
-				return excess, ErrStreamLimitExceeded
-			}
 			if !nonZero {
 				for _, b := range buf[:n] {
 					if b != 0 {
@@ -2122,9 +2099,6 @@ func checkStreamTrailingSamples(ctx context.Context, reader io.Reader, warning f
 		}
 		if err != nil {
 			if err == io.EOF {
-				if limited != nil && limited.N == 0 {
-					return excess, ErrStreamLimitExceeded
-				}
 				break
 			}
 			if nonZero && warning != nil {
@@ -2140,14 +2114,14 @@ func checkStreamTrailingSamples(ctx context.Context, reader io.Reader, warning f
 }
 
 // downsampleYCbCr 直接在YCbCr采样平面执行盒式区域平均，并在需要时转换为RGB
-// 入参: ctx 取消上下文, src YCbCr图像, target 目标尺寸, convertRGB 是否执行YCbCr到RGB转换, maxBytes 流解压字节上限
-// 返回: *image.NRGBA 降采样后的三通道图像, error 内存、超限或取消错误
-func downsampleYCbCr(ctx context.Context, src *image.YCbCr, target image.Point, convertRGB bool, maxBytes int64) (*image.NRGBA, error) {
+// 入参: ctx 取消上下文, src YCbCr图像, target 目标尺寸, convertRGB 是否执行YCbCr到RGB转换
+// 返回: *image.NRGBA 降采样后的三通道图像, error 内存或取消错误
+func downsampleYCbCr(ctx context.Context, src *image.YCbCr, target image.Point, convertRGB bool) (*image.NRGBA, error) {
 	b := src.Bounds()
 	srcW, srcH := b.Dx(), b.Dy()
 	target = boundedSampleSize(srcW, srcH, target)
 	dstW, dstH := target.X, target.Y
-	if _, _, err := imageCompositeBufferSize(dstW, dstH, 4, maxBytes); err != nil {
+	if _, _, err := imageBufferSize(dstW, dstH, 4); err != nil {
 		return nil, err
 	}
 	out := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
@@ -2244,16 +2218,16 @@ func downsampleYCbCr(ctx context.Context, src *image.YCbCr, target image.Point, 
 }
 
 // downsampleDecodedImage 对已解码图像按目标尺寸执行盒式区域平均降采样，保留原始通道布局
-// 入参: ctx 取消上下文, src 源图像, target 目标尺寸, maxBytes 流解压字节上限
-// 返回: image.Image 降采样后的图像, error 缓冲、超限或取消错误
-func downsampleDecodedImage(ctx context.Context, src image.Image, target image.Point, maxBytes int64) (image.Image, error) {
-	return downsampleDecodedImageMode(ctx, src, target, false, maxBytes)
+// 入参: ctx 取消上下文, src 源图像, target 目标尺寸
+// 返回: image.Image 降采样后的图像, error 缓冲或取消错误
+func downsampleDecodedImage(ctx context.Context, src image.Image, target image.Point) (image.Image, error) {
+	return downsampleDecodedImageMode(ctx, src, target, false)
 }
 
 // downsampleDecodedImageMode 按预乘模式对已解码图像执行盒式区域平均降采样，保留原始通道布局
-// 入参: ctx 取消上下文, src 源图像, target 目标尺寸, premultiplied 内嵌透明样本是否已预乘, maxBytes 流解压字节上限
-// 返回: image.Image 降采样后的图像, error 缓冲、超限或取消错误
-func downsampleDecodedImageMode(ctx context.Context, src image.Image, target image.Point, premultiplied bool, maxBytes int64) (image.Image, error) {
+// 入参: ctx 取消上下文, src 源图像, target 目标尺寸, premultiplied 内嵌透明样本是否已预乘
+// 返回: image.Image 降采样后的图像, error 缓冲或取消错误
+func downsampleDecodedImageMode(ctx context.Context, src image.Image, target image.Point, premultiplied bool) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -2270,9 +2244,9 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 	rect := image.Rect(0, 0, dstW, dstH)
 	switch s := src.(type) {
 	case *image.YCbCr:
-		return downsampleYCbCr(ctx, s, target, true, maxBytes)
+		return downsampleYCbCr(ctx, s, target, true)
 	case *image.Gray:
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 1, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(dstW, dstH, 1); err != nil {
 			return nil, err
 		}
 		xStarts := downsampleBounds(srcW, dstW)
@@ -2303,7 +2277,7 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 		}
 		return out, nil
 	case *image.Gray16:
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 2, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(dstW, dstH, 2); err != nil {
 			return nil, err
 		}
 		xStarts := downsampleBounds(srcW, dstW)
@@ -2342,7 +2316,7 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 		}
 		return out, nil
 	case *packedGrayImage:
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 1, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(dstW, dstH, 1); err != nil {
 			return nil, err
 		}
 		xStarts := downsampleBounds(srcW, dstW)
@@ -2381,7 +2355,7 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 		return out, nil
 	case *mappedGrayImage:
 		if s.byteExact {
-			if _, _, err := imageCompositeBufferSize(dstW, dstH, 1, maxBytes); err != nil {
+			if _, _, err := imageBufferSize(dstW, dstH, 1); err != nil {
 				return nil, err
 			}
 			xStarts := downsampleBounds(srcW, dstW)
@@ -2420,7 +2394,7 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 			}
 			return out, nil
 		}
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 2, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(dstW, dstH, 2); err != nil {
 			return nil, err
 		}
 		xStarts := downsampleBounds(srcW, dstW)
@@ -2459,7 +2433,7 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 		}
 		return out, nil
 	case *image.NRGBA:
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 4, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(dstW, dstH, 4); err != nil {
 			return nil, err
 		}
 		xStarts := downsampleBounds(srcW, dstW)
@@ -2522,7 +2496,7 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 		}
 		return out, nil
 	case *packedRGB8Image:
-		outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, 3, maxBytes)
+		outStride, outBytes, err := imageBufferSize(dstW, dstH, 3)
 		if err != nil {
 			return nil, err
 		}
@@ -2566,7 +2540,7 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 		}
 		return out, nil
 	case *image.RGBA:
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 4, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(dstW, dstH, 4); err != nil {
 			return nil, err
 		}
 		xStarts := downsampleBounds(srcW, dstW)
@@ -2629,7 +2603,7 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 			outDepth = 8
 			pixelBytes = 4
 		}
-		outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, pixelBytes, maxBytes)
+		outStride, outBytes, err := imageBufferSize(dstW, dstH, pixelBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -2713,7 +2687,7 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 		if s.channels <= 0 || s.channels > int(^uint(0)>>1)/2 {
 			return nil, fmt.Errorf("image sample size exceeds platform buffer range")
 		}
-		outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, s.channels*2, maxBytes)
+		outStride, outBytes, err := imageBufferSize(dstW, dstH, s.channels*2)
 		if err != nil {
 			return nil, err
 		}
@@ -2758,7 +2732,7 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 		}
 		return out, nil
 	case *image.CMYK:
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 4, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(dstW, dstH, 4); err != nil {
 			return nil, err
 		}
 		xStarts := downsampleBounds(srcW, dstW)
@@ -2804,7 +2778,7 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 		}
 		return out, nil
 	case *packedCMYKAImage:
-		outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, 10, maxBytes)
+		outStride, outBytes, err := imageBufferSize(dstW, dstH, 10)
 		if err != nil {
 			return nil, err
 		}
@@ -2872,7 +2846,7 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 		if s.channels <= 0 || s.channels > int(^uint(0)>>1)/2-1 {
 			return nil, fmt.Errorf("image sample size exceeds platform buffer range")
 		}
-		outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, (s.channels+1)*2, maxBytes)
+		outStride, outBytes, err := imageBufferSize(dstW, dstH, (s.channels+1)*2)
 		if err != nil {
 			return nil, err
 		}
@@ -2938,9 +2912,9 @@ func downsampleDecodedImageMode(ctx context.Context, src image.Image, target ima
 		}
 		return out, nil
 	case *jpxSampleImage:
-		return downsampleJPXImage(ctx, s, target, premultiplied, maxBytes)
+		return downsampleJPXImage(ctx, s, target, premultiplied)
 	default:
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 8, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(dstW, dstH, 8); err != nil {
 			return nil, err
 		}
 		xStarts := downsampleBounds(srcW, dstW)
@@ -3070,9 +3044,9 @@ func newJPXPlaneSampler(s *jpxSampleImage, chIndex int, b image.Rectangle) *jpxP
 }
 
 // downsampleJPXImage 对已解码的JPEG2000分量图像按平面批量行读取执行盒式降采样，保留原始颜色通道及预乘语义
-// 入参: ctx 取消上下文, s JPEG2000样本图, target 目标尺寸, premultiplied 内嵌透明是否已预乘, maxBytes 流解压字节上限
-// 返回: image.Image 降采样后的样本图, error 缓冲、超限或取消错误
-func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Point, premultiplied bool, maxBytes int64) (image.Image, error) {
+// 入参: ctx 取消上下文, s JPEG2000样本图, target 目标尺寸, premultiplied 内嵌透明是否已预乘
+// 返回: image.Image 降采样后的样本图, error 缓冲或取消错误
+func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Point, premultiplied bool) (image.Image, error) {
 	if s.rows != nil {
 		return s, nil
 	}
@@ -3094,7 +3068,7 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 			if channels >= int(^uint(0)>>1)/2 {
 				return nil, fmt.Errorf("image sample size exceeds platform buffer range")
 			}
-			outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, (channels+1)*2, maxBytes)
+			outStride, outBytes, err := imageBufferSize(dstW, dstH, (channels+1)*2)
 			if err != nil {
 				return nil, err
 			}
@@ -3176,7 +3150,7 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 		if channels > int(^uint(0)>>1)/2 {
 			return nil, fmt.Errorf("image sample size exceeds platform buffer range")
 		}
-		outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, channels*2, maxBytes)
+		outStride, outBytes, err := imageBufferSize(dstW, dstH, channels*2)
 		if err != nil {
 			return nil, err
 		}
@@ -3227,7 +3201,7 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 	}
 	if s.cmyk {
 		if s.alpha >= 0 {
-			outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, 10, maxBytes)
+			outStride, outBytes, err := imageBufferSize(dstW, dstH, 10)
 			if err != nil {
 				return nil, err
 			}
@@ -3316,7 +3290,7 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 			}
 			return out, nil
 		}
-		outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, 8, maxBytes)
+		outStride, outBytes, err := imageBufferSize(dstW, dstH, 8)
 		if err != nil {
 			return nil, err
 		}
@@ -3382,7 +3356,7 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 		if byteExact {
 			elemBytes = 1
 		}
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, elemBytes, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(dstW, dstH, elemBytes); err != nil {
 			return nil, err
 		}
 		xStarts := downsampleBounds(srcW, dstW)
@@ -3465,7 +3439,7 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 		return r0, r1, r2, nil
 	}
 	if s.alpha < 0 && imageByteExact(s) {
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 4, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(dstW, dstH, 4); err != nil {
 			return nil, err
 		}
 		xStarts := downsampleBounds(srcW, dstW)
@@ -3510,7 +3484,7 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 		}
 		return out, nil
 	}
-	if _, _, err := imageCompositeBufferSize(dstW, dstH, 8, maxBytes); err != nil {
+	if _, _, err := imageBufferSize(dstW, dstH, 8); err != nil {
 		return nil, err
 	}
 	xStarts := downsampleBounds(srcW, dstW)
@@ -3625,9 +3599,9 @@ func downsampleJPXImage(ctx context.Context, s *jpxSampleImage, target image.Poi
 }
 
 // downsampleIndexedImage 先按调色板展开索引样本再在颜色空间执行盒式降采样，禁止对索引值插值
-// 入参: ctx 取消上下文, src 索引样本图, palette 调色板, lower Decode起点, upper Decode终点, target 目标尺寸, maxBytes 流解压字节上限
-// 返回: image.Image 展开并降采样后的颜色图像, bool 调色板是否包含透明像素, error 缓冲、超限或取消错误
-func downsampleIndexedImage(ctx context.Context, src image.Image, palette *imagePalette, lower, upper float64, target image.Point, maxBytes int64) (image.Image, bool, error) {
+// 入参: ctx 取消上下文, src 索引样本图, palette 调色板, lower Decode起点, upper Decode终点, target 目标尺寸
+// 返回: image.Image 展开并降采样后的颜色图像, bool 调色板是否包含透明像素, error 缓冲或取消错误
+func downsampleIndexedImage(ctx context.Context, src image.Image, palette *imagePalette, lower, upper float64, target image.Point) (image.Image, bool, error) {
 	b := src.Bounds()
 	srcW, srcH := b.Dx(), b.Dy()
 	target = boundedSampleSize(srcW, srcH, target)
@@ -3646,7 +3620,7 @@ func downsampleIndexedImage(ctx context.Context, src image.Image, palette *image
 	if byteExact && !hasAlpha {
 		pixelBytes = 4
 	}
-	if _, _, err := imageCompositeBufferSize(dstW, dstH, pixelBytes, maxBytes); err != nil {
+	if _, _, err := imageBufferSize(dstW, dstH, pixelBytes); err != nil {
 		return nil, false, err
 	}
 	maxIndex := float64(len(palette.colors) - 1)
@@ -3859,7 +3833,7 @@ func OptimizeImage(ctx context.Context, data []byte, options CompressionOptions,
 	if err != nil {
 		return nil, err
 	}
-	if !cmykSource && frame.components == 3 && tagged && adobe == 0 || (cmykSource || frame.components == 4) && (!iccValid || !tagged || adobe != 0 && adobe != 2) || len(metadata) >= optimizationBufferLimit {
+	if !cmykSource && frame.components == 3 && tagged && adobe == 0 || (cmykSource || frame.components == 4) && (!iccValid || !tagged || adobe != 0 && adobe != 2) {
 		return best, nil
 	}
 	if !cmykSource && (size.X <= 0 || size.Y <= 0 || size.X >= config.Width || size.Y >= config.Height) {
@@ -3871,11 +3845,11 @@ func OptimizeImage(ctx context.Context, data []byte, options CompressionOptions,
 			return best, nil
 		}
 	}
-	pixelBytes := int64(4)
+	pixelBytes := 4
 	if cmykSource {
 		pixelBytes = 8
 	}
-	if int64(config.Width)*int64(config.Height) > optimizationBufferLimit/pixelBytes || frame.sampleSize(optimizationBufferLimit/8) != nil {
+	if _, _, err := imageBufferSize(config.Width, config.Height, pixelBytes); err != nil || frame.sampleSize() != nil {
 		return best, nil
 	}
 	var img image.Image
@@ -3946,7 +3920,11 @@ func OptimizeImage(ctx context.Context, data []byte, options CompressionOptions,
 	}
 	img = jpegZeroOrigin(img)
 	var encoded bytes.Buffer
-	limit := &optimizationBuffer{buffer: &encoded, limit: optimizationBufferLimit - len(metadata)}
+	maxEncoded := len(best) - len(metadata)
+	if maxEncoded <= 0 {
+		return best, ctx.Err()
+	}
+	limit := &optimizationBuffer{buffer: &encoded, limit: maxEncoded}
 	jb := img.Bounds()
 	workers := innerWorkersFromContext(ctx)
 	if workers <= 0 {
@@ -4201,37 +4179,39 @@ func optimizePNGSource(ctx context.Context, data []byte, options CompressionOpti
 			return nil, err
 		}
 		var packed bytes.Buffer
-		budget := min(len(best)-1, optimizationBufferLimit) - 8 - 12
+		budget := len(best) - 1 - 8 - 12
 		for _, chunk := range chunks {
 			if chunk.kind != "IDAT" {
 				budget -= len(chunk.data)
 			}
 		}
-		output := &optimizationBuffer{buffer: &packed, limit: max(0, budget)}
-		encoder := optimizationCompressor(output)
-		defer releaseOptimizationCompressor(encoder)
-		source := &io.LimitedReader{R: &contextInput{ctx: ctx, reader: input}, N: 512<<20 + 1}
-		_, err = io.Copy(encoder, source)
-		if output.exceeded {
-			_, err = io.Copy(io.Discard, source)
-		}
-		input.Close()
-		releaseZlibReader(input)
-		closeErr := encoder.Close()
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if source.N == 0 {
-			return data, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		if closeErr != nil && !output.exceeded {
-			return nil, closeErr
-		}
-		if !output.exceeded {
-			reused = [][]byte{packed.Bytes()}
+		if budget <= 0 {
+			input.Close()
+			releaseZlibReader(input)
+		} else {
+			output := &optimizationBuffer{buffer: &packed, limit: budget}
+			encoder := optimizationCompressor(output)
+			defer releaseOptimizationCompressor(encoder)
+			source := &contextInput{ctx: ctx, reader: input}
+			_, err = io.Copy(encoder, source)
+			if output.exceeded {
+				_, err = io.Copy(io.Discard, source)
+			}
+			input.Close()
+			releaseZlibReader(input)
+			closeErr := encoder.Close()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if err != nil {
+				return nil, err
+			}
+			if closeErr != nil && !output.exceeded {
+				return nil, closeErr
+			}
+			if !output.exceeded {
+				reused = [][]byte{packed.Bytes()}
+			}
 		}
 	}
 	if reused != nil {
@@ -4245,7 +4225,7 @@ func optimizePNGSource(ctx context.Context, data []byte, options CompressionOpti
 				length += uint64(len(c.data))
 			}
 		}
-		if length < uint64(len(best)) && length <= optimizationBufferLimit {
+		if length < uint64(len(best)) {
 			out.Grow(int(length))
 			out.Write(data[:8])
 			written := false
@@ -4267,11 +4247,11 @@ func optimizePNGSource(ctx context.Context, data []byte, options CompressionOpti
 		if err != nil {
 			return nil, err
 		}
-		pixelSize := int64(4)
+		pixelSize := 4
 		if data[24] == 16 {
 			pixelSize = 8
 		}
-		if int64(config.Width)*int64(config.Height) > optimizationBufferLimit/pixelSize {
+		if _, _, err := imageBufferSize(config.Width, config.Height, pixelSize); err != nil {
 			return best, ctx.Err()
 		}
 		img, err := png.Decode(&contextInput{ctx: ctx, reader: bytes.NewReader(data)})
@@ -4297,7 +4277,7 @@ func optimizePNGSource(ctx context.Context, data []byte, options CompressionOpti
 					if resized != img {
 						grayKnown = false
 					}
-					encoded, err := encodePhotoJPEGWithGray(ctx, resized, options.ImageQuality(), min(len(best), optimizationBufferLimit), allGray, grayKnown)
+					encoded, err := encodePhotoJPEGWithGray(ctx, resized, options.ImageQuality(), len(best), allGray, grayKnown)
 					if err != nil {
 						return nil, err
 					}
@@ -4307,7 +4287,7 @@ func optimizePNGSource(ctx context.Context, data []byte, options CompressionOpti
 						if density != nil {
 							jfif, densityOK = jfifSegmentFromPNGPhysical(density, before, resized.Bounds().Size())
 						}
-						if densityOK && len(encoded)+len(jfif) < len(best) && len(encoded)+len(jfif) <= optimizationBufferLimit {
+						if densityOK && len(encoded)+len(jfif) < len(best) {
 							best = insertJPEGSegments(encoded, jfif)
 						}
 					}
@@ -4511,14 +4491,14 @@ func pngICCColorSpace(ctx context.Context, payload []byte) (*ColorSpace, bool, e
 		releaseBytesReader(br)
 		return nil, false, ctx.Err()
 	}
-	profile, err := readAllEstimated(io.LimitReader(&contextInput{ctx: ctx, reader: reader}, 16<<20+1), estimateFlateCapacity(len(payload)-sep-2, 16<<20))
+	profile, err := readAllEstimated(&contextInput{ctx: ctx, reader: reader}, estimateFlateCapacity(len(payload)-sep-2))
 	closeErr := reader.Close()
 	releaseZlibReader(reader)
 	releaseBytesReader(br)
 	if ctx.Err() != nil {
 		return nil, false, ctx.Err()
 	}
-	if err != nil || closeErr != nil || len(profile) > 16<<20 {
+	if err != nil || closeErr != nil {
 		return nil, false, nil
 	}
 	space, err := NewICCColorSpace(profile)
@@ -4646,8 +4626,11 @@ func assembleLossyPNGChunks(ctx context.Context, data []byte, chunks []pngOptimi
 			afterIDAT = append(afterIDAT, c.data)
 		}
 	}
+	if limit <= 1 {
+		return nil, ctx.Err()
+	}
 	var out bytes.Buffer
-	buf := &optimizationBuffer{buffer: &out, limit: min(limit-1, optimizationBufferLimit)}
+	buf := &optimizationBuffer{buffer: &out, limit: limit - 1}
 	writeRaw := func(raw []byte) bool {
 		_, err := buf.Write(raw)
 		return err == nil
@@ -4895,7 +4878,7 @@ func (p *pngOptimizationBuffers) release() {
 // 入参: data 编码数据
 // 返回: int 已写字节数, error 容量错误
 func (b *optimizationBuffer) Write(data []byte) (int, error) {
-	if len(data) > b.limit-b.buffer.Len() {
+	if b.limit > 0 && len(data) > b.limit-b.buffer.Len() {
 		b.exceeded = true
 		return 0, io.ErrShortBuffer
 	}
@@ -5007,9 +4990,9 @@ func (r *runLengthStreamReader) Read(p []byte) (int, error) {
 }
 
 // downsampleRawStreamContext 对常见单层通用流执行流式逐行盒式降采样，不分配全尺寸原始样本缓冲
-// 入参: ctx 取消上下文, filters 生效过滤器, parameters 对应参数, target 目标尺寸, maxBytes 流解压字节上限
-// 返回: image.Image 降采样图像, bool 是否已由流式路径处理, error 解码、超限或取消错误
-func (i *Image) downsampleRawStreamContext(ctx context.Context, filters, parameters Array, target image.Point, maxBytes int64) (image.Image, bool, error) {
+// 入参: ctx 取消上下文, filters 生效过滤器, parameters 对应参数, target 目标尺寸
+// 返回: image.Image 降采样图像, bool 是否已由流式路径处理, error 解码或取消错误
+func (i *Image) downsampleRawStreamContext(ctx context.Context, filters, parameters Array, target image.Point) (image.Image, bool, error) {
 	if target.X <= 0 || target.Y <= 0 {
 		return nil, false, nil
 	}
@@ -5033,16 +5016,11 @@ func (i *Image) downsampleRawStreamContext(ctx context.Context, filters, paramet
 	} else if len(filters) > 1 {
 		return nil, false, nil
 	}
-	streamMax, _ := effectiveStreamLimits(i.reader, i.Stream)
-	if maxBytes <= 0 || streamMax > 0 && streamMax < maxBytes {
-		maxBytes = streamMax
-	}
 	declaredBytes := int64(stride) * int64(i.Height)
 	var reader io.Reader
 	var flateCloser *gfxZlibReader
 	var flateBytes *bytes.Reader
 	var brotliReader *brotli.Reader
-	var limited *io.LimitedReader
 	flateClosed := false
 	isFlate := false
 	isBrotli := false
@@ -5053,17 +5031,11 @@ func (i *Image) downsampleRawStreamContext(ctx context.Context, filters, paramet
 		if filterName == "Crypt" && filterParams["Name"] != nil && filterParams["Name"] != Name("Identity") {
 			return nil, false, &UnsupportedError{Feature: "stream crypt filter"}
 		}
-		if maxBytes > 0 && (declaredBytes > maxBytes || int64(len(i.Stream.Data)) > maxBytes) {
-			return nil, true, ErrStreamLimitExceeded
-		}
 		reader = bytes.NewReader(i.Stream.Data)
 	case "FlateDecode":
 		predictor, err := integerDefault(filterParams, "Predictor", 1)
 		if err != nil || predictor != 1 {
 			return nil, false, nil
-		}
-		if maxBytes > 0 && declaredBytes > maxBytes {
-			return nil, true, ErrStreamLimitExceeded
 		}
 		flateBytes = acquireBytesReader(i.Stream.Data)
 		flateCloser, err = acquireZlibReader(flateBytes)
@@ -5085,54 +5057,30 @@ func (i *Image) downsampleRawStreamContext(ctx context.Context, filters, paramet
 		if err != nil || predictor != 1 {
 			return nil, false, nil
 		}
-		if maxBytes > 0 && declaredBytes > maxBytes {
-			return nil, true, ErrStreamLimitExceeded
-		}
-		brotliInput, largeWindow, err := checkBrotliLimits(ctx, i.Stream.Data, maxBytes)
-		if err != nil {
-			return nil, true, err
-		}
-		brotliLargeWindow = largeWindow
-		brotliReader = acquireBrotliReaderWith(&contextInput{ctx: ctx, reader: brotliInput}, brotliLargeWindow)
+		brotliLargeWindow = len(i.Stream.Data) > 0 && i.Stream.Data[0] == 0x11
+		brotliReader = acquireBrotliReaderWith(&contextInput{ctx: ctx, reader: bytes.NewReader(i.Stream.Data)}, brotliLargeWindow)
 		reader = &contextInput{ctx: ctx, reader: brotliReader}
 		isBrotli = true
 	case "RunLengthDecode":
-		if maxBytes > 0 && declaredBytes > maxBytes {
-			return nil, true, ErrStreamLimitExceeded
-		}
 		reader = &runLengthStreamReader{ctx: ctx, data: i.Stream.Data, warning: i.Warning}
 	default:
 		return nil, false, nil
 	}
-	if maxBytes > 0 && maxBytes < math.MaxInt64 {
-		limited = &io.LimitedReader{R: reader, N: maxBytes + 1}
-		reader = limited
-	}
 	if isBrotli {
 		defer func() {
-			decodedBytes := declaredBytes
-			if limited != nil {
-				decodedBytes = maxBytes + 1 - limited.N
-			}
-			releaseBrotliReaderWith(brotliReader, decodedBytes, brotliFailed, brotliLargeWindow)
+			releaseBrotliReaderWith(brotliReader, declaredBytes, brotliFailed, brotliLargeWindow)
 		}()
 	}
-	result, trailingErr, err := i.downsampleRawReaderContext(ctx, reader, components, stride, target, isFlate || isBrotli, maxBytes)
+	result, trailingErr, err := i.downsampleRawReaderContext(ctx, reader, components, stride, target, isFlate || isBrotli)
 	if canceled := ctx.Err(); canceled != nil {
 		return nil, true, canceled
-	}
-	if limited != nil && limited.N == 0 {
-		return nil, true, ErrStreamLimitExceeded
 	}
 	if err != nil {
 		return nil, true, err
 	}
 	var excessBytes int64
 	if trailingErr == nil {
-		excessBytes, trailingErr = checkStreamTrailingSamples(ctx, reader, i.Warning, i.Width, i.Height, limited)
-	}
-	if limited != nil && limited.N == 0 {
-		return nil, true, ErrStreamLimitExceeded
+		excessBytes, trailingErr = checkStreamTrailingSamples(ctx, reader, i.Warning, i.Width, i.Height)
 	}
 	if isFlate {
 		closeErr := flateCloser.Close()
@@ -5161,14 +5109,14 @@ func (i *Image) downsampleRawStreamContext(ctx context.Context, filters, paramet
 }
 
 // downsampleRawReaderContext 按目标网格逐行读取原始样本并做盒式区域平均
-// 入参: ctx 取消上下文, reader 原始样本流, components 分量数, stride 源行字节数, target 目标尺寸, allowChecksum 是否延迟处理末行校验和错误, maxBytes 流解压字节上限
-// 返回: image.Image 降采样样本图, error 末行校验和延迟错误, error 解码、内存、超限或取消错误
-func (i *Image) downsampleRawReaderContext(ctx context.Context, reader io.Reader, components, stride int, target image.Point, allowChecksum bool, maxBytes int64) (image.Image, error, error) {
+// 入参: ctx 取消上下文, reader 原始样本流, components 分量数, stride 源行字节数, target 目标尺寸, allowChecksum 是否延迟处理末行校验和错误
+// 返回: image.Image 降采样样本图, error 末行校验和延迟错误, error 解码、内存或取消错误
+func (i *Image) downsampleRawReaderContext(ctx context.Context, reader io.Reader, components, stride int, target image.Point, allowChecksum bool) (image.Image, error, error) {
 	srcW, srcH := i.Width, i.Height
 	target = boundedSampleSize(srcW, srcH, target)
 	dstW, dstH := target.X, target.Y
 	depth := i.BitsPerComponent
-	if _, _, err := imageCompositeBufferSize(dstW, components, 8, maxBytes); err != nil {
+	if _, _, err := imageBufferSize(dstW, components, 8); err != nil {
 		return nil, nil, err
 	}
 	var outGray *image.Gray
@@ -5180,22 +5128,22 @@ func (i *Image) downsampleRawReaderContext(ctx context.Context, reader io.Reader
 	rect := image.Rect(0, 0, dstW, dstH)
 	switch {
 	case components == 1 && depth <= 8:
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 1, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(dstW, dstH, 1); err != nil {
 			return nil, nil, err
 		}
 		outGray = image.NewGray(rect)
 	case components == 1 && depth == 16:
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 2, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(dstW, dstH, 2); err != nil {
 			return nil, nil, err
 		}
 		outGray16 = image.NewGray16(rect)
 	case components == 3 && depth == 8:
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 4, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(dstW, dstH, 4); err != nil {
 			return nil, nil, err
 		}
 		outNRGBA = image.NewNRGBA(rect)
 	case components == 2 || components == 3:
-		if _, _, err := imageCompositeBufferSize(dstW, dstH, 8, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(dstW, dstH, 8); err != nil {
 			return nil, nil, err
 		}
 		outNRGBA64 = image.NewNRGBA64(rect)
@@ -5206,7 +5154,7 @@ func (i *Image) downsampleRawReaderContext(ctx context.Context, reader io.Reader
 			outDepth = 8
 			pixelBytes = 4
 		}
-		outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, pixelBytes, maxBytes)
+		outStride, outBytes, err := imageBufferSize(dstW, dstH, pixelBytes)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -5215,7 +5163,7 @@ func (i *Image) downsampleRawReaderContext(ctx context.Context, reader io.Reader
 		if components <= 0 || components > int(^uint(0)>>1)/2 {
 			return nil, nil, fmt.Errorf("image sample size exceeds platform buffer range")
 		}
-		outStride, outBytes, err := imageCompositeBufferSize(dstW, dstH, components*2, maxBytes)
+		outStride, outBytes, err := imageBufferSize(dstW, dstH, components*2)
 		if err != nil {
 			return nil, nil, err
 		}

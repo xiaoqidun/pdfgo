@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"hash/crc32"
 	"image"
@@ -336,12 +335,12 @@ func compactPNGPhysical(ctx context.Context, data, best, density []byte, options
 			return nil, err
 		}
 		jfif, ok := jfifSegmentFromPNGPhysical(density, before, image.Pt(config.Width, config.Height))
-		if !ok || len(candidate)+len(jfif) >= len(best) || len(candidate)+len(jfif) > optimizationBufferLimit {
+		if !ok || len(candidate)+len(jfif) >= len(best) {
 			return best, ctx.Err()
 		}
 		return insertJPEGSegments(candidate, jfif), ctx.Err()
 	}
-	if len(candidate)+len(density) >= len(best) || len(candidate)+len(density) > optimizationBufferLimit {
+	if len(candidate)+len(density) >= len(best) {
 		return best, ctx.Err()
 	}
 	config, err := png.DecodeConfig(&contextInput{ctx: ctx, reader: bytes.NewReader(candidate)})
@@ -560,10 +559,10 @@ func clampIndexedPNGRow(row []byte, width, bits int, maxIdx byte) {
 	}
 }
 
-// validateFlateRawImageStream 预校验无预测器Flate图像流的完整性、全零尾部与解压预算，避免写出半截PNG
-// 入参: ctx 取消上下文, raw 压缩流字节, expectedBytes 期望样本字节数, maxBytes 流解压字节上限
-// 返回: bool 是否验证通过可安全流式写出, error 取消或超限错误
-func validateFlateRawImageStream(ctx context.Context, raw []byte, expectedBytes, maxBytes int64) (bool, error) {
+// validateFlateRawImageStream 预校验无预测器Flate图像流的完整性与全零尾部，避免写出半截PNG
+// 入参: ctx 取消上下文, raw 压缩流字节, expectedBytes 期望样本字节数
+// 返回: bool 是否验证通过可安全流式写出, error 取消错误
+func validateFlateRawImageStream(ctx context.Context, raw []byte, expectedBytes int64) (bool, error) {
 	br := acquireBytesReader(raw)
 	zr, err := acquireZlibReader(br)
 	if err != nil {
@@ -580,34 +579,17 @@ func validateFlateRawImageStream(ctx context.Context, raw []byte, expectedBytes,
 			valid = false
 			break
 		}
-		chunk := buf[:]
-		if maxBytes > 0 {
-			remain := maxBytes - total
-			if remain < 0 {
-				fatalErr = fmt.Errorf("Flate %w", ErrStreamLimitExceeded)
-				valid = false
-				break
-			}
-			if remain < int64(len(chunk)) {
-				chunk = chunk[:remain+1]
-			}
-		}
-		n, rerr := zr.Read(chunk)
+		n, rerr := zr.Read(buf[:])
 		if n > 0 {
 			prev := total
 			total += int64(n)
-			if maxBytes > 0 && total > maxBytes {
-				fatalErr = fmt.Errorf("Flate %w", ErrStreamLimitExceeded)
-				valid = false
-				break
-			}
 			if total > expectedBytes {
 				start := 0
 				if prev < expectedBytes {
 					start = int(expectedBytes - prev)
 				}
 				for k := start; k < n; k++ {
-					if chunk[k] != 0 {
+					if buf[k] != 0 {
 						valid = false
 						break
 					}
@@ -851,9 +833,9 @@ func writePNGICCPChunkWithZlib(w io.Writer, profile []byte) error {
 }
 
 // decodeGrayImageOpaqueContext 应用灰度映射并在遍历写缓冲时单遍合并遮罩不透明探测
-// 入参: ctx 取消上下文, samples 独立样本, lower 映射起点, upper 映射终点, maxBytes 流解压字节上限, checkOpaque 是否合并探测不透明, inverted 是否反相遮罩
-// 返回: image.Image 灰度图像, bool 是否已完成不透明探测, bool 是否全不透明, error 尺寸、超限或取消错误
-func decodeGrayImageOpaqueContext(ctx context.Context, samples image.Image, lower, upper float64, maxBytes int64, checkOpaque, inverted bool) (image.Image, bool, bool, error) {
+// 入参: ctx 取消上下文, samples 独立样本, lower 映射起点, upper 映射终点, checkOpaque 是否合并探测不透明, inverted 是否反相遮罩
+// 返回: image.Image 灰度图像, bool 是否已完成不透明探测, bool 是否全不透明, error 尺寸或取消错误
+func decodeGrayImageOpaqueContext(ctx context.Context, samples image.Image, lower, upper float64, checkOpaque, inverted bool) (image.Image, bool, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, false, err
 	}
@@ -864,7 +846,7 @@ func decodeGrayImageOpaqueContext(ctx context.Context, samples image.Image, lowe
 		if byteExact {
 			pixelBytes = 1
 		}
-		if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes); err != nil {
 			return nil, false, false, err
 		}
 		return &rowGrayImage{source: source, lower: lower, upper: upper, byteExact: byteExact}, false, false, nil
@@ -874,7 +856,7 @@ func decodeGrayImageOpaqueContext(ctx context.Context, samples image.Image, lowe
 		want16 = 0
 	}
 	if source, ok := samples.(*image.Gray16); ok {
-		if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), 2, maxBytes); err != nil {
+		if _, _, err := imageBufferSize(bounds.Dx(), bounds.Dy(), 2); err != nil {
 			return nil, false, false, err
 		}
 		if lower != 0 || upper != 1 {
@@ -903,7 +885,7 @@ func decodeGrayImageOpaqueContext(ctx context.Context, samples image.Image, lowe
 	switch value := samples.(type) {
 	case *image.Gray:
 		if lower == 0 && upper == 1 {
-			if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), 1, maxBytes); err != nil {
+			if _, _, err := imageBufferSize(bounds.Dx(), bounds.Dy(), 1); err != nil {
 				return nil, false, false, err
 			}
 			return value, false, false, nil
@@ -935,7 +917,7 @@ func decodeGrayImageOpaqueContext(ctx context.Context, samples image.Image, lowe
 	if byteExact {
 		pixelBytes = 1
 	}
-	if _, _, err := imageCompositeBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes, maxBytes); err != nil {
+	if _, _, err := imageBufferSize(bounds.Dx(), bounds.Dy(), pixelBytes); err != nil {
 		return nil, false, false, err
 	}
 	if packed != nil {
@@ -987,11 +969,7 @@ func decodeGrayImageOpaqueContext(ctx context.Context, samples image.Image, lowe
 // 返回: []byte 更小的编码, error 编码或取消错误
 func compactPNGGray(ctx context.Context, img image.Image, depth int, alpha bool, best []byte) ([]byte, error) {
 	var out bytes.Buffer
-	maxLen := optimizationBufferLimit
-	if len(best) > 0 {
-		maxLen = min(len(best), optimizationBufferLimit)
-	}
-	limit := &optimizationBuffer{buffer: &out, limit: maxLen}
+	limit := &optimizationBuffer{buffer: &out, limit: len(best)}
 	bounds := img.Bounds()
 	if depth == 8 && alpha {
 		w, h := bounds.Dx(), bounds.Dy()
@@ -1159,7 +1137,7 @@ func ResizeImage(ctx context.Context, src image.Image, size image.Point) (image.
 	if width >= bounds.Dx() && height >= bounds.Dy() {
 		return src, nil
 	}
-	if int64(width) > optimizationBufferLimit/4/int64(height) {
+	if _, _, err := imageBufferSize(width, height, 4); err != nil {
 		return src, nil
 	}
 	rect := image.Rect(0, 0, width, height)
@@ -1177,12 +1155,13 @@ func ResizeImage(ctx context.Context, src image.Image, size image.Point) (image.
 			src = imageScaleSource{Image: src}
 		}
 	}
+	const resizeCatmullRomRingThreshold = int64(64 << 20)
 	estSpan := int64(4)*int64(bounds.Dy())/int64(height) + 4
 	estRing := int64(1)
-	for estRing < estSpan && estRing < optimizationBufferLimit {
+	for estRing < estSpan && estRing < resizeCatmullRomRingThreshold/32 {
 		estRing <<= 1
 	}
-	if int64(width) > optimizationBufferLimit/32/estRing || int64(bounds.Dx()) > optimizationBufferLimit/32 || int64(bounds.Dy()) > optimizationBufferLimit/32 {
+	if int64(width) > resizeCatmullRomRingThreshold/32/estRing || int64(bounds.Dx()) > resizeCatmullRomRingThreshold/32 || int64(bounds.Dy()) > resizeCatmullRomRingThreshold/32 {
 		if err := scaleApproxBiLinear(ctx, dst, src.(image.RGBA64Image), bounds, width, height); err != nil {
 			return nil, err
 		}
@@ -1925,15 +1904,6 @@ func scaleCatmullRom(ctx context.Context, dst image.Image, src image.RGBA64Image
 	}
 	if height < workers*2 || width*height < 32768 {
 		workers = 1
-	}
-	if workers > 1 {
-		perWorker := int64(ringRows) * int64(width) * 32
-		if _, ok := dst.(*image.Gray); ok {
-			perWorker = int64(ringRows) * int64(width) * 8
-		}
-		if perWorker > 0 && int64(workers)*perWorker > optimizationBufferLimit {
-			workers = max(1, int(optimizationBufferLimit/perWorker))
-		}
 	}
 	var canceled atomic.Bool
 	runStripe := func(yStart, yEnd int) {
@@ -2894,40 +2864,6 @@ func imageBufferLimit() int {
 	return int(maximum)
 }
 
-// imageCompositeBudget 根据流解压上限派生合成图像输出缓冲预算，零值表示不额外封顶
-// 入参: maxBytes 流解压字节上限
-// 返回: int64 合成输出字节预算
-func imageCompositeBudget(maxBytes int64) int64 {
-	if maxBytes <= 0 {
-		return 0
-	}
-	const softFloor int64 = 64 << 20
-	quad := int64(math.MaxInt64)
-	if maxBytes <= math.MaxInt64/4 {
-		quad = maxBytes * 4
-	}
-	oct := int64(math.MaxInt64)
-	if maxBytes <= math.MaxInt64/8 {
-		oct = maxBytes * 8
-	}
-	return min(oct, max(quad, softFloor))
-}
-
-// imageCompositeBufferSize 校验合成图像的流预算与平台缓冲上限，拦截异尺寸遮罩膨胀
-// 入参: width 输出宽度, height 输出高度, pixelBytes 单像素字节数, maxBytes 流解压字节上限
-// 返回: int 行字节数, int 缓冲字节数, error 超限或平台尺寸错误
-func imageCompositeBufferSize(width, height, pixelBytes int, maxBytes int64) (int, int, error) {
-	if width <= 0 || height <= 0 || pixelBytes <= 0 {
-		return 0, 0, fmt.Errorf("image buffer size exceeds platform buffer range")
-	}
-	if budget := imageCompositeBudget(maxBytes); budget > 0 {
-		if int64(width) > budget/int64(pixelBytes)/int64(height) {
-			return 0, 0, fmt.Errorf("%w: composite image buffer exceeds limit", ErrStreamLimitExceeded)
-		}
-	}
-	return imageBufferSize(width, height, pixelBytes)
-}
-
 // imageBufferSize 按实际像素字节数计算缓冲，乘法前校验平台缓冲范围
 // 入参: width 图像宽度, height 图像高度, pixelBytes 像素字节数
 // 返回: int 行字节数, int 缓冲字节数, error 尺寸错误
@@ -3660,14 +3596,13 @@ func (i *Image) tryEncodePNGDirectWithOptions(ctx context.Context, writer io.Wri
 			return false, nil
 		}
 	}
-	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
 	pixelBytes := 4
 	if spec.bits == 16 {
 		pixelBytes = 8
 	} else if spec.kind == 0 {
 		pixelBytes = 1
 	}
-	if _, _, err := imageCompositeBufferSize(i.Width, i.Height, pixelBytes, maxBytes); err != nil {
+	if _, _, err := imageBufferSize(i.Width, i.Height, pixelBytes); err != nil {
 		return true, err
 	}
 	decodedRowBytes := int64(spec.rowBytes)
@@ -3676,15 +3611,9 @@ func (i *Image) tryEncodePNGDirectWithOptions(ctx context.Context, writer io.Wri
 		if decodedRowBytes > int64(imageBufferLimit())/int64(i.Height) {
 			return true, fmt.Errorf("image buffer size exceeds platform buffer range")
 		}
-		if budget := imageCompositeBudget(maxBytes); budget > 0 && decodedRowBytes > budget/int64(i.Height) {
-			return true, fmt.Errorf("%w: composite image buffer exceeds limit", ErrStreamLimitExceeded)
-		}
 	}
-	if decodedRowBytes >= int64(imageBufferLimit()/4) || decodedRowBytes > int64(optimizationBufferLimit/4) {
+	if decodedRowBytes >= int64(imageBufferLimit()/4) {
 		return true, fmt.Errorf("PNG row exceeds platform buffer range")
-	}
-	if isFlate && maxBytes > 0 && decodedRowBytes > maxBytes/int64(i.Height) {
-		return true, fmt.Errorf("Flate %w", ErrStreamLimitExceeded)
 	}
 	raw := i.Stream.Data
 	if isFlate && predictor >= 10 && predictor <= 15 && opts.CompressionLevel == 0 {
@@ -3780,7 +3709,7 @@ func (i *Image) tryEncodePNGDirectWithOptions(ctx context.Context, writer io.Wri
 	var zr *gfxZlibReader
 	var zbr *bytes.Reader
 	if isFlate {
-		valid, verr := validateFlateRawImageStream(ctx, raw, expectedBytes, maxBytes)
+		valid, verr := validateFlateRawImageStream(ctx, raw, expectedBytes)
 		if verr != nil {
 			return true, verr
 		}
@@ -3846,8 +3775,7 @@ func (i *Image) tryEncodePNGDirectWithOptions(ctx context.Context, writer io.Wri
 // 入参: ctx 取消上下文, writer PNG输出流, spec 目标PNG规格, opts PNG编码选项
 // 返回: bool 是否已完成写出, error 预算、解码或写入错误
 func (i *Image) tryEncodePNGSamplesWithOptions(ctx context.Context, writer io.Writer, spec pngDirectSpec, opts PNGEncodeOptions) (bool, error) {
-	maxBytes, _ := effectiveStreamLimits(i.reader, i.Stream)
-	samples, lease, err := i.decodeSamplesRowsOwnedContext(ctx, image.Point{}, nil, maxBytes, true)
+	samples, lease, err := i.decodeSamplesRowsOwnedContext(ctx, image.Point{}, nil, true)
 	if err != nil {
 		return true, err
 	}
@@ -5379,7 +5307,7 @@ func (s *imageRowContext) close() {
 	s.sources = nil
 }
 
-// read 解码覆盖指定行及采样邻域的横向条带，预算不足时缩小预读范围
+// read 解码覆盖指定行及采样邻域的横向条带
 // 入参: ctx 取消上下文, first 起始行, last 结束行，不包含该行
 // 返回: *j2kgo.Raster 原始行样本, error 解码或取消错误
 func (s *jpxRowReader) read(ctx context.Context, first, last int) (*j2kgo.Raster, error) {
@@ -5389,22 +5317,15 @@ func (s *jpxRowReader) read(ctx context.Context, first, last int) (*j2kgo.Raster
 	}
 	start := max(0, first-s.margin)
 	span := min(s.height, height-first)
-	for {
-		end := max(last, first+span)
-		end += min(s.margin, height-end)
-		bounds := image.Rect(s.info.Bounds.Min.X, s.info.Bounds.Min.Y+start, s.info.Bounds.Max.X, s.info.Bounds.Min.Y+end)
-		raster, err := s.decoder.DecodeRegion(ctx, bounds)
-		if err == nil {
-			s.ready = image.Rect(0, first, s.info.Bounds.Dx(), end)
-			return raster, nil
-		}
-		var limit *j2kgo.LimitError
-		if first+span <= last || !errors.As(err, &limit) {
-			return nil, err
-		}
-		span = max(1, span/2)
-		s.height = span
+	end := max(last, first+span)
+	end += min(s.margin, height-end)
+	bounds := image.Rect(s.info.Bounds.Min.X, s.info.Bounds.Min.Y+start, s.info.Bounds.Max.X, s.info.Bounds.Min.Y+end)
+	raster, err := s.decoder.DecodeRegion(ctx, bounds)
+	if err != nil {
+		return nil, err
 	}
+	s.ready = image.Rect(0, first, s.info.Bounds.Dx(), end)
+	return raster, nil
 }
 
 // prepareRows 更新区域样本，解码错误直接返回调用方

@@ -581,7 +581,6 @@ func walkContentArgsArenaReader(ctx context.Context, data []byte, visit func(op 
 	if visit == nil {
 		return fmt.Errorf("missing operation visitor")
 	}
-	maxStreamBytes, maxFilterChain := effectiveStreamLimits(reader, nil)
 	p := objectParser{data: data, warning: warning, content: true}
 	var argStack [16]contentArg
 	args := argStack[:0]
@@ -765,7 +764,7 @@ func walkContentArgsArenaReader(ctx context.Context, data []byte, visit func(op 
 			if len(args) != 0 {
 				return p.fail("inline image has operands")
 			}
-			stream, err := p.inlineImage(ctx, resolve, maxStreamBytes, maxFilterChain)
+			stream, err := p.inlineImage(ctx, resolve)
 			if err != nil {
 				return err
 			}
@@ -1252,13 +1251,13 @@ func contentOperator(token string) bool {
 }
 
 // inlineCCITTLength 按声明行数或块结束标记解码并确定内联数据边界
-// 入参: ctx 取消上下文, data 内容流余下数据, dict 图像字典, params 解码参数, resolve 颜色空间解析器, maxBytes 最大解码字节上限
-// 返回: int 编码字节数, error 图像、超限、取消或编码错误
-func inlineCCITTLength(ctx context.Context, data []byte, dict Dictionary, params Object, resolve func(Object) (Object, error), maxBytes int64) (int, error) {
+// 入参: ctx 取消上下文, data 内容流余下数据, dict 图像字典, params 解码参数, resolve 颜色空间解析器
+// 返回: int 编码字节数, error 图像、取消或编码错误
+func inlineCCITTLength(ctx context.Context, data []byte, dict Dictionary, params Object, resolve func(Object) (Object, error)) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	length, err := inlineSampleLength(dict, resolve, maxBytes)
+	length, err := inlineSampleLength(dict, resolve)
 	if err != nil {
 		return 0, err
 	}
@@ -1290,9 +1289,9 @@ func inlineCCITTLength(ctx context.Context, data []byte, dict Dictionary, params
 }
 
 // inlineSampleLength 计算未压缩图像逐行字节对齐后的数据长度
-// 入参: dict 内联图像字典, resolve 颜色空间解析器, maxBytes 最大字节上限，非正数表示不限
-// 返回: int 字节数, error 无效尺寸、颜色空间、超限或整数溢出
-func inlineSampleLength(dict Dictionary, resolve func(Object) (Object, error), maxBytes int64) (int, error) {
+// 入参: dict 内联图像字典, resolve 颜色空间解析器
+// 返回: int 字节数, error 无效尺寸、颜色空间或整数溢出
+func inlineSampleLength(dict Dictionary, resolve func(Object) (Object, error)) (int, error) {
 	w, wok := dict["Width"].(Integer)
 	h, hok := dict["Height"].(Integer)
 	b, bok := dict["BitsPerComponent"].(Integer)
@@ -1369,16 +1368,13 @@ func inlineSampleLength(dict Dictionary, resolve func(Object) (Object, error), m
 		return 0, fmt.Errorf("inline image size overflow")
 	}
 	total := row * uint64(h)
-	if maxBytes > 0 && total > uint64(maxBytes) {
-		return 0, fmt.Errorf("inline image %w", ErrStreamLimitExceeded)
-	}
 	return int(total), nil
 }
 
 // inlineFilterLength 根据首层过滤器的结束标记定位压缩数据末尾
-// 入参: ctx 取消上下文, data 内容流余下数据, filter 过滤器名称, params 解码参数, warning 可恢复诊断, maxBytes 最大解码字节上限
-// 返回: int 压缩字节数, error 无效、超限、取消或未支持的编码
-func inlineFilterLength(ctx context.Context, data []byte, filter Name, params Object, warning func(Diagnostic), maxBytes int64) (int, error) {
+// 入参: ctx 取消上下文, data 内容流余下数据, filter 过滤器名称, params 解码参数, warning 可恢复诊断
+// 返回: int 压缩字节数, error 无效、取消或未支持的编码
+func inlineFilterLength(ctx context.Context, data []byte, filter Name, params Object, warning func(Diagnostic)) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -1389,15 +1385,11 @@ func inlineFilterLength(ctx context.Context, data []byte, filter Name, params Ob
 		if err != nil {
 			return 0, err
 		}
-		input := limitStreamReader(&contextInput{ctx: ctx, reader: z}, maxBytes)
-		written, err := io.Copy(io.Discard, input)
+		_, err = io.Copy(io.Discard, &contextInput{ctx: ctx, reader: z})
 		closeErr := z.Close()
 		releaseExactZlibReader(z)
 		if canceled := ctx.Err(); canceled != nil {
 			return 0, canceled
-		}
-		if maxBytes > 0 && written > maxBytes {
-			return 0, fmt.Errorf("inline image %w", ErrStreamLimitExceeded)
 		}
 		if errors.Is(err, zlib.ErrChecksum) && warning != nil {
 			warning(Diagnostic{Message: "inline Flate checksum mismatch; complete compressed data retained"})
@@ -1419,41 +1411,18 @@ func inlineFilterLength(ctx context.Context, data []byte, filter Name, params Ob
 			}
 			early = int64(n)
 		}
-		n, err := measureLZWBytesLimitContext(ctx, data, early, maxBytes)
-		if errors.Is(err, io.ErrShortBuffer) {
-			return 0, fmt.Errorf("inline image %w", ErrStreamLimitExceeded)
-		}
-		return n, err
+		return measureLZWBytesContext(ctx, data, early)
 	case "ASCIIHexDecode":
 		if n := bytes.IndexByte(data, '>'); n >= 0 {
-			if maxBytes > 0 && int64(n/2+1) > maxBytes {
-				_, size, err := asciiHexSize(ctx, data[:n+1], warning)
-				if err != nil {
-					return 0, err
-				}
-				if int64(size) > maxBytes {
-					return 0, fmt.Errorf("inline image %w", ErrStreamLimitExceeded)
-				}
-			}
 			return n + 1, ctx.Err()
 		}
 		return 0, io.ErrUnexpectedEOF
 	case "ASCII85Decode":
 		if n := bytes.Index(data, []byte("~>")); n >= 0 {
-			if maxBytes > 0 && int64(n)*4 > maxBytes {
-				_, size, err := ascii85Size(ctx, data[:n+2], warning)
-				if err != nil {
-					return 0, err
-				}
-				if int64(size) > maxBytes {
-					return 0, fmt.Errorf("inline image %w", ErrStreamLimitExceeded)
-				}
-			}
 			return n + 2, ctx.Err()
 		}
 		return 0, io.ErrUnexpectedEOF
 	case "RunLengthDecode":
-		var decoded int64
 		for n, steps := 0, 0; n < len(data); steps++ {
 			if steps&255 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -1466,14 +1435,9 @@ func inlineFilterLength(ctx context.Context, data []byte, filter Name, params Ob
 				return n, ctx.Err()
 			}
 			if b < 128 {
-				decoded += int64(b + 1)
 				n += b + 1
 			} else {
-				decoded += int64(257 - b)
 				n++
-			}
-			if maxBytes > 0 && decoded > maxBytes {
-				return 0, fmt.Errorf("inline image %w", ErrStreamLimitExceeded)
 			}
 		}
 		return 0, io.ErrUnexpectedEOF
@@ -1764,13 +1728,8 @@ func (p *objectParser) contentNumber(token string) string {
 
 // contentArray 读取内容流数组，诊断并略过其中不能作为数组元素的操作符
 // 入参: ctx 取消上下文
-// 返回: Array 原有有效元素, error 嵌套、语法或取消错误
+// 返回: Array 原有有效元素, error 语法或取消错误
 func (p *objectParser) contentArray(ctx context.Context) (Array, error) {
-	if p.depth >= 256 {
-		return nil, p.fail("object nesting limit exceeded")
-	}
-	p.depth++
-	defer func() { p.depth-- }()
 	p.pos++
 	values := Array{}
 	for steps := 0; ; steps++ {
@@ -1826,9 +1785,9 @@ func (p *objectParser) contentArray(ctx context.Context) (Array, error) {
 }
 
 // inlineImage 读取内联图像字典并按样本长度或过滤器结束标记定位数据
-// 入参: ctx 取消上下文, resolve 当前作用域颜色空间解析器, maxBytes 最大解码字节上限, maxChain 最大过滤器链深度
-// 返回: *Stream 展开缩写后的图像流, error 字典、超限、取消或数据边界错误
-func (p *objectParser) inlineImage(ctx context.Context, resolve func(Object) (Object, error), maxBytes int64, maxChain int) (*Stream, error) {
+// 入参: ctx 取消上下文, resolve 当前作用域颜色空间解析器
+// 返回: *Stream 展开缩写后的图像流, error 字典、取消或数据边界错误
+func (p *objectParser) inlineImage(ctx context.Context, resolve func(Object) (Object, error)) (*Stream, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1903,11 +1862,8 @@ func (p *objectParser) inlineImage(ctx context.Context, resolve func(Object) (Ob
 		var missing missingColorSpaceResourceError
 		return ctx.Err() == nil && errors.As(err, &missing) && missing.name == name
 	}
-	var resolveColorSpace func(Object, int, bool) (Object, error)
-	resolveColorSpace = func(value Object, depth int, top bool) (Object, error) {
-		if depth > 4 {
-			return value, nil
-		}
+	var resolveColorSpace func(Object, bool) (Object, error)
+	resolveColorSpace = func(value Object, top bool) (Object, error) {
 		if name, ok := value.(Name); ok {
 			if full, ok := inlineImageColorSpaceAliases[name]; ok {
 				return full, nil
@@ -1944,7 +1900,7 @@ func (p *objectParser) inlineImage(ctx context.Context, resolve func(Object) (Ob
 			return value, nil
 		}
 		if len(array) == 1 {
-			item, err := resolveColorSpace(array[0], depth+1, top)
+			item, err := resolveColorSpace(array[0], top)
 			if err != nil {
 				return nil, err
 			}
@@ -1970,7 +1926,7 @@ func (p *objectParser) inlineImage(ctx context.Context, resolve func(Object) (Ob
 			}
 		}
 		if array[0] == Name("Indexed") && len(array) >= 2 {
-			base, err := resolveColorSpace(array[1], depth+1, false)
+			base, err := resolveColorSpace(array[1], false)
 			if err != nil {
 				return nil, err
 			}
@@ -1992,7 +1948,7 @@ func (p *objectParser) inlineImage(ctx context.Context, resolve func(Object) (Ob
 		}
 	}
 	if dict["ColorSpace"] != nil {
-		value, err := resolveColorSpace(dict["ColorSpace"], 0, true)
+		value, err := resolveColorSpace(dict["ColorSpace"], true)
 		if err != nil {
 			return nil, err
 		}
@@ -2025,13 +1981,7 @@ func (p *objectParser) inlineImage(ctx context.Context, resolve func(Object) (Ob
 		}
 		dict["ColorSpace"] = value
 	}
-	stream := &Stream{Dictionary: dict, maxStreamBytes: maxBytes, maxFilterChain: maxChain}
-	if maxBytes == 0 {
-		stream.maxStreamBytes = -1
-	}
-	if maxChain == 0 {
-		stream.maxFilterChain = -1
-	}
+	stream := &Stream{Dictionary: dict}
 	filters, params, err := stream.filterChainWith(nil, p.warning)
 	if err != nil {
 		return nil, err
@@ -2044,11 +1994,11 @@ func (p *objectParser) inlineImage(ctx context.Context, resolve func(Object) (Ob
 	data := p.data[p.pos:]
 	length := 0
 	if len(filters) == 0 {
-		length, err = inlineSampleLength(dict, resolve, maxBytes)
+		length, err = inlineSampleLength(dict, resolve)
 	} else if filters[0] == Name("CCITTFaxDecode") {
-		length, err = inlineCCITTLength(ctx, data, dict, params[0], resolve, maxBytes)
+		length, err = inlineCCITTLength(ctx, data, dict, params[0], resolve)
 	} else {
-		length, err = inlineFilterLength(ctx, data, filters[0].(Name), params[0], p.warning, maxBytes)
+		length, err = inlineFilterLength(ctx, data, filters[0].(Name), params[0], p.warning)
 	}
 	if err != nil {
 		return nil, err
@@ -2110,11 +2060,7 @@ func (p *pageInterpreter) recoverLZWImage(image *Image) error {
 	if err != nil || predictor != 1 {
 		return err
 	}
-	maxBytes, _ := effectiveStreamLimits(p.reader, source)
-	data, _, decodeErr := decodeLZWBytesLimitContext(p.ctx, source.Data, early, maxBytes)
-	if errors.Is(decodeErr, io.ErrShortBuffer) {
-		return fmt.Errorf("LZW %w", ErrStreamLimitExceeded)
-	}
+	data, _, decodeErr := decodeLZWBytesContext(p.ctx, source.Data, early)
 	if err := p.ctx.Err(); err != nil {
 		return err
 	}
@@ -2124,15 +2070,11 @@ func (p *pageInterpreter) recoverLZWImage(image *Image) error {
 			return decodeErr
 		}
 		decoder := lzw.NewReader(bytes.NewReader(source.Data), lzw.MSB, 8)
-		input := limitStreamReader(&contextInput{ctx: p.ctx, reader: decoder}, maxBytes)
 		var err error
-		data, err = io.ReadAll(input)
+		data, err = io.ReadAll(&contextInput{ctx: p.ctx, reader: decoder})
 		closeErr := decoder.Close()
 		if err := p.ctx.Err(); err != nil {
 			return err
-		}
-		if maxBytes > 0 && int64(len(data)) > maxBytes {
-			return fmt.Errorf("LZW %w", ErrStreamLimitExceeded)
 		}
 		if !errors.Is(err, io.ErrUnexpectedEOF) || closeErr != nil {
 			return decodeErr

@@ -219,7 +219,7 @@ func compareAnnotationLocation(a, b AnnotationLocation) int {
 // 入参: objects 输出对象, number 已分配最大编号, value 新对象
 // 返回: Reference 对象引用, error 编号越界错误
 func appendRewriteObject(objects map[Reference]Object, number *int64, value Object) (Reference, error) {
-	if *number >= math.MaxInt32-1024 {
+	if *number >= math.MaxInt64-1024 {
 		return Reference{}, fmt.Errorf("PDF object number exceeds output limit")
 	}
 	*number++
@@ -343,7 +343,7 @@ func rewriteFile(ctx context.Context, r *Reader, file FileSpecification, result 
 			return Reference{}, os.ErrClosed
 		}
 		copier := rewriteObjectCopy{ctx: ctx, source: source, objects: result, number: number, copied: make(map[rewriteObjectIdentity]Reference)}
-		value, err := copier.copy(embedded, 0)
+		value, err := copier.copy(embedded)
 		if err != nil {
 			return Reference{}, err
 		}
@@ -584,11 +584,9 @@ func (r *Reader) baseRewriteObjectID(ctx context.Context) (int64, error) {
 	var queue []Reference
 	var dangling []int64
 	scanSteps := 0
-	var scan func(Object, int) error
-	scan = func(value Object, depth int) error {
-		if depth > 256 {
-			return nil
-		}
+	var scanActive map[objectHashNode]struct{}
+	var scan func(Object) error
+	scan = func(value Object) error {
 		if scanSteps&255 == 0 {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -609,23 +607,57 @@ func (r *Reader) baseRewriteObjectID(ctx context.Context) (int64, error) {
 				queue = append(queue, v)
 			}
 		case Array:
+			if len(v) > 0 {
+				key := objectHashNode{kind: 1, ptr: reflect.ValueOf(v).Pointer(), n: len(v)}
+				if _, exists := scanActive[key]; exists {
+					return nil
+				}
+				if scanActive == nil {
+					scanActive = make(map[objectHashNode]struct{}, 8)
+				}
+				scanActive[key] = struct{}{}
+				defer delete(scanActive, key)
+			}
 			for _, item := range v {
-				if err := scan(item, depth+1); err != nil {
+				if err := scan(item); err != nil {
 					return err
 				}
 			}
 		case Dictionary:
+			if ptr := dictPointer(v); ptr != 0 {
+				key := objectHashNode{kind: 2, ptr: ptr}
+				if _, exists := scanActive[key]; exists {
+					return nil
+				}
+				if scanActive == nil {
+					scanActive = make(map[objectHashNode]struct{}, 8)
+				}
+				scanActive[key] = struct{}{}
+				defer delete(scanActive, key)
+			}
 			for _, item := range v {
-				if err := scan(item, depth+1); err != nil {
+				if err := scan(item); err != nil {
 					return err
 				}
 			}
 		case *Stream:
-			return scan(v.Dictionary, depth+1)
+			if v == nil {
+				return nil
+			}
+			key := objectHashNode{kind: 3, ptr: reflect.ValueOf(v).Pointer()}
+			if _, exists := scanActive[key]; exists {
+				return nil
+			}
+			if scanActive == nil {
+				scanActive = make(map[objectHashNode]struct{}, 8)
+			}
+			scanActive[key] = struct{}{}
+			defer delete(scanActive, key)
+			return scan(v.Dictionary)
 		}
 		return nil
 	}
-	if err := scan(r.Trailer, 0); err != nil {
+	if err := scan(r.Trailer); err != nil {
 		return 0, err
 	}
 	for i := 0; i < len(queue); i++ {
@@ -640,7 +672,7 @@ func (r *Reader) baseRewriteObjectID(ctx context.Context) (int64, error) {
 		if err != nil {
 			continue
 		}
-		if err := scan(value, 0); err != nil {
+		if err := scan(value); err != nil {
 			return 0, err
 		}
 	}
@@ -651,7 +683,7 @@ func (r *Reader) baseRewriteObjectID(ctx context.Context) (int64, error) {
 				return 0, err
 			}
 		}
-		if id > maximum && id <= maximum+1<<20 && id < math.MaxInt32-1024 {
+		if id > maximum && id <= maximum+1<<20 && id < math.MaxInt64-1024 {
 			maximum = id
 		}
 	}
@@ -722,8 +754,7 @@ func (r *Reader) rewriteReader(replacements map[Reference]Object) *Reader {
 		security:        r.security,
 		warning:         r.warning,
 		decodeWorkers:   r.decodeWorkers,
-		maxStreamBytes:  r.maxStreamBytes,
-		maxFilterChain:  r.maxFilterChain,
+		cachePolicy:     r.cachePolicy,
 		jbig2Globals:    r.jbig2Globals,
 		owner:           owner,
 		ownerHasWarning: r.rootHasWarning(),
@@ -752,7 +783,7 @@ func (r *Reader) linkReplacements(ctx context.Context, regions map[AnnotationLoc
 	if err != nil {
 		return err
 	}
-	if maximum > math.MaxInt32-int64(len(selected))-1024 {
+	if maximum > math.MaxInt64-int64(len(selected))-1024 {
 		return fmt.Errorf("PDF object number exceeds output limit")
 	}
 	locations := slices.Collect(maps.Keys(selected))
@@ -1507,7 +1538,7 @@ func (r *Reader) applyPageSelection(ctx context.Context, selected []int, result 
 	visitedParentObjs := make(map[Reference]bool)
 	for _, pageRef := range outPageRefs {
 		pageDict := outPageDicts[pageRef]
-		if err := view.collectKeptStructParentKeys(ctx, pageDict, keptParentKeys, visitedParentObjs, 0); err != nil {
+		if err := view.collectKeptStructParentKeys(ctx, pageDict, keptParentKeys, visitedParentObjs, nil); err != nil {
 			return err
 		}
 		if pageDict["Annots"] != nil {
@@ -1669,10 +1700,10 @@ func (r *Reader) pruneNamedDestinations(ctx context.Context, catalog Dictionary,
 }
 
 // collectKeptStructParentKeys 递归收集页面资源与外观流中所有可达Form/Image XObject的StructParents与StructParent键
-// 入参: ctx 取消上下文, obj 起始字典或流对象, keptParentKeys 保留父树键集合, visited 已访问对象引用集合, depth 递归深度
+// 入参: ctx 取消上下文, obj 起始字典或流对象, keptParentKeys 保留父树键集合, visited 已访问对象引用集合, visitedDicts 已访问直接字典指针集合
 // 返回: error 取消错误
-func (r *Reader) collectKeptStructParentKeys(ctx context.Context, obj Object, keptParentKeys map[int64]bool, visited map[Reference]bool, depth int) error {
-	if obj == nil || depth > 64 {
+func (r *Reader) collectKeptStructParentKeys(ctx context.Context, obj Object, keptParentKeys map[int64]bool, visited map[Reference]bool, visitedDicts map[uintptr]bool) error {
+	if obj == nil {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -1703,6 +1734,15 @@ func (r *Reader) collectKeptStructParentKeys(ctx context.Context, obj Object, ke
 	default:
 		return nil
 	}
+	if ptr := dictPointer(dict); ptr != 0 {
+		if visitedDicts == nil {
+			visitedDicts = make(map[uintptr]bool, 8)
+		}
+		if visitedDicts[ptr] {
+			return nil
+		}
+		visitedDicts[ptr] = true
+	}
 	for _, key := range []Name{"StructParents", "StructParent"} {
 		if dict[key] != nil {
 			if sv, serr := r.Resolve(dict[key]); serr == nil {
@@ -1725,7 +1765,7 @@ func (r *Reader) collectKeptStructParentKeys(ctx context.Context, obj Object, ke
 					}
 					if subDict, ok := subVal.(Dictionary); ok {
 						for _, entry := range subDict {
-							if err := r.collectKeptStructParentKeys(ctx, entry, keptParentKeys, visited, depth+1); err != nil {
+							if err := r.collectKeptStructParentKeys(ctx, entry, keptParentKeys, visited, visitedDicts); err != nil {
 								return err
 							}
 						}
@@ -1736,7 +1776,7 @@ func (r *Reader) collectKeptStructParentKeys(ctx context.Context, obj Object, ke
 	}
 	for _, maskKey := range []Name{"SMask", "Mask"} {
 		if dict[maskKey] != nil {
-			if err := r.collectKeptStructParentKeys(ctx, dict[maskKey], keptParentKeys, visited, depth+1); err != nil {
+			if err := r.collectKeptStructParentKeys(ctx, dict[maskKey], keptParentKeys, visited, visitedDicts); err != nil {
 				return err
 			}
 		}
@@ -1754,12 +1794,12 @@ func (r *Reader) collectKeptStructParentKeys(ctx context.Context, obj Object, ke
 					}
 					switch ev := entryVal.(type) {
 					case *Stream:
-						if err := r.collectKeptStructParentKeys(ctx, apDict[apKey], keptParentKeys, visited, depth+1); err != nil {
+						if err := r.collectKeptStructParentKeys(ctx, apDict[apKey], keptParentKeys, visited, visitedDicts); err != nil {
 							return err
 						}
 					case Dictionary:
 						for _, stateObj := range ev {
-							if err := r.collectKeptStructParentKeys(ctx, stateObj, keptParentKeys, visited, depth+1); err != nil {
+							if err := r.collectKeptStructParentKeys(ctx, stateObj, keptParentKeys, visited, visitedDicts); err != nil {
 								return err
 							}
 						}
@@ -1772,10 +1812,10 @@ func (r *Reader) collectKeptStructParentKeys(ctx context.Context, obj Object, ke
 }
 
 // pruneActionForPages 递归修剪指向已删除页面的GoTo动作并优先保留后续合法Next动作链
-// 入参: actObj 动作对象或数组, allOrigPages 原页集合, keptPages 保留页映射, namedDestPage 命名目标映射, result 替换对象表, number 最大对象编号, active 递归栈环检测, depth 递归深度
+// 入参: actObj 动作对象或数组, allOrigPages 原页集合, keptPages 保留页映射, namedDestPage 命名目标映射, result 替换对象表, number 最大对象编号, active 递归栈环检测, activeObjs 直接对象环检测
 // 返回: Object 修剪后动作对象, bool 是否仍有有效动作, bool 是否发生变更, error 分配或解析错误
-func (r *Reader) pruneActionForPages(actObj Object, allOrigPages map[Reference]bool, keptPages map[Reference]Reference, namedDestPage map[string]Reference, result map[Reference]Object, number *int64, active map[Reference]bool, depth int) (Object, bool, bool, error) {
-	if actObj == nil || depth > 64 {
+func (r *Reader) pruneActionForPages(actObj Object, allOrigPages map[Reference]bool, keptPages map[Reference]Reference, namedDestPage map[string]Reference, result map[Reference]Object, number *int64, active map[Reference]bool, activeObjs map[objectHashNode]struct{}) (Object, bool, bool, error) {
+	if actObj == nil {
 		return nil, false, false, nil
 	}
 	actRef, isRef := actObj.(Reference)
@@ -1795,10 +1835,21 @@ func (r *Reader) pruneActionForPages(actObj Object, allOrigPages map[Reference]b
 	}
 	switch v := resolved.(type) {
 	case Array:
+		if len(v) > 0 {
+			key := objectHashNode{kind: 1, ptr: reflect.ValueOf(v).Pointer(), n: len(v)}
+			if _, exists := activeObjs[key]; exists {
+				return nil, false, true, nil
+			}
+			if activeObjs == nil {
+				activeObjs = make(map[objectHashNode]struct{}, 8)
+			}
+			activeObjs[key] = struct{}{}
+			defer delete(activeObjs, key)
+		}
 		kept := make(Array, 0, len(v))
 		changed := false
 		for _, item := range v {
-			nextObj, keep, itemChanged, err := r.pruneActionForPages(item, allOrigPages, keptPages, namedDestPage, result, number, active, depth+1)
+			nextObj, keep, itemChanged, err := r.pruneActionForPages(item, allOrigPages, keptPages, namedDestPage, result, number, active, activeObjs)
 			if err != nil {
 				return nil, false, false, err
 			}
@@ -1822,11 +1873,22 @@ func (r *Reader) pruneActionForPages(actObj Object, allOrigPages map[Reference]b
 		}
 		return kept, true, true, nil
 	case Dictionary:
+		if ptr := dictPointer(v); ptr != 0 {
+			key := objectHashNode{kind: 2, ptr: ptr}
+			if _, exists := activeObjs[key]; exists {
+				return nil, false, true, nil
+			}
+			if activeObjs == nil {
+				activeObjs = make(map[objectHashNode]struct{}, 8)
+			}
+			activeObjs[key] = struct{}{}
+			defer delete(activeObjs, key)
+		}
 		if r.destOrActionPointsToRemovedPage(v, allOrigPages, keptPages, namedDestPage) {
 			if v["Next"] == nil {
 				return nil, false, true, nil
 			}
-			nextObj, keepNext, _, err := r.pruneActionForPages(v["Next"], allOrigPages, keptPages, namedDestPage, result, number, active, depth+1)
+			nextObj, keepNext, _, err := r.pruneActionForPages(v["Next"], allOrigPages, keptPages, namedDestPage, result, number, active, activeObjs)
 			if err != nil {
 				return nil, false, false, err
 			}
@@ -1838,7 +1900,7 @@ func (r *Reader) pruneActionForPages(actObj Object, allOrigPages map[Reference]b
 		if v["Next"] == nil {
 			return actObj, true, false, nil
 		}
-		nextObj, keepNext, nextChanged, err := r.pruneActionForPages(v["Next"], allOrigPages, keptPages, namedDestPage, result, number, active, depth+1)
+		nextObj, keepNext, nextChanged, err := r.pruneActionForPages(v["Next"], allOrigPages, keptPages, namedDestPage, result, number, active, activeObjs)
 		if err != nil {
 			return nil, false, false, err
 		}
@@ -1868,7 +1930,7 @@ func (r *Reader) pruneActionForPages(actObj Object, allOrigPages map[Reference]b
 // 入参: actObj 顶层动作对象, allOrigPages 原页集合, keptPages 保留页映射, namedDestPage 命名目标映射, result 替换对象表, number 最大对象编号, active 递归栈环检测
 // 返回: Object 规范顶层动作对象, bool 是否仍有有效动作, bool 是否发生变更, error 分配或解析错误
 func (r *Reader) pruneTopActionForPages(actObj Object, allOrigPages map[Reference]bool, keptPages map[Reference]Reference, namedDestPage map[string]Reference, result map[Reference]Object, number *int64, active map[Reference]bool) (Object, bool, bool, error) {
-	newAct, keep, changed, err := r.pruneActionForPages(actObj, allOrigPages, keptPages, namedDestPage, result, number, active, 0)
+	newAct, keep, changed, err := r.pruneActionForPages(actObj, allOrigPages, keptPages, namedDestPage, result, number, active, nil)
 	if err != nil || !keep {
 		return newAct, keep, changed, err
 	}
@@ -2087,9 +2149,10 @@ func (r *Reader) pruneAcroFormForPages(ctx context.Context, catalog Dictionary, 
 	}
 	keptFields := make(map[Reference]bool)
 	active := make(map[Reference]bool)
-	var pruneField func(obj Object, depth int) (Object, bool, bool, error)
-	pruneField = func(obj Object, depth int) (Object, bool, bool, error) {
-		if obj == nil || depth > 64 {
+	activeDicts := make(map[uintptr]bool)
+	var pruneField func(obj Object) (Object, bool, bool, error)
+	pruneField = func(obj Object) (Object, bool, bool, error) {
+		if obj == nil {
 			return nil, false, false, nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -2114,6 +2177,13 @@ func (r *Reader) pruneAcroFormForPages(ctx context.Context, catalog Dictionary, 
 		if !ok {
 			return obj, true, false, nil
 		}
+		if ptr := dictPointer(dict); ptr != 0 {
+			if activeDicts[ptr] {
+				return nil, false, true, nil
+			}
+			activeDicts[ptr] = true
+			defer delete(activeDicts, ptr)
+		}
 		deadByPage := dict["P"] != nil && isDeadPageRef(dict["P"])
 		deadByAnnot := isRef && allOrigAnnots[ref] && !keptAnnots[ref]
 		if dict["Kids"] != nil {
@@ -2125,7 +2195,7 @@ func (r *Reader) pruneAcroFormForPages(ctx context.Context, catalog Dictionary, 
 				newKids := make(Array, 0, len(kidsArr))
 				kidsChanged := false
 				for _, kid := range kidsArr {
-					newKid, keepKid, kidChanged, err := pruneField(kid, depth+1)
+					newKid, keepKid, kidChanged, err := pruneField(kid)
 					if err != nil {
 						return nil, false, false, err
 					}
@@ -2170,7 +2240,7 @@ func (r *Reader) pruneAcroFormForPages(ctx context.Context, catalog Dictionary, 
 	newFields := make(Array, 0, len(fieldsArr))
 	changed := false
 	for _, item := range fieldsArr {
-		newItem, keep, itemChanged, err := pruneField(item, 0)
+		newItem, keep, itemChanged, err := pruneField(item)
 		if err != nil {
 			return err
 		}
@@ -2308,7 +2378,7 @@ func (r *Reader) adaptPageLinkAnnotations(ctx context.Context, pageRef Reference
 					filtered = append(filtered, newRef)
 					changed = true
 				}
-				if err := r.collectKeptStructParentKeys(ctx, updated, keptParentKeys, visitedParentObjs, 0); err != nil {
+				if err := r.collectKeptStructParentKeys(ctx, updated, keptParentKeys, visitedParentObjs, nil); err != nil {
 					return err
 				}
 				continue
@@ -2317,7 +2387,7 @@ func (r *Reader) adaptPageLinkAnnotations(ctx context.Context, pageRef Reference
 		if isRef {
 			keptAnnots[normAnnRef] = true
 		}
-		if err := r.collectKeptStructParentKeys(ctx, dict, keptParentKeys, visitedParentObjs, 0); err != nil {
+		if err := r.collectKeptStructParentKeys(ctx, dict, keptParentKeys, visitedParentObjs, nil); err != nil {
 			return err
 		}
 		filtered = append(filtered, item)
@@ -2510,13 +2580,14 @@ func (r *Reader) pruneStructureForPages(ctx context.Context, catalog Dictionary,
 	}
 	keptElems := make(map[Reference]bool)
 	active := make(map[Reference]bool)
+	activeObjs := make(map[objectHashNode]struct{})
 	memo := make(map[Reference]structPruneResult)
-	var pruneKids func(obj Object, parentPage Reference, depth int) (Object, bool, bool, error)
-	pruneKids = func(obj Object, parentPage Reference, depth int) (Object, bool, bool, error) {
+	var pruneKids func(obj Object, parentPage Reference) (Object, bool, bool, error)
+	pruneKids = func(obj Object, parentPage Reference) (Object, bool, bool, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, false, false, err
 		}
-		if obj == nil || depth > 256 {
+		if obj == nil {
 			return nil, false, false, nil
 		}
 		elemRef, isRef := obj.(Reference)
@@ -2536,10 +2607,18 @@ func (r *Reader) pruneStructureForPages(ctx context.Context, catalog Dictionary,
 			}
 			return obj, true, false, nil
 		case Array:
+			if len(v) > 0 {
+				key := objectHashNode{kind: 1, ptr: reflect.ValueOf(v).Pointer(), n: len(v)}
+				if _, exists := activeObjs[key]; exists {
+					return nil, false, true, nil
+				}
+				activeObjs[key] = struct{}{}
+				defer delete(activeObjs, key)
+			}
 			kept := make(Array, 0, len(v))
 			changed := false
 			for _, item := range v {
-				newItem, keep, itemChanged, err := pruneKids(item, parentPage, depth+1)
+				newItem, keep, itemChanged, err := pruneKids(item, parentPage)
 				if err != nil {
 					return nil, false, false, err
 				}
@@ -2610,6 +2689,13 @@ func (r *Reader) pruneStructureForPages(ctx context.Context, catalog Dictionary,
 				}
 				active[elemRef] = true
 				defer delete(active, elemRef)
+			} else if ptr := dictPointer(v); ptr != 0 {
+				key := objectHashNode{kind: 2, ptr: ptr}
+				if _, exists := activeObjs[key]; exists {
+					return nil, false, true, nil
+				}
+				activeObjs[key] = struct{}{}
+				defer delete(activeObjs, key)
 			}
 			elemPage := parentPage
 			deadOwnPage := false
@@ -2623,7 +2709,7 @@ func (r *Reader) pruneStructureForPages(ctx context.Context, catalog Dictionary,
 				}
 			}
 			hasOrigK := v["K"] != nil
-			newK, keepK, kChanged, err := pruneKids(v["K"], elemPage, depth+1)
+			newK, keepK, kChanged, err := pruneKids(v["K"], elemPage)
 			if err != nil {
 				return nil, false, false, err
 			}
@@ -2661,7 +2747,7 @@ func (r *Reader) pruneStructureForPages(ctx context.Context, catalog Dictionary,
 			return obj, true, false, nil
 		}
 	}
-	newRootK, keepRoot, rootChanged, err := pruneKids(rootDict["K"], Reference{}, 0)
+	newRootK, keepRoot, rootChanged, err := pruneKids(rootDict["K"], Reference{})
 	if err != nil {
 		return err
 	}
@@ -2797,11 +2883,9 @@ func (r *Reader) pruneUnreachableReplacements(ctx context.Context, result map[Re
 	defer r.cache.prune(originalCache)
 	seen := make(map[Reference]bool)
 	var queue []Reference
-	var scan func(Object, int) error
-	scan = func(val Object, depth int) error {
-		if depth > 256 {
-			return nil
-		}
+	var scanActive map[objectHashNode]struct{}
+	var scan func(Object) error
+	scan = func(val Object) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -2812,25 +2896,56 @@ func (r *Reader) pruneUnreachableReplacements(ctx context.Context, result map[Re
 				queue = append(queue, v)
 			}
 		case Array:
+			if len(v) > 0 {
+				key := objectHashNode{kind: 1, ptr: reflect.ValueOf(v).Pointer(), n: len(v)}
+				if _, exists := scanActive[key]; exists {
+					return nil
+				}
+				if scanActive == nil {
+					scanActive = make(map[objectHashNode]struct{}, 8)
+				}
+				scanActive[key] = struct{}{}
+				defer delete(scanActive, key)
+			}
 			for _, item := range v {
-				if err := scan(item, depth+1); err != nil {
+				if err := scan(item); err != nil {
 					return err
 				}
 			}
 		case Dictionary:
+			if ptr := dictPointer(v); ptr != 0 {
+				key := objectHashNode{kind: 2, ptr: ptr}
+				if _, exists := scanActive[key]; exists {
+					return nil
+				}
+				if scanActive == nil {
+					scanActive = make(map[objectHashNode]struct{}, 8)
+				}
+				scanActive[key] = struct{}{}
+				defer delete(scanActive, key)
+			}
 			for _, item := range v {
-				if err := scan(item, depth+1); err != nil {
+				if err := scan(item); err != nil {
 					return err
 				}
 			}
 		case *Stream:
 			if v != nil {
-				return scan(v.Dictionary, depth+1)
+				key := objectHashNode{kind: 3, ptr: reflect.ValueOf(v).Pointer()}
+				if _, exists := scanActive[key]; exists {
+					return nil
+				}
+				if scanActive == nil {
+					scanActive = make(map[objectHashNode]struct{}, 8)
+				}
+				scanActive[key] = struct{}{}
+				defer delete(scanActive, key)
+				return scan(v.Dictionary)
 			}
 		}
 		return nil
 	}
-	if err := scan(r.Trailer, 0); err != nil {
+	if err := scan(r.Trailer); err != nil {
 		return err
 	}
 	for i := 0; i < len(queue); i++ {
@@ -2841,13 +2956,13 @@ func (r *Reader) pruneUnreachableReplacements(ctx context.Context, result map[Re
 		}
 		ref := queue[i]
 		if rep, ok := result[ref]; ok {
-			if err := scan(rep, 0); err != nil {
+			if err := scan(rep); err != nil {
 				return err
 			}
 			continue
 		}
 		if lazy := lazyImages[ref]; lazy != nil {
-			if err := scan(lazy.baseDict, 0); err != nil {
+			if err := scan(lazy.baseDict); err != nil {
 				return err
 			}
 			continue
@@ -2857,7 +2972,7 @@ func (r *Reader) pruneUnreachableReplacements(ctx context.Context, result map[Re
 			r.cache.delete(ref)
 		}
 		if err == nil {
-			if err := scan(obj, 0); err != nil {
+			if err := scan(obj); err != nil {
 				return err
 			}
 		}
@@ -2957,14 +3072,11 @@ func (c *rewriteObjectCopy) ensureMaps() {
 }
 
 // copy 保留资源图中的共享、循环及流编码，移除源文件的加密过滤器
-// 入参: value 源对象, depth 直接嵌套深度
+// 入参: value 源对象
 // 返回: Object 独立对象或输出引用, error 引用、类型、过滤器或取消错误
-func (c *rewriteObjectCopy) copy(value Object, depth int) (Object, error) {
+func (c *rewriteObjectCopy) copy(value Object) (Object, error) {
 	if err := c.ctx.Err(); err != nil {
 		return nil, err
-	}
-	if depth > 256 {
-		return nil, fmt.Errorf("excessive PDF resource nesting")
 	}
 	c.ensureMaps()
 	sourceKey := c.source
@@ -3061,7 +3173,7 @@ func (c *rewriteObjectCopy) copy(value Object, depth int) (Object, error) {
 			if !validPDFName(key) {
 				return nil, fmt.Errorf("null byte in PDF name")
 			}
-			result[key], err = c.copy(v[key], depth+1)
+			result[key], err = c.copy(v[key])
 			if err != nil {
 				return nil, err
 			}
@@ -3070,14 +3182,14 @@ func (c *rewriteObjectCopy) copy(value Object, depth int) (Object, error) {
 	case Array:
 		result := make(Array, len(v))
 		for i, value := range v {
-			result[i], err = c.copy(value, depth+1)
+			result[i], err = c.copy(value)
 			if err != nil {
 				return nil, err
 			}
 		}
 		c.objects[ref] = result
 	case *Stream:
-		c.objects[ref], err = c.copyStream(v, depth)
+		c.objects[ref], err = c.copyStream(v)
 		if err != nil {
 			return nil, err
 		}
@@ -3086,9 +3198,9 @@ func (c *rewriteObjectCopy) copy(value Object, depth int) (Object, error) {
 }
 
 // copyStream 复制流编码及参数，将资源引用迁移到输出对象
-// 入参: stream 源数据流, depth 直接嵌套深度
+// 入参: stream 源数据流
 // 返回: *Stream 独立数据流, error 参数、引用或取消错误
-func (c *rewriteObjectCopy) copyStream(stream *Stream, depth int) (*Stream, error) {
+func (c *rewriteObjectCopy) copyStream(stream *Stream) (*Stream, error) {
 	if err := c.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -3124,7 +3236,7 @@ func (c *rewriteObjectCopy) copyStream(stream *Stream, depth int) (*Stream, erro
 		if key == "Length" || key == "Filter" || key == "DecodeParms" {
 			continue
 		}
-		dict[key], err = nested.copy(stream.Dictionary[key], depth+1)
+		dict[key], err = nested.copy(stream.Dictionary[key])
 		if err != nil {
 			return nil, err
 		}
@@ -3132,11 +3244,11 @@ func (c *rewriteObjectCopy) copyStream(stream *Stream, depth int) (*Stream, erro
 	if len(filters) == 1 {
 		dict["Filter"] = filters[0]
 		if parameters[0] != nil {
-			dict["DecodeParms"], err = nested.copy(parameters[0], depth+1)
+			dict["DecodeParms"], err = nested.copy(parameters[0])
 		}
 	} else if len(filters) > 1 {
 		dict["Filter"] = filters
-		dict["DecodeParms"], err = nested.copy(parameters, depth+1)
+		dict["DecodeParms"], err = nested.copy(parameters)
 	}
 	if err != nil {
 		return nil, err
