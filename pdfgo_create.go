@@ -46,15 +46,13 @@ const (
 	pdfProducer      = "xiaoqidun/pdfgo"
 )
 
-// symbolEncodeTable 懒加载Symbol标准字体的Unicode到单字节编码反向表
-var symbolEncodeTable = sync.OnceValue(func() *standardEncodingTable {
-	return buildStandardEncodingTable("Symbol", false)
-})
-
-// zapfDingbatsEncodeTable 懒加载ZapfDingbats标准字体的Unicode到单字节编码反向表
-var zapfDingbatsEncodeTable = sync.OnceValue(func() *standardEncodingTable {
-	return buildStandardEncodingTable("ZapfDingbats", true)
-})
+// symbolEncodeTable与zapfDingbatsEncodeTable惰性初始化槽位
+var (
+	symbolEncodeTableOnce       sync.Once
+	symbolEncodeTableVal        *standardEncodingTable
+	zapfDingbatsEncodeTableOnce sync.Once
+	zapfDingbatsEncodeTableVal  *standardEncodingTable
+)
 
 // standardGlyphSlot 记录标准Symbol或ZapfDingbats字体的单字节编码与AFM字形名
 type standardGlyphSlot struct {
@@ -194,6 +192,24 @@ type preparedEmbeddedFont struct {
 	fontData     []byte
 	wArray       Array
 	toUnicode    []byte
+}
+
+// symbolEncodeTable 懒加载Symbol标准字体的Unicode到单字节编码反向表
+// 返回: *standardEncodingTable 反向映射表
+func symbolEncodeTable() *standardEncodingTable {
+	symbolEncodeTableOnce.Do(func() {
+		symbolEncodeTableVal = buildStandardEncodingTable("Symbol", false)
+	})
+	return symbolEncodeTableVal
+}
+
+// zapfDingbatsEncodeTable 懒加载ZapfDingbats标准字体的Unicode到单字节编码反向表
+// 返回: *standardEncodingTable 反向映射表
+func zapfDingbatsEncodeTable() *standardEncodingTable {
+	zapfDingbatsEncodeTableOnce.Do(func() {
+		zapfDingbatsEncodeTableVal = buildStandardEncodingTable("ZapfDingbats", true)
+	})
+	return zapfDingbatsEncodeTableVal
 }
 
 // NewDocument 创建新的空白PDF文档构建器

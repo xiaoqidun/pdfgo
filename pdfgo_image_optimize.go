@@ -43,8 +43,11 @@ const pngBufferPoolMaxWidth = 8192
 // pngEncoderBufferPool 跨调用复用符合尺寸上限的标准库PNG编码缓冲
 var pngEncoderBufferPool sync.Pool
 
-// pngOptGfxEncoder 跨调用并发安全复用gfxgo无损PNG编码器，消除重复分配DEFLATE工作缓冲
-var pngOptGfxEncoder = gfxgo.NewPNGEncoder()
+// pngOptGfxEncoder惰性初始化槽位
+var (
+	pngOptGfxEncoderOnce sync.Once
+	pngOptGfxEncoderVal  *gfxgo.PNGEncoder
+)
 
 // optimizationBuffer 限制候选编码缓冲，超过上限时终止当前编码
 type optimizationBuffer struct {
@@ -143,6 +146,15 @@ type pngPaletteTable struct {
 	vals   [512]uint16
 	colors [256]color.NRGBA
 	count  int
+}
+
+// pngOptGfxEncoder 按需返回跨调用并发复用的gfxgo无损PNG编码器
+// 返回: *gfxgo.PNGEncoder PNG编码器
+func pngOptGfxEncoder() *gfxgo.PNGEncoder {
+	pngOptGfxEncoderOnce.Do(func() {
+		pngOptGfxEncoderVal = gfxgo.NewPNGEncoder()
+	})
+	return pngOptGfxEncoderVal
 }
 
 // OptimizeImageResource 优化资源图片，有损模式允许无元数据不透明照片改用JPEG（调用方须更新格式声明，固定格式请用OptimizeImage），不修改输入且返回值只读
@@ -1886,7 +1898,7 @@ func compactPNGImageRGB(ctx context.Context, img image.Image, best []byte, known
 		Opaque:           knownOpaque,
 		Gray:             false,
 		CompressionLevel: 9,
-		Encoder:          pngOptGfxEncoder,
+		Encoder:          pngOptGfxEncoder(),
 	})
 	if err != nil {
 		if limit.exceeded {
@@ -1959,7 +1971,7 @@ func compactPNGImage(ctx context.Context, img image.Image, best []byte, buffers 
 			CompressionLevel: 9,
 			Workers:          workers,
 			KnownOpaque:      knownOpaque,
-			Encoder:          pngOptGfxEncoder,
+			Encoder:          pngOptGfxEncoder(),
 		})
 	} else {
 		encoder := png.Encoder{CompressionLevel: png.BestCompression, BufferPool: buffers}

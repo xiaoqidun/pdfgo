@@ -146,18 +146,11 @@ func NewDeviceColorSpace(model Name) (*ColorSpace, error) {
 // 入参: white XYZ白点且Y为1, black XYZ黑点, gamma 各通道解码指数, matrix 按列排列的RGB到XYZ矩阵
 // 返回: *ColorSpace 校准空间, error 参数错误
 func NewCalRGBColorSpace(white, black, gamma [3]float64, matrix [9]float64) (*ColorSpace, error) {
-	dict := Dictionary{}
-	for _, field := range []struct {
-		key    Name
-		values []float64
-	}{{"WhitePoint", white[:]}, {"BlackPoint", black[:]}, {"Gamma", gamma[:]}, {"Matrix", matrix[:]}} {
-		values := make(Array, len(field.values))
-		for n, value := range field.values {
-			values[n] = Real(value)
-		}
-		dict[field.key] = values
+	calibrated, err := buildCalRGBSpace(white, black, gamma, matrix, nil)
+	if err != nil {
+		return nil, err
 	}
-	return (&Reader{}).readCalibratedSpace(Array{Name("CalRGB"), dict})
+	return calibratedSpaceFrom(calibrated, false)
 }
 
 // deviceCMYKRGB 按内置印刷配置文件将未标定CMYK分量转换为sRGB

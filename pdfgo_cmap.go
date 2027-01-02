@@ -57,25 +57,12 @@ var errNotCMapString = errors.New("not a CMap string")
 //go:embed assets/cmap/cmap-resources assets/cmap/mapping-resources-pdf
 var cmapResources embed.FS
 
-// cmapResourceIndex 延迟索引资源名称，不在启动时解析全部映射
-var cmapResourceIndex = sync.OnceValues(func() (map[Name]string, error) {
-	index := map[Name]string{}
-	err := fs.WalkDir(cmapResources, "assets/cmap", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return err
-		}
-		if !strings.Contains(name, "/CMap/") && !strings.Contains(name, "/pdf2unicode/") && !strings.Contains(name, "/pdf2other/") {
-			return nil
-		}
-		key := Name(path.Base(name))
-		if _, exists := index[key]; exists {
-			return fmt.Errorf("duplicate CMap resource %s", key)
-		}
-		index[key] = name
-		return nil
-	})
-	return index, err
-})
+// cmapResourceIndexOnce、cmapResourceIndexVal、cmapResourceIndexErr延迟索引资源名称，不在启动时解析全部映射
+var (
+	cmapResourceIndexOnce sync.Once
+	cmapResourceIndexVal  map[Name]string
+	cmapResourceIndexErr  error
+)
 
 // predefinedCIDMaps 有界LRU复用只读编码映射，竖排资源共享横排基础映射
 var predefinedCIDMaps = newBoundedCache[Name, *cidCMap](maxPredefinedCMapCache)
@@ -216,6 +203,34 @@ type compactUnicodeBuilder struct {
 	seq          uint32
 	ordered      bool
 	lastWasRange bool
+}
+
+// initCMapResourceIndex 扫描内嵌CMap目录并建立只读名称路径索引
+func initCMapResourceIndex() {
+	index := map[Name]string{}
+	err := fs.WalkDir(cmapResources, "assets/cmap", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		if !strings.Contains(name, "/CMap/") && !strings.Contains(name, "/pdf2unicode/") && !strings.Contains(name, "/pdf2other/") {
+			return nil
+		}
+		key := Name(path.Base(name))
+		if _, exists := index[key]; exists {
+			return fmt.Errorf("duplicate CMap resource %s", key)
+		}
+		index[key] = name
+		return nil
+	})
+	cmapResourceIndexVal = index
+	cmapResourceIndexErr = err
+}
+
+// cmapResourceIndex 按需构建并缓存内嵌CMap资源名称索引
+// 返回: map[Name]string 资源路径映射, error 索引错误
+func cmapResourceIndex() (map[Name]string, error) {
+	cmapResourceIndexOnce.Do(initCMapResourceIndex)
+	return cmapResourceIndexVal, cmapResourceIndexErr
 }
 
 // newBoundedCache 构造指定容量的并发安全LRU缓存
@@ -2312,6 +2327,26 @@ func loadCompactUnicodeCMapContext(ctx context.Context, name Name) (*compactUnic
 	return predefinedCompactUnicodeMaps.getOrPut(name, compact), nil
 }
 
+// utf8StrideAndBound 返回合法Unicode码点的UTF-8字节长度及同宽度区间最大码点
+// 入参: r 起始码点
+// 返回: uint8 UTF-8字节长度, rune 同宽度最大码点
+func utf8StrideAndBound(r rune) (uint8, rune) {
+	switch {
+	case r >= 0 && r <= 0x7F:
+		return 1, 0x7F
+	case r >= 0x80 && r <= 0x7FF:
+		return 2, 0x7FF
+	case r >= 0x800 && r <= 0xD7FF:
+		return 3, 0xD7FF
+	case r >= 0xE000 && r <= 0xFFFF:
+		return 3, 0xFFFF
+	case r >= 0x10000 && r <= utf8.MaxRune:
+		return 4, utf8.MaxRune
+	default:
+		return 3, r
+	}
+}
+
 // get 查询缓存并命中时提升到队头
 // 入参: key 缓存键
 // 返回: V 缓存值, bool 是否命中
@@ -2505,26 +2540,6 @@ func (b *compactUnicodeBuilder) addSpecial(cid uint16, text string) {
 	}
 	b.special[cid] = compactSpecialSeq{cid: cid, text: text, seq: b.seq}
 	b.lastWasRange = false
-}
-
-// utf8StrideAndBound 返回合法Unicode码点的UTF-8字节长度及同宽度区间最大码点
-// 入参: r 起始码点
-// 返回: uint8 UTF-8字节长度, rune 同宽度最大码点
-func utf8StrideAndBound(r rune) (uint8, rune) {
-	switch {
-	case r >= 0 && r <= 0x7F:
-		return 1, 0x7F
-	case r >= 0x80 && r <= 0x7FF:
-		return 2, 0x7FF
-	case r >= 0x800 && r <= 0xD7FF:
-		return 3, 0xD7FF
-	case r >= 0xE000 && r <= 0xFFFF:
-		return 3, 0xFFFF
-	case r >= 0x10000 && r <= utf8.MaxRune:
-		return 4, utf8.MaxRune
-	default:
-		return 3, r
-	}
 }
 
 // build 生成无重叠、按CID升序排列并带单块不可变UTF-8字节池的只读零指针紧凑映射表

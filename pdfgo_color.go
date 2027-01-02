@@ -44,66 +44,19 @@ var (
 	deviceCMYKSpace = &ColorSpace{Model: "DeviceCMYK"}
 )
 
-// srgbHighPrecTable 懒构建高精度两段式16位与IEEE-754位索引8位sRGB编码查找表
-var srgbHighPrecTable = sync.OnceValue(func() *srgbEncodeLUT {
-	t := new(srgbEncodeLUT)
-	const lowCut = 0.0031308
-	const midCut = 0.0625
-	lowStep := (midCut - lowCut) / 2048.0
-	for i := range t.low {
-		v := lowCut + float64(i)*lowStep
-		t.low[i] = 1.055*math.Pow(v, 1.0/2.4) - 0.055
-	}
-	highStep := (1.0 - midCut) / 4096.0
-	for i := range t.high {
-		v := midCut + float64(i)*highStep
-		t.high[i] = 1.055*math.Pow(v, 1.0/2.4) - 0.055
-	}
-	t.high[4096] = 1
-	const linearCutSRGB = 12.92 * lowCut
-	for k := range 255 {
-		target := (float64(k) + 0.5) / 255.0
-		var v float64
-		if target <= linearCutSRGB {
-			v = target / 12.92
-		} else {
-			v = math.Pow((target+0.055)/1.055, 2.4)
-		}
-		for srgbExactEncode8(v) <= uint8(k) {
-			v = math.Nextafter(v, 1)
-		}
-		for {
-			prev := math.Nextafter(v, 0)
-			if srgbExactEncode8(prev) <= uint8(k) {
-				break
-			}
-			v = prev
-		}
-		t.thresh8[k] = v
-	}
-	t.thresh8[255] = math.Inf(1)
-	for i := range srgbBitBuckets {
-		v := math.Float64frombits(srgbBitBase + uint64(i)<<srgbBitShift)
-		t.bits8[i] = srgbExactEncode8(v)
-	}
-	t.bits8[srgbBitBuckets] = 255
-	return t
-})
+// srgbHighPrecTable与defaultCMYKSpace惰性初始化槽位
+var (
+	srgbHighPrecTableOnce sync.Once
+	srgbHighPrecTableVal  *srgbEncodeLUT
+	defaultCMYKSpaceOnce  sync.Once
+	defaultCMYKSpaceVal   *iccColorSpace
+)
 
 // defaultCMYKProfile 保存CC0公有领域CGATS TR 001印刷配置文件，用于未标定DeviceCMYK屏显
 // https://github.com/saucecontrol/Compact-ICC-Profiles
 //
 //go:embed assets/color/CGATS001Compat-v2-micro.icc
 var defaultCMYKProfile []byte
-
-// defaultCMYKSpace 延迟解析内置印刷CMYK色彩空间，未处理CMYK文档时不占用内存
-var defaultCMYKSpace = sync.OnceValue(func() *iccColorSpace {
-	space, err := NewICCColorSpace(defaultCMYKProfile)
-	if err != nil {
-		return nil
-	}
-	return space.profile
-})
 
 // calRGBSpace 保存校准RGB到D65白点的颜色变换参数、预乘线性sRGB矩阵、8位Gamma查找表与SIMD矩阵列
 type calRGBSpace struct {
@@ -212,6 +165,70 @@ type colorRemapState struct {
 	iccValid      map[iccStreamKey]bool
 	iccV5         map[iccStreamKey]bool
 	iccAlternates map[iccAlternateKey]Object
+}
+
+// initSRGBHighPrecTable 构建高精度两段式16位与IEEE-754位索引8位sRGB编码查找表
+func initSRGBHighPrecTable() {
+	t := new(srgbEncodeLUT)
+	const lowCut = 0.0031308
+	const midCut = 0.0625
+	lowStep := (midCut - lowCut) / 2048.0
+	for i := range t.low {
+		v := lowCut + float64(i)*lowStep
+		t.low[i] = 1.055*math.Pow(v, 1.0/2.4) - 0.055
+	}
+	highStep := (1.0 - midCut) / 4096.0
+	for i := range t.high {
+		v := midCut + float64(i)*highStep
+		t.high[i] = 1.055*math.Pow(v, 1.0/2.4) - 0.055
+	}
+	t.high[4096] = 1
+	const linearCutSRGB = 12.92 * lowCut
+	for k := range 255 {
+		target := (float64(k) + 0.5) / 255.0
+		var v float64
+		if target <= linearCutSRGB {
+			v = target / 12.92
+		} else {
+			v = math.Pow((target+0.055)/1.055, 2.4)
+		}
+		for srgbExactEncode8(v) <= uint8(k) {
+			v = math.Nextafter(v, 1)
+		}
+		for {
+			prev := math.Nextafter(v, 0)
+			if srgbExactEncode8(prev) <= uint8(k) {
+				break
+			}
+			v = prev
+		}
+		t.thresh8[k] = v
+	}
+	t.thresh8[255] = math.Inf(1)
+	for i := range srgbBitBuckets {
+		v := math.Float64frombits(srgbBitBase + uint64(i)<<srgbBitShift)
+		t.bits8[i] = srgbExactEncode8(v)
+	}
+	t.bits8[srgbBitBuckets] = 255
+	srgbHighPrecTableVal = t
+}
+
+// srgbHighPrecTable 懒构建高精度两段式16位与IEEE-754位索引8位sRGB编码查找表
+// 返回: *srgbEncodeLUT 编码查找表
+func srgbHighPrecTable() *srgbEncodeLUT {
+	srgbHighPrecTableOnce.Do(initSRGBHighPrecTable)
+	return srgbHighPrecTableVal
+}
+
+// defaultCMYKSpace 延迟解析内置印刷CMYK色彩空间，未处理CMYK文档时不占用内存
+// 返回: *iccColorSpace 内置CMYK色彩空间
+func defaultCMYKSpace() *iccColorSpace {
+	defaultCMYKSpaceOnce.Do(func() {
+		if space, err := NewICCColorSpace(defaultCMYKProfile); err == nil {
+			defaultCMYKSpaceVal = space.profile
+		}
+	})
+	return defaultCMYKSpaceVal
 }
 
 // deviceColorSpace 返回标准设备颜色空间只读单例
@@ -680,6 +697,60 @@ func colorSpaceFamily(value Object) Name {
 	return ""
 }
 
+// buildCalRGBSpace 校验校准RGB参数并构建漫反射黑白点与D50色彩变换，不依赖Reader上下文
+// 入参: white XYZ白点且Y为1, black XYZ黑点, gamma 各通道解码指数, matrix 按列排列的RGB到XYZ矩阵, warn 可选兼容告警回调
+// 返回: *calRGBSpace 颜色变换参数, error 参数错误
+func buildCalRGBSpace(white, black, gamma [3]float64, matrix [9]float64, warn func(Diagnostic)) (*calRGBSpace, error) {
+	if !finiteFloats(white[:]) || !finiteFloats(black[:]) || !finiteFloats(gamma[:]) || !finiteFloats(matrix[:]) {
+		return nil, fmt.Errorf("invalid CalRGB transform")
+	}
+	if white[0] <= 0 || white[1] != 1 || white[2] <= 0 || gamma[0] <= 0 || gamma[1] <= 0 || gamma[2] <= 0 {
+		return nil, fmt.Errorf("invalid CalRGB white point or gamma")
+	}
+	s := &calRGBSpace{gamma: gamma, matrix: matrix}
+	compatibleBlack := false
+	for n, value := range black {
+		if value < 0 || value == white[n] && warn == nil {
+			return nil, fmt.Errorf("invalid CalRGB black point")
+		}
+		compatibleBlack = compatibleBlack || warn != nil && value >= white[n]
+	}
+	if compatibleBlack {
+		if err := s.compatibleBlackPoint(white, black); err != nil {
+			return nil, err
+		}
+		warn(Diagnostic{Message: "CalRGB black point recovered using finite normalized luminance compensation"})
+	}
+	for n, value := range black {
+		if compatibleBlack {
+			break
+		}
+		if value != 0 {
+			scale := white[n] / (white[n] - value)
+			if !finiteFloat(scale) {
+				return nil, fmt.Errorf("invalid CalRGB black point")
+			}
+			for column := 0; column < 3; column++ {
+				s.matrix[3*column+n] *= scale
+			}
+			s.offset[n] = -value * scale
+		}
+	}
+	source := bradford(white)
+	target := bradford([3]float64{0.95047, 1, 1.08883})
+	for n := range s.adapt {
+		if !finiteFloat(source[n]) || source[n] <= 0 {
+			return nil, fmt.Errorf("invalid CalRGB white point")
+		}
+		s.adapt[n] = target[n] / source[n]
+	}
+	if !finiteFloats(s.matrix[:]) || !finiteFloats(s.offset[:]) || !finiteFloats(s.adapt[:]) {
+		return nil, fmt.Errorf("invalid CalRGB transform")
+	}
+	s.precompute()
+	return s, nil
+}
+
 // paint 将页面颜色操作数转换为画刷，索引色保留基色空间分量
 // 入参: values 颜色分量
 // 返回: Paint 画刷, error 无效分量
@@ -963,13 +1034,14 @@ func (r *Reader) readCalRGB(object Object) (*calRGBSpace, error) {
 	if !ok {
 		return nil, fmt.Errorf("invalid CalRGB dictionary")
 	}
-	s := &calRGBSpace{gamma: [3]float64{1, 1, 1}, matrix: [9]float64{1, 0, 0, 0, 1, 0, 0, 0, 1}}
 	white := [3]float64{}
 	black := [3]float64{}
+	gamma := [3]float64{1, 1, 1}
+	matrix := [9]float64{1, 0, 0, 0, 1, 0, 0, 0, 1}
 	for _, field := range []struct {
 		key    Name
 		values []float64
-	}{{"WhitePoint", white[:]}, {"BlackPoint", black[:]}, {"Gamma", s.gamma[:]}, {"Matrix", s.matrix[:]}} {
+	}{{"WhitePoint", white[:]}, {"BlackPoint", black[:]}, {"Gamma", gamma[:]}, {"Matrix", matrix[:]}} {
 		value, err := r.Resolve(dict[field.key])
 		if err != nil {
 			return nil, err
@@ -989,50 +1061,7 @@ func (r *Reader) readCalRGB(object Object) (*calRGBSpace, error) {
 			field.values[n] = number
 		}
 	}
-	if white[0] <= 0 || white[1] != 1 || white[2] <= 0 || s.gamma[0] <= 0 || s.gamma[1] <= 0 || s.gamma[2] <= 0 {
-		return nil, fmt.Errorf("invalid CalRGB white point or gamma")
-	}
-	compatibleBlack := false
-	for n, value := range black {
-		if value < 0 || value == white[n] && r.warning == nil {
-			return nil, fmt.Errorf("invalid CalRGB black point")
-		}
-		compatibleBlack = compatibleBlack || r.warning != nil && value >= white[n]
-	}
-	if compatibleBlack {
-		if err := s.compatibleBlackPoint(white, black); err != nil {
-			return nil, err
-		}
-		r.warning(Diagnostic{Message: "CalRGB black point recovered using finite normalized luminance compensation"})
-	}
-	for n, value := range black {
-		if compatibleBlack {
-			break
-		}
-		if value != 0 {
-			scale := white[n] / (white[n] - value)
-			if !finiteFloat(scale) {
-				return nil, fmt.Errorf("invalid CalRGB black point")
-			}
-			for column := 0; column < 3; column++ {
-				s.matrix[3*column+n] *= scale
-			}
-			s.offset[n] = -value * scale
-		}
-	}
-	source := bradford(white)
-	target := bradford([3]float64{0.95047, 1, 1.08883})
-	for n := range s.adapt {
-		if !finiteFloat(source[n]) || source[n] <= 0 {
-			return nil, fmt.Errorf("invalid CalRGB white point")
-		}
-		s.adapt[n] = target[n] / source[n]
-	}
-	if !finiteFloats(s.matrix[:]) || !finiteFloats(s.offset[:]) || !finiteFloats(s.adapt[:]) {
-		return nil, fmt.Errorf("invalid CalRGB transform")
-	}
-	s.precompute()
-	return s, nil
+	return buildCalRGBSpace(white, black, gamma, matrix, r.warning)
 }
 
 // precompute 在构造期预乘CalRGB到线性sRGB矩阵并预建8位Gamma查表，相同Gamma通道复用查表
@@ -1169,7 +1198,7 @@ func (s *calRGBSpace) color(a, b, c float64) color.NRGBA64 {
 	}
 }
 
-// color8With 使用调用方缓存的sRGB编码表将8位CalRGB像素转换为8位sRGB颜色，消除每像素OnceValue调用
+// color8With 使用调用方缓存的sRGB编码表将8位CalRGB像素转换为8位sRGB颜色，消除每像素惰性表查询开销
 // 入参: t 高精度sRGB编码表, r 8位第一分量, g 8位第二分量, b 8位第三分量
 // 返回: uint8 红, uint8 绿, uint8 蓝
 func (s *calRGBSpace) color8With(t *srgbEncodeLUT, r, g, b uint8) (uint8, uint8, uint8) {

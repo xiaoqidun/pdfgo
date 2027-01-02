@@ -89,34 +89,15 @@ var coreFontSlots = [14]coreFontSlot{
 	{name: "ZapfDingbats"},
 }
 
-// adobeGlyphTable 按需懒加载紧凑排序通用Adobe字形映射表
-var adobeGlyphTable = sync.OnceValue(func() glyphNameTable {
-	return loadGlyphNameTable("glyphlist.txt")
-})
-
-// dingbatGlyphTable 按需懒加载ZapfDingbats专用小表，未命中再回退adobeGlyphTable免复制主表
-var dingbatGlyphTable = sync.OnceValue(func() glyphNameTable {
-	return loadGlyphNameTable("zapfdingbats.txt")
-})
-
-// macPostNames 按需懒加载TrueType标准Macintosh 258项字形名表，消除进程启动堆分配
-var macPostNames = sync.OnceValue(func() [258]string {
-	var names [258]string
-	names[0] = ".notdef"
-	names[1] = ".null"
-	names[2] = "nonmarkingreturn"
-	copy(names[3:98], pdfMacRomanNames[32:127])
-	copy(names[98:226], pdfMacRomanNames[128:256])
-	names[172] = "nonbreakingspace"
-	extra := [32]string{
-		"Lslash", "lslash", "Scaron", "scaron", "Zcaron", "zcaron", "brokenbar", "Eth",
-		"eth", "Yacute", "yacute", "Thorn", "thorn", "minus", "multiply", "onesuperior",
-		"twosuperior", "threesuperior", "onehalf", "onequarter", "threequarters", "franc", "Gbreve", "gbreve",
-		"Idotaccent", "Scedilla", "scedilla", "Cacute", "cacute", "Ccaron", "ccaron", "dcroat",
-	}
-	copy(names[226:], extra[:])
-	return names
-})
+// adobeGlyphTable、dingbatGlyphTable与macPostNames惰性初始化槽位
+var (
+	adobeGlyphTableOnce   sync.Once
+	adobeGlyphTableVal    glyphNameTable
+	dingbatGlyphTableOnce sync.Once
+	dingbatGlyphTableVal  glyphNameTable
+	macPostNamesOnce      sync.Once
+	macPostNamesVal       [258]string
+)
 
 // FontDescriptor 保存PDF字体描述符中的字体族、字重、标志位与垂直度量信息
 type FontDescriptor struct {
@@ -335,6 +316,48 @@ type ShapedGlyph struct {
 	VisualOrder   int
 	X, Y, Advance float64
 	Width         float64
+}
+
+// adobeGlyphTable 按需懒加载紧凑排序通用Adobe字形映射表
+// 返回: glyphNameTable 字形映射表
+func adobeGlyphTable() glyphNameTable {
+	adobeGlyphTableOnce.Do(func() {
+		adobeGlyphTableVal = loadGlyphNameTable("glyphlist.txt")
+	})
+	return adobeGlyphTableVal
+}
+
+// dingbatGlyphTable 按需懒加载ZapfDingbats专用小表，未命中再回退adobeGlyphTable免复制主表
+// 返回: glyphNameTable 字形映射表
+func dingbatGlyphTable() glyphNameTable {
+	dingbatGlyphTableOnce.Do(func() {
+		dingbatGlyphTableVal = loadGlyphNameTable("zapfdingbats.txt")
+	})
+	return dingbatGlyphTableVal
+}
+
+// initMacPostNames 填充TrueType标准Macintosh 258项字形名表
+func initMacPostNames() {
+	macPostNamesVal[0] = ".notdef"
+	macPostNamesVal[1] = ".null"
+	macPostNamesVal[2] = "nonmarkingreturn"
+	copy(macPostNamesVal[3:98], pdfMacRomanNames[32:127])
+	copy(macPostNamesVal[98:226], pdfMacRomanNames[128:256])
+	macPostNamesVal[172] = "nonbreakingspace"
+	extra := [32]string{
+		"Lslash", "lslash", "Scaron", "scaron", "Zcaron", "zcaron", "brokenbar", "Eth",
+		"eth", "Yacute", "yacute", "Thorn", "thorn", "minus", "multiply", "onesuperior",
+		"twosuperior", "threesuperior", "onehalf", "onequarter", "threequarters", "franc", "Gbreve", "gbreve",
+		"Idotaccent", "Scedilla", "scedilla", "Cacute", "cacute", "Ccaron", "ccaron", "dcroat",
+	}
+	copy(macPostNamesVal[226:], extra[:])
+}
+
+// macPostNames 按需懒加载TrueType标准Macintosh 258项字形名表，返回只读指针避免4KiB数组拷贝
+// 返回: *[258]string 标准字形名数组指针
+func macPostNames() *[258]string {
+	macPostNamesOnce.Do(initMacPostNames)
+	return &macPostNamesVal
 }
 
 // coreFontSlotIndex 返回标准14字体在coreFontSlots中的下标，非标准字体返回-1
